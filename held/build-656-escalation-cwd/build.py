@@ -54,19 +54,62 @@ def patch_closure(src):
             self.append(target)
 
 
-def _cwd_model_supported(command: str) -> bool:
-    """Only literal same-shell walks whose cwd can be stated without guessing."""
+def _cwd_model_supported(command: str, cwd: Optional[str] = None) -> bool:
+    """Only literal same-shell walks whose cwd can be stated without guessing.
+
+    Every `cd` must be the HEAD of its simple command (`builtin cd`, `command cd`, `X=1 cd`
+    and any other wrapper are not modelled), take exactly ONE literal operand (a bare `cd`
+    goes to $HOME; two operands are a Bash error and the shell stays put), use no option but
+    `-L`, and land in a directory that EXISTS at that step. The last rule is per `cd`, not
+    per write: `cd a; cd nope; cd ..` fails at `nope` in Bash and continues from `a`, which
+    a check of the final directory alone would report as resolved and wrong. `cd -P` is
+    refused because a later `..` is then physical while this model's is logical. Anything
+    that changes how `cd` itself resolves (`set`, `shopt`, `alias`, a CDPATH assignment) is
+    unknown too. An inherited CDPATH cannot be seen from here; that limit is the README's."""
     try:
         toks = _tokenize(_strip_heredoc_bodies(command))
     except Exception:
         return False
-    for i, tok in enumerate(toks):
+    here = os.path.expanduser(cwd) if isinstance(cwd, str) and cwd else None
+    words = []
+    for tok in toks + [";"]:
         if tok in _SEPARATORS and tok not in (";", "&&", "\\n"):
             return False
-        if tok in _SHELL_BLOCK_KEYWORDS or tok in ("pushd", "popd") or _has_subst(tok):
+        if tok in _SHELL_BLOCK_KEYWORDS or tok in ("pushd", "popd", "builtin", "command") \\
+                or _has_subst(tok) or tok.startswith("CDPATH="):
             return False
-        if tok == "cd" and i + 1 < len(toks) and toks[i + 1] == "-":
+        if tok not in (";", "&&", "\\n"):
+            words.append(tok)
+            continue
+        simple, words = words, []
+        if simple and simple[0] in ("set", "shopt", "alias"):
             return False
+        if "cd" not in simple:
+            continue
+        if simple[0] != "cd":
+            return False
+        operands = []
+        for word in simple[1:]:
+            if _is_punct(word):
+                # A redirect on the `cd` itself: what follows is not an operand, and a
+                # number right before it is the redirect's descriptor (`2>/dev/null`).
+                if operands and operands[-1].isdigit():
+                    operands.pop()
+                break
+            if word.startswith("-") and word != "-L":
+                return False  # `cd -`, `cd -P`, `cd -e`, `cd --`: not modelled
+            if not word.startswith("-"):
+                operands.append(word)
+        if len(operands) != 1:
+            return False
+        step = os.path.expanduser(operands[0])
+        if not os.path.isabs(step):
+            if here is None:
+                return False
+            step = os.path.join(here, step)
+        if not os.path.isdir(step):
+            return False
+        here = os.path.normpath(step)
     return True
 
 
@@ -109,7 +152,7 @@ def effective_cwd(tool_name: str, tool_input: Any, cwd: Optional[str] = None) ->
     command = tool_input.get("command")
     if not isinstance(command, str) or not command.strip():
         return {"cwd": cwd, "basis": "fallback", "writes": []}
-    if not _cwd_model_supported(command):
+    if not _cwd_model_supported(command, cwd):
         return {"cwd": cwd, "basis": "unknown", "writes": []}
     try:
         _, writes = _bash_write_targets(command, with_cwd=True)
@@ -117,6 +160,8 @@ def effective_cwd(tool_name: str, tool_input: Any, cwd: Optional[str] = None) ->
         return {"cwd": cwd, "basis": "unknown", "writes": []}
     resolved = []
     for target, effective in writes:
+        if target == "/dev/null":
+            continue  # a discard, not a place the act changes
         write_cwd = resolve_location(effective, cwd) if effective else cwd
         if not write_cwd or not os.path.isdir(write_cwd):
             return {"cwd": cwd, "basis": "unknown", "writes": []}
@@ -128,8 +173,8 @@ def effective_cwd(tool_name: str, tool_input: Any, cwd: Optional[str] = None) ->
 
 
 def patch_mechanism(src):
-    src = once(src, """                     resolved_targets_complete=True):
-""", """                     resolved_targets_complete=True, event_cwd=None):
+    src = once(src, """                     resolved_targets_complete=True, refusal_rule=None):
+""", """                     resolved_targets_complete=True, refusal_rule=None, event_cwd=None):
 """)
     src = once(src, r'''    key: they are derived from the same act. Old daemons ignore the key; callers that omit
     it price exactly as before."""
@@ -163,17 +208,17 @@ def patch_mechanism(src):
         location = f" Event cwd: {os.path.realpath(os.path.expanduser(event_cwd))} (basis=fallback)."
     claim_args = {
 ''')
-    return once(src, """        "detail": ("Auto-opened by the gate on a refused write; the member stated no rationale "
-                   "because it did not choose to escalate. Approving authorises this one write."),
-""", """        "detail": ("Auto-opened by the gate on a refused write; the member stated no rationale "
-                   "because it did not choose to escalate. Approving authorises this one write."
+    return once(src, """                   + ". Nothing is asked unless the member escalates it as a deliberate act."),
+""", """                   + ". Nothing is asked unless the member escalates it as a deliberate act."
                    + location),
 """)
 
 
 def patch_gate(src):
-    return once(src, """            resolved_targets=write_set[0], resolved_targets_complete=write_set[1])
+    return once(src, """            resolved_targets=write_set[0], resolved_targets_complete=write_set[1],
+            refusal_rule=cv.rule)
 """, """            resolved_targets=write_set[0], resolved_targets_complete=write_set[1],
+            refusal_rule=cv.rule,
             event_cwd=closure.effective_cwd(ev.tool, ev.tool_input, ev.cwd or os.getcwd()))
 """)
 
@@ -201,31 +246,47 @@ def patch_seat(src):
                 ("cd-then-touch", "Bash", {"command": f"cd {dest} && touch {base}"}, None),
                 ("trailing-cd", "Bash", {"command": f"cd {dest} && touch {base} && cd /tmp"}, None),
                 ("pushd-write", "Bash", {"command": f"pushd {dest} >/dev/null; touch {target}"}, None),
+                # Bash fails the second `cd` and writes from the first directory: no location
+                # may be claimed. (The write is absolute so the act is refused either way.)
+                ("cd-into-missing-then-back", "Bash",
+                 {"command": f"cd {dest}; cd no-such-dir; cd ..; touch {target}"}, None),
+                ("builtin-cd", "Bash", {"command": f"builtin cd {dest}; touch {target}"}, None),
                 ("dotdot", "Bash", {"command": f"touch {dest}/sub/../{base}"}, None),
 """)
-    return once(src, """                    claims and want in (claims[0].get("resolved_targets") or []),
-                      (want, claims and claims[0].get("resolved_targets")))
-""", """                    claims and want in (claims[0].get("resolved_targets") or []),
-                      (want, claims and claims[0].get("resolved_targets")))
-            if label != "pushd-write":
-                check(f"{seat}-{label}-claim-carries-resolved-location",
+    # Every check below sits INSIDE the `for … in enumerate(forms)` loop (20 spaces). The first
+    # cut of this patch placed them after it, so they ran once, for the last form only.
+    src = once(src, """                check(f"{seat}-{label}-claim-carries-resolved-location",
                       claims and want in (claims[0].get("resolved_targets") or []),
                       (want, claims and claims[0].get("resolved_targets")))
-            detail = claims[0].get("detail", "") if claims else ""
-            if label == "relative-write":
-                check(f"{seat}-{label}-claim-carries-fallback-cwd",
-                      detail.endswith(f"Event cwd: {os.path.realpath(dest)} (basis=fallback)."), detail)
-            elif label == "pushd-write":
-                check(f"{seat}-{label}-cwd-is-explicitly-unknown",
-                      "Event cwd: UNKNOWN (basis=unknown;" in detail
-                      and "Event writes:" not in detail, detail)
-            else:
-                expected_cwd = os.path.realpath(dest if label in ("cd-then-touch", "trailing-cd") else fx.repo)
-                check(f"{seat}-{label}-claim-carries-effective-cwd",
-                      f"(cwd={expected_cwd}; basis=resolved)" in detail, detail)
-            if label == "trailing-cd":
-                check(f"{seat}-{label}-does-not-use-the-final-directory",
-                      "cwd=/tmp; basis=resolved" not in detail, detail)
+        finally:
+""", """                check(f"{seat}-{label}-claim-carries-resolved-location",
+                      claims and want in (claims[0].get("resolved_targets") or []),
+                      (want, claims and claims[0].get("resolved_targets")))
+                detail = claims[0].get("detail", "") if claims else ""
+                seen_labels.append(label)
+                if label == "relative-write":
+                    check(f"{seat}-{label}-claim-carries-fallback-cwd",
+                          detail.endswith(f"Event cwd: {os.path.realpath(dest)} (basis=fallback)."), detail)
+                elif label in ("pushd-write", "cd-into-missing-then-back", "builtin-cd"):
+                    check(f"{seat}-{label}-cwd-is-explicitly-unknown",
+                          "Event cwd: UNKNOWN (basis=unknown;" in detail
+                          and "Event writes:" not in detail, detail)
+                else:
+                    expected_cwd = os.path.realpath(dest if label in ("cd-then-touch", "trailing-cd") else fx.repo)
+                    check(f"{seat}-{label}-claim-carries-effective-cwd",
+                          f"(cwd={expected_cwd}; basis=resolved)" in detail, detail)
+                if label == "trailing-cd":
+                    check(f"{seat}-{label}-does-not-use-the-final-directory",
+                          "cwd=/tmp; basis=resolved" not in detail, detail)
+            # The detail checks are per form: prove the loop reached every one of them.
+            check(f"{seat}-every-form-was-checked", seen_labels == [f[0] for f in forms], seen_labels)
+        finally:
+""")
+    return once(src, """            for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
+                mark = len(stub.calls)
+""", """            seen_labels = []
+            for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
+                mark = len(stub.calls)
 """)
 
 
