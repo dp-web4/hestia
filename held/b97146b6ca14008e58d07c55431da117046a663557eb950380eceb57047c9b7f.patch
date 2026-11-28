@@ -9,7 +9,7 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
      "declared_dest",
      "registered_closure",
  ]
-@@ -1676,13 +1677,89 @@
+@@ -1676,13 +1677,93 @@
      return "\n".join(out)
 
 
@@ -79,7 +79,11 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
 +                operands.append(word)
 +        if len(operands) != 1:
 +            return False
-+        step = os.path.expanduser(operands[0])
++        step = operands[0]
++        if step.startswith("~"):
++            # `cd ~` and `cd ~user` go where the SHELL's HOME says, exactly like a bare
++            # `cd`. The gate process's HOME is not evidence of that, so both are unknown.
++            return False
 +        if not os.path.isabs(step):
 +            if here is None:
 +                return False
@@ -101,7 +105,7 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
      # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
      # so a later opaque writer (an unreadable `git apply` / `patch`, which refuses
      # unconditionally) still decides. Raising at the first one let `tar -x ... && git apply
-@@ -1709,6 +1786,7 @@
+@@ -1709,6 +1790,7 @@
              if cur:
                  try:
                      eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
@@ -109,7 +113,7 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
                  except _OutOfGrammar:
                      deferred_oog = True
                  cur = []
-@@ -1743,11 +1821,37 @@
+@@ -1743,11 +1825,40 @@
      if cur:
          try:
              eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
@@ -143,7 +147,10 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
 +        write_cwd = resolve_location(effective, cwd) if effective else cwd
 +        if not write_cwd or not os.path.isdir(write_cwd):
 +            return {"cwd": cwd, "basis": "unknown", "writes": []}
-+        resolved.append((target, write_cwd))
++        # One spelling per directory: a write with no `cd` before it would otherwise carry
++        # the event cwd as given (`/tmp`) while one after `cd /tmp` carries the realpath
++        # (`/private/tmp` on macOS).
++        resolved.append((target, os.path.realpath(write_cwd)))
 +    return {"cwd": cwd, "basis": "resolved", "writes": resolved}
 
 
@@ -286,7 +293,7 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
 @@ -1,5 +1,5 @@
  #!/usr/bin/env python3
 -# hestia-gt-sha256: 4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178  (published ground truth; manifest: hooks-gt)
-+# hestia-gt-sha256: 3dd187546a85fd7d459a05319da6aad9310aa9550e8bfe77260080f95ea507f3  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: f3e4571481f02d3b2b7b038463c8119b48b7a554be2468ae82ea828df5d03235  (published ground truth; manifest: hooks-gt)
  """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
  PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -298,7 +305,7 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
      "declared_dest",
      "registered_closure",
  ]
-@@ -1677,13 +1678,89 @@
+@@ -1677,13 +1678,93 @@
      return "\n".join(out)
 
 
@@ -368,7 +375,11 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
 +                operands.append(word)
 +        if len(operands) != 1:
 +            return False
-+        step = os.path.expanduser(operands[0])
++        step = operands[0]
++        if step.startswith("~"):
++            # `cd ~` and `cd ~user` go where the SHELL's HOME says, exactly like a bare
++            # `cd`. The gate process's HOME is not evidence of that, so both are unknown.
++            return False
 +        if not os.path.isabs(step):
 +            if here is None:
 +                return False
@@ -390,7 +401,7 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
      # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
      # so a later opaque writer (an unreadable `git apply` / `patch`, which refuses
      # unconditionally) still decides. Raising at the first one let `tar -x ... && git apply
-@@ -1710,6 +1787,7 @@
+@@ -1710,6 +1791,7 @@
              if cur:
                  try:
                      eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
@@ -398,7 +409,7 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
                  except _OutOfGrammar:
                      deferred_oog = True
                  cur = []
-@@ -1744,11 +1822,37 @@
+@@ -1744,11 +1826,40 @@
      if cur:
          try:
              eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
@@ -432,7 +443,10 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
 +        write_cwd = resolve_location(effective, cwd) if effective else cwd
 +        if not write_cwd or not os.path.isdir(write_cwd):
 +            return {"cwd": cwd, "basis": "unknown", "writes": []}
-+        resolved.append((target, write_cwd))
++        # One spelling per directory: a write with no `cd` before it would otherwise carry
++        # the event cwd as given (`/tmp`) while one after `cd /tmp` carries the realpath
++        # (`/private/tmp` on macOS).
++        resolved.append((target, os.path.realpath(write_cwd)))
 +    return {"cwd": cwd, "basis": "resolved", "writes": resolved}
 
 
@@ -470,7 +484,7 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
      {
        "path": "hestia_governance_closure.py",
 -      "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178",
-+      "sha256": "3dd187546a85fd7d459a05319da6aad9310aa9550e8bfe77260080f95ea507f3",
++      "sha256": "f3e4571481f02d3b2b7b038463c8119b48b7a554be2468ae82ea828df5d03235",
        "source": "plugins/_shared/hestia_governance_closure.py"
      },
      {
@@ -488,7 +502,7 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
    "engine": null,
    "requires": [],
 -  "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb"
-+  "gt_version": "ebb5f44c487fed6fb9a377558860a7141473a8f4601669f8f2b3976c4abc6e12"
++  "gt_version": "09080d290efd8f9cc30d3862644e0c8a401ef9d4ff4b4783415c1e473e01d342"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -498,7 +512,7 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "ebb5f44c487fed6fb9a377558860a7141473a8f4601669f8f2b3976c4abc6e12",
++    "gt_version": "09080d290efd8f9cc30d3862644e0c8a401ef9d4ff4b4783415c1e473e01d342",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -512,7 +526,7 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "3dd187546a85fd7d459a05319da6aad9310aa9550e8bfe77260080f95ea507f3"
++        "sha256": "f3e4571481f02d3b2b7b038463c8119b48b7a554be2468ae82ea828df5d03235"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -530,7 +544,7 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
      }
    ],
 -  "gt_version": "7b8aa062b6646a68a23a8d92979170a5c0ad5c43987289b05595610271811cd3"
-+  "gt_version": "b73dfe1da45ee63768dfac9e4a191013f601807a2fb77f5f6800a8592f85044b"
++  "gt_version": "954da6ff39d92323749567a5cf8b6b8f0ab866d328998e9d6256305ea571fb87"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
@@ -540,7 +554,7 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "ebb5f44c487fed6fb9a377558860a7141473a8f4601669f8f2b3976c4abc6e12",
++    "gt_version": "09080d290efd8f9cc30d3862644e0c8a401ef9d4ff4b4783415c1e473e01d342",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -554,7 +568,7 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "3dd187546a85fd7d459a05319da6aad9310aa9550e8bfe77260080f95ea507f3"
++        "sha256": "f3e4571481f02d3b2b7b038463c8119b48b7a554be2468ae82ea828df5d03235"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -572,7 +586,7 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
      }
    ],
 -  "gt_version": "5688c215be478e7dbf0ed275b71d4d58271651f54074ba8318c71d4ead985102"
-+  "gt_version": "82bda12506b3f22836859782e5db425f193c9324736c8bae00ab784459e1cc4c"
++  "gt_version": "74cc639c4b2142d6e54f060f011a43c603817b18c0b4c5497bdf77cf35492d7e"
  }
 diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
 --- a/hooks-gt/gemini/manifest.json
@@ -582,7 +596,7 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "ebb5f44c487fed6fb9a377558860a7141473a8f4601669f8f2b3976c4abc6e12",
++    "gt_version": "09080d290efd8f9cc30d3862644e0c8a401ef9d4ff4b4783415c1e473e01d342",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -596,7 +610,7 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "3dd187546a85fd7d459a05319da6aad9310aa9550e8bfe77260080f95ea507f3"
++        "sha256": "f3e4571481f02d3b2b7b038463c8119b48b7a554be2468ae82ea828df5d03235"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -614,7 +628,7 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    },
    "requires": [],
 -  "gt_version": "e3553cbe2cb24d720ff4f4da9a58810fa7fbee440f3a3697e3230df0b9daaa8e"
-+  "gt_version": "7f1ed2a66fa3db5590e6ed2b215117af23b2acba86fdc0d9ce0cffa57f8b37bb"
++  "gt_version": "4e77489f09b87eaf5d6bfbb08e645dbd5c714e89fec812bef8ec82029277f47d"
  }
 diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 --- a/hooks-gt/kimi/manifest.json
@@ -624,7 +638,7 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "ebb5f44c487fed6fb9a377558860a7141473a8f4601669f8f2b3976c4abc6e12",
++    "gt_version": "09080d290efd8f9cc30d3862644e0c8a401ef9d4ff4b4783415c1e473e01d342",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -638,7 +652,7 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "3dd187546a85fd7d459a05319da6aad9310aa9550e8bfe77260080f95ea507f3"
++        "sha256": "f3e4571481f02d3b2b7b038463c8119b48b7a554be2468ae82ea828df5d03235"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -656,7 +670,7 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
      }
    ],
 -  "gt_version": "741f3b3db214839cf4b9668c58c85eff2831e2883c834a3eb80f516d1460d7b2"
-+  "gt_version": "452b91c73c9c42e314672f7a5876e0f1f1ba26b59409df8cc8463827f9d2c225"
++  "gt_version": "6171cdb793a5f0647485a23ed0fb40117868cc5d318ba06c1d034c74cb5674ad"
  }
 diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_gate_boundary_test.py
 --- a/plugins/_shared/seat_gate_boundary_test.py
@@ -682,7 +696,7 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
              check(f"{seat}-claim-carries-resolved-target",
                    claims and claims[0].get("resolved_targets") == [gate_file(fx, seat)], claims)
              check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
-@@ -477,8 +482,16 @@
+@@ -477,8 +482,18 @@
              forms = [
                  ("relative-write", "Write", {"file_path": base, "content": "x"}, dest),
                  ("cd-then-touch", "Bash", {"command": f"cd {dest} && touch {base}"}, None),
@@ -693,13 +707,15 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
 +                ("cd-into-missing-then-back", "Bash",
 +                 {"command": f"cd {dest}; cd no-such-dir; cd ..; touch {target}"}, None),
 +                ("builtin-cd", "Bash", {"command": f"builtin cd {dest}; touch {target}"}, None),
++                # `cd ~` depends on the shell's HOME exactly as a bare `cd` does.
++                ("cd-tilde", "Bash", {"command": f"cd ~; touch {target}"}, None),
                  ("dotdot", "Bash", {"command": f"touch {dest}/sub/../{base}"}, None),
              ]
 +            seen_labels = []
              for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
                  mark = len(stub.calls)
                  ev = native(seat, tool, ti, n=n)
-@@ -490,6 +503,24 @@
+@@ -490,6 +505,24 @@
                  check(f"{seat}-{label}-claim-carries-resolved-location",
                        claims and want in (claims[0].get("resolved_targets") or []),
                        (want, claims and claims[0].get("resolved_targets")))
@@ -708,7 +724,7 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
 +                if label == "relative-write":
 +                    check(f"{seat}-{label}-claim-carries-fallback-cwd",
 +                          detail.endswith(f"Event cwd: {os.path.realpath(dest)} (basis=fallback)."), detail)
-+                elif label in ("pushd-write", "cd-into-missing-then-back", "builtin-cd"):
++                elif label in ("pushd-write", "cd-into-missing-then-back", "builtin-cd", "cd-tilde"):
 +                    check(f"{seat}-{label}-cwd-is-explicitly-unknown",
 +                          "Event cwd: UNKNOWN (basis=unknown;" in detail
 +                          and "Event writes:" not in detail, detail)

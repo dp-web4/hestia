@@ -102,7 +102,11 @@ def _cwd_model_supported(command: str, cwd: Optional[str] = None) -> bool:
                 operands.append(word)
         if len(operands) != 1:
             return False
-        step = os.path.expanduser(operands[0])
+        step = operands[0]
+        if step.startswith("~"):
+            # `cd ~` and `cd ~user` go where the SHELL's HOME says, exactly like a bare
+            # `cd`. The gate process's HOME is not evidence of that, so both are unknown.
+            return False
         if not os.path.isabs(step):
             if here is None:
                 return False
@@ -165,7 +169,10 @@ def effective_cwd(tool_name: str, tool_input: Any, cwd: Optional[str] = None) ->
         write_cwd = resolve_location(effective, cwd) if effective else cwd
         if not write_cwd or not os.path.isdir(write_cwd):
             return {"cwd": cwd, "basis": "unknown", "writes": []}
-        resolved.append((target, write_cwd))
+        # One spelling per directory: a write with no `cd` before it would otherwise carry
+        # the event cwd as given (`/tmp`) while one after `cd /tmp` carries the realpath
+        # (`/private/tmp` on macOS).
+        resolved.append((target, os.path.realpath(write_cwd)))
     return {"cwd": cwd, "basis": "resolved", "writes": resolved}
 
 
@@ -251,6 +258,8 @@ def patch_seat(src):
                 ("cd-into-missing-then-back", "Bash",
                  {"command": f"cd {dest}; cd no-such-dir; cd ..; touch {target}"}, None),
                 ("builtin-cd", "Bash", {"command": f"builtin cd {dest}; touch {target}"}, None),
+                # `cd ~` depends on the shell's HOME exactly as a bare `cd` does.
+                ("cd-tilde", "Bash", {"command": f"cd ~; touch {target}"}, None),
                 ("dotdot", "Bash", {"command": f"touch {dest}/sub/../{base}"}, None),
 """)
     # Every check below sits INSIDE the `for … in enumerate(forms)` loop (20 spaces). The first
@@ -267,7 +276,7 @@ def patch_seat(src):
                 if label == "relative-write":
                     check(f"{seat}-{label}-claim-carries-fallback-cwd",
                           detail.endswith(f"Event cwd: {os.path.realpath(dest)} (basis=fallback)."), detail)
-                elif label in ("pushd-write", "cd-into-missing-then-back", "builtin-cd"):
+                elif label in ("pushd-write", "cd-into-missing-then-back", "builtin-cd", "cd-tilde"):
                     check(f"{seat}-{label}-cwd-is-explicitly-unknown",
                           "Event cwd: UNKNOWN (basis=unknown;" in detail
                           and "Event writes:" not in detail, detail)

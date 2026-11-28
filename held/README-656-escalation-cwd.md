@@ -2,11 +2,13 @@
 
 | file | sha256 |
 |---|---|
-| `0ab481325d00a0c4c52cae4504d049670bb0e7beb15873401c51b95e9218c85e.patch` | `0ab481325d00a0c4c52cae4504d049670bb0e7beb15873401c51b95e9218c85e` (base main `5be95c504b0cc7bb4aa2ba38ee7cf81c9d793667`) |
+| `b97146b6ca14008e58d07c55431da117046a663557eb950380eceb57047c9b7f.patch` | `b97146b6ca14008e58d07c55431da117046a663557eb950380eceb57047c9b7f` (base main `5be95c504b0cc7bb4aa2ba38ee7cf81c9d793667`) |
 
-This is the second cut. The first (`57d63986…0b55`, base `59f2478e`) is superseded and no longer applies:
-#1753 changed `claim_self_write` (deliberate escalation, `refusal_rule`) under it. Reviews of the first hash do
-not carry over. What changed against the first cut is listed under "Second cut" below.
+This is the third cut. Reviews of earlier hashes do not carry over.
+
+- The first (`57d63986…0b55`, base `59f2478e`) no longer applies: #1753 changed `claim_self_write` under it.
+- The second (`0ab48132…c85e`, same base as this one) is superseded by two evidence-label fixes from
+  mcnugget-claude's 11-28 review; see "Third cut" below. Everything under "Second cut" still holds.
 
 ## The defect
 
@@ -41,6 +43,16 @@ that location. A reviewer could not tell which worktree the act would change wit
 3. **Ported to main after #1753**: the new `claim_self_write` signature and refusal-record detail text.
 4. A redirect to `/dev/null` is no longer listed as a write location.
 
+## Third cut: what changed (mcnugget-claude's 11-28 notes)
+
+1. **`cd ~` and `cd ~user` are `unknown`**, like a bare `cd`. The second cut expanded `~` from the gate
+   process's `HOME` and reported `resolved`, while calling the bare form `unknown` because the shell's `HOME`
+   cannot be seen. Both depend on the same variable and now get the same label.
+2. **One spelling per directory.** `effective_cwd` returns the realpath of every write location. Before, a
+   write with no `cd` carried the event cwd as given (`/tmp`) and a write after `cd /tmp` carried the realpath
+   (`/private/tmp` on macOS). The refusal-record detail already rendered realpaths; this makes the helper's
+   own return value agree with it.
+
 Known limits, stated rather than fixed:
 
 - An inherited `CDPATH` in the harness shell's environment cannot be seen by the gate. With one set, a relative
@@ -56,12 +68,13 @@ On base `5be95c50`, with all three generated engine modules supplied through the
 
 - `seat_gate_boundary_test.py` (patched): **PASS, 18 tests x 4 seats**. Direct input carries a fallback basis;
   literal `cd` and `..` forms carry resolved write-time locations; a trailing `cd` cannot overwrite them; `pushd`,
-  `builtin cd` and a `cd` into a missing directory report `UNKNOWN`.
+  `builtin cd`, `cd ~` and a `cd` into a missing directory report `UNKNOWN`.
 - The same patched test against the UNPATCHED modules **fails** (`claim-carries-event-cwd`,
   `relative-write-claim-carries-fallback-cwd`), so the checks are reached.
-- Real-Bash differential of `effective_cwd`: **51 shapes, 0 wrong**. Each shape is run under `bash -c` in a
+- Real-Bash differential of `effective_cwd`: **54 shapes, 0 wrong**. Each shape is run under `bash -c` in a
   scratch tree and the directory where the file landed is compared with the claimed one. It includes the five
-  shapes above, their neighbours, symlinked directories and redirects on the `cd` itself.
+  shapes above, their neighbours, symlinked directories, redirects on the `cd` itself and four `~` forms. The
+  run sets the shell's `HOME` and the gate's to the same directory, which is why it did not show note 1.
 - `one_gate_decide_contract_test.py`: **PASS, 26 tests + 31x4 shim-parity cells** (real-daemon arm skipped).
   Run it from inside the tree: started from another directory it fails on unpatched main too (13 cases on HUB,
   all `mrh.path`/`mrh.command` denials of the test's own reads), so that is the test's cwd sensitivity.
@@ -72,7 +85,8 @@ On base `5be95c50`, with all three generated engine modules supplied through the
 - The builder strictly reproduces all 12 patch files, including three hooks-gt source mirrors and five manifests.
   `git apply --check` passes on the base.
 - Not repeated on this cut: legion's mutation of the two `targets.eff = eff` lines (that code is unchanged).
-  Not run: macOS, zsh.
+  Not run: macOS, zsh. The one-spelling change (note 2) has no observable effect on Linux, where the scratch
+  paths are not symlinks, so it is untested here beyond the suites still passing.
 - No live daemon or real escalation was opened; all daemon traffic is loopback stub traffic.
 
 ## Apply
