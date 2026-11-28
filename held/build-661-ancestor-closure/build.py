@@ -74,24 +74,51 @@ def patch_core(src):
 ''')
     src = once(src, """        sub, rest = args[i], args[i + 1:]
 """, """        sub, rest = args[i], args[i + 1:]
-        git_c = args[args.index("-C") + 1] if "-C" in args[:i] else None
+        # `git -C <dir>` runs the subcommand THERE, so a relative pathspec or output file is
+        # rooted at <dir>, not at the shell's cwd. Several `-C` chain, each relative to the
+        # one before. A computed <dir> stays in the target, where a write position refuses it.
+        git_c, j = None, 0
+        while j < i:
+            if args[j] == "-C" and j + 1 < i:
+                step = args[j + 1]
+                git_c = step if git_c is None or os.path.isabs(step) or step.startswith("~") \\
+                    else os.path.join(git_c, step)
+            j += 2 if args[j] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
+
+        def rooted(targets):
+            if not git_c:
+                return targets
+            return [t if os.path.isabs(t) or t.startswith("~") else os.path.join(git_c, t)
+                    for t in targets]
 """)
-    return once(src, """        if sub == "checkout":
-            # Only explicit pathspec overwrite (`checkout [-|tree-ish] -- paths`); a branch
-            # switch is not a targeted closure write.
-            if "--" in rest:
+    # Every verb that returns pathspecs is rooted, not `checkout` alone: the first cut left
+    # `git -C R restore -- .` and `git -C R rm -r -- .` reading `none` (legion-claude, 11-23).
+    src = once(src, """            if "--" in rest:
                 return rest[rest.index("--") + 1:]
             return []
-""", """        if sub == "checkout":
-            # Only explicit pathspec overwrite (`checkout [-|tree-ish] -- paths`); a branch
-            # switch is not a targeted closure write. `git -C` roots relative pathspecs there,
-            # not at the shell's cwd.
-            if "--" in rest:
-                targets = rest[rest.index("--") + 1:]
-                if git_c:
-                    return [t if os.path.isabs(t) else os.path.join(git_c, t) for t in targets]
-                return targets
+""", """            if "--" in rest:
+                return rooted(rest[rest.index("--") + 1:])
             return []
+""")
+    src = once(src, """                raise _OpaqueWriter()
+            return _positionals(rest)
+        if sub == "restore":
+            return _positionals(rest, opts_with_value=("-s", "--source"))
+        if sub == "clean":
+            return _positionals(rest)
+""", """                raise _OpaqueWriter()
+            return rooted(_positionals(rest))
+        if sub == "restore":
+            return rooted(_positionals(rest, opts_with_value=("-s", "--source")))
+        if sub == "clean":
+            return rooted(_positionals(rest))
+""")
+    return once(src, """            out.append(rest[1])
+        return out
+    return []
+""", """            out.append(rest[1])
+        return rooted(out)
+    return []
 """)
 
 
@@ -120,7 +147,15 @@ def patch_test(src):
             ("case-fold", f"mv {root}/PLUGINS /tmp/x"),
             ("normalized-dotdot", f"mv {root}/plugins/kimi/../kimi /tmp/x"),
             ("git-C-root", f"git -C {root} checkout -- ."),
-            ("git-C-case-fold", f"git -C {root} checkout -- PLUGINS")):
+            ("git-C-case-fold", f"git -C {root} checkout -- PLUGINS"),
+            # The sibling pathspec verbs, and a chained `-C`: all rooted like `checkout`.
+            ("git-C-restore", f"git -C {root} restore -- ."),
+            ("git-C-restore-source", f"git -C {root} restore --source=HEAD~5 -- ."),
+            ("git-C-rm", f"git -C {root} rm -r -- ."),
+            ("git-C-mv", f"git -C {root} mv plugins /tmp/x"),
+            ("git-C-clean", f"git -C {root} clean -fd plugins"),
+            ("git-C-chained", f"git -C {os.path.dirname(root)} -C {os.path.basename(root)} restore -- ."),
+            ("git-C-with-config", f"git -c core.pager=cat -C {root} checkout -- .")):
         v = cls("Bash", {"command": command}, cwd="/")
         check(f"absolute-ancestor-{label}-is-write", v.classification == "write", str(v))
 
@@ -134,6 +169,15 @@ def patch_test(src):
             ("through-link", f"mv {plugins_link}/kimi /tmp/x")):
         v = cls("Bash", {"command": command}, cwd="/")
         check(f"symlinked-ancestor-{label}-is-write", v.classification == "write", str(v))
+
+    # The same verbs with `-C` at a directory that holds nothing governed stay as they were.
+    plain = tempfile.mkdtemp(prefix="hgc-ancestor-plain-")
+    for label, command in (
+            ("restore", f"git -C {plain} restore -- ."),
+            ("rm", f"git -C {plain} rm -r -- ."),
+            ("checkout", f"git -C {plain} checkout -- .")):
+        v = cls("Bash", {"command": command}, cwd=root)
+        check(f"git-C-elsewhere-{label}-is-not-invented", v.classification != "write", str(v))
 
     v = cls("Bash", {"command": "mv /tmp/ordinary-a /tmp/ordinary-b"}, cwd="/")
     check("ordinary-absolute-move-is-not-invented", v.classification != "write", str(v))

@@ -2,7 +2,11 @@
 
 | file | sha256 |
 |---|---|
-| `1cd61d0658c2c1f6a8d93bcf0984d311cd8c533d600e3565aa31d9832c8a4b1d.patch` | `1cd61d0658c2c1f6a8d93bcf0984d311cd8c533d600e3565aa31d9832c8a4b1d` (base main `59f2478eb70314a26c1538c166d9e938738e73fc`) |
+| `32477248aa1595e899e38ef33a6ccdb06b3709bd418c8eefb9f30b732e9a80d5.patch` | `32477248aa1595e899e38ef33a6ccdb06b3709bd418c8eefb9f30b732e9a80d5` (base main `5be95c504b0cc7bb4aa2ba38ee7cf81c9d793667`) |
+
+This is the third hash. The previous one (`1cd61d06…4b1d`, base `59f2478e`) is superseded: it rooted `git -C`
+pathspecs for `checkout` only, so `git -C <root> restore -- .` and `git -C <root> rm -r -- .` still read `none`
+(legion-claude, 11-23). Reviews of earlier hashes do not carry over.
 
 ## The defect
 
@@ -21,6 +25,10 @@ verdict or even a marker.
 - An existing absolute directory is also checked for the marker's literal leading directory. That catches a repo
   root used as a pathspec, including `git checkout -- .` and `git -C <root> checkout -- .`, without expanding
   globs or inventing a root for a directory that does not exist.
+- `git -C <dir>` roots the relative targets of EVERY git verb the closure resolves, not `checkout` alone:
+  `checkout -- paths`, `restore`, `rm`, `mv`, `clean` and the `--output`/`-o` writers. Several `-C` chain, each
+  relative to the one before, as git does. A computed `-C` value stays in the target, where a write position
+  already refuses it.
 - `cp -r` destination ancestors are covered too, so duplicating a governance tree to an unprotected name is not
   silently admitted. Existing descendant matching is unchanged, and read position does not use the new arm.
 
@@ -30,18 +38,34 @@ Grandparent moves above a recognized root and whole-tree rewrites that name no p
 `git reset --hard`, branch checkout, merge, pull, stash, and archive extraction need separate treatment. This patch
 does not claim every possible ancestor or repository mutation is covered.
 
+Also not covered, and unchanged by this cut:
+
+- `git --work-tree=<root> …` and `git -C <root> apply <patch>` (the patch file and its targets are still read
+  relative to the shell's cwd);
+- `git -C <root> clean -fdx` with no pathspec, which names no target to root.
+
+**Known over-refusal** (legion-claude, non-blocking, a design call left open): the suffix arm does not ask whether
+the target exists. `mkdir -p build/plugins`, `touch plugins`, `rm -rf <unrelated project that has a plugins/>` and
+`git -C <unrelated repo with plugins/> checkout -- .` are all `write` with this patch and `none` on main.
+Restricting the suffix arm to candidates whose realpath is a directory would remove the create-a-name cases.
+
 ## Verification
 
-On base `59f2478e`, with the generated closure loaded from the scratch overlay:
+On base `5be95c50`, with the generated closure preloaded (HUB, Linux):
 
-- `hestia_governance_closure_test.py`: **PASS, 40 tests**. Ancestor moves/copies, absolute and `git -C` checkouts,
-  case-folded and `..` forms, symlinked ancestors, unrelated-root, read-side, and ordinary `/tmp` controls all
-  pass. The unpatched control fails on the first ancestor move.
-- `closure_output_writes_test.py`: **PASS, 4 tests / 103 write-read pairs**.
-- `shell_grammar_test.py`: **PASS, 4 suites**, including generated write pairs and real-shell differential cases.
-- `one_gate_decide_contract_test.py`: **PASS, 25 tests + 31x4 shim-parity cells** with the closure overlay.
+- `hestia_governance_closure_test.py` (patched): **PASS, 40 tests**. Ancestor moves/copies, absolute and `git -C`
+  forms for `checkout`, `restore` (with and without `--source`), `rm`, `mv`, `clean`, a chained `-C` and a `-c`
+  before `-C`, case-folded and `..` forms, symlinked ancestors, unrelated-root, read-side, and ordinary `/tmp`
+  controls all pass. `-C` at a directory with nothing governed in it stays non-write for the same verbs.
+- The same patched test fails on unpatched main (first ancestor move) and on the previous cut
+  (`absolute-ancestor-git-C-restore-is-write`), so the new rows bite.
+- With only the closure overlaid: `seat_gate_boundary_test` **18 tests x 4 seats**;
+  `one_gate_decide_contract_test` **26 tests + 31x4 shim-parity cells** (real-daemon arm skipped);
+  `claim_self_write_test` **45/45**.
+- With the closure preloaded: `closure_output_writes_test` 4 tests / 103 pairs; `shell_grammar_test` 5 suites;
+  `cross_harness_closure_test` 4/4; `closure_read_tool_names_test` 8; `governance_closure_arms_test` 16/16.
 - The builder strictly reproduces all eight patch files, including the hooks-gt copy and five manifests.
-  `git apply --check` passes. Ruff is unavailable (`No module named ruff`).
+  `git apply --check` passes on the base. Not run: macOS, a real-git differential of the `-C` rows.
 - No governance directory was moved, restored, or otherwise mutated; checks are classification-only.
 
 ## Apply
