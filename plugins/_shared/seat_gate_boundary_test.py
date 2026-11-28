@@ -12,7 +12,8 @@ Each shim runs as a SUBPROCESS: harness-native event JSON on stdin, its own proj
 (`$HESTIA_HOME/seats/<member>.env`, its only config source), its own engine directory
 (`HESTIA_SHARED_DIR`, a fixture copy of the runtime set so an arm can break it), and the
 verdict read from the harness's own channel (exit 2 / stderr; gemini's decided policy deny is
-exit 0 with a stdout JSON decision). The invoker declares the timeout it enforces
+exit 0 with a stdout JSON decision; antigravity's EVERY verdict is, and its exit 2 is turned into
+a stdout deny by the registration's `|| printf` backstop, which `run` models). The invoker declares the timeout it enforces
 (HESTIA_HOOK_TIMEOUT_S), exactly what a non-harness caller must do; one arm removes it.
 
 Arms, every seat (explicit list at the bottom):
@@ -69,7 +70,12 @@ SEATS = {
              "identity": "HESTIA_KIMI_IDENTITY"},
     "gemini": {"member": "gemini", "hook": ("gemini", GEM_HOOK), "home": ".gemini",
                "identity": "HESTIA_GEMINI_IDENTITY"},
+    "antigravity": {"member": "antigravity", "hook": ("antigravity", HOOK), "home": ".gemini",
+                    "identity": "HESTIA_ANTIGRAVITY_IDENTITY"},
 }
+#: The channel a deny the gate DECIDED but could not judge (an anomaly: daemon down) arrives on.
+#: antigravity has one channel for every verdict: a non-zero exit is ignored by that harness.
+ANOMALY_CHANNEL = {"antigravity": "policy-json"}
 
 
 def check(name, cond, detail=""):
@@ -221,9 +227,24 @@ class Fixture:
         return home
 
 
-def native(seat, tool, ti, n=1):
-    """The act in this harness's own event shape."""
+def native(seat, tool, ti, n=1, cwd=None):
+    """The act in this harness's own event shape. `cwd`, when given, is where the act runs."""
     sid = "seat-boundary-session"
+    if seat == "antigravity":
+        # camelCase envelope, PascalCase args, no event name, session id or cwd (antigravity's
+        # documented PreToolUse payload); a shell's directory is run_command's own `Cwd`.
+        atool = {"Read": "view_file", "Write": "write_to_file", "Edit": "replace_file_content",
+                 "Bash": "run_command"}.get(tool, tool)
+        key = {"file_path": "AbsolutePath" if atool == "view_file" else "TargetFile",
+               "command": "CommandLine", "content": "CodeContent", "old_string": "TargetContent",
+               "new_string": "ReplacementContent"}
+        args = {key.get(k, k): v for k, v in ti.items()}
+        if cwd and atool == "run_command":
+            args["Cwd"] = cwd
+        return {"conversationId": sid, "stepIdx": n, "workspacePaths": [cwd] if cwd else [],
+                "toolCall": {"name": atool, "args": args}}
+    if cwd:
+        return {**native(seat, tool, ti, n=n), "cwd": cwd}
     if seat == "codex":
         if tool in ("Write", "Edit"):
             verb = "Update" if tool == "Edit" else "Add"
@@ -263,6 +284,11 @@ def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None
     cwd = cwd or os.path.join(os.path.dirname(home), "ws", "hestia")
     p = subprocess.run([sys.executable, shim_path or shim(seat)], input=stdin if stdin is not None else json.dumps(event),
                        capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+    if seat == "antigravity" and p.returncode != 0:
+        # The registered line is `python3 <gate> || printf '<deny JSON>'` (plugins/antigravity/
+        # hooks/hooks.json): any non-zero exit reaches antigravity as a stdout deny, at exit 0.
+        # The channel stays `exit<N>`, so an arm can still tell the backstop from a verdict.
+        return "deny", p.stderr, f"exit{p.returncode}"
     try:
         payload = json.loads(p.stdout.strip() or "null")
     except ValueError:
@@ -481,9 +507,7 @@ def test_installed_entry_claim_carries_the_resolved_location():
             ]
             for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
                 mark = len(stub.calls)
-                ev = native(seat, tool, ti, n=n)
-                if cwd:
-                    ev["cwd"] = cwd
+                ev = native(seat, tool, ti, n=n, cwd=cwd)
                 v, text, _ = run(seat, home, ev)
                 check(f"{seat}-{label}-denied", v == "deny" and "gate.self_access" in text, text)
                 claims = [a for c, a in stub.calls[mark:] if c == "hestia_gate_escalation_claim"]
@@ -498,7 +522,9 @@ def test_installed_entry_claim_carries_the_resolved_location():
 # ── the EXECUTED surface: a gate registered where no declaration names it ───────────────────
 #: (registration file under the fixture HOME, the gate's event, the witness's event)
 LEGACY_REG = {"claude-code": ((".claude", "settings.json"), "PreToolUse", "PostToolUse", 20),
-              "gemini": ((".gemini", "settings.json"), "BeforeTool", "AfterTool", 20000)}  # ms
+              "gemini": ((".gemini", "settings.json"), "BeforeTool", "AfterTool", 20000),  # ms
+              # hestia's group in antigravity's grouped file is named `hooks`: the same layout.
+              "antigravity": ((".gemini", "config", "hooks.json"), "PreToolUse", "PostToolUse", 20)}
 REGISTERED_ENTRY_MARKER = "registered-gate-entry"
 
 
@@ -686,7 +712,7 @@ def test_daemon_down():
         target = os.path.join(fx.repo, "forum", "x", "post.md")
         v, text, channel = run(seat, home, native(seat, "Write", {"file_path": target, "content": "x"}))
         check(f"{seat}-ordinary-write-fails-closed", v == "deny" and "gate.degraded" in text, text)
-        check(f"{seat}-on-the-anomaly-channel", channel == "exit2", channel)
+        check(f"{seat}-on-the-anomaly-channel", channel == ANOMALY_CHANNEL.get(seat, "exit2"), channel)
         v, text, _ = run(seat, home, native(seat, "Read", {"file_path": target}))
         check(f"{seat}-read-fails-closed-too", v == "deny" and "gate.degraded" in text, text)
     _each_seat(arm)
@@ -745,7 +771,7 @@ def test_unknown_harness_timeout_refused_without_asking():
             target = os.path.join(fx.repo, "forum", "x", "post.md")
             v, text, channel = run(seat, home, native(seat, "Read", {"file_path": target}), declare=False)
             check(f"{seat}-denied", v == "deny" and "gate.harness_timeout_unknown" in text, text)
-            check(f"{seat}-exit2", channel == "exit2", channel)
+            check(f"{seat}-exit2", channel == ANOMALY_CHANNEL.get(seat, "exit2"), channel)
             check(f"{seat}-no-daemon-call", stub.calls == [], stub.calls)
         finally:
             stub.close()
