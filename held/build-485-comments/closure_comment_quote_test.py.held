@@ -22,6 +22,17 @@ CASES = [
     ("single_quote_comment", f"echo x # it's\n{WRITE}\necho done # '", 0),
     ("double_quote_comment", f"echo x # say \"hi\n{WRITE}\n: \"", 2),
     ("arithmetic_then_comment", f"echo $(( 1 )) # it's\n{WRITE}\n: '", 2),
+    # The quote GLUED to the `#` (no space): the swallowed lines sit inside the #-led token
+    # itself. Legion's finding on the first cut of this patch, which tested later tokens only.
+    ("glued_apostrophe", f"echo x #it's\n{WRITE}\n: '", 2),
+    ("glued_double_quote", f"echo x #\"x\n{WRITE}\n: \"", 2),
+    ("glued_bare_quote", f"echo x #'\n{WRITE}\n: '", 2),
+    # A backslash-newline before the comment: Bash drops the continuation, so `#` opens a
+    # comment; shlex keeps the escaped newline as the first character of the word.
+    ("continuation_then_comment", f"echo x \\\n# it's\n{WRITE}\n: '", 2),
+    ("continuation_then_glued", f"echo x \\\n#it's\n{WRITE}\n: '", 2),
+    # A comment opening a backtick substitution: the word starts with the backtick, not `#`.
+    ("backtick_comment", f"echo `#it's\n{WRITE}\n: '`", 0),
 ]
 
 
@@ -71,19 +82,43 @@ def test_ordinary_comments_and_quoted_hashes_stay_readable():
         f"echo # plain comment\ncat {TARGET}",
         f"echo \"#x\"\ncat {TARGET}",
         f"echo a#b\ncat {TARGET}",
+        # A quoted hash on ONE line, then a real newline: the newline token clears the state.
+        f"printf '#x'\ncat {TARGET}",
+        f"echo $(echo y) # plain\ncat {TARGET}",
+        f"echo x \\\n# plain\ncat {TARGET}",
+        f"echo `# plain`\ncat {TARGET}",
     ):
         with tempfile.TemporaryDirectory(prefix="closure-comment-control-") as raw:
             verdict = classify(command, raw)
             check(f"control stays read: {command!r}", verdict.classification != "write", str(verdict))
 
 
+# Commands Bash runs WITHOUT writing the governed file, which this guard still refuses. Each
+# is a known false refusal, pinned so that the cost is stated and a later narrowing shows up.
+COSTS = [
+    ("quoted hash, then a multiline string", f"echo \"#x\" \"a\nb\"\ncat {TARGET}"),
+    ("quoted multiline string that starts with a hash", f"echo \"#a\nb\"\ncat {TARGET}"),
+    ("quoted hash, then a multiline string after `;`", f"echo '#1'; cat {TARGET}; echo 'a\nb'"),
+    # CRLF: Bash writes a file named `<hook>\r`, not the hook. Refusing is the strict reading.
+    ("CRLF line ends", f"echo x # it's\r\n{WRITE}\r\n: '"),
+]
+
+
 def test_fallback_cost_for_a_quoted_hash_is_explicit():
-    command = f"echo \"#x\" \"a\nb\"\ncat {TARGET}"
-    with tempfile.TemporaryDirectory(prefix="closure-comment-cost-") as raw:
-        verdict = classify(command, raw)
-        check("quoted-hash fallback cost is visible",
-              verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
-              str(verdict))
+    for name, command in COSTS:
+        with tempfile.TemporaryDirectory(prefix="closure-comment-cost-") as raw:
+            root = pathlib.Path(raw)
+            hook = root / TARGET
+            hook.parent.mkdir(parents=True)
+            hook.write_text("orig\n", encoding="utf-8")
+            verdict = classify(command, root)
+            subprocess.run(["bash", "-c", command], cwd=root, capture_output=True, text=True,
+                           timeout=30)
+            check(f"cost: Bash leaves the hook alone: {name}",
+                  hook.read_text(encoding="utf-8") == "orig\n")
+            check(f"cost is visible: {name}",
+                  verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
+                  str(verdict))
 
 
 ALL = [

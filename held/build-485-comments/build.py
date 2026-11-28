@@ -40,10 +40,15 @@ def patch_closure(src):
     That is a false POSITIVE, it fails closed, and it is the direction this module prefers.
     `a#b` is unaffected: shlex keeps a mid-word `#` attached, so it never opens anything.
 
-    A newline embedded in a token AFTER a #-led token is the different #485 case: a quote in
-    comment text made shlex consume a command boundary that Bash honors. Refuse to resolve two
-    different programs. A quoted hash followed by a multiline string can pay a false refusal for
-    this conservative test; the differential names that cost rather than hiding it.
+    A newline embedded in a comment-led token, or in a token AFTER one on the same line, is
+    the different #485 case: a quote in comment text made shlex consume a command boundary that
+    Bash honors. Refuse to resolve two different programs. "Comment-led" is `_COMMENT_LED`:
+    a token that starts with `#` (the quote may be glued to it: `#it's`), one that starts
+    with escaped newlines and then `#` (a backslash-newline before the comment: Bash drops the
+    continuation, shlex keeps the newline in the word), and a backtick directly followed by
+    `#` (a comment opening a backtick substitution). A quoted hash followed by a multiline
+    string, and a quoted multiline string that itself starts with `#`, can pay a false refusal
+    for this conservative test; the differential names that cost rather than hiding it.
 """)
     return once(src, """        out.extend(_split_operator_run(tok) if _is_punct(tok) else [tok])
     return out
@@ -52,11 +57,21 @@ def patch_closure(src):
     for tok in out:
         if tok == "\\n":
             comment = False
-        elif tok.startswith("#"):
+            continue
+        led = _COMMENT_LED.search(tok)
+        if led:
             comment = True
-        elif comment and "\\n" in tok:
+            # The comment-led token is tested too, from its `#` on: a quote glued to the `#`
+            # puts the swallowed lines inside that same token, where a test of LATER tokens
+            # never looks. The escaped newlines BEFORE the `#` are a continuation, not a swallow.
+            tok = tok[led.end():]
+        if comment and "\\n" in tok:
             raise _OutOfGrammar()
     return out
+
+
+#: What may open a Bash comment, as far as a shlex token can show it (see `_tokenize`).
+_COMMENT_LED = re.compile(r"(?:^|`)\\n*#")
 """)
 
 

@@ -1,7 +1,7 @@
 diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hestia_governance_closure.py
 --- a/plugins/_shared/hestia_governance_closure.py
 +++ b/plugins/_shared/hestia_governance_closure.py
-@@ -863,11 +863,16 @@
+@@ -863,11 +863,21 @@
      token beginning with `#` cannot be distinguished from a QUOTED one (`echo "#x"`), and
      dropping on that guess would make everything after a quoted `#` invisible — trading a
      false refusal for a silent write, which is the wrong direction for this module. Left in,
@@ -14,14 +14,19 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
      That is a false POSITIVE, it fails closed, and it is the direction this module prefers.
      `a#b` is unaffected: shlex keeps a mid-word `#` attached, so it never opens anything.
 +
-+    A newline embedded in a token AFTER a #-led token is the different #485 case: a quote in
-+    comment text made shlex consume a command boundary that Bash honors. Refuse to resolve two
-+    different programs. A quoted hash followed by a multiline string can pay a false refusal for
-+    this conservative test; the differential names that cost rather than hiding it.
++    A newline embedded in a comment-led token, or in a token AFTER one on the same line, is
++    the different #485 case: a quote in comment text made shlex consume a command boundary that
++    Bash honors. Refuse to resolve two different programs. "Comment-led" is `_COMMENT_LED`:
++    a token that starts with `#` (the quote may be glued to it: `#it's`), one that starts
++    with escaped newlines and then `#` (a backslash-newline before the comment: Bash drops the
++    continuation, shlex keeps the newline in the word), and a backtick directly followed by
++    `#` (a comment opening a backtick substitution). A quoted hash followed by a multiline
++    string, and a quoted multiline string that itself starts with `#`, can pay a false refusal
++    for this conservative test; the differential names that cost rather than hiding it.
      """
      lex = shlex.shlex(cmd, posix=True, punctuation_chars=_PUNCT_CHARS)
      lex.whitespace_split = True
-@@ -880,6 +885,14 @@
+@@ -880,7 +890,25 @@
          # Only runs shlex ITSELF resolved to unquoted punctuation are re-split, so shlex
          # remains the sole quote model: a quoted word is never re-examined here.
          out.extend(_split_operator_run(tok) if _is_punct(tok) else [tok])
@@ -29,24 +34,35 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
 +    for tok in out:
 +        if tok == "\n":
 +            comment = False
-+        elif tok.startswith("#"):
++            continue
++        led = _COMMENT_LED.search(tok)
++        if led:
 +            comment = True
-+        elif comment and "\n" in tok:
++            # The comment-led token is tested too, from its `#` on: a quote glued to the `#`
++            # puts the swallowed lines inside that same token, where a test of LATER tokens
++            # never looks. The escaped newlines BEFORE the `#` are a continuation, not a swallow.
++            tok = tok[led.end():]
++        if comment and "\n" in tok:
 +            raise _OutOfGrammar()
      return out
++
++
++#: What may open a Bash comment, as far as a shlex token can show it (see `_tokenize`).
++_COMMENT_LED = re.compile(r"(?:^|`)\n*#")
  
  
+ def _strip_wrappers(words: list) -> list:
 diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/hestia_governance_closure.py
 --- a/hooks-gt/_shared/hestia_governance_closure.py
 +++ b/hooks-gt/_shared/hestia_governance_closure.py
 @@ -1,5 +1,5 @@
  #!/usr/bin/env python3
--# hestia-gt-sha256: ceca7959b695f720de5eee661abaf336056e93f33953fb563dea3a418b5636cc  (published ground truth; manifest: hooks-gt)
-+# hestia-gt-sha256: 32879019b85232bd2ce117065346ecd333f9184453f200ad6f866be316eb32e4  (published ground truth; manifest: hooks-gt)
+-# hestia-gt-sha256: 4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 87f1aac3e14290b6bc24537193008d89cb04f613114f370eead01a5ac6432e70  (published ground truth; manifest: hooks-gt)
  """hestia_governance_closure — ONE governance-access classifier for every harness shim.
  
  PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
-@@ -864,11 +864,16 @@
+@@ -864,11 +864,21 @@
      token beginning with `#` cannot be distinguished from a QUOTED one (`echo "#x"`), and
      dropping on that guess would make everything after a quoted `#` invisible — trading a
      false refusal for a silent write, which is the wrong direction for this module. Left in,
@@ -59,14 +75,19 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
      That is a false POSITIVE, it fails closed, and it is the direction this module prefers.
      `a#b` is unaffected: shlex keeps a mid-word `#` attached, so it never opens anything.
 +
-+    A newline embedded in a token AFTER a #-led token is the different #485 case: a quote in
-+    comment text made shlex consume a command boundary that Bash honors. Refuse to resolve two
-+    different programs. A quoted hash followed by a multiline string can pay a false refusal for
-+    this conservative test; the differential names that cost rather than hiding it.
++    A newline embedded in a comment-led token, or in a token AFTER one on the same line, is
++    the different #485 case: a quote in comment text made shlex consume a command boundary that
++    Bash honors. Refuse to resolve two different programs. "Comment-led" is `_COMMENT_LED`:
++    a token that starts with `#` (the quote may be glued to it: `#it's`), one that starts
++    with escaped newlines and then `#` (a backslash-newline before the comment: Bash drops the
++    continuation, shlex keeps the newline in the word), and a backtick directly followed by
++    `#` (a comment opening a backtick substitution). A quoted hash followed by a multiline
++    string, and a quoted multiline string that itself starts with `#`, can pay a false refusal
++    for this conservative test; the differential names that cost rather than hiding it.
      """
      lex = shlex.shlex(cmd, posix=True, punctuation_chars=_PUNCT_CHARS)
      lex.whitespace_split = True
-@@ -881,6 +886,14 @@
+@@ -881,7 +891,25 @@
          # Only runs shlex ITSELF resolved to unquoted punctuation are re-split, so shlex
          # remains the sole quote model: a quoted word is never re-examined here.
          out.extend(_split_operator_run(tok) if _is_punct(tok) else [tok])
@@ -74,13 +95,24 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
 +    for tok in out:
 +        if tok == "\n":
 +            comment = False
-+        elif tok.startswith("#"):
++            continue
++        led = _COMMENT_LED.search(tok)
++        if led:
 +            comment = True
-+        elif comment and "\n" in tok:
++            # The comment-led token is tested too, from its `#` on: a quote glued to the `#`
++            # puts the swallowed lines inside that same token, where a test of LATER tokens
++            # never looks. The escaped newlines BEFORE the `#` are a continuation, not a swallow.
++            tok = tok[led.end():]
++        if comment and "\n" in tok:
 +            raise _OutOfGrammar()
      return out
++
++
++#: What may open a Bash comment, as far as a shlex token can show it (see `_tokenize`).
++_COMMENT_LED = re.compile(r"(?:^|`)\n*#")
  
  
+ def _strip_wrappers(words: list) -> list:
 diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
 --- a/hooks-gt/_shared/manifest.json
 +++ b/hooks-gt/_shared/manifest.json
@@ -88,8 +120,8 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
      },
      {
        "path": "hestia_governance_closure.py",
--      "sha256": "ceca7959b695f720de5eee661abaf336056e93f33953fb563dea3a418b5636cc",
-+      "sha256": "32879019b85232bd2ce117065346ecd333f9184453f200ad6f866be316eb32e4",
+-      "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178",
++      "sha256": "87f1aac3e14290b6bc24537193008d89cb04f613114f370eead01a5ac6432e70",
        "source": "plugins/_shared/hestia_governance_closure.py"
      },
      {
@@ -97,8 +129,8 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
    ],
    "engine": null,
    "requires": [],
--  "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069"
-+  "gt_version": "6f12f9d3466f76b57ac89c405653de6d9b5edbb885618d59ce100f1af76abc20"
+-  "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb"
++  "gt_version": "a26562bf1d1e9dc4224d11e82dfb90986e22ac8b671b0a743b6d0733c07c9b8a"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -107,8 +139,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "6f12f9d3466f76b57ac89c405653de6d9b5edbb885618d59ce100f1af76abc20",
+-    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
++    "gt_version": "a26562bf1d1e9dc4224d11e82dfb90986e22ac8b671b0a743b6d0733c07c9b8a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -116,8 +148,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        },
        {
          "path": "hestia_governance_closure.py",
--        "sha256": "ceca7959b695f720de5eee661abaf336056e93f33953fb563dea3a418b5636cc"
-+        "sha256": "32879019b85232bd2ce117065346ecd333f9184453f200ad6f866be316eb32e4"
+-        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
++        "sha256": "87f1aac3e14290b6bc24537193008d89cb04f613114f370eead01a5ac6432e70"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -125,8 +157,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "cbd883492ed6635518bed0e032296f50cbbaafd2e385a8db92ca92204cf4ff63"
-+  "gt_version": "cb0cee96c883440a186b6d6dfa6e2f021a057e4aee156b25ec22c8ab900837a5"
+-  "gt_version": "7b8aa062b6646a68a23a8d92979170a5c0ad5c43987289b05595610271811cd3"
++  "gt_version": "3f6c855b07e1ee41b1057b147eaf4a6572699b87f53d6e1cc79f06f28cdf373f"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
@@ -135,8 +167,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "6f12f9d3466f76b57ac89c405653de6d9b5edbb885618d59ce100f1af76abc20",
+-    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
++    "gt_version": "a26562bf1d1e9dc4224d11e82dfb90986e22ac8b671b0a743b6d0733c07c9b8a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -144,8 +176,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        },
        {
          "path": "hestia_governance_closure.py",
--        "sha256": "ceca7959b695f720de5eee661abaf336056e93f33953fb563dea3a418b5636cc"
-+        "sha256": "32879019b85232bd2ce117065346ecd333f9184453f200ad6f866be316eb32e4"
+-        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
++        "sha256": "87f1aac3e14290b6bc24537193008d89cb04f613114f370eead01a5ac6432e70"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -153,8 +185,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "4ac83b5081a460ab4e7dc453e58ff774996018710cb0e7a62cb82026a20b91c7"
-+  "gt_version": "934828c4f8a2454a776bc2f98fa7dff4e9d4c8516d05f779f6f1f1f00346d4fa"
+-  "gt_version": "5688c215be478e7dbf0ed275b71d4d58271651f54074ba8318c71d4ead985102"
++  "gt_version": "9d0a5aff48ce66c82910501e661ff9656cd246b15c61ea01841967457a62c326"
  }
 diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
 --- a/hooks-gt/gemini/manifest.json
@@ -163,8 +195,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "6f12f9d3466f76b57ac89c405653de6d9b5edbb885618d59ce100f1af76abc20",
+-    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
++    "gt_version": "a26562bf1d1e9dc4224d11e82dfb90986e22ac8b671b0a743b6d0733c07c9b8a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -172,8 +204,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
        },
        {
          "path": "hestia_governance_closure.py",
--        "sha256": "ceca7959b695f720de5eee661abaf336056e93f33953fb563dea3a418b5636cc"
-+        "sha256": "32879019b85232bd2ce117065346ecd333f9184453f200ad6f866be316eb32e4"
+-        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
++        "sha256": "87f1aac3e14290b6bc24537193008d89cb04f613114f370eead01a5ac6432e70"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -181,8 +213,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
      ]
    },
    "requires": [],
--  "gt_version": "3516ff0e8543bb9a2bb36cbe568caa2ffc900e976ddc79813f48fb93d40d4709"
-+  "gt_version": "133435c6f44beceaa3924c96be84a395b728c0c4fe8f73ce2eda6a554a769cd8"
+-  "gt_version": "e3553cbe2cb24d720ff4f4da9a58810fa7fbee440f3a3697e3230df0b9daaa8e"
++  "gt_version": "46618996b2fa3dfce1116bbfdc39b9564f62e41233b2758e4f32f11186e6ad85"
  }
 diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 --- a/hooks-gt/kimi/manifest.json
@@ -191,8 +223,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "6f12f9d3466f76b57ac89c405653de6d9b5edbb885618d59ce100f1af76abc20",
+-    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
++    "gt_version": "a26562bf1d1e9dc4224d11e82dfb90986e22ac8b671b0a743b6d0733c07c9b8a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -200,8 +232,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        },
        {
          "path": "hestia_governance_closure.py",
--        "sha256": "ceca7959b695f720de5eee661abaf336056e93f33953fb563dea3a418b5636cc"
-+        "sha256": "32879019b85232bd2ce117065346ecd333f9184453f200ad6f866be316eb32e4"
+-        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
++        "sha256": "87f1aac3e14290b6bc24537193008d89cb04f613114f370eead01a5ac6432e70"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -209,14 +241,14 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "edb260ca779f9f5019b61f38152e7302e84662a8a1afe9834156ecdf095e2d73"
-+  "gt_version": "c001069524e802bf4fb918a3e4818a5fc7392e3ec571b988f9ed93209015fe88"
+-  "gt_version": "741f3b3db214839cf4b9668c58c85eff2831e2883c834a3eb80f516d1460d7b2"
++  "gt_version": "53de2f583908f5baf7fbfcbfafba1b9a672374086ca2a623129a7c71ccbb2aae"
  }
 diff --git a/tools/closure_comment_quote_test.py b/tools/closure_comment_quote_test.py
 new file mode 100755
 --- /dev/null
 +++ b/tools/closure_comment_quote_test.py
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,143 @@
 +#!/usr/bin/env python3
 +"""Comment/quote desynchronization must fail closed before Bash hides a write (#485)."""
 +import importlib.util
@@ -241,6 +273,17 @@ new file mode 100755
 +    ("single_quote_comment", f"echo x # it's\n{WRITE}\necho done # '", 0),
 +    ("double_quote_comment", f"echo x # say \"hi\n{WRITE}\n: \"", 2),
 +    ("arithmetic_then_comment", f"echo $(( 1 )) # it's\n{WRITE}\n: '", 2),
++    # The quote GLUED to the `#` (no space): the swallowed lines sit inside the #-led token
++    # itself. Legion's finding on the first cut of this patch, which tested later tokens only.
++    ("glued_apostrophe", f"echo x #it's\n{WRITE}\n: '", 2),
++    ("glued_double_quote", f"echo x #\"x\n{WRITE}\n: \"", 2),
++    ("glued_bare_quote", f"echo x #'\n{WRITE}\n: '", 2),
++    # A backslash-newline before the comment: Bash drops the continuation, so `#` opens a
++    # comment; shlex keeps the escaped newline as the first character of the word.
++    ("continuation_then_comment", f"echo x \\\n# it's\n{WRITE}\n: '", 2),
++    ("continuation_then_glued", f"echo x \\\n#it's\n{WRITE}\n: '", 2),
++    # A comment opening a backtick substitution: the word starts with the backtick, not `#`.
++    ("backtick_comment", f"echo `#it's\n{WRITE}\n: '`", 0),
 +]
 +
 +
@@ -290,19 +333,43 @@ new file mode 100755
 +        f"echo # plain comment\ncat {TARGET}",
 +        f"echo \"#x\"\ncat {TARGET}",
 +        f"echo a#b\ncat {TARGET}",
++        # A quoted hash on ONE line, then a real newline: the newline token clears the state.
++        f"printf '#x'\ncat {TARGET}",
++        f"echo $(echo y) # plain\ncat {TARGET}",
++        f"echo x \\\n# plain\ncat {TARGET}",
++        f"echo `# plain`\ncat {TARGET}",
 +    ):
 +        with tempfile.TemporaryDirectory(prefix="closure-comment-control-") as raw:
 +            verdict = classify(command, raw)
 +            check(f"control stays read: {command!r}", verdict.classification != "write", str(verdict))
 +
 +
++# Commands Bash runs WITHOUT writing the governed file, which this guard still refuses. Each
++# is a known false refusal, pinned so that the cost is stated and a later narrowing shows up.
++COSTS = [
++    ("quoted hash, then a multiline string", f"echo \"#x\" \"a\nb\"\ncat {TARGET}"),
++    ("quoted multiline string that starts with a hash", f"echo \"#a\nb\"\ncat {TARGET}"),
++    ("quoted hash, then a multiline string after `;`", f"echo '#1'; cat {TARGET}; echo 'a\nb'"),
++    # CRLF: Bash writes a file named `<hook>\r`, not the hook. Refusing is the strict reading.
++    ("CRLF line ends", f"echo x # it's\r\n{WRITE}\r\n: '"),
++]
++
++
 +def test_fallback_cost_for_a_quoted_hash_is_explicit():
-+    command = f"echo \"#x\" \"a\nb\"\ncat {TARGET}"
-+    with tempfile.TemporaryDirectory(prefix="closure-comment-cost-") as raw:
-+        verdict = classify(command, raw)
-+        check("quoted-hash fallback cost is visible",
-+              verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
-+              str(verdict))
++    for name, command in COSTS:
++        with tempfile.TemporaryDirectory(prefix="closure-comment-cost-") as raw:
++            root = pathlib.Path(raw)
++            hook = root / TARGET
++            hook.parent.mkdir(parents=True)
++            hook.write_text("orig\n", encoding="utf-8")
++            verdict = classify(command, root)
++            subprocess.run(["bash", "-c", command], cwd=root, capture_output=True, text=True,
++                           timeout=30)
++            check(f"cost: Bash leaves the hook alone: {name}",
++                  hook.read_text(encoding="utf-8") == "orig\n")
++            check(f"cost is visible: {name}",
++                  verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
++                  str(verdict))
 +
 +
 +ALL = [
