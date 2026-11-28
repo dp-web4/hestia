@@ -4,7 +4,7 @@
 |---|---|
 | `32477248aa1595e899e38ef33a6ccdb06b3709bd418c8eefb9f30b732e9a80d5.patch` | `32477248aa1595e899e38ef33a6ccdb06b3709bd418c8eefb9f30b732e9a80d5` (base main `5be95c504b0cc7bb4aa2ba38ee7cf81c9d793667`) |
 
-This is the third hash. The previous one (`1cd61d06…4b1d`, base `59f2478e`) is superseded: it rooted `git -C`
+This is a re-cut. The previous hash (`1cd61d06…4b1d`, base `59f2478e`) is superseded: it rooted `git -C`
 pathspecs for `checkout` only, so `git -C <root> restore -- .` and `git -C <root> rm -r -- .` still read `none`
 (legion-claude, 11-23). Reviews of earlier hashes do not carry over.
 
