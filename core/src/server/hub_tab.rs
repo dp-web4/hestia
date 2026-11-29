@@ -276,9 +276,12 @@ fn membership_row(entry: &HubUrlEntry, active: bool) -> serde_json::Value {
 ///
 /// A 404 is not a membership fact by itself (NOVA's hold on #1700). The same route answers 404
 /// for a mismatched hub id; a proxy or a wrong REST root answers 404 with a body that is not the
-/// hub's; and a body cut at the read cap may have lost the phrase that tells these apart. Before
+/// hub's; and a body cut or failed read may have lost the phrase that tells these apart. Before
 /// this, each of those read as `enrolled: false`.
 fn classify_pubkey_404(body: &str) -> Result<(), &'static str> {
+    if body.contains(crate::hub::HUB_ERROR_BODY_READ_FAILED) {
+        return Err("the hub's 404 body read failed before clean EOF — enrollment not determined");
+    }
     if body.ends_with(crate::hub::HUB_ERROR_BODY_TRUNCATED) {
         return Err("the hub's 404 body exceeded the read cap — enrollment not determined");
     }
@@ -367,6 +370,20 @@ async fn probe_membership(
     Ok(row)
 }
 
+fn spawn_probe_task(
+    tasks: &mut tokio::task::JoinSet<(usize, Result<serde_json::Value, String>)>,
+    index: usize,
+    entry: HubUrlEntry,
+    active: Option<&str>,
+    me: Option<Uuid>,
+    http: reqwest::Client,
+) {
+    let is_active = active.is_some_and(|active| hub_urls_match(&entry.url, active));
+    tasks.spawn(async move {
+        (index, bounded_probe(entry, is_active, me, http, NET_TIMEOUT.saturating_mul(2)).await)
+    });
+}
+
 /// GET /api/hub/memberships — every known hub, with whether this node is ACTUALLY
 /// ENROLLED in it, asked of the hub rather than inferred locally (recut of #787).
 ///
@@ -406,36 +423,35 @@ pub async fn hub_memberships(State(state): State<SharedState>) -> impl IntoRespo
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_default();
-    // Start every hub's discovery + pubkey probe before awaiting any of them. Awaiting in input
-    // order preserves the response shape; it does not serialize the requests themselves. Each
-    // task also has one overall bound covering both network steps, not only a bound per step.
-    // At most MEMBERSHIP_PROBE_CONCURRENCY run at once; the rest wait for a permit. The bound
-    // starts when a probe starts, not while it queues.
-    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MEMBERSHIP_PROBE_CONCURRENCY));
-    let mut tasks = Vec::new();
-    for entry in entries {
-        // `active` is None when no hub is configured; nothing is active then.
-        let is_active = active.as_deref().is_some_and(|active| hub_urls_match(&entry.url, active));
-        let http = http.clone();
-        let permits = permits.clone();
-        tasks.push(tokio::spawn(async move {
-            let _permit = permits.acquire_owned().await;
-            bounded_probe(entry, is_active, me, http, NET_TIMEOUT.saturating_mul(2)).await
-        }));
+    // At most MEMBERSHIP_PROBE_CONCURRENCY tasks exist at once. Each has one overall bound
+    // covering both network steps, and dropping the JoinSet on an early error or client
+    // disconnect aborts every in-flight and queued probe rather than detaching them.
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut pending = entries.into_iter().enumerate();
+    for next in pending.by_ref().take(MEMBERSHIP_PROBE_CONCURRENCY) {
+        spawn_probe_task(&mut tasks, next.0, next.1, active.as_deref(), me, http.clone());
     }
-    let mut out = Vec::new();
-    for task in tasks {
-        match task.await {
-            Ok(Ok(row)) => out.push(row),
-            Ok(Err(error)) => return err_json(axum::http::StatusCode::BAD_GATEWAY, error),
+    let mut rows = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let (index, result) = match joined {
+            Ok(result) => result,
             Err(error) => {
                 return err_json(
                     axum::http::StatusCode::BAD_GATEWAY,
                     format!("membership probe task failed: {error}"),
                 )
             }
+        };
+        match result {
+            Ok(row) => rows.push((index, row)),
+            Err(error) => return err_json(axum::http::StatusCode::BAD_GATEWAY, error),
+        }
+        if let Some(next) = pending.next() {
+            spawn_probe_task(&mut tasks, next.0, next.1, active.as_deref(), me, http.clone());
         }
     }
+    rows.sort_by_key(|(index, _)| *index);
+    let out: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
 
     Json(serde_json::json!({
         "member_lct": me.map(|m| m.to_string()),
@@ -1331,6 +1347,73 @@ mod tests {
         assert_eq!(hubs[1]["active"], false);
     }
 
+    async fn spawn_counting_hub(count: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id = Uuid::new_v4();
+        let app = axum::Router::new().fallback(move || {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "hub_lct_id": id,
+                    "endpoints": {"rest": format!("http://{addr}/v1"), "mcp": ""},
+                    "hubs": [{"id": id, "name": "counted", "public": true}],
+                }))
+            }
+        });
+        (addr, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
+    }
+
+    async fn spawn_bad_rest_hub() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id = Uuid::new_v4();
+        let app = axum::Router::new().fallback(move || async move {
+            Json(serde_json::json!({
+                "hub_lct_id": id,
+                "endpoints": {"rest": "http://user@127.0.0.1:1/v1", "mcp": ""},
+                "hubs": [{"id": id, "name": "bad-rest", "public": true}],
+            }))
+        });
+        (addr, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
+    }
+
+    #[tokio::test]
+    async fn an_early_probe_error_aborts_queued_work() {
+        let (bad_addr, bad_server) = spawn_bad_rest_hub().await;
+        let mut slow_servers = Vec::new();
+        let mut entries = vec![HubUrlEntry { url: format!("http://{bad_addr}"), label: Some("bad".into()), added_at: None }];
+        for _ in 0..(MEMBERSHIP_PROBE_CONCURRENCY - 1) {
+            let (addr, server) = spawn_404_hub(String::new(), true).await;
+            slow_servers.push(server);
+            entries.push(HubUrlEntry { url: format!("http://{addr}"), label: Some("slow".into()), added_at: None });
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut counted_servers = Vec::new();
+        for _ in 0..2 {
+            let (addr, server) = spawn_counting_hub(count.clone()).await;
+            counted_servers.push(server);
+            entries.push(HubUrlEntry { url: format!("http://{addr}"), label: Some("queued".into()), added_at: None });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let mut state = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        ensure_member_identity(&mut state.vault).unwrap();
+        HubUrls { active: None, entries }.store(&mut state.vault).unwrap();
+        let shared = std::sync::Arc::new(crate::server::state_lock::StateCell::new(state));
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(3), hub_memberships(State(shared)),
+        ).await.unwrap().into_response();
+        bad_server.abort();
+        for server in slow_servers { server.abort(); }
+        for server in counted_servers { server.abort(); }
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0,
+                   "the two hubs behind the first full queue must never be contacted");
+    }
+
     /// Only the hub's own "no pinned pubkey" body is an enrollment-negative.
     #[test]
     fn only_the_hubs_own_no_pubkey_404_means_not_enrolled() {
@@ -1351,6 +1434,7 @@ mod tests {
             format!("{}{}", "x".repeat(crate::hub::HUB_ERROR_BODY_CAP), crate::hub::HUB_ERROR_BODY_TRUNCATED),
             // Even a recognisable negative is not trusted once the body was cut.
             format!("{}{}", hub_body("member x has no pinned pubkey".into()), crate::hub::HUB_ERROR_BODY_TRUNCATED),
+            format!("{}{}", hub_body("member x has no pinned pubkey".into()), crate::hub::HUB_ERROR_BODY_READ_FAILED),
         ];
         for body in undetermined {
             let got = classify_pubkey_404(&body);
