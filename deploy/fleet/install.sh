@@ -532,7 +532,7 @@ step_service_macos() {
   <key>Label</key><string>${label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>\$HOME/.local/bin/hestia</string>
+    <string>${HOME}/.local/bin/hestia</string>
     <string>serve</string>
     <string>--bind</string>
     <string>${HESTIA_BIND}</string>

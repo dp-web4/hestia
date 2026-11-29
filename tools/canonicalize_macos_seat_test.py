@@ -32,12 +32,17 @@ def mode(p):
     return stat.S_IMODE(os.stat(p).st_mode)
 
 
-def seat(tmp, *, inline=True, passfile=None, argv_tail=("serve",), sub="hestia"):
+NEW = "hestia 0.3.0 (v0.3.0-307-g6ad87573)"      # the first build with the in-process reader
+OLD = "hestia 0.3.0 (v0.3.0)"                     # the published release that predates it
+
+
+def seat(tmp, *, inline=True, passfile=None, argv_tail=("serve",), sub="hestia", version=NEW):
     home = Path(tmp) / sub; home.mkdir(); os.chmod(home, 0o755)
     agents = Path(tmp) / "agents"; agents.mkdir()
     # The fake daemon RECORDS what it is handed: its env's passphrase and its argv, one per line.
     binp = Path(tmp) / "bin hestia"
-    binp.write_text('#!/bin/sh\nprintf "%s\\n" "$HESTIA_PASSPHRASE" "$@" > "$(dirname "$0")/daemon.out"\n')
+    binp.write_text('#!/bin/sh\n[ "$1" = --version ] && { echo "%s"; exit 0; }\n'
+                    'printf "%%s\\n" "$HESTIA_PASSPHRASE" "$@" > "$(dirname "$0")/daemon.out"\n' % version)
     os.chmod(binp, 0o755)
     env = {"HESTIA_HOME": str(home), "HESTIA_WORKSPACE": "/w", "HESTIA_CURRENT_BUILD_FILE": str(home / "current-build.json")}
     if inline:
@@ -132,6 +137,31 @@ def main():
         r = run(home, agents)
         check("an agent that does not run `hestia serve` is refused, not rewritten",
               (r.returncode != 0, "does not run" in r.stderr), (True, True))
+
+    # mcnugget-claude, review of #1721: the script edits an EXISTING seat around whatever binary is
+    # there. One that predates the in-process reader must not be put behind a direct-exec agent.
+    with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
+        home, agents, p, _ = seat(tmp, version=OLD)
+        before = p.read_bytes()
+        r = run(home, agents, "--apply")
+        check("a binary without the reader: refused, naming the reader",
+              (r.returncode != 0, "predates the in-process passphrase reader" in r.stderr), (True, True))
+        check("...the agent is untouched, byte for byte", p.read_bytes() == before, True)
+        check("...and the passphrase is never printed", FAKE in r.stdout + r.stderr, False)
+        r = run(home, agents)
+        check("...the dry run refuses too, rather than planning it", r.returncode != 0, True)
+        r = run(home, agents, "--apply", CANON_ASSUME_READER="1")
+        check("...CANON_ASSUME_READER=1 is the operator's override", (r.returncode, r.stderr[-200:]), (0, ""))
+
+    with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
+        home, agents, p, _ = seat(tmp, version="hestia 0.3.1 (v0.3.1)")
+        r = run(home, agents, "--apply")
+        check("a release after v0.3.0 passes the floor", (r.returncode, r.stderr[-200:]), (0, ""))
+
+    with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
+        home, agents, p, _ = seat(tmp, version="something else")
+        r = run(home, agents, "--apply")
+        check("an unreadable --version is refused, not assumed", r.returncode != 0, True)
 
     # THE ROLLBACK, both ways the restart can fail. A mock launchctl records every call and can
     # refuse the FIRST bootstrap (the rewritten agent) while accepting the rollback's.

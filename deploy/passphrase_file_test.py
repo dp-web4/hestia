@@ -29,9 +29,22 @@ def main():
     install = (ROOT / "deploy/fleet/install.sh").read_text()
     check("the installer starts systemd directly",
           "ExecStart=%h/.local/bin/hestia serve --bind ${HESTIA_BIND}" in install)
+    # launchd does not expand variables. The heredoc must write the installing user's absolute
+    # home (`${HOME}`, expanded by the installer), never a literal `$HOME` (`\\$HOME`): that was
+    # right inside the old `/bin/sh -c` wrapper and names no file as a direct argv[0].
     check("launchd arguments are a direct array",
-          "<string>\\$HOME/.local/bin/hestia</string>" in install
+          "<string>${HOME}/.local/bin/hestia</string>" in install
           and "<string>/bin/sh</string>" not in install)
+    check("launchd argv[0] is not a literal $HOME",
+          "<string>\\$HOME/" not in install)
+
+    import plistlib
+    template = plistlib.loads((ROOT / "deploy/templates/com.web4.hestia.daemon.plist").read_bytes())
+    check("the launchd template starts the daemon directly",
+          template["ProgramArguments"] == ["__HOME__/.local/bin/hestia", "serve", "--bind", "127.0.0.1:7711"])
+    check("the launchd template does not export the passphrase",
+          "HESTIA_PASSPHRASE" not in (ROOT / "deploy/templates/com.web4.hestia.daemon.plist").read_text()
+          .split("<plist", 1)[1])
 
     canon = (ROOT / "deploy/fleet/canonicalize-macos-seat.sh").read_text()
     check("canonicalization compares the full argv array",
