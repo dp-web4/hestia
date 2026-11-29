@@ -124,6 +124,11 @@ def main():
                                      argv_tail=("serve", "--bind", "127.0.0.1:7799", "--verbose"))
         r = run(home, agents, "--apply")
         check("spaces + a non-default bind: applies", (r.returncode, r.stderr[-200:]), (0, ""))
+        # Reload: `pl` above is the FIRST fixture's agent, whose directory and binary are gone
+        # (NOVA, review of #1721). Run the argv the canonicalizer just wrote for THIS seat.
+        pl = plistlib.loads(p.read_bytes())
+        check("spaces: the rewritten argv is this seat's", pl["ProgramArguments"],
+              [str(binp), "serve", "--bind", "127.0.0.1:7799", "--verbose"])
         ex = subprocess.run(pl["ProgramArguments"], capture_output=True, text=True)
         check("spaces: direct argv runs at all", (ex.returncode, ex.stderr[-160:]), (0, ""))
         out = binp.parent / "daemon.out"
