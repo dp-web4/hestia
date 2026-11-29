@@ -1303,6 +1303,8 @@ mod tests {
 
     #[tokio::test]
     async fn membership_probes_overlap_and_active_is_url_normalised() {
+        let _guard = HUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = take_hub_env();
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
         let (addr_a, server_a) = spawn_membership_hub(Uuid::new_v4(), "alpha", barrier.clone()).await;
         let (addr_b, server_b) = spawn_membership_hub(Uuid::new_v4(), "beta", barrier.clone()).await;
@@ -1345,6 +1347,7 @@ mod tests {
         assert!(hubs.iter().all(|row| row["enrolled"] == true), "{hubs:?}");
         assert_eq!(hubs[0]["active"], true, "the selected hub must read active: {hubs:?}");
         assert_eq!(hubs[1]["active"], false);
+        restore_hub_env(previous);
     }
 
     async fn spawn_counting_hub(count: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -1381,6 +1384,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_early_probe_error_aborts_queued_work() {
+        let _guard = HUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = take_hub_env();
         let (bad_addr, bad_server) = spawn_bad_rest_hub().await;
         let mut slow_servers = Vec::new();
         let mut entries = vec![HubUrlEntry { url: format!("http://{bad_addr}"), label: Some("bad".into()), added_at: None }];
@@ -1412,6 +1417,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0,
                    "the two hubs behind the first full queue must never be contacted");
+        restore_hub_env(previous);
     }
 
     /// Only the hub's own "no pinned pubkey" body is an enrollment-negative.
