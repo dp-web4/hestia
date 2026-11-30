@@ -106,7 +106,14 @@ def declared_seats(repo: Path, home: Path) -> tuple[list[dict], list[str]]:
         if not member or not registration:
             skipped.append(f"{path.parent.name} (no install.member or registration.path)")
             continue
-        seats.append({"member": member, "harness_home": home / registration[0]})
+        # THE HARNESS HOME IS THE DIRECTORY THE REGISTRATION LIVES IN: the registrar's own presence
+        # rule (deploy/register-members.py, `cfg_dir`) and the inventory's config dir. It was
+        # registration[0], which is the same directory for every two-segment registration, but
+        # antigravity registers at ~/.gemini/config/hooks.json: [0] made its home ~/.gemini, so a
+        # Gemini-only host seeded an antigravity seat the installer never registered (#1754 upgrade
+        # path), and its identity landed on gemini's ~/.gemini/hestia-instance/identity.json.
+        seats.append({"member": member, "harness_home": home.joinpath(*registration[:-1])
+                      if len(registration) > 1 else home / registration[0]})
     return seats, skipped
 
 
