@@ -60,6 +60,9 @@ LITERAL = [
     "cat <<'EOF'\n$({I})\nEOF", 'cat <<"EOF"\n{BT}{I}{BT}\nEOF',
     'echo "a" \'"$({I})"\' "b"', "echo 'it'\\''s $({I})'",
     'echo "$(echo \'$({I})\')"',
+    # A heredoc DELIMITER word is not expanded (mcnugget-claude, review of #1755). Unterminated on
+    # purpose: a terminator line would have to repeat the word unquoted, which is a real command.
+    'cat <<"$({I})"\nx', "cat <<-\"a$({I})\"\nx", 'cat <<"{BT}{I}{BT}"\nx',
 ]
 
 #: Reads of the governed file through a substitution, and everyday commands that name nothing
@@ -90,6 +93,7 @@ LIFTS = [
     ('echo "$((1+2))"', 'echo "$((1+2))"'),
     ("echo $(touch F)", "echo $(touch F)"),
     ("cat <(touch F)", "cat <(touch F)"),
+    ('cat <<"$(touch F)"\nx', 'cat <<"$(touch F)"\nx'),
     ('# it\'s "$(touch F)"\necho hi', '# it\'s "$(touch F)"\necho hi'),
 ]
 

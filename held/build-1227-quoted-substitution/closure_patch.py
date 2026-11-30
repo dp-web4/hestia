@@ -28,7 +28,8 @@ LIFT = r'''def _lift_substitutions(cmd: str) -> str:
     What is lifted: `$( … )` inside double quotes, backticks anywhere outside single quotes,
     and both inside the body of a heredoc whose delimiter is unquoted (bash expands those).
     What is not: `$(( … ))` arithmetic is left quoted, though a substitution inside it is
-    still lifted; single-quoted text and `$'…'` are literal and skipped.
+    still lifted; single-quoted text and `$'…'` are literal and skipped; a heredoc DELIMITER
+    word is never expanded by Bash and is copied as written.
     """
     out = []
     n = len(cmd)
@@ -178,6 +179,23 @@ LIFT = r'''def _lift_substitutions(cmd: str) -> str:
                     i = tail_at
                     word_start = True
                     continue
+            # Any other delimiter word (`<<"$(x)"`, `<<\\EOF`): Bash expands nothing in a heredoc
+            # delimiter, so the word is copied as written, never lifted.
+            j = i + 2 + (1 if cmd.startswith("<<-", i) else 0)
+            while j < n and cmd[j] in " \t":
+                j += 1
+            while j < n and cmd[j] not in " \t\n;|&()<>":
+                if cmd[j] == "\\":
+                    j += 2
+                elif cmd[j] in "'\"":
+                    k = cmd.find(cmd[j], j + 1)
+                    j = n if k < 0 else k + 1
+                else:
+                    j += 1
+            out.append(cmd[i:j])
+            i = j
+            word_start = False
+            continue
         out.append(ch)
         word_start = ch in " \t\n;|&(){}"
         i += 1

@@ -2,10 +2,15 @@
 
 | file | sha256 |
 |---|---|
-| `fcb5d81a813387958d12fa5a3aea78999ea9be38a5444525cbc37795c3c9057c.patch` | `fcb5d81a813387958d12fa5a3aea78999ea9be38a5444525cbc37795c3c9057c` (base main `a478901aa7dab28b59ba278262dec880bc16a57a`) |
+| `070bbb178029967c2021662431ee7699cb14fcf22a3bb0f61800a4761d0ff9af.patch` | `070bbb178029967c2021662431ee7699cb14fcf22a3bb0f61800a4761d0ff9af` (base main `a478901aa7dab28b59ba278262dec880bc16a57a`) |
 
-First cut. It changes the closure source, its `hooks-gt` mirror and five manifests, and adds
+Second cut. It changes the closure source, its `hooks-gt` mirror and five manifests, and adds
 `tools/closure_quoted_substitution_test.py`. Nothing here is applied.
+
+The first cut (`fcb5d81a…057c`, same base) is superseded. It lifted a substitution written in a
+heredoc DELIMITER word (`cat <<"$(…)"`), which Bash never expands, so such a command was refused
+for a write that does not happen (mcnugget-claude asked for the row; it failed). The delimiter
+word is now copied as written. Reviews of the first hash do not carry over.
 
 ## The defect
 
@@ -43,8 +48,8 @@ some of these earlier, as it does `<( … )` here. I did not try any of them on 
   in the unquoted spelling: a double quote is closed before `$(` and reopened after its `)`, a
   backtick pair becomes `$( … )`, and the substitutions in an expanding heredoc body are
   appended after the terminator as commands of their own. Single quotes, `$'…'`, an escaped `$`
-  or backtick, comments, and quoted-delimiter heredoc bodies are left alone. `$(( … ))` stays
-  quoted, though a substitution inside it is lifted.
+  or backtick, comments, quoted-delimiter heredoc bodies and heredoc delimiter words are left
+  alone. `$(( … ))` stays quoted, though a substitution inside it is lifted.
 - `_bash_write_targets` walks the command as written, exactly as before, and when the lift
   changed anything it walks the lifted text as well. **The two walks are unioned.** The walk
   itself is unchanged and now lives in `_walk_write_targets`.
@@ -76,8 +81,9 @@ HUB, Linux, bash 5.3, on base `a478901a`, against the closure the builder genera
   main already and still are (see limits).
 - **20 read controls and 9 everyday commands** (`echo "$(date)"`, a `git commit -m "$(cat
   <<'EOF' … EOF)"` whose message names a gate file): every verdict identical to main.
-- `tools/closure_quoted_substitution_test.py` (new, in the patch): **PASS, 5 tests, 206 rows**.
-  The same file against unpatched main fails 108 rows, so it bites.
+- `tools/closure_quoted_substitution_test.py` (new, in the patch): **PASS, 5 tests, 219 rows**.
+  The same file against unpatched main fails 108 rows, and against the first cut 13 (the
+  delimiter rows), so it bites.
 - With only the closure overlaid, run from inside the tree: `seat_gate_boundary_test` 18 x 4;
   `one_gate_decide_contract_test` 26 + 31x4 (real-daemon arm skipped); `claim_self_write_test`
   45/45.

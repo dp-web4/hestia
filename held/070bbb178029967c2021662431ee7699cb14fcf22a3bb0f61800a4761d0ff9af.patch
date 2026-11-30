@@ -19,7 +19,7 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
      out = [t for t in toks if not _is_punct(t)]
      for i, t in enumerate(toks):
          base = os.path.basename(t) if isinstance(t, str) else ""
-@@ -1676,11 +1687,220 @@
+@@ -1676,11 +1687,238 @@
      return "\n".join(out)
  
  
@@ -44,7 +44,8 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
 +    What is lifted: `$( … )` inside double quotes, backticks anywhere outside single quotes,
 +    and both inside the body of a heredoc whose delimiter is unquoted (bash expands those).
 +    What is not: `$(( … ))` arithmetic is left quoted, though a substitution inside it is
-+    still lifted; single-quoted text and `$'…'` are literal and skipped.
++    still lifted; single-quoted text and `$'…'` are literal and skipped; a heredoc DELIMITER
++    word is never expanded by Bash and is copied as written.
 +    """
 +    out = []
 +    n = len(cmd)
@@ -194,6 +195,23 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
 +                    i = tail_at
 +                    word_start = True
 +                    continue
++            # Any other delimiter word (`<<"$(x)"`, `<<\\EOF`): Bash expands nothing in a heredoc
++            # delimiter, so the word is copied as written, never lifted.
++            j = i + 2 + (1 if cmd.startswith("<<-", i) else 0)
++            while j < n and cmd[j] in " \t":
++                j += 1
++            while j < n and cmd[j] not in " \t\n;|&()<>":
++                if cmd[j] == "\\":
++                    j += 2
++                elif cmd[j] in "'\"":
++                    k = cmd.find(cmd[j], j + 1)
++                    j = n if k < 0 else k + 1
++                else:
++                    j += 1
++            out.append(cmd[i:j])
++            i = j
++            word_start = False
++            continue
 +        out.append(ch)
 +        word_start = ch in " \t\n;|&(){}"
 +        i += 1
@@ -241,7 +259,7 @@ diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hest
      toks = _tokenize(_strip_heredoc_bodies(command))
      targets, cur = [], []
      # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
-@@ -1732,6 +1952,11 @@
+@@ -1732,6 +1970,11 @@
                  i += 1
                  continue
              if t in ("<", "<<", "<<<", "<<-"):
@@ -259,7 +277,7 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
 @@ -1,5 +1,5 @@
  #!/usr/bin/env python3
 -# hestia-gt-sha256: 4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178  (published ground truth; manifest: hooks-gt)
-+# hestia-gt-sha256: 875157ef02f84e67016ba00df4a40d49cc5c464dbf1df437e6243a592bbfca56  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 0af2a173d2332fcf479a8d139a154ac4b466020903867910533edd8bd8c6ced3  (published ground truth; manifest: hooks-gt)
  """hestia_governance_closure — ONE governance-access classifier for every harness shim.
  
  PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -281,7 +299,7 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
      out = [t for t in toks if not _is_punct(t)]
      for i, t in enumerate(toks):
          base = os.path.basename(t) if isinstance(t, str) else ""
-@@ -1677,11 +1688,220 @@
+@@ -1677,11 +1688,238 @@
      return "\n".join(out)
  
  
@@ -306,7 +324,8 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
 +    What is lifted: `$( … )` inside double quotes, backticks anywhere outside single quotes,
 +    and both inside the body of a heredoc whose delimiter is unquoted (bash expands those).
 +    What is not: `$(( … ))` arithmetic is left quoted, though a substitution inside it is
-+    still lifted; single-quoted text and `$'…'` are literal and skipped.
++    still lifted; single-quoted text and `$'…'` are literal and skipped; a heredoc DELIMITER
++    word is never expanded by Bash and is copied as written.
 +    """
 +    out = []
 +    n = len(cmd)
@@ -456,6 +475,23 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
 +                    i = tail_at
 +                    word_start = True
 +                    continue
++            # Any other delimiter word (`<<"$(x)"`, `<<\\EOF`): Bash expands nothing in a heredoc
++            # delimiter, so the word is copied as written, never lifted.
++            j = i + 2 + (1 if cmd.startswith("<<-", i) else 0)
++            while j < n and cmd[j] in " \t":
++                j += 1
++            while j < n and cmd[j] not in " \t\n;|&()<>":
++                if cmd[j] == "\\":
++                    j += 2
++                elif cmd[j] in "'\"":
++                    k = cmd.find(cmd[j], j + 1)
++                    j = n if k < 0 else k + 1
++                else:
++                    j += 1
++            out.append(cmd[i:j])
++            i = j
++            word_start = False
++            continue
 +        out.append(ch)
 +        word_start = ch in " \t\n;|&(){}"
 +        i += 1
@@ -503,7 +539,7 @@ diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/he
      toks = _tokenize(_strip_heredoc_bodies(command))
      targets, cur = [], []
      # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
-@@ -1733,6 +1953,11 @@
+@@ -1733,6 +1971,11 @@
                  i += 1
                  continue
              if t in ("<", "<<", "<<<", "<<-"):
@@ -523,7 +559,7 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
      {
        "path": "hestia_governance_closure.py",
 -      "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178",
-+      "sha256": "875157ef02f84e67016ba00df4a40d49cc5c464dbf1df437e6243a592bbfca56",
++      "sha256": "0af2a173d2332fcf479a8d139a154ac4b466020903867910533edd8bd8c6ced3",
        "source": "plugins/_shared/hestia_governance_closure.py"
      },
      {
@@ -532,7 +568,7 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
    "engine": null,
    "requires": [],
 -  "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb"
-+  "gt_version": "e7b7fde59ee20cb75ef702fa5d7148282d55401be0944199c47f529fc5a7fdd6"
++  "gt_version": "abd662fd11fc0fd0098429521c96d240825c4ca3ca292eb57824a433e7e2828a"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -542,7 +578,7 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "e7b7fde59ee20cb75ef702fa5d7148282d55401be0944199c47f529fc5a7fdd6",
++    "gt_version": "abd662fd11fc0fd0098429521c96d240825c4ca3ca292eb57824a433e7e2828a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -551,7 +587,7 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "875157ef02f84e67016ba00df4a40d49cc5c464dbf1df437e6243a592bbfca56"
++        "sha256": "0af2a173d2332fcf479a8d139a154ac4b466020903867910533edd8bd8c6ced3"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -560,7 +596,7 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
      }
    ],
 -  "gt_version": "7b8aa062b6646a68a23a8d92979170a5c0ad5c43987289b05595610271811cd3"
-+  "gt_version": "965a2fbd5e1943b0c6891a727c08be2d963208fc1315c1f4dcc39cf9b6ea6089"
++  "gt_version": "ed2b3d3b4154428e05d88726ddc788b84f239213ba23ed4e6f8c895e48fc348d"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
@@ -570,7 +606,7 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "e7b7fde59ee20cb75ef702fa5d7148282d55401be0944199c47f529fc5a7fdd6",
++    "gt_version": "abd662fd11fc0fd0098429521c96d240825c4ca3ca292eb57824a433e7e2828a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -579,7 +615,7 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "875157ef02f84e67016ba00df4a40d49cc5c464dbf1df437e6243a592bbfca56"
++        "sha256": "0af2a173d2332fcf479a8d139a154ac4b466020903867910533edd8bd8c6ced3"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -588,7 +624,7 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
      }
    ],
 -  "gt_version": "5688c215be478e7dbf0ed275b71d4d58271651f54074ba8318c71d4ead985102"
-+  "gt_version": "86b4c8f11fba2775f85fd947794e3ce911ac671f79b5890922b444fa15d6020b"
++  "gt_version": "c367749b7ebbf1f20d6151aa586228528fa51303ee78dcb4822a6624cd2f0081"
  }
 diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
 --- a/hooks-gt/gemini/manifest.json
@@ -598,7 +634,7 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "e7b7fde59ee20cb75ef702fa5d7148282d55401be0944199c47f529fc5a7fdd6",
++    "gt_version": "abd662fd11fc0fd0098429521c96d240825c4ca3ca292eb57824a433e7e2828a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -607,7 +643,7 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "875157ef02f84e67016ba00df4a40d49cc5c464dbf1df437e6243a592bbfca56"
++        "sha256": "0af2a173d2332fcf479a8d139a154ac4b466020903867910533edd8bd8c6ced3"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -616,7 +652,7 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    },
    "requires": [],
 -  "gt_version": "e3553cbe2cb24d720ff4f4da9a58810fa7fbee440f3a3697e3230df0b9daaa8e"
-+  "gt_version": "c9afe3fe712a84e85e33e61a18d26b7bf406334ae8781afcedfdc3157ec0c647"
++  "gt_version": "f2d42dabb4d3c685cdf03e8e12e95675510ac326c7af18e178db0a8cdb2d3051"
  }
 diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 --- a/hooks-gt/kimi/manifest.json
@@ -626,7 +662,7 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
    "engine": {
      "unit": "_shared",
 -    "gt_version": "94b3253ad507d3c2751a019a3e016b3e99bc0081b440a2b683b7da8a47bb82bb",
-+    "gt_version": "e7b7fde59ee20cb75ef702fa5d7148282d55401be0944199c47f529fc5a7fdd6",
++    "gt_version": "abd662fd11fc0fd0098429521c96d240825c4ca3ca292eb57824a433e7e2828a",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -635,7 +671,7 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        {
          "path": "hestia_governance_closure.py",
 -        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
-+        "sha256": "875157ef02f84e67016ba00df4a40d49cc5c464dbf1df437e6243a592bbfca56"
++        "sha256": "0af2a173d2332fcf479a8d139a154ac4b466020903867910533edd8bd8c6ced3"
        },
        {
          "path": "hestia_shell_classifier.py",
@@ -644,13 +680,13 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
      }
    ],
 -  "gt_version": "741f3b3db214839cf4b9668c58c85eff2831e2883c834a3eb80f516d1460d7b2"
-+  "gt_version": "60c34a1cae6c6bf0a9246078e6ebcefaa42fca50a7ff73301fb2d289b3c3da6e"
++  "gt_version": "a7e590d2068e780ec46350fc7628ee0e9ff0be66909b5e88bddd4f6da7f7b385"
  }
 diff --git a/tools/closure_quoted_substitution_test.py b/tools/closure_quoted_substitution_test.py
 new file mode 100755
 --- /dev/null
 +++ b/tools/closure_quoted_substitution_test.py
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,187 @@
 +#!/usr/bin/env python3
 +"""A command substitution Bash RUNS must be resolved like the unquoted `$( … )` spelling (#1227).
 +
@@ -713,6 +749,9 @@ new file mode 100755
 +    "cat <<'EOF'\n$({I})\nEOF", 'cat <<"EOF"\n{BT}{I}{BT}\nEOF',
 +    'echo "a" \'"$({I})"\' "b"', "echo 'it'\\''s $({I})'",
 +    'echo "$(echo \'$({I})\')"',
++    # A heredoc DELIMITER word is not expanded (mcnugget-claude, review of #1755). Unterminated on
++    # purpose: a terminator line would have to repeat the word unquoted, which is a real command.
++    'cat <<"$({I})"\nx', "cat <<-\"a$({I})\"\nx", 'cat <<"{BT}{I}{BT}"\nx',
 +]
 +
 +#: Reads of the governed file through a substitution, and everyday commands that name nothing
@@ -743,6 +782,7 @@ new file mode 100755
 +    ('echo "$((1+2))"', 'echo "$((1+2))"'),
 +    ("echo $(touch F)", "echo $(touch F)"),
 +    ("cat <(touch F)", "cat <(touch F)"),
++    ('cat <<"$(touch F)"\nx', 'cat <<"$(touch F)"\nx'),
 +    ('# it\'s "$(touch F)"\necho hi', '# it\'s "$(touch F)"\necho hi'),
 +]
 +
