@@ -24,6 +24,7 @@
 //! downgrade and fails authenticity, and this store refuses to append one.
 
 use anyhow::{Context, Result};
+use crate::server::decision_witness::{ALLOW_EVENT, DECISION_EVENT};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -1934,11 +1935,11 @@ impl SqliteChainStore {
         let mut stmt = conn.prepare(
             "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
              FROM chain_entries
-             WHERE event_type = 'policy_decision'
+             WHERE event_type IN (?2, ?3)
                AND json_extract(event_data, '$.plugin_id') = ?1
              ORDER BY chain_position DESC",
         )?;
-        let rows = stmt.query_map(params![plugin_id], row_to_entry)?;
+        let rows = stmt.query_map(params![plugin_id, DECISION_EVENT, ALLOW_EVENT], row_to_entry)?;
         for row in rows {
             let entry = row??;
             if matches(&entry) {

@@ -33836,6 +33836,23 @@ mod dispatcher_origin_tests {
         state.lock().await.chain_store.read_by_hash(hash).unwrap().unwrap()
     }
 
+    async fn allow_for(
+        state: &SharedState,
+        plugin: &str,
+        target: &str,
+        rule: &str,
+    ) -> crate::storage::chain::ChainEntry {
+        let out = tool_witness_decision(state, &json!({
+            "plugin_id": plugin, "decision": "allow", "adjudicator": "test-gate",
+            "rule_id": rule, "tool_name": "Read", "target": target,
+            "attempted": format!("Read -> {target}"), "reason": "the member's grant covers it",
+        }))
+        .await
+        .unwrap();
+        let hash = out["witnessEntryHash"].as_str().unwrap();
+        state.lock().await.chain_store.read_by_hash(hash).unwrap().unwrap()
+    }
+
     async fn raw_deny_for(
         state: &SharedState,
         plugin: &str,
@@ -34166,9 +34183,7 @@ mod dispatcher_origin_tests {
                               Some("dispatcher_after_deny"), Some(&newest.hash)).await;
         assert_eq!(current["origin"], "dispatcher_after_deny", "{current}");
 
-        let allowed = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
-            row["decision"] = json!("allow");
-        }).await;
+        let allowed = allow_for(&state, "kimi-code", &path, "mrh.path").await;
         for (name, hash) in [("oldest deny", &oldest.hash), ("newer deny", &newest.hash),
                              ("latest allow", &allowed.hash)] {
             let opened = request(&state, Some(&asker), &path,
@@ -34177,6 +34192,11 @@ mod dispatcher_origin_tests {
             assert!(state.lock().await.scope_requests[opened["request_id"].as_str().unwrap()]
                 .ext.gate.is_none(), "{name}");
         }
+
+        let latest_deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let reopened = request(&state, Some(&asker), &path,
+                               Some("dispatcher_after_deny"), Some(&latest_deny.hash)).await;
+        assert_eq!(reopened["origin"], "dispatcher_after_deny", "{reopened}");
 
         raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
             row.as_object_mut().unwrap().remove("enforced");
