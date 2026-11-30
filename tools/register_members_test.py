@@ -2429,6 +2429,131 @@ with module["_ConfigLock"](sys.argv[2], timeout=1.0):
         assert proc.returncode == 0, out + err
 
 
+def _read_only(path: Path):
+    """Make `path` unwritable the way a ProtectHome=read-only sandbox makes the home (#1761), and give
+    it back. None when this process can write it anyway (root), so the caller skips rather than lies."""
+    mode = path.stat().st_mode
+    path.chmod(0o555)
+    probe = path / ".hestia-write-probe"
+    try:
+        probe.write_text("x")
+    except OSError:
+        return lambda: path.chmod(mode)
+    probe.unlink()
+    path.chmod(mode)
+    return None
+
+
+def test_an_unwritable_config_dir_is_a_refusal_with_json_and_the_shell_command_not_eof():
+    # #1761: the daemon's unwire runs this script under ProtectHome=read-only. The lock beside the
+    # config could not be created, the OSError escaped, and the daemon read EOF and reported the outcome
+    # as NOT known -- when nothing had been written.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        before = cfg.read_bytes()
+        targets = _desired_targets(tmp, plugins, "claude-code")
+        # On a read-only FILE SYSTEM (the sandbox) even an existing lock file cannot be opened for
+        # writing; in a 0555 directory an existing one still can. Remove it, so the lock is what fails.
+        lock = cfg.parent / (cfg.name + ".hestia-register.lock")
+        if lock.exists():
+            lock.unlink()
+        restore = _read_only(cfg.parent)
+        if restore is None:
+            print("      (skipped: this process can write a 0555 directory)")
+            return
+        try:
+            r = _remove(tmp, plugins, "claude-code", targets)
+        finally:
+            restore()
+        result = json.loads(r.stdout)  # an answer, never EOF
+        assert result["status"] == "refused", result
+        assert result["hooks_removed"] == 0 and result["backup"] is None, result
+        assert "cannot be written by this process" in result["error"], result["error"]
+        assert "nothing was written" in result["error"], result["error"]
+        assert "--remove --member claude-code" in result["error"], result["error"]
+        assert "Traceback" not in r.stderr, r.stderr
+        assert cfg.read_bytes() == before
+
+
+def test_an_unwritable_config_dir_refuses_a_registration_too():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        (tmp / ".claude").mkdir(exist_ok=True)
+        restore = _read_only(tmp / ".claude")
+        if restore is None:
+            print("      (skipped: this process can write a 0555 directory)")
+            return
+        try:
+            r = _run(tmp, plugins, "--member", "claude-code")
+        finally:
+            restore()
+        out = r.stdout + r.stderr
+        assert "Traceback" not in out, out
+        assert "cannot be written by this process" in out and "nothing was written" in out, out
+        assert not (tmp / ".claude" / "settings.json").exists()
+
+
+def test_an_oserror_after_the_write_says_the_file_changed():
+    # Only BEFORE the write is it "nothing was written". After it (a read-back or the unlock failing),
+    # the file did change, and the result must say so rather than reassure.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        before = cfg.read_bytes()
+        targets = _desired_targets(tmp, plugins, "claude-code")
+        spec = json.loads((plugins / "claude-code" / "expects.json").read_text())["install"]
+        template = json.loads((plugins / "claude-code" / "hooks" / "hooks.json").read_text())
+        prepared = RM.prepare_unregistration(
+            "claude-code", spec, template, str(tmp), owned_targets=targets,
+            env={"HESTIA_HOME": _hh(tmp)}, source=str(plugins / "claude-code"))
+        assert isinstance(prepared, RM.Prepared), prepared
+        original_exit = RM._ConfigLock.__exit__
+
+        def failing_exit(self, *exc):
+            original_exit(self, *exc)
+            raise OSError("unlock failed")
+        RM._ConfigLock.__exit__ = failing_exit
+        try:
+            result = RM._commit_unregistration(prepared, False)
+        finally:
+            RM._ConfigLock.__exit__ = original_exit
+        assert result["status"] == "failed", result
+        assert "WAS written" in result["error"], result["error"]
+        assert cfg.read_bytes() != before, "the removal did land"
+
+
+def test_an_unexpected_error_in_a_removal_still_answers_in_json():
+    import contextlib
+    import io
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        original = RM.unregister_member
+
+        def boom(*a, **k):
+            raise RuntimeError("surprise")
+        RM.unregister_member = boom
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                RM.main(["--plugins", str(plugins), "--home", str(tmp), "--remove",
+                         "--member", "claude-code", "--json"])
+        finally:
+            RM.unregister_member = original
+        result = json.loads(buf.getvalue().strip().splitlines()[-1])
+        assert result["status"] == "failed" and result["member"] == "claude-code", result
+        assert "RuntimeError: surprise" in result["error"] and "NOT known" in result["error"], result
+
+
 TESTS = [
     test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes,
     test_unregistration_refuses_a_named_target_the_template_does_not_own,
@@ -2499,6 +2624,10 @@ TESTS = [
     test_shipped_claude_template_registers_the_disposition_reader,
     test_the_reconcile_adds_the_disposition_reader_to_a_host_that_lacks_it,
     test_shipped_member_templates_register_the_mesh_pair_pinned,
+    test_an_unwritable_config_dir_is_a_refusal_with_json_and_the_shell_command_not_eof,
+    test_an_unwritable_config_dir_refuses_a_registration_too,
+    test_an_oserror_after_the_write_says_the_file_changed,
+    test_an_unexpected_error_in_a_removal_still_answers_in_json,
 ]
 
 if __name__ == "__main__":
