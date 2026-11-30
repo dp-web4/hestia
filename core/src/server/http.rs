@@ -2147,10 +2147,21 @@ pub async fn serve_with_options(
         shutdown_clone.cancel();
     });
 
+    // Bound here, before either listener serves: a requested socket that cannot be bound or
+    // chmod-ed fails the serve call, rather than leaving TCP up with the socket silently absent.
     #[cfg(unix)]
-    let unix_task = unix_socket.map(|path| {
-        tokio::spawn(super::peer_cred::serve_unix(app.clone(), path, shutdown_token.clone()))
-    });
+    let unix_task = match unix_socket {
+        Some(path) => {
+            let unix_listener = super::peer_cred::bind_unix(&path)?;
+            Some(tokio::spawn(super::peer_cred::serve_bound_unix(
+                app.clone(),
+                unix_listener,
+                path,
+                shutdown_token.clone(),
+            )))
+        }
+        None => None,
+    };
     #[cfg(not(unix))]
     if unix_socket.is_some() {
         anyhow::bail!("--unix is available only on unix targets");

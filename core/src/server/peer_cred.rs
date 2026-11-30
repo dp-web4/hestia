@@ -282,34 +282,54 @@ pub fn check_claim(
     }
 }
 
-/// Serve `app` on a unix socket at `path`, stamping each connection's peer credential onto every
-/// request it carries (as [`Transport::Unix`]). A stale socket file is removed first; the socket is created `0666` because
-/// the kernel, not the file mode, is what identifies the caller (restrict the parent directory to
-/// restrict who may dial at all).
+/// Bind the unix socket at `path`. A stale socket file is removed first; anything else at the
+/// path is refused. The socket is created `0666` because the kernel, not the file mode, is what
+/// identifies the caller (restrict the parent directory to restrict who may dial at all).
+/// Separate from [`serve_bound_unix`] so the daemon learns of a bind or chmod failure before it
+/// starts serving, not when the listener task is finally joined.
+#[cfg(unix)]
+pub fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(path)
+                .with_context(|| format!("removing stale socket {}", path.display()))?;
+        } else {
+            anyhow::bail!("{} exists and is not a socket; refusing to replace it", path.display());
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding unix socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+        .with_context(|| format!("chmod {}", path.display()))?;
+    tracing::info!("Hestia MCP server listening on unix:{}", path.display());
+    Ok(listener)
+}
+
+/// [`bind_unix`] then [`serve_bound_unix`].
 #[cfg(unix)]
 pub async fn serve_unix(
     app: axum::Router,
     path: std::path::PathBuf,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    let listener = bind_unix(&path)?;
+    serve_bound_unix(app, listener, path, shutdown).await
+}
+
+/// Serve `app` on a bound unix socket, stamping each connection's peer credential onto every
+/// request it carries (as [`Transport::Unix`]). The socket file at `path` is removed on shutdown.
+#[cfg(unix)]
+pub async fn serve_bound_unix(
+    app: axum::Router,
+    listener: tokio::net::UnixListener,
+    path: std::path::PathBuf,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<()> {
     use hyper::server::conn::http1::Builder;
     use hyper_util::rt::TokioIo;
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use tower::ServiceExt;
-
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_socket() {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("removing stale socket {}", path.display()))?;
-        } else {
-            anyhow::bail!("{} exists and is not a socket; refusing to replace it", path.display());
-        }
-    }
-    let listener = tokio::net::UnixListener::bind(&path)
-        .with_context(|| format!("binding unix socket {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
-        .with_context(|| format!("chmod {}", path.display()))?;
-    tracing::info!("Hestia MCP server listening on unix:{}", path.display());
 
     loop {
         let (stream, _) = tokio::select! {
@@ -502,9 +522,8 @@ mod tests {
             (head.to_string(), json)
         }
 
-        /// A real MCP exchange: initialize, initialized, then `tools/call hestia_connect`.
-        /// Returns the tool's structured reply.
-        async fn mcp_connect(&self, plugin_id: &str) -> Value {
+        /// A real MCP exchange: initialize, initialized, then one request. Returns its `result`.
+        async fn mcp(&self, method: &str, params: Value) -> Value {
             let (head, init) = self
                 .post(
                     None,
@@ -526,27 +545,69 @@ mod tests {
             let (_, reply) = self
                 .post(
                     Some(&session),
-                    &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                        "name": "hestia_connect",
-                        "arguments": {"plugin_id": plugin_id, "host_agent": "peer-cred-test"}}}),
+                    &json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
                 )
                 .await;
-            let reply = reply.expect("tools/call returned no body");
-            reply["result"]["structuredContent"].clone()
+            let reply = reply.unwrap_or_else(|| panic!("{method} returned no body"));
+            assert!(reply.get("result").is_some(), "{method}: {reply}");
+            reply["result"].clone()
+        }
+
+        /// `tools/call`; returns the tool's structured reply.
+        async fn tool(&self, name: &str, arguments: Value) -> Value {
+            self.mcp("tools/call", json!({"name": name, "arguments": arguments})).await
+                ["structuredContent"]
+                .clone()
+        }
+
+        /// `hestia_connect` as `plugin_id`, with no host session id.
+        async fn mcp_connect(&self, plugin_id: &str) -> Value {
+            self.tool("hestia_connect", json!({"plugin_id": plugin_id, "host_agent": "peer-cred-test"}))
+                .await
+        }
+
+        /// `hestia_connect` (or its dry run) as `plugin_id` under a host session id, the reuse key.
+        async fn connect_keyed(&self, tool: &str, plugin_id: &str, host_session_id: &str) -> Value {
+            self.tool(
+                tool,
+                json!({"plugin_id": plugin_id, "host_agent": "peer-cred-test",
+                       "host_session_id": host_session_id}),
+            )
+            .await
+        }
+
+        /// `resources/read`; returns the resource's JSON body.
+        async fn read(&self, uri: &str) -> Value {
+            let out = self.mcp("resources/read", json!({"uri": uri})).await;
+            let text = out["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{out}"));
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
         }
     }
 
-    /// A daemon state in a fresh `0700` home, and the `/mcp` app the daemon mounts over it.
+    /// A daemon state in a fresh `0700` home.
     #[cfg(unix)]
-    fn mcp_app() -> (tempfile::TempDir, axum::Router) {
+    fn mcp_state() -> (tempfile::TempDir, crate::server::SharedState) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new().unwrap();
         // A temp dir takes its mode from the umask; the uid map is refused in a writable home.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let vault = crate::vault::Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
         let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    /// [`mcp_state`] and the `/mcp` app the daemon mounts over it.
+    #[cfg(unix)]
+    fn mcp_app() -> (tempfile::TempDir, axum::Router) {
+        let (dir, state) = mcp_state();
         let app = axum::Router::new().nest_service("/mcp", super::super::http::mcp_service(state));
         (dir, app)
+    }
+
+    /// The map that lets this process's uid connect as `member` only.
+    #[cfg(unix)]
+    fn map_this_uid_to(home: &Path, member: &str) {
+        write_map(home, &format!(r#"{{"uids":{{"{}":"{member}"}}}}"#, daemon_uid()), 0o600);
     }
 
     /// Serve `app` on a socket inside `dir` and wait until it accepts.
@@ -581,7 +642,7 @@ mod tests {
 
         // The operator's map is read on the same path: once this uid is mapped to one member,
         // the socket refuses it as any other.
-        write_map(dir.path(), &format!(r#"{{"uids":{{"{}":"member-a"}}}}"#, daemon_uid()), 0o600);
+        map_this_uid_to(dir.path(), "member-a");
         let out = dial.mcp_connect("member-a").await;
         assert_eq!(out["caller"]["basis"], "peercred", "{out}");
         let out = dial.mcp_connect("member-b").await;
@@ -633,6 +694,139 @@ mod tests {
         assert_eq!(out["caller"]["basis"], "peercred:daemon-uid", "{out}");
         stop.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    /// The dry run returns an existing session's real id, so over the socket it takes the
+    /// decision connect takes: a uid mapped to one member cannot lift another member's session
+    /// through it, while the daemon uid, an admitted uid and TCP get what they got before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dry_run_over_the_unix_socket_takes_the_connect_decision() {
+        const DRY: &str = "hestia_connect_dry_run";
+        let (dir, app) = mcp_app();
+        let (sock, stop, task) = serve_on_socket(app.clone(), dir.path()).await;
+        let tcp = serve_on_tcp(mark_tcp(app.clone())).await;
+        let unmarked = serve_on_tcp(app).await;
+
+        let b = tcp.connect_keyed("hestia_connect", "member-b", "hs-b").await;
+        let sid_b = b["sessionId"].as_str().unwrap_or_else(|| panic!("{b}")).to_string();
+
+        // No map: this uid is the daemon's, unnarrowed, and the dry run answers as it always did.
+        let out = sock.connect_keyed(DRY, "member-b", "hs-b").await;
+        assert_eq!(out["sessionId"], sid_b.as_str(), "{out}");
+        assert_eq!(out["dryRun"], true, "{out}");
+        let out = tcp.connect_keyed(DRY, "member-b", "hs-b").await;
+        assert_eq!(out["sessionId"], sid_b.as_str(), "{out}");
+
+        // Mapped to member-a: connect as member-b is refused, and so is the dry run for it.
+        map_this_uid_to(dir.path(), "member-a");
+        let out = sock.connect_keyed("hestia_connect", "member-b", "hs-b").await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.mismatch", "{out}");
+        let out = sock.connect_keyed(DRY, "member-b", "hs-b").await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.mismatch", "{out}");
+        assert!(!out.to_string().contains(&sid_b), "the refusal must not carry the session: {out}");
+
+        // Its own member's session it may still look up.
+        let a = sock.connect_keyed("hestia_connect", "member-a", "hs-a").await;
+        assert_eq!(a["caller"]["basis"], "peercred", "{a}");
+        let out = sock.connect_keyed(DRY, "member-a", "hs-a").await;
+        assert_eq!(out["sessionId"], a["sessionId"], "{out}");
+
+        // TCP is unchanged by the map; a listener that stamps nothing is refused.
+        let out = tcp.connect_keyed(DRY, "member-b", "hs-b").await;
+        assert_eq!(out["sessionId"], sid_b.as_str(), "{out}");
+        let out = unmarked.connect_keyed(DRY, "member-b", "hs-b").await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.transport_unknown", "{out}");
+        assert!(!out.to_string().contains(&sid_b), "{out}");
+
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    /// A uid other than this process's cannot be had in a test, so its credential is constructed
+    /// and handed to the dry run where the dispatch would hand it: unmapped it is refused, mapped
+    /// to another member it is refused, mapped to this member it gets the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dry_run_refuses_a_foreign_uid_that_connect_would_refuse() {
+        use super::super::handler::{tool_connect, tool_connect_dry_run_as};
+        let (dir, state) = mcp_state();
+        let args = json!({"plugin_id": "member-b", "host_agent": "t", "host_session_id": "hs-b"});
+        let sid_b = tool_connect(&state, &args).await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let foreign = daemon_uid() + 1;
+        let as_foreign = Some(Transport::Unix(CallerCred { uid: foreign, gid: foreign, pid: None }));
+
+        let out = tool_connect_dry_run_as(&state, &args, as_foreign).await.unwrap();
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.unmapped", "{out}");
+        assert!(!out.to_string().contains(&sid_b), "{out}");
+
+        write_map(dir.path(), &format!(r#"{{"uids":{{"{foreign}":"member-a"}}}}"#), 0o600);
+        let out = tool_connect_dry_run_as(&state, &args, as_foreign).await.unwrap();
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.mismatch", "{out}");
+        assert!(!out.to_string().contains(&sid_b), "{out}");
+
+        write_map(dir.path(), &format!(r#"{{"uids":{{"{foreign}":"member-b"}}}}"#), 0o600);
+        let out = tool_connect_dry_run_as(&state, &args, as_foreign).await.unwrap();
+        assert_eq!(out["sessionId"], sid_b.as_str(), "{out}");
+
+        let out = tool_connect_dry_run_as(&state, &args, None).await.unwrap();
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.transport_unknown", "{out}");
+    }
+
+    /// `hestia://session/own` with no session id named hands over the only connected session.
+    /// Over the socket that is given only to a uid that could have connected as its member.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_own_over_the_unix_socket_takes_the_connect_decision() {
+        const OWN: &str = "hestia://session/own";
+        let (dir, app) = mcp_app();
+        let (sock, stop, task) = serve_on_socket(app.clone(), dir.path()).await;
+        let tcp = serve_on_tcp(mark_tcp(app.clone())).await;
+        let unmarked = serve_on_tcp(app).await;
+
+        let b = tcp.mcp_connect("member-b").await;
+        let sid_b = b["sessionId"].as_str().unwrap_or_else(|| panic!("{b}")).to_string();
+
+        // The daemon uid, unmapped, and TCP read it as before.
+        assert_eq!(sock.read(OWN).await["session_id"], sid_b.as_str());
+        assert_eq!(tcp.read(OWN).await["session_id"], sid_b.as_str());
+
+        map_this_uid_to(dir.path(), "member-a");
+        let out = sock.read(OWN).await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.mismatch", "{out}");
+        assert!(!out.to_string().contains(&sid_b), "{out}");
+        // Naming the session id is presenting it: a caller that already holds it reads it back.
+        let out = sock.read(&format!("{OWN}?session_id={sid_b}")).await;
+        assert_eq!(out["session_id"], sid_b.as_str(), "{out}");
+
+        map_this_uid_to(dir.path(), "member-b");
+        assert_eq!(sock.read(OWN).await["session_id"], sid_b.as_str());
+
+        let out = unmarked.read(OWN).await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.caller.transport_unknown", "{out}");
+        assert!(!out.to_string().contains(&sid_b), "{out}");
+
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    /// A requested socket that cannot be bound fails the serve call at once; TCP is not left
+    /// serving with the socket silently absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_fails_at_startup_when_the_unix_socket_cannot_be_bound() {
+        let (dir, state) = mcp_state();
+        let path = dir.path().join("not-a-socket");
+        std::fs::write(&path, b"keep me").unwrap();
+        let served = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            super::super::serve_with_options(state, "127.0.0.1:0", None, Some(path.clone())),
+        )
+        .await
+        .expect("serve kept running although its unix socket could not be bound");
+        let err = served.unwrap_err();
+        assert!(format!("{err:#}").contains("not a socket"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
     }
 
     /// A fresh home directory with exactly `mode`, whatever the umask.

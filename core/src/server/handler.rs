@@ -102,7 +102,7 @@ impl ServerHandler for HestiaServer {
         let reports_shared_state = reports_shared_state(name.as_str());
         let scoped = super::state_lock::with_label(lock_label, async { match name.as_str() {
             "hestia_connect" => tool_connect_as(&self.state, &args, transport).await,
-            "hestia_connect_dry_run" => tool_connect_dry_run(&self.state, &args).await,
+            "hestia_connect_dry_run" => tool_connect_dry_run_as(&self.state, &args, transport).await,
             "hestia_begin_action" => tool_begin_action(&self.state, &args).await,
             "hestia_record_outcome" => tool_record_outcome(&self.state, &args).await,
             "hestia_record_reversal" => tool_record_reversal(&self.state, &args).await,
@@ -267,9 +267,23 @@ impl ServerHandler for HestiaServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResult, ErrorData> {
         let uri = request.uri.clone();
+        // S2a.0: `hestia://session/own` can hand a session to a caller that names none, so it
+        // is answered under the same transport rule as `hestia_connect`.
+        let transport = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<super::peer_cred::Transport>())
+            .copied();
+        let socket_cred = match transport_cred(transport) {
+            Ok(cred) => cred,
+            Err(refusal) if uri.starts_with("hestia://session/own") => {
+                return resource_contents(&uri, serde_json::to_string(&refusal).unwrap_or_default());
+            }
+            Err(_) => None,
+        };
         // Label by scheme + first segment (`hestia://adjudication`), never the whole uri: the
         // tail is caller-chosen, and the interner is bounded but labels should stay meaningful.
         let lock_label = super::state_lock::intern_label(
@@ -279,7 +293,10 @@ impl ServerHandler for HestiaServer {
         // DURABLE READS: a resource answer (a ruling, an appeal, an escalation) must not be served
         // before the chain rows it reflects are durable.
         let (body, durable) = crate::storage::durability::durable_scope_observing(
-            super::state_lock::with_label(lock_label, read_resource_body(&self.state, &uri)),
+            super::state_lock::with_label(
+                lock_label,
+                read_resource_body_for(&self.state, &uri, socket_cred),
+            ),
         )
         .await;
         if let Err(e) = durable {
@@ -292,16 +309,21 @@ impl ServerHandler for HestiaServer {
             }
         };
 
-        // Build TextResourceContents through serde (non-exhaustive enum variant)
-        let contents_value = json!([{
-            "uri": uri,
-            "mimeType": "application/json",
-            "text": body,
-        }]);
-        let contents: Vec<ResourceContents> = serde_json::from_value(contents_value)
-            .map_err(|e| ErrorData::internal_error(format!("contents serialization: {e}"), None))?;
-        Ok(ReadResourceResult::new(contents))
+        resource_contents(&uri, body)
     }
+}
+
+/// One JSON text body as a `resources/read` result.
+fn resource_contents(uri: &str, body: String) -> Result<ReadResourceResult, ErrorData> {
+    // Build TextResourceContents through serde (non-exhaustive enum variant)
+    let contents_value = json!([{
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": body,
+    }]);
+    let contents: Vec<ResourceContents> = serde_json::from_value(contents_value)
+        .map_err(|e| ErrorData::internal_error(format!("contents serialization: {e}"), None))?;
+    Ok(ReadResourceResult::new(contents))
 }
 
 // =========================================================================
@@ -985,6 +1007,23 @@ type ToolResult = Result<Value, anyhow::Error>;
 ///
 /// It is a separate RPC, not a `dry_run` flag on `hestia_connect`, so a daemon that predates it
 /// answers "unknown tool" rather than performing an ordinary, mutating connect.
+/// `hestia_connect_dry_run` as the MCP dispatch calls it (S2a.0). The dry run returns the REAL
+/// session id of an existing session, so it is a way to acquire one and takes the same caller
+/// decision as [`tool_connect_as`], before anything is looked up: no transport marker is refused,
+/// and a socket uid that may not connect as this `plugin_id` gets the refusal connect would give
+/// it. A TCP caller and an admitted socket caller get exactly [`tool_connect_dry_run`]'s reply.
+pub(crate) async fn tool_connect_dry_run_as(
+    state: &SharedState,
+    args: &Value,
+    transport: Option<super::peer_cred::Transport>,
+) -> ToolResult {
+    let plugin_id = args.get("plugin_id").and_then(Value::as_str);
+    if let Err(refusal) = caller_claim(state, plugin_id, transport).await {
+        return Ok(refusal);
+    }
+    tool_connect_dry_run(state, args).await
+}
+
 async fn tool_connect_dry_run(state: &SharedState, args: &Value) -> ToolResult {
     if !state.lock().await.allow_connect_dry_run {
         return Ok(hestia_error_envelope(
@@ -1063,41 +1102,64 @@ pub(crate) async fn tool_connect_as(
     args: &Value,
     transport: Option<super::peer_cred::Transport>,
 ) -> ToolResult {
-    use super::peer_cred::{check_claim, daemon_uid, load_uid_map, ClaimCheck, Transport};
-    let cred = match transport {
-        Some(Transport::Tcp) => None,
-        Some(Transport::Unix(c)) => Some(c),
-        None => {
-            return Ok(hestia_error_envelope(
-                "hestia.caller.transport_unknown",
-                "this connect reached the daemon with no transport marker, so it cannot tell \
-                 whether the call came over TCP or the unix socket and will not guess: a socket \
-                 caller read as TCP would lose its kernel uid check. Both listeners stamp the \
-                 marker; its absence is a daemon defect, not something the caller did.",
-                None,
-            ))
-        }
+    let plugin_id = args.get("plugin_id").and_then(Value::as_str);
+    let check = match caller_claim(state, plugin_id, transport).await {
+        Ok(check) => check,
+        Err(refusal) => return Ok(refusal),
     };
-    let check = match (cred, args.get("plugin_id").and_then(Value::as_str)) {
-        (None, _) => ClaimCheck::Asserted,
-        // A malformed claim is tool_connect's to refuse, with its own error; but a socket caller
-        // never reaches it unchecked.
-        (Some(_), None) => return tool_connect(state, args).await,
-        (Some(c), Some(plugin_id)) => {
-            let home = state.lock().await.home.clone();
-            check_claim(Some(c), plugin_id, &load_uid_map(&home), daemon_uid())
-        }
-    };
-    if let ClaimCheck::Refused { code, message, detail } = &check {
-        return Ok(hestia_error_envelope(code, message, Some(detail.clone())));
-    }
     let mut out = tool_connect(state, args).await?;
-    if let (Some(obj), Some(caller)) = (out.as_object_mut(), check.caller_json()) {
+    if let (Some(obj), Some(caller)) = (out.as_object_mut(), check.and_then(|c| c.caller_json())) {
         if !obj.contains_key("_hestia_error") {
             obj.insert("caller".into(), caller);
         }
     }
     Ok(out)
+}
+
+/// The kernel credential a transport marker carries: `None` for TCP, the peer's for the unix
+/// socket. No marker at all is the `hestia.caller.transport_unknown` refusal, as `Err`.
+fn transport_cred(
+    transport: Option<super::peer_cred::Transport>,
+) -> Result<Option<super::peer_cred::CallerCred>, Value> {
+    use super::peer_cred::Transport;
+    match transport {
+        Some(Transport::Tcp) => Ok(None),
+        Some(Transport::Unix(c)) => Ok(Some(c)),
+        None => Err(hestia_error_envelope(
+            "hestia.caller.transport_unknown",
+            "this call reached the daemon with no transport marker, so it cannot tell whether \
+             the call came over TCP or the unix socket and will not guess: a socket caller read \
+             as TCP would lose its kernel uid check. Both listeners stamp the marker; its \
+             absence is a daemon defect, not something the caller did.",
+            None,
+        )),
+    }
+}
+
+/// The S2a.0 caller decision, taken by every MCP path that hands out a session id for a claimed
+/// `plugin_id` (connect, and the dry run that returns an existing session). `Err` is the refusal
+/// to reply with. `Ok(Some(_))` says how the claim stands; `Ok(None)` is a socket caller whose
+/// claim names no member — nothing to check, and the tool's own argument error follows.
+async fn caller_claim(
+    state: &SharedState,
+    plugin_id: Option<&str>,
+    transport: Option<super::peer_cred::Transport>,
+) -> Result<Option<super::peer_cred::ClaimCheck>, Value> {
+    use super::peer_cred::{check_claim, daemon_uid, load_uid_map, ClaimCheck};
+    let check = match (transport_cred(transport)?, plugin_id) {
+        (None, _) => ClaimCheck::Asserted,
+        (Some(_), None) => return Ok(None),
+        (Some(c), Some(plugin_id)) => {
+            let home = state.lock().await.home.clone();
+            check_claim(Some(c), plugin_id, &load_uid_map(&home), daemon_uid())
+        }
+    };
+    match check {
+        ClaimCheck::Refused { code, message, detail } => {
+            Err(hestia_error_envelope(code, &message, Some(detail)))
+        }
+        admitted => Ok(Some(admitted)),
+    }
 }
 
 pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResult {
@@ -10113,6 +10175,16 @@ async fn tool_cosign(state: &SharedState, args: &Value) -> ToolResult {
 // =========================================================================
 
 async fn read_resource_body(state: &SharedState, uri: &str) -> Result<String, String> {
+    read_resource_body_for(state, uri, None).await
+}
+
+/// [`read_resource_body`] for a caller whose kernel credential is known (`socket_cred`, S2a.0).
+/// It bears on one answer only: `hestia://session/own` with no session id named.
+async fn read_resource_body_for(
+    state: &SharedState,
+    uri: &str,
+    socket_cred: Option<super::peer_cred::CallerCred>,
+) -> Result<String, String> {
     let s = state.lock().await;
 
     if uri == "hestia://context/shared" {
@@ -10163,7 +10235,29 @@ async fn read_resource_body(state: &SharedState, uri: &str) -> Result<String, St
             None => {
                 let mut it = s.sessions.values();
                 match (it.next(), it.next()) {
-                    (Some(only), None) => Some(only.clone()), // exactly one session: unambiguous
+                    (Some(only), None) => {
+                        // Exactly one session: unambiguous, but it is handed to a caller that
+                        // named none. A socket caller gets it only if its uid could have
+                        // connected as that member (S2a.0); otherwise this would be the way
+                        // around the check connect makes.
+                        if let Some(cred) = socket_cred {
+                            use super::peer_cred::{check_claim, daemon_uid, load_uid_map, ClaimCheck};
+                            if let ClaimCheck::Refused { code, message, detail } = check_claim(
+                                Some(cred),
+                                &only.plugin_id,
+                                &load_uid_map(&s.home),
+                                daemon_uid(),
+                            ) {
+                                return Ok(serde_json::to_string(&hestia_error_envelope(
+                                    code,
+                                    &message,
+                                    Some(detail),
+                                ))
+                                .unwrap_or("{}".into()));
+                            }
+                        }
+                        Some(only.clone())
+                    }
                     (None, _) => None,                        // no sessions connected
                     (Some(_), Some(_)) => {
                         // multiple sessions + no caller id → do not guess the newest
