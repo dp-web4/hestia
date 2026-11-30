@@ -12,7 +12,7 @@
     },
     {
       "path": "hooks/pre_tool_use.py",
-      "sha256": "d03bc6b180f098e9a6252c942c696a54a84df90e33f328d5f1cf1e68056a0e30",
+      "sha256": "6db7d0639fb3b93f31a20b13005533b4f268fb6ba73a69701a34b9d619968333",
       "source": "plugins/antigravity/hooks/pre_tool_use.py"
     },
     {
@@ -52,5 +52,5 @@
     ]
   },
   "requires": [],
-  "gt_version": "4782114680efc7d1c99dd6d6e14ea1c210ec8648d16c0393e543d9f5842d99da"
+  "gt_version": "55a775b2897c22deaf7f901e7e30554d6ae55c981ee130085b79fcb9fcb40dc0"
 }

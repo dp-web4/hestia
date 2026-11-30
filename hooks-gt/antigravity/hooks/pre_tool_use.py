@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: d03bc6b180f098e9a6252c942c696a54a84df90e33f328d5f1cf1e68056a0e30  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 6db7d0639fb3b93f31a20b13005533b4f268fb6ba73a69701a34b9d619968333  (published ground truth; manifest: hooks-gt)
 """Hestia PreToolUse gate for Google Antigravity CLI (`agy`): the certified shim (#1746).
 
 This file is `plugins/_template/shim_template.py` with this harness's data and adapters. It
@@ -283,9 +283,12 @@ def to_event(gate, raw):
         if len(roots) == 1:
             cwd = roots[0]
         else:
+            # A shell line with NO roots is the engine's to read, with no directory, as for any seat
+            # whose cwd is unknown (its own words may name one: `cd /abs && ...`, `cp /a /b`). With
+            # SEVERAL roots it could run in either, so it is refused like a relative path.
             relative = [ti[k] for k in ("file_path", "path")
                         if isinstance(ti.get(k), str) and ti[k] and not os.path.isabs(ti[k])]
-            shell = tool == "run_command" and isinstance(ti.get("command"), str)
+            shell = tool == "run_command" and isinstance(ti.get("command"), str) and len(roots) > 1
             if relative or shell:
                 raise ValueError(
                     f"{'run_command without Cwd' if shell else 'a relative path ' + repr(relative[0])}"
