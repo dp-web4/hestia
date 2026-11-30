@@ -1694,8 +1694,27 @@ pub async fn serve_with_callback(
     serve_with_options(state, bind, callback_keypair, None).await
 }
 
+/// The MCP StreamableHttp service mounted at `/mcp`, on every listener.
+pub(crate) fn mcp_service(
+    state: SharedState,
+) -> StreamableHttpService<HestiaServer, LocalSessionManager> {
+    let server = HestiaServer::new(state);
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.sse_keep_alive = Some(Duration::from_secs(15));
+    config.stateful_mode = true;
+    config.json_response = true;
+
+    StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    )
+}
+
 /// As [`serve_with_callback`], plus an optional unix-socket listener serving the SAME app, whose
-/// requests carry the caller's kernel uid (S2a.0, [`super::peer_cred`]).
+/// requests carry the caller's kernel uid (S2a.0, [`super::peer_cred`]). Each listener stamps
+/// its own [`super::peer_cred::Transport`] marker on the requests it accepts.
 pub async fn serve_with_options(
     state: SharedState,
     bind: &str,
@@ -1717,18 +1736,7 @@ pub async fn serve_with_options(
         tracing::warn!("operator bootstrap failed: {e}");
     }
 
-    let server_clone = HestiaServer::new(state.clone());
-
-    let mut config = StreamableHttpServerConfig::default();
-    config.sse_keep_alive = Some(Duration::from_secs(15));
-    config.stateful_mode = true;
-    config.json_response = true;
-
-    let service = StreamableHttpService::new(
-        move || Ok(server_clone.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
+    let service = mcp_service(state.clone());
 
     // One producer, any number of browser/TUI readers. Seed the default view
     // before the listener accepts traffic; callers receive an honest 503 while
@@ -2148,7 +2156,7 @@ pub async fn serve_with_options(
         anyhow::bail!("--unix is available only on unix targets");
     }
 
-    axum::serve(listener, app)
+    axum::serve(listener, super::peer_cred::mark_tcp(app))
         .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
         .await
         .context("axum::serve failed")?;

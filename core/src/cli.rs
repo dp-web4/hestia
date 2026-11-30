@@ -116,6 +116,10 @@ enum Command {
 
         /// ALSO serve on this unix socket (S2a.0). A socket caller's kernel uid is checked at
         /// `hestia_connect` against `<home>/caller-uids.json`; the TCP bind is unchanged.
+        /// Put the socket in a directory the calling uids can traverse (e.g. `/run/hestia/`,
+        /// mode 0711): a 0666 socket inside a 0700 home is unreachable for every other uid.
+        /// The map is refused unless it and the home are owned by the daemon's uid and neither
+        /// is group- or other-writable (`chmod 700` a home that `init` created under umask 002).
         #[arg(long)]
         unix: Option<std::path::PathBuf>,
     },

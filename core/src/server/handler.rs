@@ -76,12 +76,13 @@ impl ServerHandler for HestiaServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        // S2a.0: the kernel's account of the caller, present only for a unix-socket connection
-        // (`peer_cred::serve_unix` stamps it on the HTTP request; rmcp carries the request parts).
-        let caller_cred = context
+        // S2a.0: which listener this call arrived on, and for the unix socket the kernel's
+        // account of the caller. Each listener stamps it on the HTTP request (`peer_cred`); rmcp
+        // carries the request parts. None means the marker was lost on the way here.
+        let transport = context
             .extensions
             .get::<axum::http::request::Parts>()
-            .and_then(|p| p.extensions.get::<super::peer_cred::CallerCred>())
+            .and_then(|p| p.extensions.get::<super::peer_cred::Transport>())
             .copied();
         let name = request.name.to_string();
         let args: Value = request
@@ -100,7 +101,7 @@ impl ServerHandler for HestiaServer {
         // they read is durable. The gate's own hot path does not wait on other requests' rows.
         let reports_shared_state = reports_shared_state(name.as_str());
         let scoped = super::state_lock::with_label(lock_label, async { match name.as_str() {
-            "hestia_connect" => tool_connect_as(&self.state, &args, caller_cred).await,
+            "hestia_connect" => tool_connect_as(&self.state, &args, transport).await,
             "hestia_connect_dry_run" => tool_connect_dry_run(&self.state, &args).await,
             "hestia_begin_action" => tool_begin_action(&self.state, &args).await,
             "hestia_record_outcome" => tool_record_outcome(&self.state, &args).await,
@@ -1049,17 +1050,34 @@ async fn tool_connect_dry_run(state: &SharedState, args: &Value) -> ToolResult {
     }))
 }
 
-/// `hestia_connect` with the caller's kernel credential (S2a.0). A TCP call (`cred` = None) is
-/// exactly [`tool_connect`] plus `caller.basis = "asserted"`. A socket call is refused BEFORE any
-/// session is minted or reused when its uid may not claim this `plugin_id`; otherwise the reply
-/// says how the claim was established. The check runs on every connect, reuse included, because
-/// the reuse key is the claimed name — the very thing being checked.
+/// `hestia_connect` as the MCP dispatch calls it, with the transport the call arrived on
+/// (S2a.0). A TCP call is exactly [`tool_connect`] plus `caller.basis = "asserted"`. A socket
+/// call is refused BEFORE any session is minted or reused when its uid may not claim this
+/// `plugin_id`; otherwise the reply says how the claim was established. The check runs on every
+/// connect, reuse included, because the reuse key is the claimed name — the very thing being
+/// checked. A call with NO transport marker is refused: both listeners stamp one, so its absence
+/// means the marker was dropped between the listener and here, and reading that as TCP would
+/// turn a socket caller's kernel-checked claim into an asserted one without a word.
 pub(crate) async fn tool_connect_as(
     state: &SharedState,
     args: &Value,
-    cred: Option<super::peer_cred::CallerCred>,
+    transport: Option<super::peer_cred::Transport>,
 ) -> ToolResult {
-    use super::peer_cred::{check_claim, daemon_uid, load_uid_map, ClaimCheck};
+    use super::peer_cred::{check_claim, daemon_uid, load_uid_map, ClaimCheck, Transport};
+    let cred = match transport {
+        Some(Transport::Tcp) => None,
+        Some(Transport::Unix(c)) => Some(c),
+        None => {
+            return Ok(hestia_error_envelope(
+                "hestia.caller.transport_unknown",
+                "this connect reached the daemon with no transport marker, so it cannot tell \
+                 whether the call came over TCP or the unix socket and will not guess: a socket \
+                 caller read as TCP would lose its kernel uid check. Both listeners stamp the \
+                 marker; its absence is a daemon defect, not something the caller did.",
+                None,
+            ))
+        }
+    };
     let check = match (cred, args.get("plugin_id").and_then(Value::as_str)) {
         (None, _) => ClaimCheck::Asserted,
         // A malformed claim is tool_connect's to refuse, with its own error; but a socket caller
