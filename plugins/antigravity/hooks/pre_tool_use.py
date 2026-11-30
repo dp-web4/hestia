@@ -271,16 +271,31 @@ def to_event(gate, raw):
                    "Pattern": "pattern", "Query": "pattern", "Url": "url"}
     ti = {lineage_arg.get(k, k): v for k, v in args.items()}
     cwd = args.get("Cwd") if isinstance(args.get("Cwd"), str) and args.get("Cwd") else None
+    if cwd is None:
+        # NO PER-CALL Cwd: THE WORKSPACE ROOT ONLY WHEN THERE IS EXACTLY ONE. A guessed first root
+        # (or none) judged a relative write from a directory nobody chose, and HUB, then Nova on
+        # #1754, measured `allow` for a relative write/edit/shell with zero or two roots while the
+        # same act with an explicit directory was denied. Zero or several roots and an input that
+        # needs a directory is refused here: an act whose reach cannot be read is not judged.
+        roots = raw.get("workspacePaths")
+        roots = [r for r in roots if isinstance(r, str) and r] if isinstance(roots, list) else []
+        if len(roots) == 1:
+            cwd = roots[0]
+        else:
+            relative = [ti[k] for k in ("file_path", "path")
+                        if isinstance(ti.get(k), str) and ti[k] and not os.path.isabs(ti[k])]
+            shell = tool == "run_command" and isinstance(ti.get("command"), str)
+            if relative or shell:
+                raise ValueError(
+                    f"{'run_command without Cwd' if shell else 'a relative path ' + repr(relative[0])}"
+                    f" and {len(roots)} workspace roots: the directory it acts in cannot be read, so"
+                    f" the act is refused; give an absolute path, or run_command's Cwd")
     if tool == "run_command" and cwd and isinstance(ti.get("command"), str):
-        # The model picks run_command's directory per call; what runs is `cd <Cwd> && <line>`,
-        # and spelled that way the law reads the directory as reach (a relative path in the
-        # line is otherwise judged from nowhere in particular).
+        # The model picks run_command's directory per call (or the one workspace root runs it);
+        # what runs is `cd <dir> && <line>`, and spelled that way the law reads the directory as
+        # reach (a relative path in the line is otherwise judged from nowhere in particular).
         import shlex as _shlex
         ti["command"] = f"cd {_shlex.quote(cwd)} && {ti['command']}"
-    if cwd is None:
-        paths = raw.get("workspacePaths")
-        if isinstance(paths, list) and paths and isinstance(paths[0], str) and paths[0]:
-            cwd = paths[0]
     session = raw.get("conversationId")
     return gate.GateEvent(tool=lineage_tool.get(tool, tool), tool_input=ti, cwd=cwd,
                           session_id=session if isinstance(session, str) else None,
