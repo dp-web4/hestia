@@ -271,12 +271,13 @@ def to_event(gate, raw):
                    "Pattern": "pattern", "Query": "pattern", "Url": "url"}
     ti = {lineage_arg.get(k, k): v for k, v in args.items()}
     cwd = args.get("Cwd") if isinstance(args.get("Cwd"), str) and args.get("Cwd") else None
+    cwd_unresolved = False
     if cwd is None:
         # NO PER-CALL Cwd: THE WORKSPACE ROOT ONLY WHEN THERE IS EXACTLY ONE. A guessed first root
         # (or none) judged a relative write from a directory nobody chose, and HUB, then Nova on
         # #1754, measured `allow` for a relative write/edit/shell with zero or two roots while the
         # same act with an explicit directory was denied. Zero or several roots and an input that
-        # needs a directory is refused here: an act whose reach cannot be read is not judged.
+        # needs a directory carries that translation fact to the common gate (#1756).
         roots = raw.get("workspacePaths")
         roots = [r for r in roots if isinstance(r, str) and r] if isinstance(roots, list) else []
         if len(roots) == 1:
@@ -286,10 +287,7 @@ def to_event(gate, raw):
                         if isinstance(ti.get(k), str) and ti[k] and not os.path.isabs(ti[k])]
             shell = tool == "run_command" and isinstance(ti.get("command"), str)
             if relative or shell:
-                raise ValueError(
-                    f"{'run_command without Cwd' if shell else 'a relative path ' + repr(relative[0])}"
-                    f" and {len(roots)} workspace roots: the directory it acts in cannot be read, so"
-                    f" the act is refused; give an absolute path, or run_command's Cwd")
+                cwd_unresolved = True
     if tool == "run_command" and cwd and isinstance(ti.get("command"), str):
         # The model picks run_command's directory per call (or the one workspace root runs it);
         # what runs is `cd <dir> && <line>`, and spelled that way the law reads the directory as
@@ -299,7 +297,7 @@ def to_event(gate, raw):
     session = raw.get("conversationId")
     return gate.GateEvent(tool=lineage_tool.get(tool, tool), tool_input=ti, cwd=cwd,
                           session_id=session if isinstance(session, str) else None,
-                          tool_use_id=None, raw=raw)
+                          tool_use_id=None, raw=raw, cwd_unresolved=cwd_unresolved)
 
 
 def emit(gate, decision) -> int:
