@@ -5684,14 +5684,17 @@ async fn tool_history_witnesses(state: &SharedState, args: &Value) -> ToolResult
             .filter(|k| !hw::READ_ACCEPTED_KEYS.contains(k))
             .collect();
         if !unknown.is_empty() {
+            let shown = hw::shown_unknown_keys(&unknown);
             return Ok(hestia_error_envelope(
                 hw::code::UNKNOWN_ARGUMENT,
                 &format!(
-                    "unknown argument key(s): {}; accepted keys are: {}",
-                    unknown.join(", "),
+                    "{} unknown argument key(s), showing {}: {}; accepted keys are: {}",
+                    unknown.len(),
+                    shown.len(),
+                    shown.join(", "),
                     hw::READ_ACCEPTED_KEYS.join(", ")
                 ),
-                Some(json!({"unknown_keys": unknown})),
+                Some(json!({"unknown_keys": shown, "unknown_key_count": unknown.len()})),
             ));
         }
     }

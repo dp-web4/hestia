@@ -59,6 +59,8 @@ pub const CALLER_BASIS: &str = "token";
 pub const READ_LIMIT_MAX: u64 = 1000;
 /// Bound on each offered string copied onto a refusal row (a hex64 is 64).
 pub const OFFERED_FIELD_MAX: usize = 128;
+/// Bound on how many unknown key names a refusal row shows; the full count rides beside them.
+pub const UNKNOWN_KEYS_SHOWN_MAX: usize = 8;
 
 /// The keys `hestia_witness_history_append` honours. Anything else — `entity_lct` and
 /// `caller_uid` above all — is refused: those come from the session, never from arguments.
@@ -169,6 +171,16 @@ pub fn offered_fields(args: &Value) -> Value {
     Value::Object(out)
 }
 
+/// The unknown key names as they ride on a refusal row: the first [`UNKNOWN_KEYS_SHOWN_MAX`],
+/// each cut to [`OFFERED_FIELD_MAX`] chars.
+pub fn shown_unknown_keys(unknown: &[&str]) -> Vec<String> {
+    unknown
+        .iter()
+        .take(UNKNOWN_KEYS_SHOWN_MAX)
+        .map(|k| k.chars().take(OFFERED_FIELD_MAX).collect())
+        .collect()
+}
+
 /// Validate the arguments into an [`Offer`]. Order: unknown keys, log name, seq, hashes.
 pub fn parse_offer(args: &Value) -> Result<Offer, Refusal> {
     if let Some(obj) = args.as_object() {
@@ -178,15 +190,20 @@ pub fn parse_offer(args: &Value) -> Result<Offer, Refusal> {
             .filter(|k| !APPEND_ACCEPTED_KEYS.contains(k))
             .collect();
         if !unknown.is_empty() {
+            // Key names are caller-chosen text bound for a signed row: cut each, cap how many
+            // are shown, and keep the true count beside them.
+            let shown = shown_unknown_keys(&unknown);
             return Err(Refusal::new(
                 code::UNKNOWN_ARGUMENT,
                 format!(
-                    "unknown argument key(s): {}. The entity and the caller come from your \
-                     session, never from arguments; accepted keys are: {}",
-                    unknown.join(", "),
+                    "{} unknown argument key(s), showing {}: {}. The entity and the caller come \
+                     from your session, never from arguments; accepted keys are: {}",
+                    unknown.len(),
+                    shown.len(),
+                    shown.join(", "),
                     APPEND_ACCEPTED_KEYS.join(", ")
                 ),
-                json!({"unknown_keys": unknown}),
+                json!({"unknown_keys": shown, "unknown_key_count": unknown.len()}),
             ));
         }
     }
@@ -483,6 +500,43 @@ mod tests {
         let mut missing = good.clone();
         missing.as_object_mut().unwrap().remove("prev_sha256");
         assert_eq!(parse_offer(&missing).unwrap_err().code, code::MALFORMED_HEX);
+    }
+
+    /// An unknown key's NAME is caller-chosen text. One 10 kB name, or a thousand names, must
+    /// not ride whole onto the signed refusal row.
+    #[test]
+    fn an_unknown_argument_refusal_row_is_bounded_whatever_the_keys() {
+        let good = json!({"log_name": "tune_log", "seq": 3, "entry_sha256": h('a'), "prev_sha256": h('b')});
+        let row_len = |args: &Value| {
+            let r = parse_offer(args).unwrap_err();
+            assert_eq!(r.code, code::UNKNOWN_ARGUMENT);
+            let data = refusal_data("lct:test", &r, offered_fields(args));
+            (serde_json::to_string(&data).unwrap().len(), r)
+        };
+
+        let mut long = good.clone();
+        long["k".repeat(10_000)] = json!(1);
+        let (len, r) = row_len(&long);
+        assert!(len < 2_000, "one 10 kB key name made a {len}-byte row");
+        assert_eq!(r.detail["unknown_key_count"], json!(1));
+        assert_eq!(r.detail["unknown_keys"][0].as_str().unwrap().len(), OFFERED_FIELD_MAX);
+
+        let mut many = good.clone();
+        for i in 0..1_000 {
+            many[format!("extra_{i}")] = json!(i);
+        }
+        let (len, r) = row_len(&many);
+        assert!(len < 2_000, "a thousand unknown keys made a {len}-byte row");
+        assert_eq!(r.detail["unknown_key_count"], json!(1_000));
+        assert_eq!(r.detail["unknown_keys"].as_array().unwrap().len(), UNKNOWN_KEYS_SHOWN_MAX);
+
+        // Worst case: the most names shown, each at full length.
+        let mut worst = good.clone();
+        for i in 0..50 {
+            worst[format!("{i:03}{}", "z".repeat(5_000))] = json!(i);
+        }
+        let (len, _) = row_len(&worst);
+        assert!(len < 4_000, "worst case made a {len}-byte row");
     }
 
     #[test]
