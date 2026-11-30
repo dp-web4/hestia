@@ -282,9 +282,12 @@ def to_event(gate, raw):
         if len(roots) == 1:
             cwd = roots[0]
         else:
+            # A shell line with NO roots is the engine's to read, with no directory, as for any seat
+            # whose cwd is unknown (its own words may name one: `cd /abs && ...`, `cp /a /b`). With
+            # SEVERAL roots it could run in either, so it is refused like a relative path.
             relative = [ti[k] for k in ("file_path", "path")
                         if isinstance(ti.get(k), str) and ti[k] and not os.path.isabs(ti[k])]
-            shell = tool == "run_command" and isinstance(ti.get("command"), str)
+            shell = tool == "run_command" and isinstance(ti.get("command"), str) and len(roots) > 1
             if relative or shell:
                 raise ValueError(
                     f"{'run_command without Cwd' if shell else 'a relative path ' + repr(relative[0])}"
