@@ -255,6 +255,13 @@ pub struct LedgerRow {
     /// different fact from one that was used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<String>,
+    /// When an APPROVED escalation's claim window passed with the approval unspent
+    /// (`gate_escalation_expired`, `lapse_kind: approved_unclaimed`). The row stays `approved`:
+    /// someone ruled, and "expired" on this ledger means nobody did (#1760). The asker's
+    /// byte-identical re-issue can still claim it until `expires_at` + the claim window
+    /// (`gate_escalation::observe_reissue`); a later claim sets `claimed_at` as usual.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lapsed_unclaimed_at: Option<String>,
     /// How many further asks for this same act arrived while it was still pending and were
     /// folded into this row rather than minted (#668). Zero is omitted: it is the normal case.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -389,6 +396,7 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                     secs_remaining: None,
                     corroborations: Vec::new(),
                     claimed_at: None,
+                    lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
@@ -424,6 +432,7 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                     secs_remaining: None,
                     corroborations: Vec::new(),
                     claimed_at: None,
+                    lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
@@ -502,6 +511,7 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                         secs_remaining: None,
                         corroborations: Vec::new(),
                         claimed_at: None,
+                        lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
@@ -587,6 +597,23 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                 } else {
                     LedgerStatus::Withdrawn
                 };
+                // AN APPROVAL THAT LAPSED UNSPENT IS STILL AN APPROVAL (#1760). The daemon writes
+                // `gate_escalation_expired` with `lapse_kind: approved_unclaimed` when the claim
+                // window passes on an approved row, and this arm used to repaint it `expired`
+                // ("expired by operator") -- on a ledger whose own definition is that expired
+                // means NOBODY ruled. The asker's exact re-issue can still claim it, so the
+                // operator was being invited to approve again what was already approved. Kept
+                // `approved`, with the lapse recorded beside it.
+                if status == LedgerStatus::Expired
+                    && s(d, "lapse_kind").as_deref() == Some("approved_unclaimed")
+                {
+                    if let Some(row) = keyed.get_mut(&id) {
+                        if row.status == LedgerStatus::Approved {
+                            row.lapsed_unclaimed_at = Some(ts);
+                            continue;
+                        }
+                    }
+                }
                 if let Some(row) = keyed.get_mut(&id) {
                     row.status = status;
                     row.decided_at = Some(ts);
@@ -758,6 +785,7 @@ fn one_shot(
         secs_remaining: None,
         corroborations: Vec::new(),
         claimed_at: None,
+        lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
@@ -996,6 +1024,43 @@ mod tests {
         assert_eq!(rows[0].status, LedgerStatus::Approved);
         assert_eq!(rows[0].corroborations, vec!["kimi-code".to_string()]);
         assert!(rows[0].claimed_at.is_some(), "a spent approval is a different fact from an unspent one");
+    }
+
+    /// #1760: an APPROVED escalation whose claim window lapsed unspent stays `approved`, with the
+    /// lapse beside it, and a later claim (the asker's exact re-issue revives it) reads as claimed.
+    /// The dashboard showed "EXPIRED ... expired by operator" for an approval that was then
+    /// claimed, on a ledger where expired means nobody ruled.
+    #[test]
+    fn an_approval_that_lapsed_unspent_stays_approved_and_a_later_claim_shows() {
+        let lapsed = |pos: u64, secs: u64| {
+            entry(pos, secs, "gate_escalation_expired", serde_json::json!({
+                "escalation_id": "abc", "plugin_id": "p", "lapse_kind": "approved_unclaimed",
+            }))
+        };
+        let rows = project(&[opened(1, "abc", 0), decided(2, "abc", 60, "approved"), lapsed(3, 700)],
+                           T0 + 800);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].status, LedgerStatus::Approved, "someone ruled: not `expired`");
+        assert!(rows[0].lapsed_unclaimed_at.is_some(), "the lapse is recorded beside the approval");
+        assert!(rows[0].claimed_at.is_none());
+
+        let rows = project(
+            &[opened(1, "abc", 0), decided(2, "abc", 60, "approved"), lapsed(3, 700),
+              entry(4, 900, "gate_escalation_claimed", serde_json::json!({"escalation_id": "abc"}))],
+            T0 + 1000,
+        );
+        assert_eq!(rows[0].status, LedgerStatus::Approved);
+        assert!(rows[0].claimed_at.is_some(), "the re-issue's claim reads as claimed");
+
+        // Nobody ruled: still `expired`, exactly as before.
+        let rows = project(
+            &[opened(1, "abc", 0), entry(2, 3700, "gate_escalation_expired", serde_json::json!({
+                "escalation_id": "abc", "plugin_id": "p", "lapse_kind": "undecided",
+            }))],
+            T0 + 3800,
+        );
+        assert_eq!(rows[0].status, LedgerStatus::Expired);
+        assert!(rows[0].lapsed_unclaimed_at.is_none());
     }
 
     /// dp asked for law edits and grants in the same ledger. They are not decidable, so they are
