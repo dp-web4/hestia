@@ -24,6 +24,7 @@
 //! downgrade and fails authenticity, and this store refuses to append one.
 
 use anyhow::{Context, Result};
+use crate::server::decision_witness::{ALLOW_EVENT, DECISION_EVENT};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -1923,6 +1924,29 @@ impl SqliteChainStore {
             Some(r) => Ok(Some(r??)),
             None => Ok(None),
         }
+    }
+
+    pub fn find_latest_policy_decision_for_member(
+        &self,
+        plugin_id: &str,
+        mut matches: impl FnMut(&ChainEntry) -> bool,
+    ) -> Result<Option<ChainEntry>> {
+        let conn = self.observed(&self.conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+             FROM chain_entries
+             WHERE event_type IN (?2, ?3)
+               AND json_extract(event_data, '$.plugin_id') = ?1
+             ORDER BY chain_position DESC",
+        )?;
+        let rows = stmt.query_map(params![plugin_id, DECISION_EVENT, ALLOW_EVENT], row_to_entry)?;
+        for row in rows {
+            let entry = row??;
+            if matches(&entry) {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
     }
 
     /// Resolve a hash PREFIX to at most `cap` entries (ascending by position so
