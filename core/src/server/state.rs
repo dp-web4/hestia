@@ -2455,12 +2455,12 @@ impl ServerState {
         })
     }
 
-    /// [`append_chain_once`](Self::append_chain_once) with a second lookup key bound to the
-    /// same row in the same transaction.
+    /// [`append_chain_once`](Self::append_chain_once) with more lookup keys bound to the same
+    /// row in the same transaction.
     pub fn append_chain_once_aliased(
         &self,
         event_key: &str,
-        alias_key: &str,
+        alias_keys: &[&str],
         event_type: &str,
         event_data: serde_json::Value,
     ) -> Result<ChainEntry> {
@@ -2470,7 +2470,7 @@ impl ServerState {
         }
         super::state_lock::time_section("chain.append", || {
             self.chain_store
-                .append_once_aliased(event_key, alias_key, event_type, event_data, &self.sovereign_lct)
+                .append_once_aliased(event_key, alias_keys, event_type, event_data, &self.sovereign_lct)
                 .map(|(entry, _)| entry)
         })
     }

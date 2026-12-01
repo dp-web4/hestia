@@ -358,9 +358,12 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
         "let Some(entity_lct) = s.member_lct(&who.plugin_id) else {",
     ], SiteClass::Naming),
     // ADDED 2026-12-01 (legion-claude, action_receipt v1 / entity accounts S2a receipts). NAMES
-    // the reporter of a receipt (`reported_by`, and the per-reporter seq and key spaces), from
-    // the PROVEN session's plugin_id (never an argument); `None` (a synthetic member) refuses
-    // and records nothing. Two aliases of one member keep separate receipt sequences, as they
+    // the reporter of a receipt (`reported_by`, the per-reporter seq and key spaces, and the
+    // about-index subject when the receipt names no `about_lct`), from the PROVEN session's
+    // plugin_id (never an argument); `None` (a synthetic member) refuses and records nothing.
+    // The one comparison on it, `about_lct == reporter` (`receipt.about_self`), is made in
+    // `server/receipt.rs::parse_offer` on the passed-in name, and refuses only a second
+    // spelling of "my own act": it admits nobody and keeps nobody out of anything. Two aliases of one member keep separate receipt sequences, as they
     // keep separate witness sequences. Naming.
     ("server/handler.rs::tool_receipt_append", &[
         "let Some(reporter_lct) = s.member_lct(&who.plugin_id) else {",
