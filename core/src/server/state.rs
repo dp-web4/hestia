@@ -546,10 +546,16 @@ fn scope_ids(data: &serde_json::Value, key: &str) -> Vec<String> {
 }
 
 fn scope_origin(data: &serde_json::Value) -> Option<GateDenyOrigin> {
-    if scope_text(data, "origin").as_deref() != Some("gate_deny")
-        && data.get("act_digest").is_none()
-        && data.get("request_key").is_none()
-    {
+    let origin = scope_text(data, "origin");
+    let legacy_evidence = ["act_digest", "request_key"].into_iter().any(|key| {
+        scope_text(data, key).is_some_and(|value| !value.trim().is_empty())
+    });
+    let gate_provenance = match origin.as_deref() {
+        Some("gate_deny") | Some("dispatcher_after_deny") => true,
+        Some(_) => false,
+        None => legacy_evidence,
+    };
+    if !gate_provenance {
         return None;
     }
     Some(GateDenyOrigin {
@@ -568,7 +574,8 @@ fn scope_origin(data: &serde_json::Value) -> Option<GateDenyOrigin> {
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),
-        escalated_from: scope_text(data, "escalated_from"),
+        escalated_from: scope_text(data, "escalated_from")
+            .or_else(|| scope_text(data, "deny_witness")),
         member_reason: scope_text(data, "member_reason"),
     })
 }
@@ -3306,6 +3313,34 @@ mod tests {
             state.trust_for_role("claude-code", mw).entity_id,
             mw_trust.entity_id
         );
+    }
+
+    #[test]
+    fn scope_replay_requires_provenance_not_null_keys() {
+        for row in [
+            serde_json::json!({}),
+            serde_json::json!({"origin": "member_request"}),
+            serde_json::json!({"origin": "member_request", "act_digest": null, "request_key": null}),
+            serde_json::json!({"act_digest": null, "request_key": null}),
+            serde_json::json!({"act_digest": "", "request_key": " "}),
+            serde_json::json!({"origin": "member_request", "act_digest": "digest"}),
+        ] {
+            assert!(scope_origin(&row).is_none(), "{row}");
+        }
+
+        let dispatcher = scope_origin(&serde_json::json!({
+            "origin": "dispatcher_after_deny", "act_digest": "", "request_key": "",
+            "deny_witness": "deny-hash",
+        }))
+        .unwrap();
+        assert_eq!(dispatcher.escalated_from.as_deref(), Some("deny-hash"));
+
+        let legacy = scope_origin(&serde_json::json!({"act_digest": "legacy-digest"})).unwrap();
+        assert_eq!(legacy.act_digest, "legacy-digest");
+        assert!(scope_origin(&serde_json::json!({
+            "origin": "gate_deny", "act_digest": null, "request_key": null,
+        }))
+        .is_some());
     }
 
     #[test]
