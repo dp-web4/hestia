@@ -2,12 +2,18 @@
 
 | file | sha256 |
 |---|---|
-| `070bbb178029967c2021662431ee7699cb14fcf22a3bb0f61800a4761d0ff9af.patch` | `070bbb178029967c2021662431ee7699cb14fcf22a3bb0f61800a4761d0ff9af` (base main `a478901aa7dab28b59ba278262dec880bc16a57a`) |
+| `8f66a74ab14e4e0b84b02aee2b78d5b9728b19ff8515ec1d34de6a082ab6e7a6.patch` | `8f66a74ab14e4e0b84b02aee2b78d5b9728b19ff8515ec1d34de6a082ab6e7a6` (base main `ffb877679919cf4a6a523db5e0d0d50514b706d9`) |
 
-Second cut. It changes the closure source, its `hooks-gt` mirror and five manifests, and adds
+Third cut. It changes the closure source, its `hooks-gt` mirror and six manifests, and adds
 `tools/closure_quoted_substitution_test.py`. Nothing here is applied.
 
-The first cut (`fcb5d81a…057c`, same base) is superseded. It lifted a substitution written in a
+**The third cut is the second cut on a new base, with the same anchored edits.** #1754 added the
+antigravity seat (a sixth manifest and two entries in the closure's own tables), so the second
+hash (`070bbb17…f9af`, base `a478901a`) no longer applies. Reviews of the second cut's logic carry
+over; the hash to apply is this one. Everything under Verification was re-run on the new base
+except where it says otherwise.
+
+The first cut (`fcb5d81a…057c`, base `a478901a`) is superseded. It lifted a substitution written in a
 heredoc DELIMITER word (`cat <<"$(…)"`), which Bash never expands, so such a command was refused
 for a write that does not happen (mcnugget-claude asked for the row; it failed). The delimiter
 word is now copied as written. Reviews of the first hash do not carry over.
@@ -30,7 +36,7 @@ A governed write inside any of these classified `none` or `read`.
 subprocess against a stub daemon (the seat-boundary fixture), a write of the seat's own gate
 entry on unpatched main is:
 
-| spelling | all 4 seats, main | with this patch |
+| spelling | all 5 seats, main | with this patch |
 |---|---|---|
 | unquoted `$( … )` (control) | deny `gate.self_access` | deny `gate.self_access` |
 | double-quoted `$( … )` | **allow** | deny `gate.self_access` |
@@ -71,7 +77,7 @@ walked once, as before. Whether that argument is acceptable is the main thing to
 
 ## Verification
 
-HUB, Linux, bash 5.3, on base `a478901a`, against the closure the builder generates.
+HUB, Linux, bash 5.3, on base `ffb87767`, against the closure the builder generates.
 
 - **Real-Bash differential, 49 wrappers x 15 inner writes = 735 commands; Bash changed the
   governed file in 733.** Misses (Bash wrote, verdict not `write`): **594 on main, 0 with the
@@ -84,18 +90,18 @@ HUB, Linux, bash 5.3, on base `a478901a`, against the closure the builder genera
 - `tools/closure_quoted_substitution_test.py` (new, in the patch): **PASS, 5 tests, 219 rows**.
   The same file against unpatched main fails 108 rows, and against the first cut 13 (the
   delimiter rows), so it bites.
-- With only the closure overlaid, run from inside the tree: `seat_gate_boundary_test` 18 x 4;
+- With only the closure overlaid, run from inside the tree: `seat_gate_boundary_test` 19 x 5;
   `one_gate_decide_contract_test` 26 + 31x4 (real-daemon arm skipped); `claim_self_write_test`
   45/45.
 - With the closure preloaded: `hestia_governance_closure_test` 39; `shell_grammar_test` 5
   suites; `cross_harness_closure_test` 4/4; `closure_output_writes_test` 4 tests / 103 pairs;
   `closure_read_tool_names_test` 8; `governance_closure_arms_test` 16/16;
   `closure_bsd_sed_test` and `closure_one_positional_cp_test` pass.
-- **Together with #1615's comment guard** (held `509ea958…`, spliced in memory): #1615's own
+- **Together with #1615's comment guard** (#1615's held patch, spliced in memory): #1615's own
   63,492-command differential goes from 369 misses to **0 of 37,354** real writes. Those 369
   were the quoted-substitution class that PR's README sends here. This patch alone does not
   change #1615's domain (10,921 misses on that differential without the guard).
-- The builder strictly reproduces all 8 patch files; `git apply --check` passes on the base; a
+- The builder strictly reproduces all 9 patch files; `git apply --check` passes on the base; a
   second build is byte-identical.
 
 Not run: macOS (bash 3.2), zsh, a live gate, `cargo` anything.
