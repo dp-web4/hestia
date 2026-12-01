@@ -30370,8 +30370,9 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
     // a deny a peer had already ruled on could be presented to a different peer for a second
     // ruling. Still pending for this path: the member gets that request back and nothing new is
     // filed. Already ruled, or already used for another path: this ask is member-filed, which the
-    // operator decides. (The check reads the live request table, so it does not see asks from
-    // before a daemon restart; the freshness bound in `dispatcher_origin` is what limits those.)
+    // operator decides. Pending and refused requests restored by replay participate here;
+    // granted requests that replay deliberately drops, and rows outside its horizon, do not.
+    // The freshness bound in `dispatcher_origin` limits those cases.
     let gate_origin = match gate_origin {
         None => None,
         Some(origin) => {
@@ -35044,6 +35045,70 @@ mod dispatcher_origin_tests {
                                   Some("dispatcher_after_deny"), None).await;
         assert_eq!(origin_only["origin"], "member_request", "{origin_only}");
         assert!(origin_only["invited_peers"].as_array().unwrap().is_empty(), "{origin_only}");
+    }
+
+    #[tokio::test]
+    async fn dispatcher_dedup_survives_restart_for_pending_and_refused_asks() {
+        let (dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let path = evidence(dir.path(), "dispatcher/evidence.txt");
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let opened = request(
+            &state,
+            Some(&asker),
+            &path,
+            Some("dispatcher_after_deny"),
+            Some(&deny.hash),
+        )
+        .await;
+        assert_eq!(opened["origin"], "dispatcher_after_deny", "{opened}");
+        let id = opened["request_id"].as_str().unwrap().to_string();
+
+        drop(state);
+        let vault = Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        assert_eq!(
+            state.lock().await.scope_requests[&id]
+                .ext.gate.as_ref().unwrap().escalated_from.as_deref(),
+            Some(deny.hash.as_str()),
+        );
+        let asker = connect(&state, "kimi-code").await;
+        let again = request(
+            &state,
+            Some(&asker),
+            &path,
+            Some("dispatcher_after_deny"),
+            Some(&deny.hash),
+        )
+        .await;
+        assert_eq!(again["request_id"], id, "{again}");
+        assert_eq!(again["already_open"], true, "{again}");
+        assert!(again.get("invited_peers").is_none(), "{again}");
+
+        let peer = connect(&state, "codex").await;
+        let refused = tool_scope_peer_decide(&state, &json!({
+            "session_id": peer, "request_id": id, "decision": "refuse",
+            "reason": "the requested path is not needed for this work",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(refused["granted"], false, "{refused}");
+
+        drop(state);
+        let vault = Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        let asker = connect(&state, "kimi-code").await;
+        let after = request(
+            &state,
+            Some(&asker),
+            &path,
+            Some("dispatcher_after_deny"),
+            Some(&deny.hash),
+        )
+        .await;
+        assert_eq!(after["origin"], "member_request", "{after}");
+        assert_ne!(after["request_id"], id, "{after}");
+        assert_eq!(after["invited_peers"], json!([]), "{after}");
     }
 
     #[tokio::test]
