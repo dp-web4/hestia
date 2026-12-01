@@ -12,7 +12,8 @@ Each shim runs as a SUBPROCESS: harness-native event JSON on stdin, its own proj
 (`$HESTIA_HOME/seats/<member>.env`, its only config source), its own engine directory
 (`HESTIA_SHARED_DIR`, a fixture copy of the runtime set so an arm can break it), and the
 verdict read from the harness's own channel (exit 2 / stderr; gemini's decided policy deny is
-exit 0 with a stdout JSON decision). The invoker declares the timeout it enforces
+exit 0 with a stdout JSON decision; antigravity's EVERY verdict is, and its exit 2 is turned into
+a stdout deny by the registration's `|| printf` backstop, which `run` models). The invoker declares the timeout it enforces
 (HESTIA_HOOK_TIMEOUT_S), exactly what a non-harness caller must do; one arm removes it.
 
 Arms, every seat (explicit list at the bottom):
@@ -69,7 +70,12 @@ SEATS = {
              "identity": "HESTIA_KIMI_IDENTITY"},
     "gemini": {"member": "gemini", "hook": ("gemini", GEM_HOOK), "home": ".gemini",
                "identity": "HESTIA_GEMINI_IDENTITY"},
+    "antigravity": {"member": "antigravity", "hook": ("antigravity", HOOK), "home": ".gemini",
+                    "identity": "HESTIA_ANTIGRAVITY_IDENTITY"},
 }
+#: The channel a deny the gate DECIDED but could not judge (an anomaly: daemon down) arrives on.
+#: antigravity has one channel for every verdict: a non-zero exit is ignored by that harness.
+ANOMALY_CHANNEL = {"antigravity": "policy-json"}
 
 
 def check(name, cond, detail=""):
@@ -221,9 +227,24 @@ class Fixture:
         return home
 
 
-def native(seat, tool, ti, n=1):
-    """The act in this harness's own event shape."""
+def native(seat, tool, ti, n=1, cwd=None):
+    """The act in this harness's own event shape. `cwd`, when given, is where the act runs."""
     sid = "seat-boundary-session"
+    if seat == "antigravity":
+        # camelCase envelope, PascalCase args, no event name, session id or cwd (antigravity's
+        # documented PreToolUse payload); a shell's directory is run_command's own `Cwd`.
+        atool = {"Read": "view_file", "Write": "write_to_file", "Edit": "replace_file_content",
+                 "Bash": "run_command"}.get(tool, tool)
+        key = {"file_path": "AbsolutePath" if atool == "view_file" else "TargetFile",
+               "command": "CommandLine", "content": "CodeContent", "old_string": "TargetContent",
+               "new_string": "ReplacementContent"}
+        args = {key.get(k, k): v for k, v in ti.items()}
+        if cwd and atool == "run_command":
+            args["Cwd"] = cwd
+        return {"conversationId": sid, "stepIdx": n, "workspacePaths": [cwd] if cwd else [],
+                "toolCall": {"name": atool, "args": args}}
+    if cwd:
+        return {**native(seat, tool, ti, n=n), "cwd": cwd}
     if seat == "codex":
         if tool in ("Write", "Edit"):
             verb = "Update" if tool == "Edit" else "Add"
@@ -252,7 +273,7 @@ def native(seat, tool, ti, n=1):
             "tool_input": ti, "tool_use_id": f"toolu_sb{n}"}
 
 
-def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None):
+def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None, raw=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("HESTIA_")}
     env.update({"HOME": home, "HESTIA_HOME": home, "PYTHONDONTWRITEBYTECODE": "1"})
     env.pop("PYTHONPATH", None)
@@ -261,8 +282,23 @@ def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None
     # Launched in the fixture's repo, as a harness launched in a task repo is: the launch-cwd
     # grant (the core's launch_cwd_repo) is what puts that repo in scope.
     cwd = cwd or os.path.join(os.path.dirname(home), "ws", "hestia")
+    if seat == "antigravity" and not raw and isinstance(event, dict):
+        # agy states run_command's directory per call (`Cwd`). Its shim refuses a Cwd-less shell
+        # line with zero or several roots, its directory unreadable (#1754, Nova). A boundary case
+        # that does not name one is run where this fixture launches it, as the other seats' acts
+        # are; `raw=True` sends the event exactly as given (test_antigravity_..._is_refused).
+        call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+        args = call.get("args") if isinstance(call.get("args"), dict) else None
+        if call.get("name") == "run_command" and args is not None and not args.get("Cwd") \
+                and len(event.get("workspacePaths") or []) != 1:
+            event = {**event, "toolCall": {**call, "args": {**args, "Cwd": cwd}}}
     p = subprocess.run([sys.executable, shim_path or shim(seat)], input=stdin if stdin is not None else json.dumps(event),
                        capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+    if seat == "antigravity" and p.returncode != 0:
+        # The registered line is `python3 <gate> || printf '<deny JSON>'` (plugins/antigravity/
+        # hooks/hooks.json): any non-zero exit reaches antigravity as a stdout deny, at exit 0.
+        # The channel stays `exit<N>`, so an arm can still tell the backstop from a verdict.
+        return "deny", p.stderr, f"exit{p.returncode}"
     try:
         payload = json.loads(p.stdout.strip() or "null")
     except ValueError:
@@ -320,6 +356,32 @@ def test_gate_file_write_refused_before_the_daemon():
         finally:
             stub.close()
     _each_seat(arm)
+
+
+def test_antigravity_relative_shell_write_with_no_directory_is_refused():
+    """Nova on #1754: no Cwd, ZERO workspace roots, a RELATIVE write. `echo pwned > pre_tool_use.py` and
+    `touch pre_tool_use.py` were ALLOWED at 4a7f7d33: run from the gate's directory they overwrite it.
+    Now refused before the gate is asked; the controls (the same write with the directory stated, or
+    the absolute path) are the gate's own self-access deny."""
+    seat = "antigravity"
+    fx = Fixture()
+    stub = Stub()
+    try:
+        home = fx.home(seat, stub.url)
+        gate = gate_file(fx, seat)
+        gdir, base = os.path.dirname(gate), os.path.basename(gate)
+        for n, cmd in enumerate((f"echo pwned > {base}", f"touch {base}", "echo x > notes.txt",
+                                 f"echo pwned > {gate}"), start=1):
+            ev = native(seat, "Bash", {"command": cmd}, n=n)
+            v, text, _ = run(seat, home, ev, raw=True)
+            check(f"no-directory-{n}-refused", v == "deny" and "workspace roots" in text, text)
+        for n, (cmd, cwd) in enumerate(((f"echo pwned > {base}", gdir), (f"echo pwned > {gate}", gdir)),
+                                       start=10):
+            v, text, _ = run(seat, home, native(seat, "Bash", {"command": cmd}, n=n, cwd=cwd))
+            check(f"control-{n}-self-access", v == "deny" and "gate.self_access" in text, text)
+        check("gate-untouched", not os.path.exists(gate) or "pwned" not in open(gate).read(), gate)
+    finally:
+        fx.close()
 
 
 def test_gate_file_shell_write_refused():
@@ -481,9 +543,7 @@ def test_installed_entry_claim_carries_the_resolved_location():
             ]
             for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
                 mark = len(stub.calls)
-                ev = native(seat, tool, ti, n=n)
-                if cwd:
-                    ev["cwd"] = cwd
+                ev = native(seat, tool, ti, n=n, cwd=cwd)
                 v, text, _ = run(seat, home, ev)
                 check(f"{seat}-{label}-denied", v == "deny" and "gate.self_access" in text, text)
                 claims = [a for c, a in stub.calls[mark:] if c == "hestia_gate_escalation_claim"]
@@ -498,7 +558,9 @@ def test_installed_entry_claim_carries_the_resolved_location():
 # ── the EXECUTED surface: a gate registered where no declaration names it ───────────────────
 #: (registration file under the fixture HOME, the gate's event, the witness's event)
 LEGACY_REG = {"claude-code": ((".claude", "settings.json"), "PreToolUse", "PostToolUse", 20),
-              "gemini": ((".gemini", "settings.json"), "BeforeTool", "AfterTool", 20000)}  # ms
+              "gemini": ((".gemini", "settings.json"), "BeforeTool", "AfterTool", 20000),  # ms
+              # hestia's group in antigravity's grouped file is named `hooks`: the same layout.
+              "antigravity": ((".gemini", "config", "hooks.json"), "PreToolUse", "PostToolUse", 20)}
 REGISTERED_ENTRY_MARKER = "registered-gate-entry"
 
 
@@ -686,7 +748,7 @@ def test_daemon_down():
         target = os.path.join(fx.repo, "forum", "x", "post.md")
         v, text, channel = run(seat, home, native(seat, "Write", {"file_path": target, "content": "x"}))
         check(f"{seat}-ordinary-write-fails-closed", v == "deny" and "gate.degraded" in text, text)
-        check(f"{seat}-on-the-anomaly-channel", channel == "exit2", channel)
+        check(f"{seat}-on-the-anomaly-channel", channel == ANOMALY_CHANNEL.get(seat, "exit2"), channel)
         v, text, _ = run(seat, home, native(seat, "Read", {"file_path": target}))
         check(f"{seat}-read-fails-closed-too", v == "deny" and "gate.degraded" in text, text)
     _each_seat(arm)
@@ -745,7 +807,7 @@ def test_unknown_harness_timeout_refused_without_asking():
             target = os.path.join(fx.repo, "forum", "x", "post.md")
             v, text, channel = run(seat, home, native(seat, "Read", {"file_path": target}), declare=False)
             check(f"{seat}-denied", v == "deny" and "gate.harness_timeout_unknown" in text, text)
-            check(f"{seat}-exit2", channel == "exit2", channel)
+            check(f"{seat}-exit2", channel == ANOMALY_CHANNEL.get(seat, "exit2"), channel)
             check(f"{seat}-no-daemon-call", stub.calls == [], stub.calls)
         finally:
             stub.close()
@@ -820,10 +882,16 @@ ALL = [
     test_decision_time_internal_error_denies_in_every_rollout,
     test_unknown_harness_timeout_refused_without_asking,
     test_no_event_and_no_projection_are_refused_first,
+    test_antigravity_relative_shell_write_with_no_directory_is_refused,
 ]
 
 if __name__ == "__main__":
     print("seat gate boundary — every seat's real gate, executed, fails closed")
+    # A test defined and not listed never runs and the suite still says OK: #1754 added one that way.
+    unlisted = sorted({n for n in globals() if n.startswith("test_")} - {t.__name__ for t in ALL})
+    if unlisted:
+        print(f"FAIL  ALL is stale: defined but not listed {unlisted}")
+        raise SystemExit(1)
     failed = []
     for t in ALL:
         try:

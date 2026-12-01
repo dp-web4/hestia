@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -373,6 +373,8 @@ LITERAL_FLOOR = Closure(
         (".kimi-code", "config.toml"),
         (".kimi", "config.toml"),
         (".gemini", "settings.json"),
+        # Antigravity's global hook registration (#1746): beside gemini's, in the same tree.
+        (".gemini", "config", "hooks.json"),
     ),
     source="floor",
 )
@@ -452,6 +454,9 @@ def _closure_from_declaration(decl: Optional[dict]) -> Optional[Closure]:
 # manifests beside it). Generated from plugins/*/expects.json by _install_declaration and
 # pinned equal to them by member_install_surface_test.py — edit the manifest, then this.
 MEMBER_INSTALL_DECLARATIONS = {
+    "antigravity": {"member": "antigravity", "dest": "~/.gemini/hestia-plugins/antigravity/hooks",
+                    "entry": "hooks/pre_tool_use.py",
+                    "registration": [".gemini", "config", "hooks.json"]},
     "claude-code": {"member": "claude-code", "dest": "~/.claude/hooks/hestia",
                     "entry": "hooks/pre_tool_use.py", "registration": [".claude", "settings.json"]},
     "codex": {"member": "codex", "dest": "~/.codex/hooks", "entry": "hooks/pre_tool_use.py",
