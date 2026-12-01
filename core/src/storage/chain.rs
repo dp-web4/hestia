@@ -1222,9 +1222,11 @@ impl SqliteChainStore {
     /// reporter's seq, by the reporter's own key, and by its position among the receipts
     /// about one subject).
     ///
-    /// `event_key` keeps `append_once`'s replay rule. Each of `alias_keys` is a lookup only:
-    /// it is bound when the row is inserted, and an alias already bound to another row
-    /// refuses the append, so nothing lands. Either every key names the row or none does; a
+    /// `event_key` keeps `append_once`'s replay rule, and a replay must also name only keys
+    /// of that row: an alias that is unbound or bound elsewhere refuses the replay (it is
+    /// never bound late). Each of `alias_keys` is a lookup only: it is bound when the row is
+    /// inserted, and an alias already bound to another row refuses the append, so nothing
+    /// lands. Either every key names the row or none does; a
     /// crash cannot leave a row reachable by one and not another.
     pub fn append_once_aliased(
         &self,
@@ -1293,6 +1295,22 @@ impl SqliteChainStore {
                         && same_signer(&entry.signer_lct),
                     "witness event_key '{key}' was replayed with a different fact"
                 );
+                // A replay names the same keys too: an alias the first append bound to this
+                // row must still name it, and a new alias is refused rather than bound late.
+                for alias in alias_keys {
+                    let bound: Option<i64> = tx
+                        .query_row(
+                            "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                            params![alias],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    anyhow::ensure!(
+                        bound == Some(entry.chain_position as i64),
+                        "witness event_key '{key}' was replayed with alias_key '{alias}', \
+                         which does not name that row"
+                    );
+                }
                 // A replay answers with a row that may be committed but not yet fsynced: the
                 // retrying request must wait for it exactly as the first one does.
                 super::durability::note_appended(&self.durability, entry.chain_position + 1);
@@ -4958,12 +4976,21 @@ mod tests {
             .unwrap();
         assert!(!inserted);
         assert_eq!(again.hash, row.hash);
+        // A replay whose aliases do not all name the row is refused, and binds nothing:
+        // an alias of another row, and a fresh alias that would be bound late.
+        s.append_once_aliased("seq|9", &["key|z"], "evt", json!({"n": 9}), "lct:a").unwrap();
+        for aliases in [["key|a", "key|z"], ["key|a", "about|7"]] {
+            let err = s.append_once_aliased("seq|0", &aliases, "evt", json!({"n": 0}), "lct:a");
+            assert!(err.is_err(), "replay with {aliases:?}");
+        }
+        assert!(s.event_by_key("about|7").unwrap().is_none(), "no alias bound by a replay");
+        assert_eq!(s.len().unwrap(), 2);
         // One alias is taken, whichever it is: a new row under fresh other keys must not
         // land, and the fresh alias beside the taken one must not be left bound.
         for aliases in [["key|a", "about|1"], ["key|b", "about|0"]] {
             let err = s.append_once_aliased("seq|1", &aliases, "evt", json!({"n": 1}), "lct:a");
             assert!(err.is_err(), "{aliases:?}");
-            assert_eq!(s.len().unwrap(), 1);
+            assert_eq!(s.len().unwrap(), 2);
             for k in ["seq|1", "key|b", "about|1"] {
                 assert!(s.event_by_key(k).unwrap().is_none(), "no half-bound row: {k}");
             }

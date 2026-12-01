@@ -83,9 +83,16 @@
 //! - *Windows use hestia's time*: the chain row's timestamp, not `reported.at`.
 //! - *"Did this run as the being"* is `reported.ran_as_uid`, not `reported_by`; exit codes
 //!   from the two routes are not comparable.
-//! - *Omission* (a send with no receipt) is found by joining `ask` rows to the
-//!   `hestia_member_notify` rows on `reported.action_id`; hestia stores the id and does not
-//!   join.
+//! - *Omission* (a send with no receipt) is found by joining the `member_notice` rows that
+//!   `hestia_member_notify` writes to `ask` rows, on `member_notice.operation_id` =
+//!   `ask.reported.action_id`. That join needs the sender to mint it: for each send the
+//!   harness passes a fresh lowercase UUID as `operation_id` to `hestia_member_notify` and
+//!   reports the same value as the `ask` row's `action_id`. (A send is not a hestia action:
+//!   `hestia_member_notify` takes no `begin_action`, and its `member_notice` row records no
+//!   action id, so no action id could join.) An `ask` row's `observed.action` therefore
+//!   reads `{"found": false}` by design; that is expected and evidence of nothing. A send
+//!   made without an `operation_id` cannot be checked for omission. hestia stores the id
+//!   and does not join.
 //! - *The append tool is never in a being's offered tool set*; only the harness appends,
 //!   after the act. hestia cannot enforce this: the harness and the model are one session.
 //!
