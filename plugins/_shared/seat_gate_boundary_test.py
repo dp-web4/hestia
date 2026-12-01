@@ -882,10 +882,16 @@ ALL = [
     test_decision_time_internal_error_denies_in_every_rollout,
     test_unknown_harness_timeout_refused_without_asking,
     test_no_event_and_no_projection_are_refused_first,
+    test_antigravity_relative_shell_write_with_no_directory_is_refused,
 ]
 
 if __name__ == "__main__":
     print("seat gate boundary — every seat's real gate, executed, fails closed")
+    # A test defined and not listed never runs and the suite still says OK: #1754 added one that way.
+    unlisted = sorted({n for n in globals() if n.startswith("test_")} - {t.__name__ for t in ALL})
+    if unlisted:
+        print(f"FAIL  ALL is stale: defined but not listed {unlisted}")
+        raise SystemExit(1)
     failed = []
     for t in ALL:
         try:

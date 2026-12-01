@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 6db7d0639fb3b93f31a20b13005533b4f268fb6ba73a69701a34b9d619968333  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 4db504523727f1312bb4eb85870691763053bf894e1970b48187ba7429d8d8c9  (published ground truth; manifest: hooks-gt)
 """Hestia PreToolUse gate for Google Antigravity CLI (`agy`): the certified shim (#1746).
 
 This file is `plugins/_template/shim_template.py` with this harness's data and adapters. It
@@ -283,12 +283,14 @@ def to_event(gate, raw):
         if len(roots) == 1:
             cwd = roots[0]
         else:
-            # A shell line with NO roots is the engine's to read, with no directory, as for any seat
-            # whose cwd is unknown (its own words may name one: `cd /abs && ...`, `cp /a /b`). With
-            # SEVERAL roots it could run in either, so it is refused like a relative path.
+            # A Cwd-less shell line with zero or several roots is refused too. Nova on #1754 measured
+            # `echo pwned > pre_tool_use.py` and `touch pre_tool_use.py` ALLOWED with no roots: a line
+            # whose relative words name nothing until a directory is known was judged from none. The
+            # shim cannot tell which lines are relative without parsing the shell, which is the
+            # engine's law, so the directory is required, not guessed; agy states Cwd per call.
             relative = [ti[k] for k in ("file_path", "path")
                         if isinstance(ti.get(k), str) and ti[k] and not os.path.isabs(ti[k])]
-            shell = tool == "run_command" and isinstance(ti.get("command"), str) and len(roots) > 1
+            shell = tool == "run_command" and isinstance(ti.get("command"), str)
             if relative or shell:
                 raise ValueError(
                     f"{'run_command without Cwd' if shell else 'a relative path ' + repr(relative[0])}"
