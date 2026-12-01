@@ -75,6 +75,55 @@ pub struct ChallengeResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+pub(crate) const HUB_ERROR_BODY_CAP: usize = 16 * 1024;
+/// Successful withdrawal receipts are read in full up to this bound; overflow is an error, never a cut.
+pub(crate) const WITHDRAW_RECEIPT_MAX_BYTES: usize = 1024 * 1024;
+/// Appended by [`bounded_error_text`] when the body was cut. A caller that classifies an error by
+/// its text must treat a body ending in this as incomplete.
+pub(crate) const HUB_ERROR_BODY_TRUNCATED: &str = "…[truncated]";
+/// A body stream that failed before clean EOF is incomplete, however valid its prefix looks.
+pub(crate) const HUB_ERROR_BODY_READ_FAILED: &str = "…[body read failed";
+
+/// Read an upstream error body without letting an unbounded stream exhaust memory.
+pub(crate) async fn bounded_error_text(mut resp: reqwest::Response) -> String {
+    let mut bytes = Vec::with_capacity(HUB_ERROR_BODY_CAP + 1);
+    let mut read_error = None;
+    while bytes.len() <= HUB_ERROR_BODY_CAP {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = HUB_ERROR_BODY_CAP + 1 - bytes.len();
+                bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
+    }
+    let truncated = bytes.len() > HUB_ERROR_BODY_CAP;
+    bytes.truncate(HUB_ERROR_BODY_CAP);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str(HUB_ERROR_BODY_TRUNCATED);
+    }
+    if let Some(error) = read_error {
+        text.push_str(&format!("{HUB_ERROR_BODY_READ_FAILED}: {error}]"));
+    }
+    text
+}
+
+async fn read_withdraw_body(mut resp: reqwest::Response) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.with_context(|| "reading withdraw response body")? {
+        if bytes.len() + chunk.len() > WITHDRAW_RECEIPT_MAX_BYTES {
+            anyhow::bail!("withdraw receipt exceeds {WITHDRAW_RECEIPT_MAX_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// An established end-to-end encrypted channel to a hub (the member side).
 ///
 /// Per the hub authz/confidentiality model, every citizen-tier+ request and
@@ -625,18 +674,22 @@ impl HubClient {
             .await
             .with_context(|| format!("posting withdraw to {url}"))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        let body: serde_json::Value =
-            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        // A witnessed success receipt is not diagnostic text: read it in full up to a hard
+        // bound, and never turn overflow or malformed JSON into a successful-looking null outcome.
+        let text = read_withdraw_body(resp).await?;
         // The route's own 404 for "not a member" carries that phrase; its 404 for a mismatched
         // hub id says "does not match this hub" and is NOT a statement about membership.
         if status.as_u16() == 404 && text.contains("is not a member of") {
+            let body: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
             let msg = body.get("error").and_then(|v| v.as_str()).unwrap_or(&text).to_string();
             return Ok(WithdrawOutcome::NotAMember(msg));
         }
         if !status.is_success() {
             anyhow::bail!("hub /members/withdraw returned HTTP {status}: {text}");
         }
+        let body: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| "parsing withdraw success response")?;
         Ok(WithdrawOutcome::Withdrawn(body))
     }
 
@@ -1532,6 +1585,104 @@ fn channel_inner_request(tool: &str, args: serde_json::Value) -> serde_json::Val
 mod tests {
     use super::*;
     use web4_core::crypto::KeyPair;
+
+    #[tokio::test]
+    async fn an_upstream_error_body_is_read_to_a_fixed_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(|| async { "x".repeat(HUB_ERROR_BODY_CAP + 4096) });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/error"))
+            .send()
+            .await
+            .unwrap();
+        let text = bounded_error_text(resp).await;
+        server.abort();
+        assert!(text.ends_with("…[truncated]"), "the cut must be visible");
+        assert_eq!(text.len(), HUB_ERROR_BODY_CAP + "…[truncated]".len());
+        assert!(text.is_char_boundary(HUB_ERROR_BODY_CAP));
+    }
+
+    #[tokio::test]
+    async fn a_body_read_error_is_not_misreported_as_clean_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await;
+            let body = b"{\"error\":\"member x has no pinned pubkey\"}";
+            let headers = format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len() + 100
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let resp = reqwest::Client::new().get(format!("http://{addr}/pubkey")).send().await.unwrap();
+        let text = bounded_error_text(resp).await;
+        server.abort();
+        assert!(text.starts_with("{\"error\":\"member x has no pinned pubkey\"}"), "{text}");
+        assert!(text.contains(HUB_ERROR_BODY_READ_FAILED), "{text}");
+    }
+
+    async fn spawn_withdraw_response(body: String) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/v1/auth/challenge", axum::routing::post(|| async {
+                axum::Json(serde_json::json!({"nonce": "n", "expires_at": "2099-01-01T00:00:00Z"}))
+            }))
+            .route("/v1/hubs/:hub/members/withdraw", axum::routing::post(move || {
+                let body = body.clone();
+                async move { (axum::http::StatusCode::OK, body).into_response() }
+            }));
+        (addr, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
+    }
+
+    #[tokio::test]
+    async fn withdrawal_preserves_a_large_success_receipt_and_rejects_malformed_success() {
+        let hub_id = Uuid::new_v4();
+        let member = Uuid::new_v4();
+        let keypair = KeyPair::generate();
+        let entry = "a".repeat(64);
+        let reason = "x".repeat(HUB_ERROR_BODY_CAP + 4096);
+        let valid = serde_json::json!({
+            "event": "MemberWithdrew", "entry": {"hash": entry},
+            "roles_vacated": [{"role": "role:constellation:member", "reason": reason}],
+        }).to_string();
+        let (addr, server) = spawn_withdraw_response(valid).await;
+        let outcome = HubClient::new()
+            .withdraw(&format!("http://{addr}/v1"), hub_id, member, &keypair, Some("retire".into()))
+            .await
+            .unwrap();
+        server.abort();
+        let WithdrawOutcome::Withdrawn(body) = outcome else {
+            panic!("expected a witnessed withdrawal, got {outcome:?}");
+        };
+        assert_eq!(body["entry"]["hash"], "a".repeat(64));
+        assert_eq!(body["roles_vacated"][0]["reason"].as_str().unwrap().len(), HUB_ERROR_BODY_CAP + 4096);
+
+        let (addr, server) = spawn_withdraw_response("{not-json".into()).await;
+        let error = HubClient::new()
+            .withdraw(&format!("http://{addr}/v1"), hub_id, member, &keypair, None)
+            .await
+            .expect_err("malformed success must not become Withdrawn(null)");
+        server.abort();
+        assert!(format!("{error:#}").contains("parsing withdraw success response"), "{error:#}");
+
+        let (addr, server) = spawn_withdraw_response("x".repeat(WITHDRAW_RECEIPT_MAX_BYTES + 1)).await;
+        let error = HubClient::new()
+            .withdraw(&format!("http://{addr}/v1"), hub_id, member, &keypair, None)
+            .await
+            .expect_err("an over-cap receipt must fail rather than allocate without bound");
+        server.abort();
+        assert!(format!("{error:#}").contains("withdraw receipt exceeds"), "{error:#}");
+    }
 
     #[test]
     fn member_identity_provisions_all_three_entries_or_none() {
