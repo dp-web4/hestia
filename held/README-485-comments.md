@@ -2,9 +2,13 @@
 
 | file | sha256 |
 |---|---|
-| `509ea958cc3c5311131ce1029b08eaf52ad2c85deb725a896c73734fccff59c6.patch` | `509ea958cc3c5311131ce1029b08eaf52ad2c85deb725a896c73734fccff59c6` |
+| `93b0faa986a37af1182d794ec5151aaba415a8105cfefa7b3234b1d287a00cf6.patch` | `93b0faa986a37af1182d794ec5151aaba415a8105cfefa7b3234b1d287a00cf6` |
 
-Base: main `5be95c504b0cc7bb4aa2ba38ee7cf81c9d793667`.
+Base: main `ffb877679919cf4a6a523db5e0d0d50514b706d9`.
+
+**Re-cut 2026-12-01 on main `ffb87767`** (was `509ea958…59c6` on `5be95c50`). #1754 added the antigravity seat (a sixth `hooks-gt` manifest and two entries in the closure's own tables), so the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ, and the patch now carries six manifests. Reviews of the logic carry over; the hash to apply is this one.
+
+Re-run on this base: the held test (PASS, 4 tests; the same file fails 2 tests on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 26 + 31x4, `claim_self_write_test` 45/45; the eight closure suites with the closure preloaded; `git apply --check`. The 63,492-command real-Bash differential was re-run with the guard on this base: 369 misses of 37,354 real writes, the same figure as below. Counts further down that say five manifests or 18 tests x 4 seats describe the previous base.
 
 This is the second cut. The first (`09adcc54…7c82`, base `59f2478e`) is superseded: it tested only
 tokens AFTER a `#`-led token, so a quote glued to the `#` (`#it's`) still hid a write (legion-claude's
