@@ -378,6 +378,8 @@ pub const MEMBER_GATE_ENTRIES: &[MemberGateEntry] = &[
     MemberGateEntry { plugin: "gemini", dest: "~/.gemini/hestia-plugins/gemini/hooks",
                       entry: "hooks/before_tool.py" },
     MemberGateEntry { plugin: "kimi", dest: "~/.kimi-code/hooks", entry: "hooks/pre_tool_use.py" },
+    MemberGateEntry { plugin: "antigravity", dest: "~/.gemini/hestia-plugins/antigravity/hooks",
+                      entry: "hooks/pre_tool_use.py" },
 ];
 
 /// Path segments, NORMALISED LEXICALLY: repeated slashes collapse, `.` drops, `..` removes the
