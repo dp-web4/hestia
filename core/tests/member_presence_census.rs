@@ -349,6 +349,14 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
     ("server/handler.rs::tool_witness_decision", &[
         "let instance_lct = s.member_lct(&plugin_id);",
     ], SiteClass::Naming),
+    // ADDED 2026-11-28 (legion-claude, history_witness v1 / entity accounts S2a). NAMES the
+    // entity that owns the witnessed log, from the PROVEN session's plugin_id (never an
+    // argument); `None` (a synthetic member) refuses and records nothing. No derived name is
+    // compared to decide control flow: the witness key is per name, so two aliases of one
+    // member keep separate witness sequences — naming, not a gate. Naming.
+    ("server/handler.rs::tool_witness_history_append", &[
+        "let Some(entity_lct) = s.member_lct(&who.plugin_id) else {",
+    ], SiteClass::Naming),
     // ADDED 2026-07-28 (claude-code, #84 — the RDF projection). The census went red on this
     // site the moment it was written, which is the instrument working: it scheduled the
     // judgment call on the author, at write time, before the PR merged.
@@ -608,6 +616,13 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
         "\"subject_instance_lct\": s.member_lct(&plugin_id),",
     ], SiteClass::Naming),
     ("server/handler.rs::scope_claim_settle", &[
+        "\"subject_instance_lct\": s.member_lct(&plugin_id),",
+    ], SiteClass::Naming),
+    // #1297 (2026-11-23): `tool_scope_withdraw` NAMES the asker on its `scope_withdrawn` row.
+    // Naming only. Who may withdraw is decided earlier, by plain equality of the session's
+    // resolved `plugin_id` with the request's (`hestia.scope_withdraw_not_yours`), not by a
+    // derived name: an alias of the asker cannot withdraw, which is the narrow direction.
+    ("server/handler.rs::tool_scope_withdraw", &[
         "\"subject_instance_lct\": s.member_lct(&plugin_id),",
     ], SiteClass::Naming),
     // READING for `scope_peer_pool` and `tool_scope_peer_decide` (dp, 2026-10-05: "scope

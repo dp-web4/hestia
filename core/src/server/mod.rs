@@ -14,12 +14,14 @@ pub mod gate_escalation;
 pub mod governance_ledger;
 pub mod grant_modes;
 pub mod grant_target;
+pub mod history_witness;
 pub mod repository_target;
 mod handler;
 mod http;
 mod hub_tab;
 pub mod member_alias;
 pub mod operator_auth;
+pub mod peer_cred;
 pub mod gate_watch;
 pub mod gate_bypass;
 pub mod seat_config;
@@ -37,7 +39,7 @@ pub use dashboard::{
     ActivityStats, DashboardSnapshot, DeploymentHealth, RecentEntry, SocietyView, TrustView,
 };
 pub use handler::HestiaServer;
-pub use http::{DEFAULT_BIND, serve, serve_with_callback};
+pub use http::{DEFAULT_BIND, serve, serve_with_callback, serve_with_options};
 pub use state::{ServerState, SharedState};
 
 use anyhow::Result;
