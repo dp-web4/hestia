@@ -1176,7 +1176,7 @@ impl SqliteChainStore {
         event_data: serde_json::Value,
         signer_lct: &str,
     ) -> Result<ChainEntry> {
-        self.append_inner(None, event_type, event_data, signer_lct)
+        self.append_inner(None, None, event_type, event_data, signer_lct)
             .map(|(entry, _inserted)| entry)
     }
 
@@ -1214,12 +1214,35 @@ impl SqliteChainStore {
         signer_lct: &str,
     ) -> Result<(ChainEntry, bool)> {
         anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
-        self.append_inner(Some(event_key), event_type, event_data, signer_lct)
+        self.append_inner(Some(event_key), None, event_type, event_data, signer_lct)
+    }
+
+    /// [`append_once`](Self::append_once), with a SECOND key bound to the same row in the same
+    /// transaction, for a fact that is looked up two ways (an action receipt: by the
+    /// reporter's seq and by the reporter's own key).
+    ///
+    /// `event_key` keeps `append_once`'s replay rule. `alias_key` is a lookup only: it is
+    /// bound when the row is inserted, and an alias already bound to another row refuses the
+    /// append, so nothing lands. Either both keys name the row or neither does; a crash
+    /// cannot leave a row reachable by one and not the other.
+    pub fn append_once_aliased(
+        &self,
+        event_key: &str,
+        alias_key: &str,
+        event_type: &str,
+        event_data: serde_json::Value,
+        signer_lct: &str,
+    ) -> Result<(ChainEntry, bool)> {
+        anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
+        anyhow::ensure!(!alias_key.trim().is_empty(), "witness alias_key must not be empty");
+        anyhow::ensure!(event_key != alias_key, "witness alias_key must differ from event_key");
+        self.append_inner(Some(event_key), Some(alias_key), event_type, event_data, signer_lct)
     }
 
     fn append_inner(
         &self,
         event_key: Option<&str>,
+        alias_key: Option<&str>,
         event_type: &str,
         event_data: serde_json::Value,
         signer_lct: &str,
@@ -1268,6 +1291,20 @@ impl SqliteChainStore {
                 // retrying request must wait for it exactly as the first one does.
                 super::durability::note_appended(&self.durability, entry.chain_position + 1);
                 return Ok((entry, false));
+            }
+        }
+        if let Some(alias) = alias_key {
+            let bound: Option<i64> = tx
+                .query_row(
+                    "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                    params![alias],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(pos) = bound {
+                anyhow::bail!(
+                    "witness alias_key '{alias}' is already bound to the row at position {pos}"
+                );
             }
         }
 
@@ -1338,6 +1375,13 @@ impl SqliteChainStore {
                 "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
                  VALUES (?1, ?2, ?3)",
                 params![key, chain_position as i64, hash],
+            )?;
+        }
+        if let Some(alias) = alias_key {
+            tx.execute(
+                "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
+                 VALUES (?1, ?2, ?3)",
+                params![alias, chain_position as i64, hash],
             )?;
         }
         if let Some(signer) = &signer {
@@ -4888,6 +4932,32 @@ mod tests {
         let (again, inserted) = s.append_once("k1", "evt", json!({"n": 1}), anchor).unwrap();
         assert!(!inserted);
         assert_eq!(again.hash, first.hash);
+    }
+
+    /// Both keys of an aliased append name the one row; a replay of the first key appends
+    /// nothing; an alias bound elsewhere refuses the append whole.
+    #[test]
+    fn an_aliased_append_binds_both_keys_to_one_row_or_neither() {
+        let dir = TempDir::new().unwrap();
+        let s = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        let (row, inserted) =
+            s.append_once_aliased("seq|0", "key|a", "evt", json!({"n": 0}), "lct:a").unwrap();
+        assert!(inserted);
+        assert_eq!(s.event_by_key("seq|0").unwrap().unwrap().hash, row.hash);
+        assert_eq!(s.event_by_key("key|a").unwrap().unwrap().hash, row.hash);
+        let (again, inserted) =
+            s.append_once_aliased("seq|0", "key|a", "evt", json!({"n": 0}), "lct:a").unwrap();
+        assert!(!inserted);
+        assert_eq!(again.hash, row.hash);
+        // The alias is taken: a new row under a fresh first key must not land.
+        let err = s.append_once_aliased("seq|1", "key|a", "evt", json!({"n": 1}), "lct:a");
+        assert!(err.is_err());
+        assert_eq!(s.len().unwrap(), 1);
+        assert!(s.event_by_key("seq|1").unwrap().is_none(), "no half-bound row");
+        // A key cannot alias itself, and an empty alias is refused.
+        assert!(s.append_once_aliased("k", "k", "evt", json!({}), "lct:a").is_err());
+        assert!(s.append_once_aliased("k", " ", "evt", json!({}), "lct:a").is_err());
+        assert_eq!(s.len().unwrap(), 1);
     }
 
     /// #339 test 10: a pinned signature from a fixed key over the wire golden fields. Ed25519 is

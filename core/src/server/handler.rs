@@ -137,6 +137,8 @@ impl ServerHandler for HestiaServer {
                 tool_witness_history_append(&self.state, &args).await
             }
             "hestia_history_witnesses" => tool_history_witnesses(&self.state, &args).await,
+            "hestia_receipt_append" => tool_receipt_append(&self.state, &args).await,
+            "hestia_receipts" => tool_receipts(&self.state, &args).await,
             "hestia_notify" => tool_notify(&self.state, &args).await,
             "hestia_member_notify" => tool_member_notify(&self.state, &args).await,
             "hestia_member_inbox" => tool_member_inbox(&self.state, &args).await,
@@ -334,6 +336,11 @@ pub(crate) fn reports_shared_state(name: &str) -> bool {
             // those rows are durable.
             | "hestia_witness_history_append"
             | "hestia_history_witnesses"
+            // The same two cases for action receipts: an idempotent repeat (or a repeated
+            // conflict) answers with a row an earlier request committed, and the read
+            // reports other requests' rows.
+            | "hestia_receipt_append"
+            | "hestia_receipts"
             // #1232 on #1268's rules: a scope claim answers `approved` / `in_force` /
             // `pending` / `refused` / a reservation's state from rows OTHER requests
             // committed (a peer's or the operator's ruling, the request itself), and the
@@ -849,6 +856,55 @@ fn hestia_tools() -> Vec<Tool> {
                     "entity_lct": {"type": "string", "minLength": 1, "description": "The entity whose log to read (the entity_lct a witness reply reported)."},
                     "log_name": {"type": "string", "enum": crate::server::history_witness::LOG_NAMES, "description": "The log, from the closed v1 set."},
                     "from_seq": {"type": "integer", "minimum": 0, "description": "First seq to return; default 0."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": crate::server::history_witness::READ_LIMIT_MAX, "description": "Most rows to return; default and max 1000."},
+                    "session_id": {"type": "string", "description": "Optional; the read is not session-bound."},
+                    "sessionId": {"type": "string", "description": "Camel-case spelling of session_id."}
+                }
+            }),
+        ),
+        t_args(
+            "hestia_receipt_append",
+            "Report that an act of yours ended, as one bounded chain row of digests and outcomes, never content (schema hestia:action-receipt:v1). hestia sets seq (your next receipt number, gapless), reported_by (your session's member LCT), caller_basis 'token' and observed; offering any of them is refused. kind is beat, run, seat_run or ask. key is your own id for this receipt: a retry with the same key and the same content returns the first row (idempotent:true) and writes nothing; the same key with different content is receipt.conflict, recorded once per key as an action_receipt_refused row. Every other refusal is returned and not recorded. reported is your word: a beat requires result_sha256 (the beat record line), run and ask require subject_sha256, and seat_run requires subject_sha256 and about_lct (the being it was run for). If reported.action_id names a hestia action, observed.action carries hestia's own record of it (tool name, and whether your member began it), read from the in-flight actions and the newest outcome rows; it does not say the action is the act you describe. Text fields are printable ASCII without double quote or backslash. Requires your own live session_id",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "key"],
+                "properties": {
+                    "kind": {"type": "string", "enum": crate::server::receipt::KINDS, "description": "What ended, from the closed v1 set."},
+                    "key": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::KEY_MAX, "description": "Your own id for this receipt; the same on a retry."},
+                    "about_lct": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::ABOUT_LCT_MAX, "description": "Whose act it was, when not your own (a seat reporting a run for a being). Omit for your own act. Recorded as your word; hestia does not check it."},
+                    "reported": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Your word about the act. Every field is optional except what the kind requires.",
+                        "properties": {
+                            "at": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::AT_MAX, "description": "When the act ended, by your clock. Stored as text, never parsed; the row's own timestamp is hestia's."},
+                            "beat": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::BEAT_MAX, "description": "The beat's id."},
+                            "ok": {"type": ["boolean", "null"], "description": "Whether the act succeeded, if that is known."},
+                            "exit": {"type": ["integer", "null"], "minimum": crate::server::receipt::EXIT_MIN, "maximum": crate::server::receipt::EXIT_MAX, "description": "Integer exit status."},
+                            "subject_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "What was acted on: the run's key, the file the seat read, the ask's text."},
+                            "result_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Digest of the output, or of the beat record line."},
+                            "result_bytes": {"type": ["integer", "null"], "minimum": 0, "description": "Size of what result_sha256 digests."},
+                            "action_id": {"type": "string", "format": "uuid", "description": "The hestia action this receipt closes (the actionId hestia_begin_action returned), lowercase."}
+                        }
+                    },
+                    "session_id": {"type": "string", "description": "Your own live session id from hestia_connect. reported_by is derived from it."},
+                    "sessionId": {"type": "string", "description": "Camel-case spelling of session_id."}
+                }
+            }),
+        ),
+        t_args(
+            "hestia_receipts",
+            "Read one reporter's action_receipt rows in seq order, strictly after after_seq (default: from seq 0), at most limit rows (default and max 1000), optionally only one kind. key instead looks up the one receipt with that key. Each row carries its chain hash and hestia's own timestamp. Returns lastSeq over all of the reporter's receipts and nextAfterSeq when more follow (one call examines at most 1000 seqs, so a kind filter can return fewer than limit rows with more to come). Credit seq, reported_by, caller_* and observed as hestia's; reported, kind, key and about_lct are the reporter's word. Under caller_basis 'token' reported_by says which session token was held, not which uid",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["reporter_lct"],
+                "properties": {
+                    "reporter_lct": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::REPORTER_LCT_MAX, "description": "The reporter whose receipts to read (the reporterLct an append reply reported)."},
+                    "kind": {"type": "string", "enum": crate::server::receipt::KINDS, "description": "Return only this kind."},
+                    "key": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::KEY_MAX, "description": "Exact lookup: the one receipt this reporter appended under this key."},
+                    "after_seq": {"type": "integer", "minimum": 0, "description": "Return receipts with seq greater than this; omit to start at seq 0."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": crate::server::history_witness::READ_LIMIT_MAX, "description": "Most rows to return; default and max 1000."},
                     "session_id": {"type": "string", "description": "Optional; the read is not session-bound."},
                     "sessionId": {"type": "string", "description": "Camel-case spelling of session_id."}
@@ -3192,6 +3248,10 @@ const RESERVED_EVENT_TYPES: &[&str] = &[
     // the entity never offered; a forged refusal would fake a fork.
     super::history_witness::WITNESS_EVENT,
     super::history_witness::REFUSED_EVENT,
+    // action_receipt v1: daemon-written only. A forged receipt would carry a `reported_by`,
+    // a `seq` and an `observed` block hestia never set; a forged refusal would fake a conflict.
+    super::receipt::RECEIPT_EVENT,
+    super::receipt::REFUSED_EVENT,
 ];
 
 /// Reversal kinds — the operational shape of a reversal, distinct from the
@@ -5796,6 +5856,250 @@ async fn tool_history_witnesses(state: &SharedState, args: &Value) -> ToolResult
         "lastWitnessedSeq": last,
         "nextFromSeq": next_from_seq,
         "witnesses": rows,
+    }))
+}
+
+/// hestia's own record of the action a receipt names, for the row's `observed.action`
+/// (`super::receipt` states what this does and does not establish). Never the reporter's
+/// word: the in-flight map answers while the action is open, and after its outcome is
+/// recorded the only record left is the `outcome` row, which no key indexes, so the newest
+/// `OBSERVED_OUTCOME_WINDOW` of those are read. `same_member` compares names and decides
+/// nothing: it is recorded, and both branches append the same receipt.
+fn observed_receipt_action(
+    s: &super::state::ServerState,
+    reporter_lct: &str,
+    action_id: Option<&str>,
+) -> anyhow::Result<Value> {
+    use super::receipt as rc;
+    let Some(uuid) = action_id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        return Ok(rc::observed(action_id, None));
+    };
+    if let Some(action) = s.actions.get(&uuid) {
+        let begun_by = s.sessions.get(&action.session_id).and_then(|sess| s.member_lct(&sess.plugin_id));
+        return Ok(rc::observed(
+            action_id,
+            Some(&rc::ObservedAction {
+                state: rc::IN_FLIGHT,
+                tool_name: &action.tool_name,
+                same_member: begun_by.as_deref() == Some(reporter_lct),
+                outcome_row: None,
+            }),
+        ));
+    }
+    let recent = s.chain_store.read_recent_by_types(None, &["outcome"], rc::OBSERVED_OUTCOME_WINDOW)?;
+    let closed = recent
+        .iter()
+        .find(|r| r.event_data.get("action_id").and_then(Value::as_str) == action_id);
+    Ok(rc::observed(
+        action_id,
+        closed
+            .map(|r| rc::ObservedAction {
+                state: rc::OUTCOME,
+                tool_name: r.event_data.get("tool_name").and_then(Value::as_str).unwrap_or(""),
+                same_member: r.event_data.get("instance_lct").and_then(Value::as_str)
+                    == Some(reporter_lct),
+                outcome_row: Some(&r.hash),
+            })
+            .as_ref(),
+    ))
+}
+
+/// `hestia_receipt_append` — a proven session reports that an act ended (action_receipt v1;
+/// the rules and the schema live in `super::receipt`).
+///
+/// The reporter is the SESSION's member LCT; `seq` and `observed` are hestia's. Order as the
+/// history witness: prove the session (unproven → refused, NOT recorded), the law gate
+/// (`witness_append`; a deny records its own `policy_decision`), then everything else under
+/// the one state lock this fn holds from its first line: the key lookup, the count that
+/// becomes `seq`, and the append. So two appends by one reporter cannot read the same count,
+/// and the row's two keys land with it or not at all.
+///
+/// Unlike the history witness, a malformed offer is returned and NOT recorded: only a
+/// conflicting repeat of a key contradicts something on the chain, and that refusal is one
+/// row per `(reporter, key)` however often it is repeated.
+async fn tool_receipt_append(state: &SharedState, args: &Value) -> ToolResult {
+    use super::history_witness as hw;
+    use super::receipt as rc;
+    let session_id_arg = optional_session_id(args);
+    let mut s = state.lock().await;
+    let Some(who) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
+        return Ok(hestia_error_envelope(
+            rc::code::UNATTRIBUTED,
+            "appending a receipt requires your own live session_id (from hestia_connect): \
+             the reporter comes from the session, never from the arguments",
+            None,
+        ));
+    };
+    let Some(reporter_lct) = s.member_lct(&who.plugin_id) else {
+        return Ok(hestia_error_envelope(
+            rc::code::NO_ENTITY,
+            "this session's member maps to no entity LCT (a synthetic member), so there is \
+             no reporter a receipt could be attributed to",
+            Some(json!({"plugin_id": who.plugin_id})),
+        ));
+    };
+    let gate_target: String = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(hw::OFFERED_FIELD_MAX)
+        .collect();
+    if let Some(denied) =
+        gate_direct_tool(&mut s, &who, "hestia_receipt_append", "witness_append", &gate_target)
+    {
+        return Ok(denied);
+    }
+
+    let offer = match rc::parse_offer(args, &reporter_lct) {
+        Ok(offer) => offer,
+        Err(refusal) => {
+            return Ok(hestia_error_envelope(
+                refusal.code,
+                &refusal.message,
+                Some(json!({
+                    "refusalRecorded": false,
+                    "reporterLct": reporter_lct,
+                    "offered": rc::offered_fields(args),
+                    "detail": refusal.detail,
+                })),
+            ));
+        }
+    };
+    let chain = s.chain_store.clone();
+    let key_key = rc::key_key(&reporter_lct, &offer.key);
+    let first = chain.event_by_key(&key_key)?.filter(|r| r.event_type == rc::RECEIPT_EVENT);
+    let refusal = match rc::decide(&offer, first) {
+        rc::Decision::Refuse(refusal) => refusal,
+        rc::Decision::Existing(row) => return Ok(receipt_reply(&reporter_lct, &row, true)),
+        rc::Decision::Append => {
+            let last = hw::last_witnessed(|i| {
+                Ok(chain.event_by_key(&rc::seq_key(&reporter_lct, i))?.is_some())
+            })?;
+            let seq = match last {
+                None => 0,
+                Some(l) => l
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("receipt seq overflow for {reporter_lct}"))?,
+            };
+            let observed =
+                observed_receipt_action(&s, &reporter_lct, offer.reported.action_id.as_deref())?;
+            let row = s.append_chain_once_aliased(
+                &rc::seq_key(&reporter_lct, seq),
+                &key_key,
+                rc::RECEIPT_EVENT,
+                rc::receipt_data(&reporter_lct, seq, &offer, observed),
+            )?;
+            return Ok(receipt_reply(&reporter_lct, &row, false));
+        }
+    };
+
+    // A conflict. One refusal row per (reporter, key): the first is written, a later one
+    // answers with it.
+    let refusal_key = rc::refusal_key(&reporter_lct, &offer.key);
+    let (hash, recorded, err) = match chain.event_by_key(&refusal_key)? {
+        Some(row) => (Some(row.hash), false, None),
+        None => match s.append_chain_once(
+            &refusal_key,
+            rc::REFUSED_EVENT,
+            rc::refusal_data(&reporter_lct, &refusal, &offer),
+        ) {
+            Ok(row) => (Some(row.hash), true, None),
+            Err(e) => (None, false, Some(format!("{e:#}"))),
+        },
+    };
+    Ok(hestia_error_envelope(
+        refusal.code,
+        &refusal.message,
+        Some(json!({
+            "refusalEntryHash": hash,
+            "refusalRecorded": recorded,
+            "refusalRecordError": err,
+            "reporterLct": reporter_lct,
+            "offered": rc::offered_fields(args),
+            "detail": refusal.detail,
+        })),
+    ))
+}
+
+fn receipt_reply(
+    reporter_lct: &str,
+    row: &crate::storage::chain::ChainEntry,
+    idempotent: bool,
+) -> Value {
+    json!({
+        "receiptEntryHash": row.hash,
+        "chainPosition": row.chain_position,
+        "recordedAt": row.timestamp,
+        "idempotent": idempotent,
+        "reporterLct": reporter_lct,
+        "seq": row.event_data.get("seq"),
+        "receipt": row.event_data,
+    })
+}
+
+/// `hestia_receipts` — one reporter's receipt rows in seq order, or the one under a key.
+///
+/// Not session-bound, as `hestia_history_witnesses`: the rows hold digests and outcomes
+/// only, and the reader deciding on them is usually not the reporter. A malformed read is
+/// refused and records nothing. One call examines at most `READ_LIMIT_MAX` seqs, so a `kind`
+/// filter over a long run of other kinds returns what it found and `nextAfterSeq`.
+async fn tool_receipts(state: &SharedState, args: &Value) -> ToolResult {
+    use super::history_witness as hw;
+    use super::receipt as rc;
+    let read = match rc::parse_read(args) {
+        Ok(read) => read,
+        Err(refusal) => {
+            return Ok(hestia_error_envelope(refusal.code, &refusal.message, Some(refusal.detail)));
+        }
+    };
+
+    let chain = state.lock().await.chain_store.clone();
+    let at = |seq: u64| -> anyhow::Result<Option<crate::storage::chain::ChainEntry>> {
+        Ok(chain
+            .event_by_key(&rc::seq_key(&read.reporter_lct, seq))?
+            .filter(|r| r.event_type == rc::RECEIPT_EVENT))
+    };
+    let last = hw::last_witnessed(|i| Ok(at(i)?.is_some()))?;
+    let mut rows = Vec::new();
+    let mut next_after_seq = None;
+    if let Some(key) = &read.key {
+        rows.extend(
+            chain
+                .event_by_key(&rc::key_key(&read.reporter_lct, key))?
+                .filter(|r| rc::read_admits(&read, r)),
+        );
+    } else {
+        let mut seq = read.after_seq.map_or(Some(0), |a| a.checked_add(1));
+        let mut examined: u64 = 0;
+        let mut last_examined = None;
+        while let Some(i) = seq {
+            if rows.len() as u64 >= read.limit || examined >= hw::READ_LIMIT_MAX {
+                break;
+            }
+            let Some(row) = at(i)? else { break };
+            examined += 1;
+            last_examined = Some(i);
+            if rc::read_admits(&read, &row) {
+                rows.push(row);
+            }
+            seq = i.checked_add(1);
+        }
+        if let (Some(e), Some(l)) = (last_examined, last) {
+            if e < l {
+                next_after_seq = Some(e);
+            }
+        }
+    }
+    Ok(json!({
+        "schema": rc::SCHEMA,
+        "reporterLct": read.reporter_lct,
+        "kind": read.kind,
+        "key": read.key,
+        "afterSeq": read.after_seq,
+        "lastSeq": last,
+        "nextAfterSeq": next_after_seq,
+        "receipts": rows,
     }))
 }
 
@@ -42151,5 +42455,658 @@ mod history_witness_tool_tests {
         }
         assert!(reports_shared_state("hestia_witness_history_append"));
         assert!(reports_shared_state("hestia_history_witnesses"));
+    }
+}
+
+/// action_receipt v1 through the MCP tool functions (entity accounts S2a, receipts). The pure
+/// rules are pinned in `super::receipt::tests`; these pin what only the daemon can show: the
+/// reporter comes from the session, hestia assigns a gapless seq under concurrency, only a
+/// conflict is ever a refusal row and only once per key, `observed` is hestia's own reading,
+/// and the read returns rows in seq order.
+#[cfg(test)]
+mod receipt_tool_tests {
+    use super::*;
+    use crate::server::history_witness as hw;
+    use crate::server::receipt as rc;
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+
+    async fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    async fn connect(state: &SharedState, plugin_id: &str) -> String {
+        tool_connect(state, &json!({"plugin_id": plugin_id, "host_agent": "t"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn h(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    async fn append(state: &SharedState, sid: &str, mut args: Value) -> Value {
+        args["session_id"] = json!(sid);
+        tool_receipt_append(state, &args).await.unwrap()
+    }
+
+    /// A well-formed `run` receipt under `key`, exiting `exit`.
+    fn run(key: &str, exit: i64) -> Value {
+        json!({"kind": "run", "key": key, "reported": {
+            "at": "2026-12-01T10:00:00+00:00", "beat": "beat-7", "ok": exit == 0, "exit": exit,
+            "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": 512,
+        }})
+    }
+
+    fn ask(key: &str) -> Value {
+        json!({"kind": "ask", "key": key, "reported": {"subject_sha256": h('c')}})
+    }
+
+    async fn rows_of(state: &SharedState, event_type: &str) -> Vec<crate::storage::chain::ChainEntry> {
+        let s = state.lock().await;
+        let mut rows: Vec<_> =
+            s.recent_chain(10_000).into_iter().filter(|r| r.event_type == event_type).collect();
+        rows.sort_by_key(|r| r.chain_position);
+        rows
+    }
+
+    async fn chain_len(state: &SharedState) -> u64 {
+        state.lock().await.chain_store.len().unwrap()
+    }
+
+    async fn lct(state: &SharedState, plugin_id: &str) -> String {
+        state.lock().await.member_lct(plugin_id).unwrap()
+    }
+
+    async fn read(state: &SharedState, args: Value) -> Value {
+        tool_receipts(state, &args).await.unwrap()
+    }
+
+    fn seqs(r: &Value) -> Vec<u64> {
+        r["receipts"].as_array().unwrap().iter().map(|w| w["event_data"]["seq"].as_u64().unwrap()).collect()
+    }
+
+    fn code(r: &Value) -> &str {
+        r["_hestia_error"]["code"].as_str().unwrap_or("<no error>")
+    }
+
+    async fn begin(state: &SharedState, sid: Option<&str>, tool_name: &str) -> String {
+        let mut args = json!({"tool_name": tool_name});
+        if let Some(sid) = sid {
+            args["session_id"] = json!(sid);
+        }
+        tool_begin_action(state, &args).await.unwrap()["actionId"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_first_receipt_lands_one_v1_row_with_the_session_reporter_at_seq_zero() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        // A row ahead of the receipt, so the link check below has a predecessor to name.
+        state.lock().await.append_chain("test_marker", json!({})).unwrap();
+        let r = append(&state, &sid, run("run:7:0", 3)).await;
+        assert_eq!(r["idempotent"], false, "{r}");
+        let reporter = lct(&state, "legion-being").await;
+        assert_eq!(r["reporterLct"], json!(reporter));
+        assert_eq!(r["seq"], 0);
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(r["receiptEntryHash"], json!(row.hash));
+        assert_eq!(r["recordedAt"], json!(row.timestamp));
+        assert_eq!(row.event_data, json!({
+            "schema": "hestia:action-receipt:v1",
+            "seq": 0,
+            "reported_by": reporter,
+            "caller_basis": "token",
+            "caller_uid": null,
+            "kind": "run",
+            "key": "run:7:0",
+            "about_lct": null,
+            "reported": {
+                "at": "2026-12-01T10:00:00+00:00", "beat": "beat-7", "ok": false, "exit": 3,
+                "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": 512,
+                "action_id": null,
+            },
+            "observed": {"action": null},
+        }));
+        // The existing framing: an ordinary chain row, linked to its predecessor.
+        let s = state.lock().await;
+        let before = s.chain_store.read_from(row.chain_position - 1, 1).unwrap();
+        assert_eq!(row.prev_hash, before[0].hash);
+    }
+
+    #[tokio::test]
+    async fn an_unproven_caller_is_refused_and_nothing_is_written() {
+        let (_dir, state) = test_state().await;
+        let _someone = connect(&state, "legion-being").await;
+        let len_before = chain_len(&state).await;
+        for sid in [None, Some(Uuid::new_v4().to_string())] {
+            let mut args = run("k", 0);
+            if let Some(sid) = sid {
+                args["session_id"] = json!(sid);
+            }
+            let r = tool_receipt_append(&state, &args).await.unwrap();
+            assert_eq!(code(&r), rc::code::UNATTRIBUTED, "{r}");
+        }
+        assert_eq!(chain_len(&state).await, len_before);
+    }
+
+    #[tokio::test]
+    async fn law_can_deny_the_append_as_witness_append() {
+        let (_dir, state) = test_state().await;
+        {
+            let mut s = state.lock().await;
+            s.role_policy_engines.insert(
+                "role:constellation:mesh-worker".into(),
+                crate::policy::PolicyEngine::new(crate::policy::PolicyConfig {
+                    default_policy: crate::policy::PolicyDecision::Allow,
+                    enforce: true,
+                    rules: vec![crate::policy::PolicyRule {
+                        id: "deny-witness".into(),
+                        name: "deny witness".into(),
+                        priority: 0,
+                        decision: crate::policy::PolicyDecision::Deny,
+                        reason: Some("unattended".into()),
+                        r#match: crate::policy::PolicyMatch {
+                            categories: Some(vec!["witness_append".into()]),
+                            ..Default::default()
+                        },
+                    }],
+                }),
+            );
+        }
+        let sid = tool_connect(
+            &state,
+            &json!({"plugin_id": "mw", "host_agent": "t", "role": "role:constellation:mesh-worker"}),
+        )
+        .await
+        .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = append(&state, &sid, run("k", 0)).await;
+        assert_eq!(code(&r), "hestia.policy_denied", "{r}");
+        assert!(rows_of(&state, rc::RECEIPT_EVENT).await.is_empty());
+        let denies = rows_of(&state, "policy_decision").await;
+        assert_eq!(denies.last().unwrap().event_data["tool_name"], "hestia_receipt_append");
+    }
+
+    #[tokio::test]
+    async fn request_witness_cannot_forge_either_receipt_event() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        for et in [rc::RECEIPT_EVENT, rc::REFUSED_EVENT] {
+            let r = tool_request_witness(
+                &state,
+                &json!({"event_type": et, "event_data": {}, "session_id": sid}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code(&r), "hestia.witness_reserved_event", "{et}: {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seq_is_gapless_per_reporter_when_two_reporters_interleave() {
+        let (_dir, state) = test_state().await;
+        let a = connect(&state, "legion-being").await;
+        let b = connect(&state, "legion-claude").await;
+        // Uneven interleaving, other rows between, and a repeat that must not take a seq.
+        let order = [&a, &b, &b, &a, &b, &a, &a, &a, &b];
+        let mut next = std::collections::HashMap::<&String, u64>::new();
+        for (i, sid) in order.into_iter().enumerate() {
+            let r = append(&state, sid, run(&format!("k{i}"), 0)).await;
+            let want = next.entry(sid).or_insert(0);
+            assert_eq!(r["seq"], json!(*want), "append {i}: {r}");
+            *want += 1;
+            state.lock().await.append_chain("test_marker", json!({"i": i})).unwrap();
+            let again = append(&state, sid, run(&format!("k{i}"), 0)).await;
+            assert_eq!((again["idempotent"].clone(), again["seq"].clone()), (json!(true), r["seq"].clone()));
+        }
+        for (plugin, n) in [("legion-being", 5u64), ("legion-claude", 4)] {
+            let reporter = lct(&state, plugin).await;
+            let all = read(&state, json!({"reporter_lct": reporter})).await;
+            assert_eq!(seqs(&all), (0..n).collect::<Vec<_>>(), "{all}");
+            assert_eq!(all["lastSeq"], json!(n - 1));
+            for w in all["receipts"].as_array().unwrap() {
+                assert_eq!(w["event_data"]["reported_by"], json!(reporter));
+            }
+        }
+    }
+
+    /// Assignment and append are one critical section: appends racing on real threads, for
+    /// one reporter through two sessions and for a second reporter, never share a seq.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_appends_by_one_reporter_never_share_a_seq() {
+        let (_dir, state) = test_state().await;
+        let sessions = [
+            connect(&state, "legion-being").await,
+            connect(&state, "legion-being").await,
+            connect(&state, "legion-claude").await,
+        ];
+        const EACH: u64 = 40;
+        let mut tasks = Vec::new();
+        for (n, sid) in sessions.iter().enumerate() {
+            for i in 0..EACH {
+                let (state, sid) = (state.clone(), sid.clone());
+                tasks.push(tokio::spawn(async move {
+                    // Every key twice, racing itself: one of the two is the idempotent repeat.
+                    let args = run(&format!("s{n}:k{}", i / 2), 0);
+                    append(&state, &sid, args).await
+                }));
+            }
+        }
+        for t in tasks {
+            let r = t.await.unwrap();
+            assert!(r.get("_hestia_error").is_none(), "{r}");
+        }
+        // legion-being: two sessions x 20 distinct keys; legion-claude: one x 20.
+        for (plugin, n) in [("legion-being", EACH), ("legion-claude", EACH / 2)] {
+            let reporter = lct(&state, plugin).await;
+            let mut got: Vec<u64> = rows_of(&state, rc::RECEIPT_EVENT)
+                .await
+                .iter()
+                .filter(|r| r.event_data["reported_by"] == json!(reporter))
+                .map(|r| r.event_data["seq"].as_u64().unwrap())
+                .collect();
+            // Chain order IS seq order per reporter: a later row never has an earlier seq.
+            assert!(got.windows(2).all(|w| w[0] < w[1]), "{plugin}: {got:?}");
+            got.sort_unstable();
+            assert_eq!(got, (0..n).collect::<Vec<_>>(), "{plugin}");
+            let all = read(&state, json!({"reporter_lct": reporter})).await;
+            assert_eq!(seqs(&all), (0..n).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exact_repeat_returns_the_first_row_and_appends_nothing() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let first = append(&state, &sid, run("k", 0)).await;
+        let _other = append(&state, &sid, run("k2", 0)).await;
+        let len_before = chain_len(&state).await;
+        let again = append(&state, &sid, run("k", 0)).await;
+        assert_eq!(again["idempotent"], true, "{again}");
+        for f in ["receiptEntryHash", "seq", "recordedAt", "receipt"] {
+            assert_eq!(again[f], first[f], "{f}");
+        }
+        // An explicit null is the same content as an absent field.
+        let mut nulls = run("k", 0);
+        nulls["about_lct"] = Value::Null;
+        nulls["reported"]["action_id"] = Value::Null;
+        assert_eq!(append(&state, &sid, nulls).await["idempotent"], true);
+        // A second session of the same member is the same reporter, so the same repeat.
+        let sid2 = connect(&state, "legion-being").await;
+        let r = append(&state, &sid2, run("k", 0)).await;
+        assert_eq!((r["idempotent"].clone(), r["seq"].clone()), (json!(true), json!(0)));
+        assert_eq!(chain_len(&state).await, len_before, "no row appended");
+        // Another member's same key is its own receipt, at its own seq 0.
+        let other = connect(&state, "nomad-being").await;
+        let r = append(&state, &other, run("k", 0)).await;
+        assert_eq!((r["idempotent"].clone(), r["seq"].clone()), (json!(false), json!(0)));
+    }
+
+    #[tokio::test]
+    async fn a_conflict_is_refused_and_writes_exactly_one_refusal_row_per_key() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let first = append(&state, &sid, run("k", 0)).await;
+        let r = append(&state, &sid, run("k", 1)).await;
+        assert_eq!(code(&r), rc::code::CONFLICT, "{r}");
+        let data = &r["_hestia_error"]["data"];
+        assert_eq!(data["refusalRecorded"], true);
+        assert_eq!(data["detail"]["first_row"], first["receiptEntryHash"]);
+        assert_eq!(data["detail"]["first_seq"], 0);
+        assert_eq!(data["detail"]["differing"], json!(["reported.ok", "reported.exit"]));
+        let refused = rows_of(&state, rc::REFUSED_EVENT).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(data["refusalEntryHash"], json!(refused[0].hash));
+        let reporter = lct(&state, "legion-being").await;
+        assert_eq!(refused[0].event_data, json!({
+            "schema": "hestia:action-receipt:v1",
+            "reported_by": reporter,
+            "code": "receipt.conflict",
+            "message": r["_hestia_error"]["message"],
+            "key": "k",
+            "offered": {"kind": "run", "about_lct": null, "reported": {
+                "at": "2026-12-01T10:00:00+00:00", "beat": "beat-7", "ok": false, "exit": 1,
+                "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": 512,
+                "action_id": null,
+            }},
+            "detail": data["detail"],
+            "caller_basis": "token",
+            "caller_uid": null,
+        }));
+
+        // Later conflicts on the key, with yet other content and from another session of the
+        // member, answer with that one row and write nothing.
+        let len_before = chain_len(&state).await;
+        let sid2 = connect(&state, "legion-being").await;
+        for (sid, exit) in [(&sid, 1), (&sid, 2), (&sid2, 9)] {
+            let r = append(&state, sid, run("k", exit)).await;
+            assert_eq!(code(&r), rc::code::CONFLICT, "{r}");
+            assert_eq!(r["_hestia_error"]["data"]["refusalRecorded"], false);
+            assert_eq!(r["_hestia_error"]["data"]["refusalEntryHash"], json!(refused[0].hash));
+        }
+        assert_eq!(chain_len(&state).await, len_before, "one refusal row per key");
+        // The first receipt stands, the key still answers idempotently, and seq did not move.
+        assert_eq!(append(&state, &sid, run("k", 0)).await["receiptEntryHash"], first["receiptEntryHash"]);
+        assert_eq!(append(&state, &sid, run("k-next", 0)).await["seq"], 1);
+        // A conflict on a second key is that key's own one row.
+        let _ = append(&state, &sid, run("k-next", 5)).await;
+        let _ = append(&state, &sid, run("k-next", 6)).await;
+        assert_eq!(rows_of(&state, rc::REFUSED_EVENT).await.len(), 2);
+        assert_eq!(rows_of(&state, rc::RECEIPT_EVENT).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn every_other_refusal_is_returned_and_not_written() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let reporter = lct(&state, "legion-being").await;
+        let len_before = chain_len(&state).await;
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut a = run("k", 0);
+            f(&mut a);
+            a
+        };
+        let cases = [
+            (with(&|a| a["kind"] = json!("tool_call")), rc::code::UNKNOWN_KIND),
+            (with(&|a| a["key"] = json!("")), rc::code::MISSING_KEY),
+            (with(&|a| { a.as_object_mut().unwrap().remove("key"); }), rc::code::MISSING_KEY),
+            (with(&|a| a["key"] = json!("k".repeat(rc::KEY_MAX + 1))), rc::code::FIELD_TOO_LONG),
+            (with(&|a| a["reported"]["beat"] = json!("b".repeat(10_000))), rc::code::FIELD_TOO_LONG),
+            (with(&|a| a["reported"]["subject_sha256"] = json!(h('A'))), rc::code::MALFORMED_HEX),
+            (with(&|a| a["reported"]["result_sha256"] = json!("00")), rc::code::MALFORMED_HEX),
+            (with(&|a| a["reported"]["exit"] = json!(1i64 << 40)), rc::code::MALFORMED_FIELD),
+            (with(&|a| a["reported"]["action_id"] = json!("nope")), rc::code::MALFORMED_FIELD),
+            (with(&|a| { a["reported"].as_object_mut().unwrap().remove("subject_sha256"); }), rc::code::MISSING_FIELD),
+            (with(&|a| a["about_lct"] = json!(reporter)), rc::code::ABOUT_SELF),
+            // What hestia sets is refused, not honoured.
+            (with(&|a| a["seq"] = json!(41)), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["reported_by"] = json!("lct:web4:member:someone")), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["caller_uid"] = json!(0)), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["observed"] = json!({"action": {"found": true, "same_member": true}})), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["reported"]["same_member"] = json!(true)), rc::code::UNKNOWN_ARGUMENT),
+        ];
+        for (i, (args, want)) in cases.into_iter().enumerate() {
+            let r = append(&state, &sid, args).await;
+            assert_eq!(code(&r), want, "case {i}: {r}");
+            assert_eq!(r["_hestia_error"]["data"]["refusalRecorded"], false, "case {i}");
+            assert!(r.to_string().len() < 4_000, "case {i}: a {}-byte envelope", r.to_string().len());
+        }
+        assert_eq!(chain_len(&state).await, len_before, "no refusal was written");
+        // And the key a refused offer named is still free.
+        assert_eq!(append(&state, &sid, run("k", 0)).await["seq"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_seat_reports_about_a_being_and_the_row_says_whose_word_it_is() {
+        let (_dir, state) = test_state().await;
+        let seat = connect(&state, "legion-claude").await;
+        let being = lct(&state, "legion-being").await;
+        let r = append(&state, &seat, json!({
+            "kind": "seat_run", "key": "seat:req-12", "about_lct": being,
+            "reported": {"subject_sha256": h('d'), "exit": 0, "ok": true},
+        }))
+        .await;
+        assert_eq!(r["idempotent"], false, "{r}");
+        let row = &rows_of(&state, rc::RECEIPT_EVENT).await[0];
+        assert_eq!(row.event_data["about_lct"], json!(being));
+        assert_eq!(row.event_data["reported_by"], json!(lct(&state, "legion-claude").await));
+        // It is the SEAT's receipt: it sits in the seat's sequence, not the being's.
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": being})).await), Vec::<u64>::new());
+        // hestia does not check about_lct: a name no member has is recorded as given.
+        let r = append(&state, &seat, json!({
+            "kind": "seat_run", "key": "seat:req-13", "about_lct": "lct:web4:member:nobody",
+            "reported": {"subject_sha256": h('d')},
+        }))
+        .await;
+        assert_eq!(r["receipt"]["about_lct"], "lct:web4:member:nobody", "{r}");
+        // A seat_run about nobody is refused; the same about_lct under the same key repeats.
+        let r = append(&state, &seat, json!({"kind": "seat_run", "key": "seat:req-14", "reported": {"subject_sha256": h('d')}})).await;
+        assert_eq!(code(&r), rc::code::MISSING_FIELD);
+    }
+
+    /// `observed.action` is hestia's reading of its own records. A reporter can name any
+    /// action id; it cannot make the row say the action was its own, or that one exists.
+    #[tokio::test]
+    async fn observed_action_is_hestias_record_and_cannot_be_forged() {
+        let (_dir, state) = test_state().await;
+        let me = connect(&state, "legion-being").await;
+        let them = connect(&state, "nomad-being").await;
+        let observed = |r: &Value| r["receipt"]["observed"]["action"].clone();
+        let with_action = |key: &str, id: &str| {
+            let mut a = run(key, 0);
+            a["reported"]["action_id"] = json!(id);
+            a
+        };
+
+        // My own action, still in flight.
+        let mine = begin(&state, Some(&me), "Bash").await;
+        let r = append(&state, &me, with_action("mine-open", &mine)).await;
+        assert_eq!(observed(&r), json!({
+            "found": true, "state": "in_flight", "tool_name": "Bash", "same_member": true, "outcome_row": null,
+        }), "{r}");
+
+        // Another member's action: found, and NOT mine.
+        let theirs = begin(&state, Some(&them), "Write").await;
+        let r = append(&state, &me, with_action("theirs-open", &theirs)).await;
+        assert_eq!(observed(&r)["same_member"], false, "{r}");
+        assert_eq!(observed(&r)["tool_name"], "Write");
+
+        // An action begun under no session is nobody's.
+        let orphan = begin(&state, None, "Read").await;
+        let r = append(&state, &me, with_action("orphan", &orphan)).await;
+        assert_eq!((observed(&r)["found"].clone(), observed(&r)["same_member"].clone()), (json!(true), json!(false)));
+
+        // An id hestia never issued.
+        let r = append(&state, &me, with_action("nothing", &Uuid::new_v4().to_string())).await;
+        assert_eq!(observed(&r), json!({"found": false}), "{r}");
+
+        // Once the outcome is recorded the action is read from its `outcome` row.
+        for id in [&mine, &theirs] {
+            let o = tool_record_outcome(&state, &json!({"action_id": id, "success": true})).await.unwrap();
+            assert!(o.get("_hestia_error").is_none(), "{o}");
+        }
+        let outcomes = rows_of(&state, "outcome").await;
+        let r = append(&state, &me, with_action("mine-closed", &mine)).await;
+        assert_eq!(observed(&r), json!({
+            "found": true, "state": "outcome", "tool_name": "Bash", "same_member": true,
+            "outcome_row": outcomes[0].hash,
+        }), "{r}");
+        let r = append(&state, &me, with_action("theirs-closed", &theirs)).await;
+        assert_eq!(observed(&r)["same_member"], false, "{r}");
+        assert_eq!(observed(&r)["outcome_row"], json!(outcomes[1].hash));
+
+        // A repeat keeps the FIRST reading: the row is not rewritten when the record moves.
+        let r = append(&state, &me, with_action("mine-open", &mine)).await;
+        assert_eq!((r["idempotent"].clone(), observed(&r)["state"].clone()), (json!(true), json!("in_flight")));
+
+        // The tool name was caller text at begin: it is cut and made plain on the row.
+        let loud = begin(&state, Some(&me), &"\u{1F600}\"\\\n".repeat(5_000)).await;
+        let r = append(&state, &me, with_action("loud", &loud)).await;
+        assert_eq!(observed(&r)["tool_name"], json!("?".repeat(rc::OBSERVED_TOOL_NAME_MAX)));
+    }
+
+    #[tokio::test]
+    async fn the_read_pages_in_seq_order_filters_by_kind_and_looks_up_by_key() {
+        let (_dir, state) = test_state().await;
+        let a = connect(&state, "legion-being").await;
+        let b = connect(&state, "nomad-being").await;
+        // a: run ask run ask run ask (seq 0..=5), with b's receipts between.
+        for i in 0..6u64 {
+            let args = if i % 2 == 0 { run(&format!("r{i}"), 0) } else { ask(&format!("a{i}")) };
+            assert_eq!(append(&state, &a, args).await["seq"], json!(i));
+            assert_eq!(append(&state, &b, run(&format!("r{i}"), 0)).await["seq"], json!(i));
+        }
+        let ra = lct(&state, "legion-being").await;
+        let all = read(&state, json!({"reporter_lct": ra})).await;
+        assert_eq!(seqs(&all), vec![0, 1, 2, 3, 4, 5], "{all}");
+        assert_eq!((all["lastSeq"].clone(), all["nextAfterSeq"].clone()), (json!(5), Value::Null));
+        // Each row carries the chain hash and hestia's own timestamp.
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        for w in all["receipts"].as_array().unwrap() {
+            let row = rows.iter().find(|r| json!(r.hash) == w["hash"]).expect("a real chain row");
+            assert_eq!(w["timestamp"], json!(row.timestamp));
+            assert_eq!(w["event_data"]["reported_by"], json!(ra));
+        }
+        // after_seq is exclusive, and paging walks the whole sequence with no row twice.
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "after_seq": 2})).await), vec![3, 4, 5]);
+        let mut walked = Vec::new();
+        let mut after = None;
+        loop {
+            let mut args = json!({"reporter_lct": ra, "limit": 4});
+            if let Some(a) = after {
+                args["after_seq"] = json!(a);
+            }
+            let page = read(&state, args).await;
+            walked.extend(seqs(&page));
+            match page["nextAfterSeq"].as_u64() {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        assert_eq!(walked, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(read(&state, json!({"reporter_lct": ra, "limit": 4})).await["nextAfterSeq"], 3);
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "after_seq": 5})).await), Vec::<u64>::new());
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "after_seq": u64::MAX})).await), Vec::<u64>::new());
+        // kind filter, alone and with paging.
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "kind": "ask"})).await), vec![1, 3, 5]);
+        let page = read(&state, json!({"reporter_lct": ra, "kind": "ask", "limit": 2})).await;
+        assert_eq!((seqs(&page), page["nextAfterSeq"].clone()), (vec![1, 3], json!(3)));
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "kind": "ask", "after_seq": 3})).await), vec![5]);
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "kind": "beat"})).await), Vec::<u64>::new());
+        // key lookup: exact, per reporter, and the other filters still apply.
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "key": "a3"})).await), vec![3]);
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "key": "a3", "kind": "run"})).await), Vec::<u64>::new());
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "key": "a3", "after_seq": 3})).await), Vec::<u64>::new());
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": ra, "key": "never"})).await), Vec::<u64>::new());
+        let rb = lct(&state, "nomad-being").await;
+        assert_eq!(seqs(&read(&state, json!({"reporter_lct": rb, "key": "a3"})).await), Vec::<u64>::new());
+        // An unknown reporter has nothing; a malformed read is refused; reads record nothing.
+        let none = read(&state, json!({"reporter_lct": "lct:nobody"})).await;
+        assert_eq!((seqs(&none), none["lastSeq"].clone()), (Vec::<u64>::new(), Value::Null));
+        let len_before = chain_len(&state).await;
+        for (args, want) in [
+            (json!({}), rc::code::MISSING_REPORTER),
+            (json!({"reporter_lct": ra, "kind": "x"}), rc::code::UNKNOWN_KIND),
+            (json!({"reporter_lct": ra, "limit": 0}), rc::code::MALFORMED_LIMIT),
+            (json!({"reporter_lct": ra, "after_seq": "2"}), rc::code::MALFORMED_SEQ),
+            (json!({"reporter_lct": ra, "entity_lct": ra}), rc::code::UNKNOWN_ARGUMENT),
+        ] {
+            assert_eq!(code(&read(&state, args.clone()).await), want, "{args}");
+        }
+        let mut wide = json!({"reporter_lct": ra});
+        for i in 0..1_000 {
+            wide[format!("{i:04}{}", "z".repeat(2_000))] = json!(i);
+        }
+        let r = read(&state, wide).await;
+        assert_eq!(code(&r), rc::code::UNKNOWN_ARGUMENT);
+        assert!(r.to_string().len() < 4_000, "a {}-byte envelope", r.to_string().len());
+        assert_eq!(chain_len(&state).await, len_before, "reads record nothing");
+    }
+
+    /// One read examines at most READ_LIMIT_MAX seqs: a kind filter over a long run of other
+    /// kinds returns nothing yet, and says where to continue.
+    #[tokio::test]
+    async fn a_filtered_read_is_bounded_and_says_where_to_continue() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let n = hw::READ_LIMIT_MAX + 5;
+        for i in 0..n {
+            assert_eq!(append(&state, &sid, run(&format!("r{i}"), 0)).await["seq"], json!(i));
+        }
+        assert_eq!(append(&state, &sid, ask("the-ask")).await["seq"], json!(n));
+        let reporter = lct(&state, "legion-being").await;
+        let first = read(&state, json!({"reporter_lct": reporter, "kind": "ask"})).await;
+        assert_eq!(seqs(&first), Vec::<u64>::new(), "bounded scan");
+        assert_eq!(first["lastSeq"], json!(n));
+        assert_eq!(first["nextAfterSeq"], json!(hw::READ_LIMIT_MAX - 1));
+        let second = read(&state, json!({"reporter_lct": reporter, "kind": "ask", "after_seq": first["nextAfterSeq"]})).await;
+        assert_eq!((seqs(&second), second["nextAfterSeq"].clone()), (vec![n], Value::Null));
+        // Unfiltered, the same call returns the full page and the same continuation.
+        let page = read(&state, json!({"reporter_lct": reporter})).await;
+        assert_eq!(seqs(&page).len() as u64, hw::READ_LIMIT_MAX);
+        assert_eq!(page["nextAfterSeq"], json!(hw::READ_LIMIT_MAX - 1));
+    }
+
+    /// The stated bounds, on rows the daemon actually wrote from the largest admitted input.
+    #[tokio::test]
+    async fn every_written_row_is_under_its_stated_byte_bound() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let action = begin(&state, Some(&sid), &"\u{1F600}\"\\\n".repeat(5_000)).await;
+        tool_record_outcome(&state, &json!({"action_id": action, "success": false})).await.unwrap();
+        let worst = |exit: i64| json!({
+            "kind": "seat_run", "key": "k".repeat(rc::KEY_MAX), "about_lct": "l".repeat(rc::ABOUT_LCT_MAX),
+            "reported": {
+                "at": "t".repeat(rc::AT_MAX), "beat": "b".repeat(rc::BEAT_MAX), "ok": false, "exit": exit,
+                "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": u64::MAX,
+                "action_id": action,
+            },
+        });
+        let r = append(&state, &sid, worst(rc::EXIT_MIN)).await;
+        assert_eq!(r["receipt"]["observed"]["action"]["state"], "outcome", "{r}");
+        let c = append(&state, &sid, worst(rc::EXIT_MIN + 1)).await;
+        assert_eq!(code(&c), rc::code::CONFLICT, "{c}");
+        // Anything larger is refused before it is a row.
+        let len_before = chain_len(&state).await;
+        let z = "z".repeat(100_000);
+        let big = json!({"kind": "run", "key": z, "about_lct": z, "reported": {"at": z, "beat": z, "subject_sha256": z}});
+        assert_eq!(code(&append(&state, &sid, big).await), rc::code::FIELD_TOO_LONG);
+        assert_eq!(chain_len(&state).await, len_before);
+        for (event, bound) in [(rc::RECEIPT_EVENT, rc::ROW_BYTES_MAX), (rc::REFUSED_EVENT, rc::REFUSAL_ROW_BYTES_MAX)] {
+            let rows = rows_of(&state, event).await;
+            assert_eq!(rows.len(), 1, "{event}");
+            let len = serde_json::to_string(&rows[0].event_data).unwrap().len();
+            assert!(len < bound, "{event}: a {len}-byte row, bound {bound}");
+        }
+    }
+
+    /// The advertised arguments are exactly the honoured ones, both tools strict, at both
+    /// levels of the append.
+    #[test]
+    fn the_schemas_advertise_exactly_the_honoured_keys() {
+        let tools = hestia_tools();
+        let keys_of = |schema: &Value| -> Vec<String> {
+            let mut k: Vec<String> = schema["properties"].as_object().unwrap().keys().cloned().collect();
+            k.sort_unstable();
+            k
+        };
+        let sorted = |keys: &[&str]| -> Vec<String> {
+            let mut k: Vec<String> = keys.iter().map(|s| s.to_string()).collect();
+            k.sort_unstable();
+            k
+        };
+        for (name, accepted, required) in [
+            ("hestia_receipt_append", rc::APPEND_ACCEPTED_KEYS, &["kind", "key"][..]),
+            ("hestia_receipts", rc::READ_ACCEPTED_KEYS, &["reporter_lct"][..]),
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).expect("advertised");
+            let schema = Value::Object((*tool.input_schema).clone());
+            let advertised = keys_of(&schema);
+            assert_eq!(advertised, sorted(accepted), "{name}");
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(schema["required"], json!(required));
+            for set_by_hestia in ["seq", "reported_by", "caller_uid", "caller_basis", "observed"] {
+                assert!(!advertised.iter().any(|k| k == set_by_hestia), "{name}: {set_by_hestia}");
+            }
+            if name == "hestia_receipt_append" {
+                let reported = &schema["properties"]["reported"];
+                assert_eq!(keys_of(reported), sorted(rc::REPORTED_KEYS));
+                assert_eq!(reported["additionalProperties"], false);
+                assert_eq!(schema["properties"]["kind"]["enum"], json!(rc::KINDS));
+            }
+        }
+        assert!(reports_shared_state("hestia_receipt_append"));
+        assert!(reports_shared_state("hestia_receipts"));
     }
 }

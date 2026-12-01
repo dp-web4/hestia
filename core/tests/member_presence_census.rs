@@ -357,6 +357,25 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
     ("server/handler.rs::tool_witness_history_append", &[
         "let Some(entity_lct) = s.member_lct(&who.plugin_id) else {",
     ], SiteClass::Naming),
+    // ADDED 2026-12-01 (legion-claude, action_receipt v1 / entity accounts S2a receipts). NAMES
+    // the reporter of a receipt (`reported_by`, and the per-reporter seq and key spaces), from
+    // the PROVEN session's plugin_id (never an argument); `None` (a synthetic member) refuses
+    // and records nothing. Two aliases of one member keep separate receipt sequences, as they
+    // keep separate witness sequences. Naming.
+    ("server/handler.rs::tool_receipt_append", &[
+        "let Some(reporter_lct) = s.member_lct(&who.plugin_id) else {",
+    ], SiteClass::Naming),
+    // ADDED 2026-12-01 (legion-claude, same change). NAMES the member an in-flight action was
+    // begun under, from the action's own session. The derived name IS compared, with the
+    // reporter's (`same_member: begun_by.as_deref() == Some(reporter_lct)`), and that is why
+    // this note exists: the comparison is RECORDED on the receipt row as `observed.action.
+    // same_member` and decides nothing — both results append the same receipt, refuse nothing
+    // and return the same reply shape. Filed Naming on that reading; a reader who makes
+    // `same_member` refuse or admit anything has made this a Predicate and must re-file it.
+    // An alias of the reporter's member reads `false` here (names are compared, not members).
+    ("server/handler.rs::observed_receipt_action", &[
+        "let begun_by = s.sessions.get(&action.session_id).and_then(|sess| s.member_lct(&sess.plugin_id));",
+    ], SiteClass::Naming),
     // ADDED 2026-07-28 (claude-code, #84 — the RDF projection). The census went red on this
     // site the moment it was written, which is the instrument working: it scheduled the
     // judgment call on the author, at write time, before the PR merged.
