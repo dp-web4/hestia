@@ -6002,12 +6002,15 @@ async fn tool_receipt_append(state: &SharedState, args: &Value) -> ToolResult {
             let about_key = rc::about_key(subject, about_n);
             let observed =
                 observed_receipt_action(&s, &reporter_lct, offer.reported.action_id.as_deref())?;
-            let row = s.append_chain_once_aliased(
+            let (row, inserted) = s.append_chain_once_aliased(
                 &rc::seq_key(&reporter_lct, seq),
                 &[key_key.as_str(), about_key.as_str()],
                 rc::RECEIPT_EVENT,
                 rc::receipt_data(&reporter_lct, seq, &offer, observed),
             )?;
+            // `seq` is fresh under the lock, so a replay here means the gallop is wrong: say
+            // so rather than answer `idempotent: false` with someone else's row.
+            anyhow::ensure!(inserted, "receipt seq key {seq} for {reporter_lct} already bound");
             return Ok(receipt_reply(&reporter_lct, &row, false));
         }
     };

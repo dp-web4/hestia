@@ -74,6 +74,9 @@
 //! a being finds its own rows and its seat's rows about it in one walk. With both selectors
 //! the reporter's index is walked and filtered. `since` compares hestia's own row time,
 //! never `reported.at`.
+//! `about_lct` is compared as written: hestia does not canonicalize it, so the about index
+//! joins only when the reporter spells the subject exactly as the subject's own rows'
+//! `reported_by` does (a seat should copy it from there).
 //!
 //! **Rules for a reader that decides something** (hestia enforces none of these):
 //!
