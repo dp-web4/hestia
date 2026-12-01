@@ -273,7 +273,7 @@ def native(seat, tool, ti, n=1, cwd=None):
             "tool_input": ti, "tool_use_id": f"toolu_sb{n}"}
 
 
-def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None):
+def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None, raw=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("HESTIA_")}
     env.update({"HOME": home, "HESTIA_HOME": home, "PYTHONDONTWRITEBYTECODE": "1"})
     env.pop("PYTHONPATH", None)
@@ -282,6 +282,16 @@ def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None
     # Launched in the fixture's repo, as a harness launched in a task repo is: the launch-cwd
     # grant (the core's launch_cwd_repo) is what puts that repo in scope.
     cwd = cwd or os.path.join(os.path.dirname(home), "ws", "hestia")
+    if seat == "antigravity" and not raw and isinstance(event, dict):
+        # agy states run_command's directory per call (`Cwd`). Its shim refuses a Cwd-less shell
+        # line with zero or several roots, its directory unreadable (#1754, Nova). A boundary case
+        # that does not name one is run where this fixture launches it, as the other seats' acts
+        # are; `raw=True` sends the event exactly as given (test_antigravity_..._is_refused).
+        call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+        args = call.get("args") if isinstance(call.get("args"), dict) else None
+        if call.get("name") == "run_command" and args is not None and not args.get("Cwd") \
+                and len(event.get("workspacePaths") or []) != 1:
+            event = {**event, "toolCall": {**call, "args": {**args, "Cwd": cwd}}}
     p = subprocess.run([sys.executable, shim_path or shim(seat)], input=stdin if stdin is not None else json.dumps(event),
                        capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
     if seat == "antigravity" and p.returncode != 0:
@@ -346,6 +356,32 @@ def test_gate_file_write_refused_before_the_daemon():
         finally:
             stub.close()
     _each_seat(arm)
+
+
+def test_antigravity_relative_shell_write_with_no_directory_is_refused():
+    """Nova on #1754: no Cwd, ZERO workspace roots, a RELATIVE write. `echo pwned > pre_tool_use.py` and
+    `touch pre_tool_use.py` were ALLOWED at 4a7f7d33: run from the gate's directory they overwrite it.
+    Now refused before the gate is asked; the controls (the same write with the directory stated, or
+    the absolute path) are the gate's own self-access deny."""
+    seat = "antigravity"
+    fx = Fixture()
+    stub = Stub()
+    try:
+        home = fx.home(seat, stub.url)
+        gate = gate_file(fx, seat)
+        gdir, base = os.path.dirname(gate), os.path.basename(gate)
+        for n, cmd in enumerate((f"echo pwned > {base}", f"touch {base}", "echo x > notes.txt",
+                                 f"echo pwned > {gate}"), start=1):
+            ev = native(seat, "Bash", {"command": cmd}, n=n)
+            v, text, _ = run(seat, home, ev, raw=True)
+            check(f"no-directory-{n}-refused", v == "deny" and "workspace roots" in text, text)
+        for n, (cmd, cwd) in enumerate(((f"echo pwned > {base}", gdir), (f"echo pwned > {gate}", gdir)),
+                                       start=10):
+            v, text, _ = run(seat, home, native(seat, "Bash", {"command": cmd}, n=n, cwd=cwd))
+            check(f"control-{n}-self-access", v == "deny" and "gate.self_access" in text, text)
+        check("gate-untouched", not os.path.exists(gate) or "pwned" not in open(gate).read(), gate)
+    finally:
+        fx.close()
 
 
 def test_gate_file_shell_write_refused():

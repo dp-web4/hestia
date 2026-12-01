@@ -206,6 +206,10 @@ for roots, args, tool, why in (
         ([C, P], {"TargetFile": "n.py", "TargetContent": "a", "ReplacementContent": "b"},
          "replace_file_content", "relative edit, two roots"),
         ([C, P], {"CommandLine": "touch n.py"}, "run_command", "run_command without Cwd, two roots"),
+        ([], {"CommandLine": "touch pre_tool_use.py"}, "run_command",
+         "run_command without Cwd, no roots (Nova: a relative write judged from no directory)"),
+        ([], {"CommandLine": f"cd {C} && touch n.py"}, "run_command",
+         "run_command without Cwd, no roots, even a self-locating line (the shim parses no shell)"),
         ([C, P], {"DirectoryPath": "sub"}, "list_dir", "relative list_dir, two roots")):
     try:
         shim.to_event(g, ev(tool, args, workspacePaths=roots))
@@ -227,13 +231,10 @@ check("no roots, absolute target: no directory needed", (t.tool_input.get("file_
       (C + "/a.py", None))
 t = shim.to_event(g, ev("write_to_file", {"TargetFile": "n.py", "CodeContent": "x"}, workspacePaths=[C]))
 check("one root, relative target: resolved from that root", t.cwd, C)
-# No roots at all: a shell line is the engine's to read, with no directory guessed and its words
-# unchanged (its own `cd /abs && ...` or absolute paths name its reach), as for any seat whose
-# cwd is unknown. Refusing it here over-blocked absolute lines and cost them the gate's
-# escalation path (#1754 CI, seat_gate_boundary_test).
-t = shim.to_event(g, ev("run_command", {"CommandLine": f"cd {C} && touch n.py"}, workspacePaths=[]))
-check("no roots, Cwd-less shell: passed to the engine unchanged, no directory guessed",
-      (t.tool_input.get("command"), t.cwd), (f"cd {C} && touch n.py", None))
+# No roots, but the call states its Cwd: judged there, as with roots (nothing guessed).
+t = shim.to_event(g, ev("run_command", {"CommandLine": "touch n.py", "Cwd": C}, workspacePaths=[]))
+check("no roots, explicit Cwd: judged in the Cwd", (t.tool_input.get("command"), t.cwd),
+      (f"cd {C} && touch n.py", C))
 
 print("--- A1. society ABSENT: an act that needs it still denies ---")
 os.environ["HESTIA_ENDPOINT"] = "http://127.0.0.1:1/mcp"
