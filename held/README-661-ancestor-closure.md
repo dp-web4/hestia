@@ -2,7 +2,11 @@
 
 | file | sha256 |
 |---|---|
-| `32477248aa1595e899e38ef33a6ccdb06b3709bd418c8eefb9f30b732e9a80d5.patch` | `32477248aa1595e899e38ef33a6ccdb06b3709bd418c8eefb9f30b732e9a80d5` (base main `5be95c504b0cc7bb4aa2ba38ee7cf81c9d793667`) |
+| `8ae8a3ee84f8d08368c66751f44a0c2181d00fdd5984932e8377cc3ab134125b.patch` | `8ae8a3ee84f8d08368c66751f44a0c2181d00fdd5984932e8377cc3ab134125b` (base main `ffb877679919cf4a6a523db5e0d0d50514b706d9`) |
+
+**Re-cut 2026-12-01 on main `ffb87767`** (was `32477248…80d5` on `5be95c50`; that was the re-cut described below). #1754 added the antigravity seat (a sixth `hooks-gt` manifest and two entries in the closure's own tables), so the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ, and the patch now carries six manifests. Reviews of the logic carry over; the hash to apply is this one. It is now nine patch files.
+
+Re-run on this base: the patched `hestia_governance_closure_test.py` (PASS, 40 tests; the same file fails on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 26 + 31x4, `claim_self_write_test` 45/45; the eight closure suites; `git apply --check`. Counts further down that say five manifests, eight files or 18 tests x 4 seats describe the previous base.
 
 This is a re-cut. The previous hash (`1cd61d06…4b1d`, base `59f2478e`) is superseded: it rooted `git -C`
 pathspecs for `checkout` only, so `git -C <root> restore -- .` and `git -C <root> rm -r -- .` still read `none`
