@@ -407,6 +407,14 @@ pub struct GovernanceRefusal {
     /// The daemon-resolved MCP session that recorded this refusal, when it was proven.
     /// Kept apart from `claim_args`, whose session belongs to a later deliberate escalation.
     pub asker_session_id: Option<String>,
+    /// The harness session that was refused (`host_session_id` DERIVED from the proven session
+    /// above at refusal time, never the caller's assertion). It is the session that will
+    /// re-issue the write, so an escalation opened from a caller with none of its own (the
+    /// `hestia gate escalate` CLI) records THIS as its asker session (#1760): without it, the
+    /// re-issue could never observe the grant (`observe_reissue` keys on the asker session),
+    /// and every approval ruled more than APPROVAL_CLAIM_WINDOW_SECS before the re-issue was
+    /// refused until something polled it.
+    pub asker_host_session_id: Option<String>,
     pub reissues: u32,
     pub refused_at: u64,
     pub expires_at: u64,

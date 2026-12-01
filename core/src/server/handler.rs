@@ -21943,6 +21943,72 @@ mod tests {
         assert_eq!(mine["escalation_id"], json!(id), "{mine}");
     }
 
+    /// #1760: THE FLOW MEMBERS ACTUALLY TAKE. The gate's claim is refused under the asker's
+    /// harness session; the member escalates with `hestia gate escalate`, whose CLI session
+    /// carries NO host session; the operator rules 900 s before the re-issue (the claim window
+    /// has lapsed); the hook re-issues the act byte for byte. That re-issue must claim the grant.
+    /// Before #1760 the escalation recorded no asker session, `observe_reissue` matched nothing,
+    /// and the re-issue was refused until a poll re-armed the window: measured on cbp
+    /// 2026-11-30 on four approvals in a row. A sibling session's re-issue still claims nothing
+    /// (#732), and the CLI's own escalating session is not made the asker.
+    #[tokio::test]
+    async fn a_cli_escalated_grant_is_claimed_by_the_refused_sessions_exact_reissue() {
+        use crate::server::gate_escalation::{now_secs, Channel};
+        let (_dir, shared) = make_shared_state();
+        let connect = |hs: Option<&'static str>| {
+            let shared = shared.clone();
+            async move {
+                let mut args = json!({ "plugin_id": "claude-code", "host_agent": "h" });
+                if let Some(h) = hs {
+                    args["host_session_id"] = json!(h);
+                }
+                tool_connect(&shared, &args).await.unwrap()["sessionId"].as_str().unwrap().to_string()
+            }
+        };
+        let asker = connect(Some("hs-asker")).await;
+        let sibling = connect(Some("hs-sibling")).await;
+        let cli = connect(None).await; // `hestia gate escalate`: hestia_connect without a host session
+        const ACT: &str = "Bash: cd /tmp/wt && git apply /tmp/gt.patch";
+        let claim = |sid: &str, inv: &str| json!({
+            "plugin_id": "claude-code", "session_id": sid, "tool_name": "Bash",
+            "marker": "hestia_governance_closure.py", "reason": ACT, "invocation_key": inv,
+        });
+
+        let refused = tool_gate_escalation_claim(&shared, &claim(&asker, "inv-refused")).await.unwrap();
+        assert_eq!(refused["not_asked"], json!(true), "fixture: the gate records a refusal: {refused}");
+        let opened = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "claude-code", "session_id": cli, "refusal_id": refused["refusal_id"],
+            "reason": "test: escalated from the CLI, as members do",
+        })).await.unwrap();
+        let id = opened["escalation_id"].as_str().unwrap_or_else(|| panic!("opened: {opened}")).to_string();
+        {
+            let mut s = shared.lock().await;
+            let e = s.gate_escalations.get(&id).unwrap();
+            assert_eq!(e.host_session_id.as_deref(), Some("hs-asker"),
+                       "the asker session is the REFUSED one, not the CLI's (which has none): {e:?}");
+            s.gate_escalations
+                .decide(&id, true, "operator", "role:constellation:sovereign",
+                        Channel::OperatorSession, None, Some("k"), now_secs() - 900)
+                .expect("the sovereign channel approves");
+            let e = s.gate_escalations.get(&id).unwrap();
+            assert!(e.observed_at.is_none() && !e.is_claimable(now_secs()),
+                    "precondition: ruled 900 s ago, lapsed, unobserved");
+        }
+
+        let sib = tool_gate_escalation_claim(&shared, &claim(&sibling, "inv-sibling")).await.unwrap();
+        assert_ne!(sib["claimed"], json!(true), "a sibling session's re-issue claimed the asker's grant: {sib}");
+        {
+            let s = shared.lock().await;
+            let e = s.gate_escalations.get(&id).unwrap();
+            assert!(e.observed_at.is_none() && e.consumed_at.is_none(), "untouched by the sibling: {e:?}");
+        }
+
+        let mine = tool_gate_escalation_claim(&shared, &claim(&asker, "inv-reissue")).await.unwrap();
+        assert_eq!(mine["claimed"], json!(true),
+                   "the refused session's first byte-identical re-issue must claim the grant: {mine}");
+        assert_eq!(mine["escalation_id"], json!(id), "{mine}");
+    }
+
     /// THE CLAIMABLE REPLY STATES THE ANCHOR ITS OWN CALL USES (GPT review of #613 @ dd3f1b1).
     ///
     /// `hestia_gate_escalation_claimable` observes the asking session's own grants before it
@@ -32634,6 +32700,10 @@ async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolRe
 struct GovEscalation {
     refusal_id: String,
     member_reason: String,
+    /// The refused harness session (`GovernanceRefusal::asker_host_session_id`): the session
+    /// whose byte-identical re-issue the approval is for. Recorded as the escalation's asker
+    /// session when the escalating call proves none of its own (#1760).
+    refused_host_session_id: Option<String>,
 }
 
 /// CLAIM, AND NOTHING ELSE UNLESS ASKED (dp, 2026-11-05: "auto escalation should be
@@ -33118,6 +33188,7 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
                 .as_ref()
                 .and_then(|who| who.session_uuid)
                 .map(|uuid| uuid.to_string()),
+            asker_host_session_id: proven_host_session_id.clone(),
             request_key: request_key.as_deref(),
             reclaim_refused,
             bar_shortfall,
@@ -33192,10 +33263,22 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
             // doctrine the claimed row's host_session_id follows, ten lines up),
             // `gate_path` the caller's self-report and recorded as exactly that.
             // Recorded before the witness, same ordering rule as `invite`.
+            // THE ASKER SESSION IS THE REFUSED ONE (#1760). A deliberate escalation from a caller
+            // that proves no harness session of its own (the `hestia gate escalate` CLI connects
+            // with none) records the session the gate refused, derived when the refusal was
+            // recorded. Without it the escalation carried no asker session, `observe_reissue`
+            // (which keys on it) could never match the hook's byte-identical re-issue, and every
+            // approval ruled more than a claim window before that re-issue was refused until a
+            // poll re-armed it (measured on cbp 2026-11-30: 21f8a606, c1ebd90f, ff81bdb7,
+            // 15318f01 -- each needed a poll, then a second re-issue). A caller that does prove
+            // a session keeps its own, exactly as before.
+            let asker_host_session = proven_host_session_id.as_deref().or_else(|| {
+                escalation.as_ref().and_then(|g| g.refused_host_session_id.as_deref())
+            });
             s.gate_escalations.record_seat_keys(
                 &esc.id,
                 gate_path.as_deref(),
-                proven_host_session_id.as_deref(),
+                asker_host_session,
                 proven_asker
                     .as_ref()
                     .and_then(|who| who.session_uuid)
@@ -33383,6 +33466,8 @@ struct GovernanceRefusalDraft<'a> {
     payload_sha256: Option<&'a str>,
     claim_args: &'a Value,
     asker_session_id: Option<String>,
+    /// The refused harness session, derived from the proven session (#1760).
+    asker_host_session_id: Option<String>,
     request_key: Option<&'a str>,
     reclaim_refused: Option<&'static str>,
     bar_shortfall: Option<Value>,
@@ -33426,6 +33511,7 @@ fn record_governance_refusal(s: &mut super::state::ServerState, now: u64, d: Gov
         marker: d.marker.to_string(),
         claim_args,
         asker_session_id: d.asker_session_id,
+        asker_host_session_id: d.asker_host_session_id,
         reissues,
         refused_at: now,
         expires_at,
@@ -33542,6 +33628,7 @@ pub(crate) async fn tool_gate_escalation_escalate(state: &SharedState, args: &Va
     gate_escalation_claim_inner(state, &inner, Some(GovEscalation {
         refusal_id: refusal.id.clone(),
         member_reason: reason,
+        refused_host_session_id: refusal.asker_host_session_id.clone(),
     })).await
 }
 
