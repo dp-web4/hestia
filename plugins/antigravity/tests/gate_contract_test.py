@@ -6,7 +6,8 @@ Google's documentation (antigravity.google/docs/hooks, /docs/build-plugins). Thi
 the adapter does with that contract, in four parts:
 
   A. TRANSLATION INTO THE LAW. antigravity's REAL event shape (camelCase `toolCall: {name, args}`,
-     PascalCase argument keys, no cwd, no session id) runs through the shim's REAL `to_event` into
+     PascalCase argument keys, a top-level `cwd` and `conversationId` (CLI, measured 2026-12-01),
+     no per-call `Cwd` on the CLI) runs through the shim's REAL `to_event` into
      the REAL `hestia_single_gate.decide`. Out-of-scope reach, credentials and egress must deny
      under antigravity's own tool names exactly as they do under the lineage names; in-scope work
      must allow (on an engine where an over-strict guess blocks work, not over-blocking matters
@@ -232,7 +233,22 @@ check("a relative Path resolves from the event's cwd", (t.tool_input.get("file_p
 # keys (an MCP tool's own) and non-path PascalCase keys are left alone.
 for name, args, why in (("move_file", {"SourcePath": C + "/a", "DestinationPath": "/etc/x"}, "SourcePath"),
                         ("new_tool", {"TargetDirectory": C}, "TargetDirectory"),
-                        ("read_file", {"Path": C + "/a", "OutputFile": "/etc/x"}, "a known tool, one unknown key")):
+                        ("read_file", {"Path": C + "/a", "OutputFile": "/etc/x"}, "a known tool, one unknown key"),
+                        # The other end of a two-path verb, under names with no path suffix (the
+                        # review of #1770: each of these translated with the gate file unread).
+                        ("move_file", {"Path": C + "/a", "Destination": C + "/gate.py"}, "unknown verb, Destination"),
+                        ("copy_file", {"Source": C + "/a", "Destination": C + "/gate.py"}, "unknown verb, Source"),
+                        ("rename_file", {"Path": C + "/a", "NewName": C + "/gate.py"}, "unknown verb, NewName"),
+                        ("symlink_file", {"Path": C + "/a", "Target": C + "/gate.py"},
+                         "unknown verb, Target is not filed as an edit's payload"),
+                        ("new_tool", {"Path": C + "/a", "Onto": C + "/gate.py"},
+                         "a name outside every list, an absolute value"),
+                        ("new_tool", {"Path": C + "/a", "Onto": "~/x"}, "a name outside every list, a home value"),
+                        ("write_file", {"Path": C + "/a", "Content": "x", "Target": C + "/gate.py"},
+                         "a known write, Target is an edit's word only"),
+                        ("write_file", {"Path": C + "/a", "Content": "x", "Destination": C + "/b"},
+                         "a known tool, Destination"),
+                        ("read_file", {"Path": C + "/a", "To": C + "/b"}, "a known tool, To")):
     try:
         shim.to_event(g, cli(name, args))
         check(f"refused: unknown path-like key ({why})", "accepted", "ValueError")
@@ -251,6 +267,13 @@ run("CLI write_file at the seat's own gate is refused (it was allowed: no path r
     cli("write_file", {"Path": gate_file, "Content": "pwned", "Overwrite": True}), "deny")
 run("CLI edit_file at the seat's own gate is refused",
     cli("edit_file", {"Path": gate_file, "Target": "a", "Replacement": "b"}), "deny")
+# An UNKNOWN verb whose only keys are ones the table knows translates, and the law still refuses
+# it at the gate file: the closure reads a path under a tool it does not know as a write (Nova's
+# question on #1770, answered by mcnugget-claude's measurement; pinned here at the real gate).
+run("unknown verb delete_file{Path} at the seat's own gate is refused by the law",
+    cli("delete_file", {"Path": gate_file}), "deny")
+run("unknown verb remove_file{AbsolutePath} at the seat's own gate is refused by the law",
+    cli("remove_file", {"AbsolutePath": gate_file}), "deny")
 run("CLI read_file of an out-of-scope repo is refused", cli("read_file", {"Path": P + "/notes.md"}), "deny")
 run("CLI write_file into an out-of-scope repo is refused",
     cli("write_file", {"Path": P + "/x.md", "Content": "x", "Overwrite": True}), "deny")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: a0d538e3e620f331a4a4fc8cb65909843274a7d7efe43c35781acd93868d43a9  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: c934125831210be4fded6e453aeb90afd4783341fc39ac7bc141390ac4096c92  (published ground truth; manifest: hooks-gt)
 """Hestia PreToolUse gate for Google Antigravity CLI (`agy`): the certified shim (#1746).
 
 This file is `plugins/_template/shim_template.py` with this harness's data and adapters. It
@@ -285,14 +285,26 @@ def to_event(gate, raw):
                    "TargetContent": "old_string", "ReplacementContent": "new_string",
                    "DirectoryPath": "path", "SearchDirectory": "path", "SearchPath": "path",
                    "Pattern": "pattern", "Query": "pattern", "Url": "url"}
-    # A PascalCase key that reads as a path and is in NEITHER table is a vocabulary this shim does
-    # not know. Passed through, the law finds no path under it and allows the act unjudged, which
-    # is how the CLI's `Path` went by. It is refused, as anything untranslatable is. (PascalCase is
-    # this harness's own argument spelling; an MCP tool's lower/camelCase keys are not touched.)
-    unknown = sorted(k for k in args if isinstance(k, str) and k[:1].isupper()
+    # A PascalCase key in NEITHER table is a vocabulary this shim does not know. Passed through,
+    # the law finds no path under it and allows the act unjudged, which is how the CLI's `Path`
+    # went by. (PascalCase is this harness's own argument spelling; an MCP tool's lower/camelCase
+    # keys are not touched.) An untranslated key is refused on either of two readings, the second
+    # from the review of #1770 (Nova, mcnugget-claude: `move_file {Path, Destination: <gate>}`
+    # translated with the gate file unread):
+    #   its NAME reads as a path or as the other end of a move (`Destination`, `NewName`, `To`);
+    #   its VALUE is an absolute or home path, whatever the name.
+    # Not every untranslated key: agy's own non-file tools (browser_click {Selector}) carry keys
+    # this shim has no reason to know, and refusing them all would refuse the tools.
+    # `Target` is an edit's old text and nothing else: under any other tool it is untranslated,
+    # never filed as payload, where a destination would ride past the law.
+    if lineage_tool.get(tool) != "Edit":
+        lineage_arg.pop("Target")
+    reach = ("path", "paths", "file", "files", "dir", "directory", "directories", "folder",
+             "destination", "dest", "source", "src", "target", "name", "location", "output")
+    unknown = sorted(k for k, v in args.items() if isinstance(k, str) and k[:1].isupper()
                      and k not in lineage_arg and k != "Cwd"
-                     and k.lower().endswith(("path", "paths", "file", "files", "dir",
-                                             "directory", "directories", "folder")))
+                     and (k in ("To", "From", "Into", "Out") or k.lower().endswith(reach)
+                          or (isinstance(v, str) and (os.path.isabs(v) or v.startswith("~")))))
     if unknown:
         raise ValueError(
             f"{tool} carries {unknown[0]!r}, a path-like argument this shim has no translation "
