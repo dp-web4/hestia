@@ -295,6 +295,9 @@ pub struct ScopeRequestExt {
     /// invited to rule a gate-opened request (mesh `review_request` notices).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invited_peers: Vec<String>,
+    /// The asker abandoned a still-pending request (#1297). This can only narrow scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<ScopeRevocation>,
     /// For a request a PEER decided: `{"arbiter", "asker", "asker_basis", "independence"}` — the
     /// NOT-SAME basis the ruling rested on. `None` for an operator ruling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,7 +427,7 @@ pub struct RetirementCommit {
     pub delegations: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScopeRevocation {
     pub at: u64,
     pub by: String,
@@ -482,6 +485,9 @@ impl ScopeRequest {
     /// channel already rules. Silence has to decide the same way everywhere or members will
     /// learn that waiting is a strategy.
     pub fn status(&self, now: u64) -> &'static str {
+        if self.ext.withdrawn.is_some() {
+            return "withdrawn";
+        }
         if self.revoked.is_some() {
             return "revoked";
         }
@@ -4324,5 +4330,20 @@ mod scope_peer_window_tests {
     fn a_request_no_peer_was_invited_to_was_always_the_operators() {
         assert_eq!(scope_decided_by(true, 0, 1_000, 1_001, 1_800), ("operator", false));
         assert_eq!(scope_decided_by(false, 3, 1_000, 1_001, 1_800), ("operator", false));
+    }
+}
+
+/// #1743 step 1: `path_form`'s POSIX dialect must not change what a grant means on Linux. It lives
+/// here because `state` is private to `server`.
+#[cfg(test)]
+mod path_form_agreement {
+    use super::normalize_scope_path;
+    use crate::path_form::{canonical, Dialect};
+
+    #[test]
+    fn the_posix_form_agrees_with_normalize_scope_path_on_absolute_paths() {
+        for raw in ["/a//b/../b/c", "/../../etc", "/a/./b/", "/", "/c/Users/x", "/a\\b"] {
+            assert_eq!(canonical(raw, Dialect::Posix).unwrap(), normalize_scope_path(raw), "{raw:?}");
+        }
     }
 }
