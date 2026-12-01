@@ -196,6 +196,67 @@ for bad, why in (({"conversationId": "x"}, "no toolCall"),
     except ValueError:
         check(f"refused: {why}", "ValueError", "ValueError")
 
+print("--- A0a. the CLI's MEASURED vocabulary (agy's own PreToolUse stdin, captured 2026-12-01) ---")
+# The four events are the seat's own capture, verbatim but for the paths: it read the merged shim
+# against its live tool declarations, saw `Path` was in no table, and proved it with a project
+# hook that wrote its stdin down. Before this, each file act below translated to a tool the law
+# does not know with no path key, so mrh.path, the secret rule and the closure rule saw nothing.
+def cli(name, args, **over):
+    return {"artifactDirectoryPath": "/h/.gemini/antigravity-cli/brain/x", "conversationId": "25fc7998",
+            "cwd": C, "hookEventName": "PreToolUse", "modelName": "gemini-4-hydrogen-high",
+            "stepIdx": 2, "toolCall": {"args": args, "id": "call_1", "name": name},
+            "transcriptPath": "/h/t.jsonl", "workspacePaths": [C], **over}
+
+
+t = shim.to_event(g, cli("read_file", {"Path": C + "/hello.txt"}))
+check("CLI read_file{Path} is Read with a file_path", (t.tool, t.tool_input.get("file_path")),
+      ("Read", C + "/hello.txt"))
+t = shim.to_event(g, cli("write_file", {"Content": "hi", "Overwrite": True, "Path": C + "/out.txt"}))
+check("CLI write_file{Path,Content} is Write", (t.tool, t.tool_input.get("file_path"),
+      t.tool_input.get("content")), ("Write", C + "/out.txt", "hi"))
+t = shim.to_event(g, cli("edit_file", {"Path": C + "/out.txt", "Replacement": "hey", "Target": "hi"}))
+check("CLI edit_file{Path,Target,Replacement} is Edit", (t.tool, t.tool_input.get("file_path"),
+      t.tool_input.get("old_string"), t.tool_input.get("new_string")),
+      ("Edit", C + "/out.txt", "hi", "hey"))
+t = shim.to_event(g, cli("run_command", {"CommandLine": "echo probe-ok", "WaitMsBeforeAsync": 5000,
+                                         "toolSummary": "Echo"}))
+check("CLI run_command: no per-call Cwd, judged in the event's cwd",
+      (t.tool, t.tool_input.get("command"), t.cwd), ("Shell", f"cd {C} && echo probe-ok", C))
+t = shim.to_event(g, cli("run_command", {"CommandLine": "ls"}, cwd=P, workspacePaths=[C, P]))
+check("the event's cwd settles several roots", (t.tool_input.get("command"), t.cwd),
+      (f"cd {P} && ls", P))
+t = shim.to_event(g, cli("write_file", {"Path": "n.py", "Content": "x"}, workspacePaths=[]))
+check("a relative Path resolves from the event's cwd", (t.tool_input.get("file_path"), t.cwd),
+      ("n.py", C))
+# An unknown PascalCase path-like key is refused, not passed through unjudged; lower/camelCase
+# keys (an MCP tool's own) and non-path PascalCase keys are left alone.
+for name, args, why in (("move_file", {"SourcePath": C + "/a", "DestinationPath": "/etc/x"}, "SourcePath"),
+                        ("new_tool", {"TargetDirectory": C}, "TargetDirectory"),
+                        ("read_file", {"Path": C + "/a", "OutputFile": "/etc/x"}, "a known tool, one unknown key")):
+    try:
+        shim.to_event(g, cli(name, args))
+        check(f"refused: unknown path-like key ({why})", "accepted", "ValueError")
+    except ValueError as exc:
+        check(f"refused: unknown path-like key ({why})", "ValueError", "ValueError")
+        check(f"the refusal says it is the shim's table ({why})", "no translation" in str(exc), True)
+t = shim.to_event(g, cli("mcp_fs_read", {"filePath": C + "/a", "path": C}))
+check("an MCP tool's lower/camelCase keys are not touched", sorted(t.tool_input), ["filePath", "path"])
+t = shim.to_event(g, cli("write_file", {"Path": C + "/a", "Content": "x", "Overwrite": True}))
+check("a non-path PascalCase key rides along", t.tool_input.get("Overwrite"), True)
+# The society ALLOWS here, so only the law's own reading of the path can refuse (with it absent an
+# unknown tool is denied for needing it, which would hide the gap these cases are for).
+os.environ["HESTIA_ENDPOINT"] = f"http://127.0.0.1:{srv.server_port}/mcp"
+gate_file = os.path.abspath(shim.__file__)
+run("CLI write_file at the seat's own gate is refused (it was allowed: no path reached the law)",
+    cli("write_file", {"Path": gate_file, "Content": "pwned", "Overwrite": True}), "deny")
+run("CLI edit_file at the seat's own gate is refused",
+    cli("edit_file", {"Path": gate_file, "Target": "a", "Replacement": "b"}), "deny")
+run("CLI read_file of an out-of-scope repo is refused", cli("read_file", {"Path": P + "/notes.md"}), "deny")
+run("CLI write_file into an out-of-scope repo is refused",
+    cli("write_file", {"Path": P + "/x.md", "Content": "x", "Overwrite": True}), "deny")
+run("CLI read_file in scope is allowed (the fix does not over-block)",
+    cli("read_file", {"Path": C + "/hello.txt"}), "allow")
+
 print("--- A0b. no Cwd: a root is used only when there is exactly one (Nova + HUB on #1754) ---")
 # Zero or several workspace roots and an input that needs a directory: the reach cannot be read,
 # so the act is refused (a ValueError here reaches the spine's emergency deny, which the
