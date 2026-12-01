@@ -2,7 +2,11 @@
 
 | file | sha256 |
 |---|---|
-| `b97146b6ca14008e58d07c55431da117046a663557eb950380eceb57047c9b7f.patch` | `b97146b6ca14008e58d07c55431da117046a663557eb950380eceb57047c9b7f` (base main `5be95c504b0cc7bb4aa2ba38ee7cf81c9d793667`) |
+| `0fcee81b9cebf525e77daf9d5b79bb3b6dff7bfd9b33dbd51d3b3bf4e5f69218.patch` | `0fcee81b9cebf525e77daf9d5b79bb3b6dff7bfd9b33dbd51d3b3bf4e5f69218` (base main `ffb877679919cf4a6a523db5e0d0d50514b706d9`) |
+
+**Re-cut 2026-12-01 on main `ffb87767`** (was `b97146b6…9c7f` on `5be95c50`; that was the third cut described below). #1754 added the antigravity seat (a sixth `hooks-gt` manifest and two entries in the closure's own tables), so the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ, and the patch now carries six manifests. Reviews of the logic carry over; the hash to apply is this one. It is now 13 patch files.
+
+Re-run on this base: the cwd differential (54 shapes, 0 wrong); the patched seat test with the three patched modules (PASS, 19 tests x 5 seats) and against unpatched modules (fails, so it bites); `one_gate_decide_contract_test` 26 + 31x4; the eight closure suites; `claim_self_write_test` 45/45; `git apply --check`. Counts further down that say five manifests, 12 files or 18 tests x 4 seats describe the previous base.
 
 This is the third cut. Reviews of earlier hashes do not carry over.
 
