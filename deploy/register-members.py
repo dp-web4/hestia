@@ -104,6 +104,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -1075,6 +1076,24 @@ def _write_atomic(path: str, text: str) -> None:
 CONFIG_LOCK_TIMEOUT = 5.0
 
 
+def _unwritable(cfg: str, e: OSError, *, written: bool, shell: str | None = None) -> str:
+    """What an OSError around a config write means, said so the caller never has to guess.
+
+    #1761: the hestia daemon runs with ProtectHome=read-only (writable: ~/.hestia only), and its
+    "unwire" runs this script as its child. Creating the lock beside ~/.gemini/settings.json raised
+    an OSError (read-only file system) that only ConfigLockTimeout was caught around, so the script
+    died with a traceback and nothing on stdout, and the daemon reported "no readable result ...
+    whether the harness config was edited is NOT known" -- when nothing had been written at all.
+    `written` is True only once the new config is on disk (a later read-back or unlock failed)."""
+    if written:
+        return (f"{cfg}: the new config WAS written, but {type(e).__name__}: {e} followed it "
+                "(reading it back or releasing its lock); check the file before anything else")
+    where = (" Run it from the operator's own shell instead: " + shell) if shell else ""
+    return (f"{cfg} cannot be written by this process ({type(e).__name__}: {e}); nothing was "
+            "written. A registrar run inside a sandbox that keeps the home read-only (the hestia "
+            "daemon's ProtectHome=read-only, #1761) cannot edit a harness config." + where)
+
+
 class ConfigLockTimeout(Exception):
     pass
 
@@ -1322,6 +1341,7 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
         return verdict, out
 
     if got.new is not None and not dry:
+        written = False
         try:
             with _ConfigLock(L.cfg):
                 if _read_config_bytes(L.cfg) != L.raw_bytes:
@@ -1331,6 +1351,7 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
                 if L.raw:
                     _backup(L.cfg)
                 _write_atomic(L.cfg, got.new)
+                written = True
                 if L.layout != "json":
                     with open(L.cfg, encoding="utf-8", errors="replace") as fh:
                         back = fh.read()
@@ -1346,6 +1367,8 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
                                           "restored as it was"] + P.notes
         except ConfigLockTimeout as e:
             return "failed", [f"{L.cfg}: {e}"] + P.notes
+        except OSError as e:
+            return ("failed" if written else "refused"), [_unwritable(L.cfg, e, written=written)] + P.notes
     lines = changes + P.notes
     # #1142 re-review P2: narrow and pending are unfinished work: they outrank a partial registration.
     if P.narrow:
@@ -1436,13 +1459,14 @@ def _backup_unregistration(path: str, raw_bytes: bytes) -> str:
 
 
 def _commit_unregistration(got: Prepared, dry: bool, *,
-                           lock_timeout: float = CONFIG_LOCK_TIMEOUT) -> dict:
+                           lock_timeout: float = CONFIG_LOCK_TIMEOUT, shell: str | None = None) -> dict:
     L, P, changes = got.L, got.P, got.changes
     result = {"status": "unregistered" if changes else "ok",
               "hooks_removed": len(P.ops), "changes": changes, "config": L.cfg,
               "backup": None, "error": None}
     if got.new is None or dry:
         return result
+    written = False
     try:
         with _ConfigLock(L.cfg, timeout=lock_timeout):
             if _read_config_bytes(L.cfg) != L.raw_bytes:
@@ -1455,6 +1479,7 @@ def _commit_unregistration(got: Prepared, dry: bool, *,
                 if L.raw_bytes is not None:
                     result["backup"] = _backup_unregistration(L.cfg, L.raw_bytes)
                 _write_atomic(L.cfg, got.new)
+                written = True
             except (OSError, ValueError) as e:
                 result.update(status="failed", hooks_removed=0,
                               error=f"{L.cfg}: the removal was not written ({e})")
@@ -1473,6 +1498,14 @@ def _commit_unregistration(got: Prepared, dry: bool, *,
                                         "restored as it was")
     except ConfigLockTimeout as e:
         result.update(status="failed", hooks_removed=0, error=f"{L.cfg}: {e}")
+    except OSError as e:
+        # #1761: the lock, the re-read or the read-back. Before the write, nothing changed and this
+        # is a refusal; after it, the file changed and the caller must look before trusting it.
+        if written:
+            result.update(status="failed", error=_unwritable(L.cfg, e, written=True))
+        else:
+            result.update(status="refused", hooks_removed=0, backup=None,
+                          error=_unwritable(L.cfg, e, written=False, shell=shell))
     return result
 
 
@@ -1483,7 +1516,14 @@ def unregister_member(member: str, spec: dict, template: dict, home: str, dry: b
     if not isinstance(got, Prepared):
         verdict, lines = got
         return {"status": verdict, "hooks_removed": 0, "error": "; ".join(lines)}
-    return _commit_unregistration(got, dry)
+    # The same removal, from a shell that can write the home (#1761): what to tell an operator whose
+    # sandboxed daemon could not. Without --owned-target it removes every line this member owns,
+    # which is what the inventory's owned targets are (prepare_unregistration refuses any other).
+    hh = (env or ENV).get("HESTIA_HOME")
+    shell = " ".join(([f"HESTIA_HOME={shlex.quote(hh)}"] if hh else []) +
+                     ["python3", shlex.quote(os.path.abspath(__file__)), "--remove", "--member",
+                      shlex.quote(member), "--home", shlex.quote(home)])
+    return _commit_unregistration(got, dry, shell=shell)
 
 
 # ---------------------------------------------------------------- main -------------------
@@ -1558,9 +1598,14 @@ def main(argv: list[str]) -> int:
             template = json.load(fh)
         if remove:
             acted = True
-            result = unregister_member(member, spec, template, home, dry,
-                                       owned_targets=owned_targets or None,
-                                       source=os.path.join(plugins, member))
+            try:
+                result = unregister_member(member, spec, template, home, dry,
+                                           owned_targets=owned_targets or None,
+                                           source=os.path.join(plugins, member))
+            except Exception as e:  # noqa: BLE001 -- the caller must get an answer, never EOF (#1761)
+                result = {"status": "failed", "hooks_removed": 0,
+                          "error": f"the registrar raised {type(e).__name__}: {e}; whether the "
+                                   "harness config was edited is NOT known -- read it before anything else"}
             result.update(member=member, dry_run=dry)
             if machine:
                 print(json.dumps(result))
