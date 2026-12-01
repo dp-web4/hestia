@@ -88,7 +88,11 @@
 //!   from the two routes are not comparable.
 //! - *Omission* (a send with no receipt) is found by joining the `member_notice` rows that
 //!   `hestia_member_notify` writes to `ask` rows, on `member_notice.operation_id` =
-//!   `ask.reported.action_id`. That join needs the sender to mint it: for each send the
+//!   `ask.reported.action_id`, AND the notice's sender is the `ask` row's reporter: the
+//!   member LCT of `member_notice.from_plugin_id` equals `ask.reported_by`. `operation_id`
+//!   is unique only per sender (`member_notify_operation_event_key` scopes it by namespace
+//!   and sender plugin), so without the sender term another member's notice that carries
+//!   the same UUID would count as cover. That join needs the sender to mint it: for each send the
 //!   harness passes a fresh lowercase UUID as `operation_id` to `hestia_member_notify` and
 //!   reports the same value as the `ask` row's `action_id`. (A send is not a hestia action:
 //!   `hestia_member_notify` takes no `begin_action`, and its `member_notice` row records no
