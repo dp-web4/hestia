@@ -11,22 +11,33 @@
 #
 # DEFAULT IS A PLAN. Without --apply it prints every step and changes nothing.
 #
+# Linux with systemd only. macOS (launchd, /usr/local/var, /var/run) is a separate slice.
+#
 # Usage:
 #   hestia-system-layout.sh --from /home/OP/.hestia --operator OP            # plan
 #   sudo hestia-system-layout.sh --from /home/OP/.hestia --operator OP --apply
 #   hestia-system-layout.sh --from DIR --operator OP --destdir /tmp/x --apply   # staging, no root
+#   hestia-system-layout.sh --from DIR --operator OP --tombstone [--apply]      # AFTER cutover
+#   hestia-system-layout.sh --from DIR --operator OP --untombstone [--apply]    # the way back
+#
+# --tombstone is a cutover step, never part of building the layout. Once the system service is
+# the authority, the copied state left in the old home is a second, frozen authority: a gate
+# whose registration was missed keeps judging from stale projections, and the operator's CLI can
+# open a vault and a chain that are no longer the vault and the chain. Tombstoning renames each
+# moved entry to <name>.moved-to-system, so anything still pointed at the old home fails closed.
+# It is one rename per entry and --untombstone reverses it.
 #
 # --destdir PREFIX builds the same tree under PREFIX and skips everything that needs root or
 # touches the host (accounts, ownership, ACLs). It is what the test uses, and what a reviewer can
 # run to look at the result.
 set -euo pipefail
 
-FROM="" OPERATOR="" DESTDIR="" APPLY=0 ALLOW_LIVE=0
+FROM="" OPERATOR="" DESTDIR="" APPLY=0 ALLOW_LIVE=0 MODE=layout
 STATE=/var/lib/hestia CLIENT=/opt/hestia UNITDIR=/etc/systemd/system
 BIND="127.0.0.1:7711"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
-usage() { sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { printf 'hestia-system-layout: FAIL %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
@@ -37,6 +48,8 @@ while [ $# -gt 0 ]; do
     --destdir) DESTDIR="${2:-}"; shift 2 ;;
     --apply) APPLY=1; shift ;;
     --allow-live-copy) ALLOW_LIVE=1; shift ;;
+    --tombstone) MODE=tombstone; shift ;;
+    --untombstone) MODE=untombstone; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
@@ -45,11 +58,11 @@ done
 [ -n "$FROM" ] || die "--from <the operator's hestia home> is required; there is no default"
 [ -n "$OPERATOR" ] || die "--operator <account name> is required; there is no default"
 [ -d "$FROM" ] || die "--from $FROM is not a directory"
-[ -f "$FROM/vault.enc" ] || die "$FROM holds no vault.enc; this is not a hestia home"
+[ -f "$FROM/vault.enc" ] || [ -f "$FROM/vault.enc.moved-to-system" ] || die "$FROM holds no vault.enc; this is not a hestia home"
 case "$DESTDIR" in ""|/*) ;; *) die "--destdir must be an absolute path" ;; esac
 
 HOST=1; [ -n "$DESTDIR" ] && HOST=0
-if [ "$APPLY" = 1 ] && [ "$HOST" = 1 ] && [ "$(id -u)" != 0 ]; then
+if [ "$APPLY" = 1 ] && [ "$HOST" = 1 ] && [ "$MODE" = layout ] && [ "$(id -u)" != 0 ]; then
   die "--apply on the host needs root (accounts, ownership, /var/lib, /opt, /etc). Use --destdir to stage without root."
 fi
 
@@ -76,7 +89,42 @@ host_step() {  # a step that only makes sense on the real host
   step "$what" "$@"
 }
 
-say "hestia-system-layout: $([ "$APPLY" = 1 ] && echo APPLY || echo PLAN)  from=$FROM  operator=$OPERATOR  destdir=${DESTDIR:-<host>}"
+say "hestia-system-layout: $([ "$APPLY" = 1 ] && echo APPLY || echo PLAN)  mode=$MODE  from=$FROM  operator=$OPERATOR  destdir=${DESTDIR:-<host>}"
+
+# What a tombstone covers: every entry this script copied out, EXCEPT operator.key. The operator's
+# own tools and the dashboard sign-in still read that file from the operator's home (slice 4).
+TOMB_SUFFIX=".moved-to-system"
+tombstone_entries() {
+  local e
+  for e in "${STATE_ENTRIES[@]}" "${CLIENT_ENTRIES[@]}"; do
+    [ "$e" = operator.key ] || printf '%s\n' "$e"
+  done
+}
+if [ "$MODE" = tombstone ]; then
+  # Never tombstone a home whose replacement is not there: that would leave no authority at all.
+  [ -f "$S/vault.enc" ] || die "no vault at $S/vault.enc: the system layout is not built, so the old home is still the only authority and is not tombstoned"
+  [ -d "$C/seats" ] || die "no $C/seats: the client tree is not built; refusing to tombstone"
+  say "tombstone: every moved entry in $FROM becomes <name>$TOMB_SUFFIX"
+  while IFS= read -r e; do
+    if [ -e "$FROM/$e" ] || [ -L "$FROM/$e" ]; then
+      step "rename $e -> $e$TOMB_SUFFIX" mv -T "$FROM/$e" "$FROM/$e$TOMB_SUFFIX"
+    fi
+  done < <(tombstone_entries)
+  step "write $FROM/MOVED-TO-SYSTEM" sh -c "printf '%s\\n' 'hestia runs as a system service. Its state is $STATE; gates read $CLIENT.' 'Entries named *$TOMB_SUFFIX here are frozen copies. To go back: hestia-system-layout.sh --untombstone.' > \"$FROM/MOVED-TO-SYSTEM\""
+  say "  kept operator.key   (the operator's tools and the dashboard sign-in read it here)"
+  exit 0
+fi
+if [ "$MODE" = untombstone ]; then
+  say "untombstone: every <name>$TOMB_SUFFIX in $FROM goes back to <name>"
+  while IFS= read -r e; do
+    if [ -e "$FROM/$e$TOMB_SUFFIX" ] || [ -L "$FROM/$e$TOMB_SUFFIX" ]; then
+      [ -e "$FROM/$e" ] || [ -L "$FROM/$e" ] && die "$FROM/$e exists beside its tombstone; refusing to overwrite it"
+      step "rename $e$TOMB_SUFFIX -> $e" mv -T "$FROM/$e$TOMB_SUFFIX" "$FROM/$e"
+    fi
+  done < <(tombstone_entries)
+  step "remove $FROM/MOVED-TO-SYSTEM" rm -f "$FROM/MOVED-TO-SYSTEM"
+  exit 0
+fi
 
 # A live daemon is writing witness.db. A copy taken underneath it can be torn, and a torn chain
 # is the one thing this migration must not produce.
@@ -103,11 +151,15 @@ done
 
 say "3. client tree -> $CLIENT (what a gate reads; its HESTIA_HOME)"
 step "mkdir $C" install -d -m 0755 "$C"
-step "mkdir $C/seats" install -d -m 0755 "$C/seats"
+step "mkdir $C/seats" install -d -m 2750 "$C/seats"
 if [ -d "$FROM/seats" ]; then
   step "copy seat projections" sh -c "cp -a \"$FROM/seats/.\" \"$C/seats/\""
 fi
-step "seats/ is 0755 (the copy carries the old mode)" chmod 0755 "$C/seats"
+# 2750, group hestia-members: a projection is operator-authored environment with no secret
+# filter, so it is not for every local account. Setgid, so a file the daemon renders (a temp file
+# renamed into place) carries the group. Members can still read EACH OTHER's projections; a
+# per-seat boundary needs the renderer to write per-seat directories (not in this slice).
+step "seats/ is 2750 (the copy carries the old mode)" chmod 2750 "$C/seats"
 step "mkdir $C/shared.builds" install -d -m 0755 "$C/shared.builds"
 if [ -d "$FROM/shared.builds" ]; then
   step "copy shared.builds" sh -c "cp -a \"$FROM/shared.builds/.\" \"$C/shared.builds/\""
@@ -146,8 +198,9 @@ done
 
 say "5. ownership and access"
 host_step "$STATE owned by hestia, 0700" sh -c "chown -R hestia:hestia $STATE && chmod 0700 $STATE"
-host_step "$CLIENT owned by root; seats/ by hestia (it renders projections)" \
-  sh -c "chown -R root:root $CLIENT && chown -R hestia:hestia $CLIENT/seats && chmod 0755 $CLIENT/seats && find $CLIENT/seats -type f -exec chmod 0644 {} +"
+host_step "$CLIENT owned by root; seats/ by hestia, group hestia-members, no access for others" \
+  sh -c "chown -R root:root $CLIENT && chown -R hestia:hestia-members $CLIENT/seats && chmod 2750 $CLIENT/seats && find $CLIENT/seats -type f -exec chmod 0640 {} +"
+host_step "add 'hestia' to hestia-members (it reads telemetry and owns seats/)" usermod -a -G hestia-members hestia
 host_step "telemetry/ group hestia-members, new files group-writable by default ACL" \
   sh -c "chgrp -R hestia-members $CLIENT/telemetry && chmod 2775 $CLIENT/telemetry && setfacl -m g:hestia-members:rwx,d:g:hestia-members:rw $CLIENT/telemetry && find $CLIENT/telemetry -type f -exec chmod 0664 {} +"
 
@@ -174,8 +227,18 @@ NOT DONE by this script. The cutover, in order, is the operator's:
   d. Install the binary:        install -m 0755 <built hestia> /usr/local/bin/hestia
   e. Start the system unit:     systemctl enable --now hestia.service
   f. Re-run the members' install so each registration line carries HESTIA_HOME=$CLIENT.
+     Add every account that runs a gate to the group hestia-members (seats/ and telemetry/).
   g. Add each agent account's uid to $STATE/caller-uids.json (owned by hestia, 0600).
-The way back: stop the system unit, restore the vault's HESTIA_HOME, start the user unit. $FROM was not changed.
-operator.key was COPIED to $STATE (the daemon verifies delegations against it) and is still in $FROM.
-That is two copies of a secret, no weaker than one uid holding both, and not the end state (#1763, slice 4).
+     THIS TAKES EFFECT ONLY FOR CALLERS ON THE UNIX SOCKET. $CLIENT/endpoint is the TCP address,
+     and a TCP caller is 'asserted' whatever the map says. Until a seat's gate connects to
+     /run/hestia/hestia.sock, separate accounts give filesystem separation and not caller identity.
+  h. Tombstone the old home, so nothing can keep judging from the frozen copy:
+       $0 --from $FROM --operator $OPERATOR --tombstone --apply
+     Check first that no registration still names $FROM (a gate pointed there then refuses, loudly).
+The way back: stop the system unit, --untombstone, restore the vault's HESTIA_HOME, start the user unit.
+TWO SECRETS WERE COPIED and are now in two places until step h:
+  .passphrase   the vault's unlock. Step h tombstones the old home's copy.
+  operator.key  the daemon verifies delegations against it; the operator's tools and the dashboard
+                sign-in read it from $FROM. It stays in both places after step h. No weaker than one
+                uid holding both, and not the end state (#1763, slice 4).
 EOF

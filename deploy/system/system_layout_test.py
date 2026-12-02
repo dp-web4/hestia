@@ -11,6 +11,11 @@ WHAT IS PINNED.
     finds the engine there. This is the claim the layout rests on: no shim change is needed.
   * The unit carries the same environment keys as the user unit, runs as its own account, and
     serves the socket where the layout says it is.
+  * Seat projections are not for every local account: seats/ is 2750.
+  * TOMBSTONE (a cutover step, #1778 review): it refuses when the system layout is not built,
+    plans by default, renames every moved entry, keeps operator.key, and afterwards a REAL SHIM
+    pointed at the old home REFUSES instead of judging from a frozen projection. --untombstone
+    puts the old home back byte for byte.
 
 WHAT IS NOT TESTED HERE, because it needs root: account creation, ownership, and the default
 ACL that lets several accounts append to telemetry/. Those steps print as `skip` under --destdir.
@@ -127,6 +132,8 @@ def main() -> int:
         check("client endpoint is a real file, not a link",
               ((client / "endpoint").is_file() and not (client / "endpoint").is_symlink(),
                (client / "endpoint").read_text()), (True, "http://127.0.0.1:7711/mcp"))
+        check("seat projections are for members only (setgid, no access for others)",
+              oct((client / "seats").stat().st_mode & 0o7777), "0o2750")
         check("telemetry is setgid and group-writable",
               oct((client / "telemetry").stat().st_mode & 0o7777), "0o2775")
         check("telemetry history came along",
@@ -173,6 +180,49 @@ def main() -> int:
         finally:
             os.environ.clear()
             os.environ.update(env_before)
+
+        print("--- tombstone: the old home stops being a second authority ---")
+        base_args = ("--from", str(home), "--operator", "op", "--destdir", str(dest))
+        empty = tmp_p / "nothing-built"
+        t0 = run("--from", str(home), "--operator", "op", "--destdir", str(empty), "--tombstone", "--apply")
+        check("tombstone refuses when the system layout is not built",
+              (t0.returncode, "is not tombstoned" in t0.stderr, tree_digest(home) == before), (1, True, True))
+        tp = run(*base_args, "--tombstone")
+        check("tombstone plans by default and changes nothing",
+              (tp.returncode, "plan rename vault.enc" in tp.stdout, tree_digest(home) == before), (0, True, True))
+        ta = run(*base_args, "--tombstone", "--apply")
+        check("tombstone applies", ta.returncode, 0)
+        if ta.returncode != 0:
+            print(ta.stdout[-1200:], ta.stderr[-1200:])
+        for name in ("vault.enc", ".passphrase", "witness.db", "caller-uids.json", "seats", "shared",
+                     "shared.builds", "telemetry", "endpoint"):
+            check(f"old home: {name} is tombstoned",
+                  ((home / name).exists() or (home / name).is_symlink(),
+                   (home / (name + ".moved-to-system")).exists() or (home / (name + ".moved-to-system")).is_symlink()),
+                  (False, True))
+        check("old home: operator.key stays (the operator's tools read it there)",
+              (home / "operator.key").is_file(), True)
+        check("old home: the operator's own entries stay",
+              ((home / "deploy" / "marker").is_file(), (home / "deploy.log").is_file()), (True, True))
+        check("old home: a marker says where everything went",
+              "/var/lib/hestia" in (home / "MOVED-TO-SYSTEM").read_text(), True)
+        env_before = dict(os.environ)
+        try:
+            for k in [k for k in os.environ if k.startswith("HESTIA_")]:
+                del os.environ[k]
+            os.environ["HESTIA_HOME"] = str(home)
+            spec2 = importlib.util.spec_from_file_location(
+                "shim_old_home", REPO / "plugins" / "claude-code" / "hooks" / "pre_tool_use.py")
+            shim2 = importlib.util.module_from_spec(spec2)
+            spec2.loader.exec_module(shim2)
+            check("a gate still pointed at the old home REFUSES (no frozen projection to judge from)",
+                  (shim2._PROJECTION_ERROR or ("", ""))[0], "config.unbacked")
+        finally:
+            os.environ.clear()
+            os.environ.update(env_before)
+        tu = run(*base_args, "--untombstone", "--apply")
+        check("untombstone restores the old home byte for byte",
+              (tu.returncode, tree_digest(home)), (0, before))
 
     print("--- the unit ---")
     text = UNIT.read_text()
