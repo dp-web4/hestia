@@ -1691,6 +1691,36 @@ pub async fn serve_with_callback(
     bind: &str,
     callback_keypair: Option<web4_core::crypto::KeyPair>,
 ) -> Result<()> {
+    serve_with_options(state, bind, callback_keypair, None).await
+}
+
+/// The MCP StreamableHttp service mounted at `/mcp`, on every listener.
+pub(crate) fn mcp_service(
+    state: SharedState,
+) -> StreamableHttpService<HestiaServer, LocalSessionManager> {
+    let server = HestiaServer::new(state);
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.sse_keep_alive = Some(Duration::from_secs(15));
+    config.stateful_mode = true;
+    config.json_response = true;
+
+    StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    )
+}
+
+/// As [`serve_with_callback`], plus an optional unix-socket listener serving the SAME app, whose
+/// requests carry the caller's kernel uid (S2a.0, [`super::peer_cred`]). Each listener stamps
+/// its own [`super::peer_cred::Transport`] marker on the requests it accepts.
+pub async fn serve_with_options(
+    state: SharedState,
+    bind: &str,
+    callback_keypair: Option<web4_core::crypto::KeyPair>,
+    unix_socket: Option<std::path::PathBuf>,
+) -> Result<()> {
     super::api_version::mark_process_started();
     let addr: SocketAddr = bind
         .parse()
@@ -1706,18 +1736,7 @@ pub async fn serve_with_callback(
         tracing::warn!("operator bootstrap failed: {e}");
     }
 
-    let server_clone = HestiaServer::new(state.clone());
-
-    let mut config = StreamableHttpServerConfig::default();
-    config.sse_keep_alive = Some(Duration::from_secs(15));
-    config.stateful_mode = true;
-    config.json_response = true;
-
-    let service = StreamableHttpService::new(
-        move || Ok(server_clone.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
+    let service = mcp_service(state.clone());
 
     // One producer, any number of browser/TUI readers. Seed the default view
     // before the listener accepts traffic; callers receive an honest 503 while
@@ -2128,10 +2147,35 @@ pub async fn serve_with_callback(
         shutdown_clone.cancel();
     });
 
-    axum::serve(listener, app)
+    // Bound here, before either listener serves: a requested socket that cannot be bound or
+    // chmod-ed fails the serve call, rather than leaving TCP up with the socket silently absent.
+    #[cfg(unix)]
+    let unix_task = match unix_socket {
+        Some(path) => {
+            let unix_listener = super::peer_cred::bind_unix(&path)?;
+            Some(tokio::spawn(super::peer_cred::serve_bound_unix(
+                app.clone(),
+                unix_listener,
+                path,
+                shutdown_token.clone(),
+            )))
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    if unix_socket.is_some() {
+        anyhow::bail!("--unix is available only on unix targets");
+    }
+
+    axum::serve(listener, super::peer_cred::mark_tcp(app))
         .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
         .await
         .context("axum::serve failed")?;
+
+    #[cfg(unix)]
+    if let Some(t) = unix_task {
+        t.await.context("unix listener task")??;
+    }
 
     Ok(())
 }

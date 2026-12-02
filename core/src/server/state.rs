@@ -295,6 +295,9 @@ pub struct ScopeRequestExt {
     /// invited to rule a gate-opened request (mesh `review_request` notices).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invited_peers: Vec<String>,
+    /// The asker abandoned a still-pending request (#1297). This can only narrow scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<ScopeRevocation>,
     /// For a request a PEER decided: `{"arbiter", "asker", "asker_basis", "independence"}` — the
     /// NOT-SAME basis the ruling rested on. `None` for an operator ruling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,6 +407,14 @@ pub struct GovernanceRefusal {
     /// The daemon-resolved MCP session that recorded this refusal, when it was proven.
     /// Kept apart from `claim_args`, whose session belongs to a later deliberate escalation.
     pub asker_session_id: Option<String>,
+    /// The harness session that was refused (`host_session_id` DERIVED from the proven session
+    /// above at refusal time, never the caller's assertion). It is the session that will
+    /// re-issue the write, so an escalation opened from a caller with none of its own (the
+    /// `hestia gate escalate` CLI) records THIS as its asker session (#1760): without it, the
+    /// re-issue could never observe the grant (`observe_reissue` keys on the asker session),
+    /// and every approval ruled more than APPROVAL_CLAIM_WINDOW_SECS before the re-issue was
+    /// refused until something polled it.
+    pub asker_host_session_id: Option<String>,
     pub reissues: u32,
     pub refused_at: u64,
     pub expires_at: u64,
@@ -426,7 +437,7 @@ pub struct RetirementCommit {
     pub delegations: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScopeRevocation {
     pub at: u64,
     pub by: String,
@@ -484,6 +495,9 @@ impl ScopeRequest {
     /// channel already rules. Silence has to decide the same way everywhere or members will
     /// learn that waiting is a strategy.
     pub fn status(&self, now: u64) -> &'static str {
+        if self.ext.withdrawn.is_some() {
+            return "withdrawn";
+        }
         if self.revoked.is_some() {
             return "revoked";
         }
@@ -540,10 +554,16 @@ fn scope_ids(data: &serde_json::Value, key: &str) -> Vec<String> {
 }
 
 fn scope_origin(data: &serde_json::Value) -> Option<GateDenyOrigin> {
-    if scope_text(data, "origin").as_deref() != Some("gate_deny")
-        && data.get("act_digest").is_none()
-        && data.get("request_key").is_none()
-    {
+    let origin = scope_text(data, "origin");
+    let legacy_evidence = ["act_digest", "request_key"].into_iter().any(|key| {
+        scope_text(data, key).is_some_and(|value| !value.trim().is_empty())
+    });
+    let gate_provenance = match origin.as_deref() {
+        Some("gate_deny") | Some("dispatcher_after_deny") => true,
+        Some(_) => false,
+        None => legacy_evidence,
+    };
+    if !gate_provenance {
         return None;
     }
     Some(GateDenyOrigin {
@@ -562,7 +582,8 @@ fn scope_origin(data: &serde_json::Value) -> Option<GateDenyOrigin> {
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),
-        escalated_from: scope_text(data, "escalated_from"),
+        escalated_from: scope_text(data, "escalated_from")
+            .or_else(|| scope_text(data, "deny_witness")),
         member_reason: scope_text(data, "member_reason"),
     })
 }
@@ -3300,6 +3321,34 @@ mod tests {
             state.trust_for_role("claude-code", mw).entity_id,
             mw_trust.entity_id
         );
+    }
+
+    #[test]
+    fn scope_replay_requires_provenance_not_null_keys() {
+        for row in [
+            serde_json::json!({}),
+            serde_json::json!({"origin": "member_request"}),
+            serde_json::json!({"origin": "member_request", "act_digest": null, "request_key": null}),
+            serde_json::json!({"act_digest": null, "request_key": null}),
+            serde_json::json!({"act_digest": "", "request_key": " "}),
+            serde_json::json!({"origin": "member_request", "act_digest": "digest"}),
+        ] {
+            assert!(scope_origin(&row).is_none(), "{row}");
+        }
+
+        let dispatcher = scope_origin(&serde_json::json!({
+            "origin": "dispatcher_after_deny", "act_digest": "", "request_key": "",
+            "deny_witness": "deny-hash",
+        }))
+        .unwrap();
+        assert_eq!(dispatcher.escalated_from.as_deref(), Some("deny-hash"));
+
+        let legacy = scope_origin(&serde_json::json!({"act_digest": "legacy-digest"})).unwrap();
+        assert_eq!(legacy.act_digest, "legacy-digest");
+        assert!(scope_origin(&serde_json::json!({
+            "origin": "gate_deny", "act_digest": null, "request_key": null,
+        }))
+        .is_some());
     }
 
     #[test]
