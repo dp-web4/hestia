@@ -1691,6 +1691,36 @@ pub async fn serve_with_callback(
     bind: &str,
     callback_keypair: Option<web4_core::crypto::KeyPair>,
 ) -> Result<()> {
+    serve_with_options(state, bind, callback_keypair, None).await
+}
+
+/// The MCP StreamableHttp service mounted at `/mcp`, on every listener.
+pub(crate) fn mcp_service(
+    state: SharedState,
+) -> StreamableHttpService<HestiaServer, LocalSessionManager> {
+    let server = HestiaServer::new(state);
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.sse_keep_alive = Some(Duration::from_secs(15));
+    config.stateful_mode = true;
+    config.json_response = true;
+
+    StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    )
+}
+
+/// As [`serve_with_callback`], plus an optional unix-socket listener serving the SAME app, whose
+/// requests carry the caller's kernel uid (S2a.0, [`super::peer_cred`]). Each listener stamps
+/// its own [`super::peer_cred::Transport`] marker on the requests it accepts.
+pub async fn serve_with_options(
+    state: SharedState,
+    bind: &str,
+    callback_keypair: Option<web4_core::crypto::KeyPair>,
+    unix_socket: Option<std::path::PathBuf>,
+) -> Result<()> {
     super::api_version::mark_process_started();
     let addr: SocketAddr = bind
         .parse()
@@ -1706,18 +1736,7 @@ pub async fn serve_with_callback(
         tracing::warn!("operator bootstrap failed: {e}");
     }
 
-    let server_clone = HestiaServer::new(state.clone());
-
-    let mut config = StreamableHttpServerConfig::default();
-    config.sse_keep_alive = Some(Duration::from_secs(15));
-    config.stateful_mode = true;
-    config.json_response = true;
-
-    let service = StreamableHttpService::new(
-        move || Ok(server_clone.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
+    let service = mcp_service(state.clone());
 
     // One producer, any number of browser/TUI readers. Seed the default view
     // before the listener accepts traffic; callers receive an honest 503 while
@@ -2128,10 +2147,35 @@ pub async fn serve_with_callback(
         shutdown_clone.cancel();
     });
 
-    axum::serve(listener, app)
+    // Bound here, before either listener serves: a requested socket that cannot be bound or
+    // chmod-ed fails the serve call, rather than leaving TCP up with the socket silently absent.
+    #[cfg(unix)]
+    let unix_task = match unix_socket {
+        Some(path) => {
+            let unix_listener = super::peer_cred::bind_unix(&path)?;
+            Some(tokio::spawn(super::peer_cred::serve_bound_unix(
+                app.clone(),
+                unix_listener,
+                path,
+                shutdown_token.clone(),
+            )))
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    if unix_socket.is_some() {
+        anyhow::bail!("--unix is available only on unix targets");
+    }
+
+    axum::serve(listener, super::peer_cred::mark_tcp(app))
         .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
         .await
         .context("axum::serve failed")?;
+
+    #[cfg(unix)]
+    if let Some(t) = unix_task {
+        t.await.context("unix listener task")??;
+    }
 
     Ok(())
 }
@@ -3405,7 +3449,7 @@ async fn scope_list_requests(State(state): State<SharedState>) -> impl IntoRespo
                 // #1287 part 2: what a surface may offer, from the decide endpoint's own source.
                 "enumerable": !crate::server::state::is_unpriceable_scope_path(&r.path),
                 "allowed_decisions": crate::server::state::scope_allowed_decisions(
-                    &r.path, r.ext.gate.is_some()),
+                    &r.path, r.ext.gate.as_ref().is_some_and(|g| !g.act_digest.is_empty())),
             })
         })
         .collect();
@@ -3606,9 +3650,13 @@ pub(crate) async fn scope_decide_as(
     // (#1287 part 2: dp clicked a plain grant on an unenumerated request and learnt the rule
     // from this error).
     let kind = crate::server::state::scope_decision_kind(granted, once, standing);
-    let allowed = crate::server::state::scope_allowed_decisions(&path, gate_origin.is_some());
+    let allowed = crate::server::state::scope_allowed_decisions(
+        &path, gate_origin.as_ref().is_some_and(|g| !g.act_digest.is_empty()));
     if !allowed.contains(&kind) {
-        let error = if kind == "once" {
+        let error = if kind == "once" && gate_origin.is_some() {
+            "a one-time approval needs the gate's complete-act authorization digest, which this \
+             deny record does not carry. Grant it for the session or standing instead"
+        } else if kind == "once" {
             "a one-time approval binds to the act the gate refused, and this request was filed by \
              the member — it names no act. Grant it for the session or standing instead"
         } else {
@@ -3657,11 +3705,16 @@ pub(crate) async fn scope_decide_as(
     // A glob reach (`dir/*`) is covered only by a recursive grant; an exact grant would be
     // spent without ever admitting the act, so it is refused here with the reason.
     if granted && !once && !recursive && gate_origin.as_ref().is_some_and(|g| g.subtree) {
+        let once_alternative = if gate_origin.as_ref().is_some_and(|g| !g.act_digest.is_empty()) {
+            " (or approve the act once)"
+        } else {
+            ""
+        };
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "the refused act was a glob over this directory; only a RECURSIVE grant \
-                          reaches it (or approve the act once)"
+                "error": format!("the refused act was a glob over this directory; only a \
+                                  RECURSIVE grant reaches it{once_alternative}")
             })),
         );
     }
