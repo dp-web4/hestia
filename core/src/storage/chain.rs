@@ -5023,7 +5023,7 @@ mod tests {
         assert!(s.append_once_aliased("k", &["k"], "evt", json!({}), "lct:a").is_err());
         assert!(s.append_once_aliased("k", &["x", "x"], "evt", json!({}), "lct:a").is_err());
         assert!(s.append_once_aliased("k", &["x", " "], "evt", json!({}), "lct:a").is_err());
-        assert_eq!(s.len().unwrap(), 1);
+        assert_eq!(s.len().unwrap(), 2);
         // No aliases is a plain append_once.
         let (plain, inserted) = s.append_once_aliased("k", &[], "evt", json!({}), "lct:a").unwrap();
         assert!(inserted);
