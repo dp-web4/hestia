@@ -40,16 +40,16 @@ AWS also publishes the limits of its analysis plainly, which is worth copying.
 | What is a rule about? | Which tool calls are allowed, given the session's call history | Who is acting, in what role, under whose delegated authority, on what, under which law |
 | What happens on refusal? | A person reviews and revises the policy | The refusal states its reason and a way forward; the agent can escalate or appeal |
 | Who can rule on an escalation? | A person | A person, a peer, or a reviewer designated for the purpose, each within authority the law gives them |
-| Which agents? | Kiro, Claude Code, Codex | One common gate across Claude Code, Codex and Kimi daily, with Gemini on the same code path |
-| What is recorded? | Decision logs and dashboards in AWS | A tamper-evident witness chain of acts, refusals, escalations and rulings, kept by something other than the agent |
-| Where does it run? | AWS gateway or sandbox | On the operator's own machines; nothing runs on our servers |
+| Which agents? | Kiro, Claude Code, Codex | One common gate across Claude Code, Codex and Kimi daily, with Gemini on the same code path. Antigravity (Google's agy) is onboarding: its CLI file reads, writes and edits are not yet path-governed, pending [#1770](https://github.com/dp-web4/hestia/pull/1770) |
+| What is recorded? | Decision logs and dashboards in AWS | A witness chain of acts, refusals, escalations and rulings, kept by a separate daemon process that today runs under the same operating-system user as the agent: tamper-evident, not adversary-proof |
+| Where does it run? | AWS gateway or sandbox | On the operator's own machines; nothing runs on our servers. A hub, when one is used, is hosted wherever the operator chooses |
 | Identity | AWS credentials and IAM, left unchanged | Each member's own identity, with scoped delegation and revocation |
 
 ## One set of rules for people and agents
 
 This is the difference that matters most to an organization.
 
-**Roles, not species.** Law in Hestia is written against roles and delegated authority. An approver, a reviewer and a member are positions that a person or an agent can hold. Authority is granted, scoped and revocable in the same way for both.
+**Roles, not species.** Law in Hestia is written against roles and delegated authority. An approver, a reviewer and a member are positions that a person or an agent can hold, and the law gives a role the same meaning whoever holds it. That is the governance model, and it is shared semantics, not enforcement parity: the gate enforces the law on agents' acts today and does not gate a person's own acts (see the list below).
 
 **Escalation is part of the work.** An agent that is refused is told why and what would be allowed. It can ask for an exception, and the request goes to someone structurally other than itself: the operator, an eligible peer, or a designated reviewer. Asking is recorded conduct that can change the rule. A reviewer weighs context and rules within the authority it was given, while the gate keeps enforcing the boundary. Judgment is distributed without handing out unlimited authority.
 
@@ -57,8 +57,9 @@ This is the difference that matters most to an organization.
 
 **What runs, and what does not yet.** The honest boundary, as of this note:
 
-- **Running daily:** the gate on agents' acts across Claude Code, Codex and Kimi; refusals with reasons; escalation to the operator and to peers; appeals; the witness chain.
-- **In development:** separate operating-system accounts for agents, so that enforcement rests on the operating system's own permissions and not only on the agent's cooperation.
+- **Running daily:** the gate on agents' acts across Claude Code, Codex and Kimi, with Gemini on the same code path; refusals with reasons; escalation to the operator and to peers; appeals; the witness chain.
+- **Onboarding:** Antigravity (Google's agy). Its shell commands are governed; its CLI file reads, writes and edits reach the gate without a path and are not yet judged, pending [#1770](https://github.com/dp-web4/hestia/pull/1770).
+- **In development:** separate operating-system accounts for agents, so that enforcement rests on the operating system's own permissions and not only on the agent's cooperation ([plan, #1773](https://github.com/dp-web4/hestia/issues/1773)).
 - **In development:** capturing an organization's written rulebook and compiling it into gate rules (the [Lawbook IR](PRD_LAWBOOK_IR.md) draft).
 - **Not shipped:** gating a person's own acts through the same tools. Today people take part as role holders, approvers and operators. The gate checks agents.
 
