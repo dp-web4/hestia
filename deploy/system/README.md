@@ -61,6 +61,8 @@ Each of these has to have an answer before a machine cuts over. They follow from
 2. Deploy in system mode. The operator's workflow keeps building and testing as the operator. One small root helper, run as one reviewed `sudo` step per release, verifies the artifact and its permissions, installs the binary, `shared.builds/` and the gate entry files atomically, restarts the unit, checks health, and rolls back by the same path. A failed deploy leaves the previous service running.
 3. Gate entry files out of the agent's reach: `/opt/hestia/hooks/<seat>/`, with registrations pointing there.
    - **Done:** the registrar honours `HESTIA_HOOKS_ROOT`. With it set, a member's hooks render under `<root>/<member>/`, and a line hestia already registered in the account's home is rewritten there, so the move leaves exactly one gate.
+   - **A move waits for its target.** A working line in the account's home stays untouched until the file under the root is installed, so no registration ever points at a missing file.
+   - **An unprotected root is refused.** If the account that owns the harness config can modify the root, its parent, the member directory or a gate file, nothing is changed. The registrar never creates a directory under the root.
    - **Not done:** putting the files there. The root-run install does that, and it is part of slice 2. No host sets `HESTIA_HOOKS_ROOT` yet.
    - **Not solved by this:** the account can still edit its own registration file and remove the hook. Closing that needs a settings path the harness reads and the account cannot write. Claude Code has one (`/etc/claude-code/managed-settings.json`); for Antigravity it is an open question (#1768).
 4. The daemon holds the operator's public key only.
