@@ -779,6 +779,14 @@ fn refuse_snapshot_alias(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+const LATEST_POLICY_DECISION_FOR_MEMBER_SQL: &str =
+    "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+     FROM chain_entries
+     WHERE chain_position >= ?4
+       AND +event_type IN (?2, ?3)
+       AND json_extract(event_data, '$.plugin_id') = ?1
+     ORDER BY chain_position DESC";
+
 impl SqliteChainStore {
     /// Copy one consistent encrypted chain snapshot while its live daemon may
     /// continue appending in WAL mode.
@@ -1926,20 +1934,19 @@ impl SqliteChainStore {
         }
     }
 
+    /// Find the newest decision or allow at or after `since_position` for which `matches` holds.
     pub fn find_latest_policy_decision_for_member(
         &self,
         plugin_id: &str,
+        since_position: u64,
         mut matches: impl FnMut(&ChainEntry) -> bool,
     ) -> Result<Option<ChainEntry>> {
         let conn = self.observed(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
-             FROM chain_entries
-             WHERE event_type IN (?2, ?3)
-               AND json_extract(event_data, '$.plugin_id') = ?1
-             ORDER BY chain_position DESC",
+        let mut stmt = conn.prepare(LATEST_POLICY_DECISION_FOR_MEMBER_SQL)?;
+        let rows = stmt.query_map(
+            params![plugin_id, DECISION_EVENT, ALLOW_EVENT, since_position as i64],
+            row_to_entry,
         )?;
-        let rows = stmt.query_map(params![plugin_id, DECISION_EVENT, ALLOW_EVENT], row_to_entry)?;
         for row in rows {
             let entry = row??;
             if matches(&entry) {
@@ -3985,6 +3992,68 @@ mod tests {
         let err = store.escalation_rows("crowded").unwrap_err();
         assert!(err.to_string().contains("256 history rows"), "{err}");
         assert!(err.to_string().contains("partial"), "{err}");
+    }
+
+    #[test]
+    fn dispatcher_decision_lookup_uses_the_presented_deny_floor() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/before", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let deny = store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let target_matches = |entry: &ChainEntry| entry.event_data["target"] == json!("/current");
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, deny.hash, "the floor includes the presented deny");
+
+        let allow = store.append(
+            ALLOW_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "allow"}),
+            "lct:test",
+        )
+        .unwrap();
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, allow.hash);
+
+        let mut visited = 0;
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", allow.chain_position + 1, |_| {
+                visited += 1;
+                true
+            })
+            .unwrap();
+        assert!(found.is_none());
+        assert_eq!(visited, 0, "rows below the floor must not reach the matcher");
+
+        let conn = store.observed(&store.read_conn).unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {LATEST_POLICY_DECISION_FOR_MEMBER_SQL}");
+        let plan: Vec<String> = conn
+            .prepare(&explain)
+            .unwrap()
+            .query_map(
+                params!["kimi-code", DECISION_EVENT, ALLOW_EVENT, deny.chain_position as i64],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("INTEGER PRIMARY KEY (rowid>?)"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
     /// #1555: the bounded liveness scan stays on the rowid range. If the planner took the

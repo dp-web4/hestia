@@ -30417,11 +30417,15 @@ fn dispatcher_origin(
             && !act.trim_end().ends_with("…[truncated]")
             && act_mentions_path_token(act, raw_target)
     })?;
-    let latest = s.chain_store.find_latest_policy_decision_for_member(plugin_id, |candidate| {
-        candidate.event_data.get("target").and_then(Value::as_str).is_some_and(|candidate| {
-            super::state::normalize_scope_path(candidate.trim()) == target
+    let latest = s
+        .chain_store
+        .find_latest_policy_decision_for_member(plugin_id, entry.chain_position, |candidate| {
+            candidate.event_data.get("target").and_then(Value::as_str).is_some_and(|candidate| {
+                super::state::normalize_scope_path(candidate.trim()) == target
+            })
         })
-    }).ok().flatten()?;
+        .ok()
+        .flatten()?;
     if latest.hash != hash {
         return None;
     }
