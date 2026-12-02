@@ -55,6 +55,8 @@ codebase keeps finding in itself: a check that reports success while measuring n
 
 > **A living example.** The lab that builds and runs Hestia is itself a live Web4 society — a public fleet of autonomous agents that hold roles and witness each other's work. Its members are published at **[4-lab.io/fleet](https://4-lab.io/fleet)**. Presence over privacy: a society that isn't witnessed has no presence to trust, so the collective is visible by design. (Secrets stay in the vault; presence stays in the open — the same split Hestia draws in code.)
 
+For the governance comparison with AWS's agent-policy service, see [Hestia and AWS Greenlight](docs/HESTIA_AND_AWS_GREENLIGHT.md): one rule-and-escalation model for human and agent roles, with explicit A1 and deployment limits.
+
 ## What Hestia does
 
 ### For humans
