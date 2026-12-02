@@ -779,6 +779,14 @@ fn refuse_snapshot_alias(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+const LATEST_POLICY_DECISION_FOR_MEMBER_SQL: &str =
+    "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+     FROM chain_entries
+     WHERE chain_position >= ?4
+       AND +event_type IN (?2, ?3)
+       AND json_extract(event_data, '$.plugin_id') = ?1
+     ORDER BY chain_position DESC";
+
 impl SqliteChainStore {
     /// Copy one consistent encrypted chain snapshot while its live daemon may
     /// continue appending in WAL mode.
@@ -1934,14 +1942,7 @@ impl SqliteChainStore {
         mut matches: impl FnMut(&ChainEntry) -> bool,
     ) -> Result<Option<ChainEntry>> {
         let conn = self.observed(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
-             FROM chain_entries
-             WHERE chain_position >= ?4
-               AND +event_type IN (?2, ?3)
-               AND json_extract(event_data, '$.plugin_id') = ?1
-             ORDER BY chain_position DESC",
-        )?;
+        let mut stmt = conn.prepare(LATEST_POLICY_DECISION_FOR_MEMBER_SQL)?;
         let rows = stmt.query_map(
             params![plugin_id, DECISION_EVENT, ALLOW_EVENT, since_position as i64],
             row_to_entry,
@@ -4039,16 +4040,9 @@ mod tests {
         assert_eq!(visited, 0, "rows below the floor must not reach the matcher");
 
         let conn = store.observed(&store.read_conn).unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {LATEST_POLICY_DECISION_FOR_MEMBER_SQL}");
         let plan: Vec<String> = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
-                 FROM chain_entries
-                 WHERE chain_position >= ?4
-                   AND +event_type IN (?2, ?3)
-                   AND json_extract(event_data, '$.plugin_id') = ?1
-                 ORDER BY chain_position DESC",
-            )
+            .prepare(&explain)
             .unwrap()
             .query_map(
                 params!["kimi-code", DECISION_EVENT, ALLOW_EVENT, deny.chain_position as i64],
