@@ -31,11 +31,19 @@
 //! `"token"` is kept for the first case, not renamed to `asserted`: it is what every row
 //! written before the socket existed says, it is still true (the session token was held,
 //! nothing is known about the uid), and readers that match it stay valid. A session whose id
-//! has since been handed to a caller on another basis reads `"token"` from then on.
+//! has since been handed to a different uid, or over TCP, reads `"token"` from then on; one
+//! handed to the same uid on the other peercred basis reads the weaker of the two
+//! (`"peercred:daemon-uid"`).
 //!
 //! What a `peercred` row does NOT say: that the call which wrote it came from that uid. The
 //! session id is a bearer value and a call presenting it is not re-checked; the row says which
 //! uid the session was acquired by.
+//!
+//! Nor does it say that no other basis COULD reach the session. A caller over TCP that knows a
+//! member's `(plugin_id, host_session_id)` (both are on the public chain) can be handed the same
+//! id, which lowers it to `"token"`; that lowering is visible as a row. So on a machine where
+//! acquisition over TCP is still open for the member (#1773 gap 3), a `peercred` row means "no
+//! hand-out on another basis was observed", not "none was possible".
 //!
 //! The append rules, which [`decide`] holds without a daemon:
 //!

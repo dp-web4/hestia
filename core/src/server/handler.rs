@@ -1262,7 +1262,11 @@ fn due_acquisition_row(
 
 /// Append a due `session_acquired` row. A chain failure does not fail the connect — a member
 /// locked out because the record could not be written is worse than a late record — so the
-/// tuple is released and the next hand-out writes it.
+/// tuple is released and the next hand-out writes it. That retry covers only a claimed
+/// `(member, basis, uid, transport)` row. A failed LOWERING row is not retried: the cell has
+/// already fallen, so `AcquisitionCell::hand_out` never
+/// reports that fall again. The record does not overclaim — later rows under the session carry
+/// the lowered basis — but the row naming who it was lowered by is lost.
 fn write_acquisition_row(
     s: &super::state::ServerState,
     dir: &super::published::SessionDirectory,
