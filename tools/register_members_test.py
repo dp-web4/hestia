@@ -2554,6 +2554,111 @@ def test_an_unexpected_error_in_a_removal_still_answers_in_json():
         assert "RuntimeError: surprise" in result["error"] and "NOT known" in result["error"], result
 
 
+
+# ---- HESTIA_HOOKS_ROOT: gate entry files in a directory the member's account cannot write (#1763) ----
+_ROOT_TPL = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command",
+              "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/pre_tool_use.py", "timeout": 15}]}],
+                       "PostToolUse": [{"matcher": ".*", "hooks": [{"type": "command",
+              "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/witness.py", "timeout": 10}]}]}}
+
+
+def _hooks_root_fixture(tmp: Path):
+    plugins = _plugins(tmp)
+    (plugins / "claude-code" / "hooks" / "hooks.json").write_text(json.dumps(_ROOT_TPL))
+    cfg = tmp / ".claude" / "settings.json"
+    cfg.parent.mkdir()
+    root = tmp / "opt" / "hestia" / "hooks"
+    return plugins, cfg, root
+
+
+def _root_install(root: Path, member: str, *bases: str) -> Path:
+    """Stand in for the ROOT-run install: the files land under <root>/<member>."""
+    d = root / member
+    d.mkdir(parents=True, exist_ok=True)
+    for b in bases:
+        (d / b).write_text(f"# installed {b}\n")
+    return d
+
+
+def _commands(cfg: Path, event: str) -> list[str]:
+    return [h["command"] for g in json.loads(cfg.read_text())["hooks"].get(event, []) for h in g["hooks"]]
+
+
+def test_hooks_root_moves_an_owned_gate_line_and_leaves_exactly_one_gate():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        r0 = _run(tmp, plugins, "--member", "claude-code")
+        assert r0.returncode == 0, r0.stdout + r0.stderr
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
+        # The operator turns the root on; root has installed the files there.
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": str(root)})
+        assert r.returncode == 0, r.stdout + r.stderr
+        # ONE gate, at the root. A move that left the old line would register two gates, and the
+        # one in the account's own home is the one the account can replace.
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")], _commands(cfg, "PreToolUse")
+        assert _commands(cfg, "PostToolUse") == ["python3 " + str(new / "witness.py")]
+        assert "REWROTE claude-code: PreToolUse/pre_tool_use.py" in r.stdout, r.stdout
+        before = cfg.read_bytes()
+        r2 = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": str(root)})
+        assert r2.returncode == 0 and "ok    claude-code" in r2.stdout and cfg.read_bytes() == before, r2.stdout
+
+
+def test_hooks_root_registers_a_fresh_account_under_the_root_only():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": str(root)})
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")]
+        # Nothing was made under the account's own home: the declared dest is not used at all.
+        assert not (tmp / ".claude" / "hooks").exists()
+
+
+def test_hooks_root_never_registers_a_gate_that_is_not_installed_there():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")   # only the LEGACY files exist
+        r = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": str(root)})
+        # The files under the account's home do not count: nothing may point at a missing target.
+        assert json.loads(cfg.read_text()).get("hooks", {}).get("PreToolUse", []) == [], cfg.read_text()
+        assert "REGISTERED claude-code: PreToolUse/pre_tool_use.py" not in r.stdout, r.stdout
+        assert str(root / "claude-code" / "pre_tool_use.py") in r.stdout and "PENDING" in r.stdout, r.stdout
+
+
+def test_hooks_root_leaves_a_foreign_gate_line_foreign():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        foreign = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+            {"type": "command", "command": "python3 /somewhere/else/pre_tool_use.py", "timeout": 15}]}]}}
+        cfg.write_text(json.dumps(foreign))
+        _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": str(root)})
+        # Neither the root's target nor the declared dest: not hestia's line, so it is not moved.
+        assert _commands(cfg, "PreToolUse") == ["python3 /somewhere/else/pre_tool_use.py"]
+        assert "FOREIGN claude-code: PreToolUse/pre_tool_use.py is registered at /somewhere/else/pre_tool_use.py" in r.stdout, r.stdout
+
+
+def test_hooks_root_must_be_absolute_and_unset_changes_nothing():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": "opt/hooks"})
+        assert r.returncode != 0 and "HESTIA_HOOKS_ROOT" in r.stdout + r.stderr, r.stdout + r.stderr
+        assert cfg.read_text() == "{}"
+        r2 = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": None})
+        assert r2.returncode == 0, r2.stdout + r2.stderr
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
+
 TESTS = [
     test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes,
     test_unregistration_refuses_a_named_target_the_template_does_not_own,
@@ -2628,6 +2733,11 @@ TESTS = [
     test_an_unwritable_config_dir_refuses_a_registration_too,
     test_an_oserror_after_the_write_says_the_file_changed,
     test_an_unexpected_error_in_a_removal_still_answers_in_json,
+    test_hooks_root_moves_an_owned_gate_line_and_leaves_exactly_one_gate,
+    test_hooks_root_registers_a_fresh_account_under_the_root_only,
+    test_hooks_root_never_registers_a_gate_that_is_not_installed_there,
+    test_hooks_root_leaves_a_foreign_gate_line_foreign,
+    test_hooks_root_must_be_absolute_and_unset_changes_nothing,
 ]
 
 if __name__ == "__main__":

@@ -55,5 +55,8 @@ Each of these has to have an answer before a machine cuts over. They follow from
 1. This slice: layout, unit, staging tool.
 2. Deploy in system mode: the root-side steps (install the binary, install `shared.builds/`, restart the unit) as one helper.
 3. Gate entry files out of the agent's reach: `/opt/hestia/hooks/<seat>/`, with registrations pointing there.
+   - **Done:** the registrar honours `HESTIA_HOOKS_ROOT`. With it set, a member's hooks render under `<root>/<member>/`, and a line hestia already registered in the account's home is rewritten there, so the move leaves exactly one gate.
+   - **Not done:** putting the files there. The root-run install does that, and it is part of slice 2. No host sets `HESTIA_HOOKS_ROOT` yet.
+   - **Not solved by this:** the account can still edit its own registration file and remove the hook. Closing that needs a settings path the harness reads and the account cannot write. Claude Code has one (`/etc/claude-code/managed-settings.json`); for Antigravity it is an open question (#1768).
 4. The daemon holds the operator's public key only.
 5. Cut one machine over, on the operator's word.

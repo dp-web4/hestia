@@ -18,6 +18,16 @@ REGISTRATION LINES. A line hestia installed is rewritten to the rendered templat
 a line it did not install is never touched; per-seat customisation goes through the vault's seat
 projection, never through a hand edit to a hook line.
 
+HESTIA_HOOKS_ROOT (#1763, slice 3): GATE ENTRY FILES OUT OF THE MEMBER'S REACH. A member's declared
+`install.dest` is in its own home, where the account that runs the agent can replace the file. When
+the deploying environment sets HESTIA_HOOKS_ROOT (in the system layout, /opt/hestia/hooks, owned by
+root), every templated hook renders under `<root>/<member>/` instead. A line already registered at
+the declared dest is STILL HESTIA'S and is rewritten to the new target, so a move never leaves two
+gates registered. Unset, nothing changes. This script does not put the files there (the root-run
+install does), and it never registers a target that is not on disk. It also does not stop the
+account editing its own registration FILE: that needs a settings path the harness reads and the
+account cannot write.
+
 For each `plugins/<member>/expects.json` that declares `install.registration` and ships a
 `hooks/hooks.json` template:
 
@@ -165,6 +175,26 @@ def hestia_home_value(env=None) -> str:
     return path
 
 
+def hooks_root_value(env=None):
+    """HESTIA_HOOKS_ROOT, when the deploying environment sets it: a directory the member's account
+    cannot write (in the system layout, /opt/hestia/hooks; #1763 slice 3). A member's hooks then
+    render under `<root>/<member>` and not under its declared `install.dest`, which sits in the
+    account's own home where the account can replace the file. Unset: None, and nothing changes.
+    Same grammar as HESTIA_HOME, because it lands on the same shell line."""
+    env = ENV if env is None else env
+    raw = env.get("HESTIA_HOOKS_ROOT")
+    if not raw:
+        return None
+    if not os.path.isabs(raw):
+        raise Unrendered(f"HESTIA_HOOKS_ROOT is {raw!r}; it must be an absolute path")
+    path = os.path.realpath(raw)
+    if not _SAFE_PATH.match(path):
+        raise Unrendered(f"HESTIA_HOOKS_ROOT resolves to {path!r}, which carries characters this "
+                         "registrar will not write onto a shell command line (allowed: letters, "
+                         "digits and / . _ + @ , : -)")
+    return path
+
+
 #: A member's declared default launch role (install.default_role): it lands inside a double-quoted
 #: `${HESTIA_ROLE:-...}` on a shell line, so it is held to the role grammar.
 _ROLE = re.compile(r"^role:[A-Za-z0-9._:-]+$")
@@ -261,6 +291,10 @@ class Desired:
     `hook` the rendered template hook."""
     def __init__(self, event: str, base: str, target, group: dict, hook: dict):
         self.event, self.base, self.target, self.group, self.hook = event, base, target, group, hook
+        #: Where this hook sat under the member's declared dest, when HESTIA_HOOKS_ROOT moved it.
+        #: A line registered THERE is still hestia's: it is rewritten to the new target, so a move
+        #: never leaves a second gate registered beside the first.
+        self.legacy_target = None
 
     @property
     def matcher(self):
@@ -586,7 +620,9 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
     sets: list[tuple] = []
     for d in desired:
         same = [r for r in regs if r.event == d.event and r.base == d.base and r.base]
-        owned = [r for r in same if d.target and norm(r.target) == norm(d.target)]
+        owned = [r for r in same if d.target and (
+            norm(r.target) == norm(d.target)
+            or (d.legacy_target and norm(r.target) == norm(d.legacy_target)))]
         foreign = [r for r in same if r not in owned]
         key = f"{d.event}/{d.base}"
         if owned:
@@ -1175,10 +1211,18 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
     if not os.path.isdir(cfg_dir):
         return "skip", [f"{cfg_dir} absent — harness not on this host"]
     dest = os.path.join(home, dest[2:]) if dest.startswith("~/") else os.path.expanduser(dest)
+    legacy_dest = None
     try:
+        root = hooks_root_value(env)
+        if root:
+            legacy_dest, dest = dest, os.path.join(root, member)
         groups = rendered_groups(template, member, dest, env, default_role=spec.get("default_role"),
                                  source=source)
         desired = desired_hooks(groups)
+        if legacy_dest:
+            for d in desired:
+                if d.base:
+                    d.legacy_target = os.path.join(legacy_dest, d.base)
     except Unrendered as e:
         return "refused", [f"template cannot be rendered: {e}"]
     if not groups:
@@ -1336,8 +1380,14 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
         # whose directory is absent. For a registration THIS script wrote, the directory is ours to
         # make (HUB 2026-09-28, #1153). Made on the `ok` arm too, so a host left that way repairs.
         if not dry and verdict in ("ok", "registered") and not os.path.isdir(L.dest):
-            os.makedirs(L.dest, exist_ok=True)
-            log(f"  made  {member}: {L.dest} — the directory its registration points into")
+            try:
+                os.makedirs(L.dest, exist_ok=True)
+                log(f"  made  {member}: {L.dest} — the directory its registration points into")
+            except PermissionError:
+                # Under HESTIA_HOOKS_ROOT the directory is one this account must NOT be able to
+                # write. The root-run install creates it and puts the files there.
+                log(f"  note  {member}: {L.dest} is not this account's to create; the root-run "
+                    f"install-members.sh creates it and installs the hooks there")
         return verdict, out
 
     if got.new is not None and not dry:
@@ -1388,7 +1438,8 @@ def prepare_unregistration(member: str, spec: dict, template: dict, home: str, *
     L = got
     flat = L.layout == "flat"
     norm = lambda p: os.path.normpath(p) if p else p  # noqa: E731
-    owned = {norm(d.target) for d in L.desired if d.target}
+    owned = {norm(d.target) for d in L.desired if d.target} | {
+        norm(d.legacy_target) for d in L.desired if d.legacy_target}
     targets = {norm(t) for t in (owned_targets if owned_targets is not None
                                 else [d.target for d in L.desired]) if t}
     # OWNERSHIP IS THIS FILE'S RULE, NOT THE CALLER'S WORD. A named target is removable only if it
