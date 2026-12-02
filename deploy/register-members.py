@@ -24,9 +24,11 @@ the deploying environment sets HESTIA_HOOKS_ROOT (in the system layout, /opt/hes
 root), every templated hook renders under `<root>/<member>/` instead. A line already registered at
 the declared dest is STILL HESTIA'S and is rewritten to the new target, so a move never leaves two
 gates registered. Unset, nothing changes. This script does not put the files there (the root-run
-install does), and it never registers a target that is not on disk. It also does not stop the
-account editing its own registration FILE: that needs a settings path the harness reads and the
-account cannot write.
+install does), and it never registers a target that is not on disk: a line at the declared dest
+STAYS, working, until the file under the root exists. It refuses a root that the account owning
+the harness config can modify, and it never creates a directory under the root. It does NOT stop
+the account editing its own registration FILE and removing the hook: that needs a settings path
+the harness reads and the account cannot write, so this alone does not make a gate unremovable.
 
 For each `plugins/<member>/expects.json` that declares `install.registration` and ships a
 `hooks/hooks.json` template:
@@ -193,6 +195,33 @@ def hooks_root_value(env=None):
                          "registrar will not write onto a shell command line (allowed: letters, "
                          "digits and / . _ + @ , : -)")
     return path
+
+
+def _account_can_modify(path: str, account_uid: int) -> bool:
+    """Can the member's account change `path`? By ownership and mode bits: it owns it, or the path
+    is group- or other-writable, or (when this process IS that account) the kernel says it may
+    write. ACLs granted to OTHER accounts are not read here; the root-run install owns that."""
+    st = os.stat(path)
+    if st.st_uid == account_uid or st.st_mode & 0o022:
+        return True
+    return account_uid == os.geteuid() and os.access(path, os.W_OK)
+
+
+def hooks_root_unprotected(root: str, dest: str, targets, account_uid: int) -> list[str]:
+    """Every existing path, from the root's parent down to the gate files, that the member's
+    account can modify. Empty means the root does what it is for. A directory the account can
+    write is one it can rename a gate out of, so each ancestor counts, not only the file.
+    When a path does not exist yet, its nearest existing ancestor answers for it: whoever can
+    write there can create it."""
+    want = [os.path.dirname(root), root, dest, *[t for t in targets if t]]
+    probe = []
+    for p in want:
+        q = p
+        while q and not os.path.lexists(q) and os.path.dirname(q) != q:
+            q = os.path.dirname(q)
+        if q and q not in probe:
+            probe.append(q)
+    return [p for p in probe if _account_can_modify(p, account_uid)]
 
 
 #: A member's declared default launch role (install.default_role): it lands inside a double-quoted
@@ -631,6 +660,9 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
                 keep = next((r for r in owned if r.hook.get("matcher") == want["matcher"]), owned[0])
             else:
                 keep = next((r for r in owned if r.matcher == d.matcher), owned[0])
+            if d.legacy_target and not installed(norm(keep.target)):
+                # Never keep the line whose file is missing and drop the one that works.
+                keep = next((r for r in owned if installed(norm(r.target))), keep)
             for r in owned:
                 if r is not keep:
                     dropped.add(id(r))
@@ -638,6 +670,20 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
                     P.ops.append(("drop", r))
                     P.changes.append(("remove", f"{key}: duplicate owned entry {_show(r.hook.get('command'))}"
                                                 f" (kept one; {len(owned)} were registered)"))
+            # A MOVE WAITS FOR ITS TARGET (#1779 review, Nova + mcnugget-claude). The kept line is
+            # at the legacy dest and the file under HESTIA_HOOKS_ROOT is not installed: rewriting
+            # now would repoint the one working gate at a missing file, and a harness that treats
+            # a hook that cannot start as non-blocking then runs the act ungoverned. The legacy
+            # line stays exactly as it is, and the move happens on the run after the root install.
+            if (d.legacy_target and norm(keep.target) == norm(d.legacy_target)
+                    and not installed(d.target)):
+                if plan_mode:
+                    P.planned.append((d.base, d.target))
+                else:
+                    P.pending = True
+                    P.notes.append(f"PENDING {key} stays at {keep.target} (a working gate); the move to "
+                                   f"{d.target} waits for the root-run install to put the file there")
+                continue
             diff = {f: v for f, v in want.items() if keep.hook.get(f) != v}
             if diff:
                 sets.append((keep, d, diff))
@@ -1199,7 +1245,8 @@ class Loaded:
         self.data, self.hooks, self.desired, self.reg = data, hooks, desired, reg
 
 
-def _load(member: str, spec: dict, template: dict, home: str, env=None, source=None):
+def _load(member: str, spec: dict, template: dict, home: str, env=None, source=None, *,
+          for_removal: bool = False):
     """-> Loaded, or (verdict, lines) when the member stops here."""
     reg = spec.get("registration") or {}
     segs, reader = reg.get("path") or [], reg.get("reader", "")
@@ -1223,6 +1270,22 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
             for d in desired:
                 if d.base:
                     d.legacy_target = os.path.join(legacy_dest, d.base)
+            # THE ROOT MUST ACTUALLY BE OUT OF REACH (#1779 review). The account is whoever owns
+            # this harness's config directory. If that account can modify the root, the member's
+            # directory, a gate file or the root's parent, moving the gate there protects nothing
+            # and would be reported as protection. Refused, with the paths named. (uid 0 is not
+            # checked: nothing on the filesystem is out of root's reach.)
+            account_uid = os.stat(cfg_dir).st_uid
+            # Not for a removal: taking a line OUT is safe wherever it points, and a host whose
+            # root is misconfigured must still be able to unregister.
+            if account_uid != 0 and not for_removal:
+                bad = hooks_root_unprotected(root, dest, [d.target for d in desired], account_uid)
+                if bad:
+                    return "refused", [
+                        f"HESTIA_HOOKS_ROOT={root} is not out of this account's reach (uid {account_uid} "
+                        f"can modify: {', '.join(bad)}); moving the gate there would protect nothing, so "
+                        "nothing was changed. The root, its parent, each member directory and each file "
+                        "must be owned by root and not group- or other-writable"]
     except Unrendered as e:
         return "refused", [f"template cannot be rendered: {e}"]
     if not groups:
@@ -1250,7 +1313,9 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
             return "refused", [f"{cfg}: this config cannot be verified ({e}); nothing registered, "
                                f"nothing certified -- fix the file, or, on a host without tomllib, "
                                f"run with Python >= 3.11 or register by hand"]
-    return Loaded(cfg, dest, reader, layout, raw, raw_bytes, data, hooks, desired, reg)
+    L = Loaded(cfg, dest, reader, layout, raw, raw_bytes, data, hooks, desired, reg)
+    L.under_hooks_root = bool(legacy_dest)
+    return L
 
 
 class Prepared:
@@ -1379,15 +1444,14 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
         # What this script registers points INTO `dest`; install-members.sh refuses a registration
         # whose directory is absent. For a registration THIS script wrote, the directory is ours to
         # make (HUB 2026-09-28, #1153). Made on the `ok` arm too, so a host left that way repairs.
+        if getattr(L, "under_hooks_root", False):
+            # NEVER created here (#1779 review). Under HESTIA_HOOKS_ROOT this directory must be one
+            # the account cannot write; a registrar that could make it would be the proof that it
+            # can. The root-run install creates it.
+            return verdict, out
         if not dry and verdict in ("ok", "registered") and not os.path.isdir(L.dest):
-            try:
-                os.makedirs(L.dest, exist_ok=True)
-                log(f"  made  {member}: {L.dest} — the directory its registration points into")
-            except PermissionError:
-                # Under HESTIA_HOOKS_ROOT the directory is one this account must NOT be able to
-                # write. The root-run install creates it and puts the files there.
-                log(f"  note  {member}: {L.dest} is not this account's to create; the root-run "
-                    f"install-members.sh creates it and installs the hooks there")
+            os.makedirs(L.dest, exist_ok=True)
+            log(f"  made  {member}: {L.dest} — the directory its registration points into")
         return verdict, out
 
     if got.new is not None and not dry:
@@ -1432,7 +1496,7 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
 
 def prepare_unregistration(member: str, spec: dict, template: dict, home: str, *,
                            owned_targets=None, env=None, source=None):
-    got = _load(member, spec, template, home, env, source=source)
+    got = _load(member, spec, template, home, env, source=source, for_removal=True)
     if not isinstance(got, Loaded):
         return got
     L = got
