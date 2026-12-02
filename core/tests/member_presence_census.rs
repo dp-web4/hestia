@@ -1388,7 +1388,12 @@ const REGISTRY_CENSUS: &[(&str, &[&str])] = &[
     ("server/handler.rs::tool_witness_decision", &[
         "&s.member_registry,",
     ]),
-    ("server/handler.rs::tool_connect", &[
+    // RENAMED 2026-12-01 (legion-claude, #1773 gaps 1 and 2): the same producer, the same call.
+    // `tool_connect`'s body moved into `tool_connect_handed`, which also takes how the caller
+    // was admitted (its listener and kernel uid) so the session can remember it; `tool_connect`
+    // is now the in-process wrapper. The mint is unchanged and reads nothing new: the
+    // acquisition basis is not consulted to decide whether a member is minted.
+    ("server/handler.rs::tool_connect_handed", &[
         "crate::member_registry::ensure_member(",
     ]),
     // Startup preloading is a producer, not an authorization decision. It mints only the
