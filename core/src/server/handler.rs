@@ -1243,11 +1243,11 @@ fn due_acquisition_row(
     member: &str,
     hand_out: HandOut,
     reused: bool,
-    lowered_from: Option<super::peer_cred::Acquisition>,
+    lowered: Option<super::peer_cred::Lowered>,
 ) -> Option<DueAcquisitionRow> {
     let claimed = hand_out.via == super::peer_cred::via::CONNECT
         && dir.acquisition_rows.claim_acquired(member, hand_out.acquired, hand_out.transport);
-    (claimed || lowered_from.is_some()).then(|| DueAcquisitionRow {
+    (claimed || lowered.is_some()).then(|| DueAcquisitionRow {
         claimed,
         data: super::peer_cred::acquired_data(
             member,
@@ -1255,7 +1255,7 @@ fn due_acquisition_row(
             hand_out.transport,
             hand_out.via,
             reused,
-            lowered_from,
+            lowered,
         ),
     })
 }
@@ -1280,7 +1280,9 @@ fn write_acquisition_row(
 
 /// Record a refused acquisition (#1773 gap 1): one `session_acquisition_refused` row per
 /// distinct `(uid, code, claimed member)` per daemon run, at most
-/// [`REFUSAL_ROWS_MAX`](super::peer_cred::REFUSAL_ROWS_MAX) of them, the last of which says so.
+/// [`REFUSAL_ROWS_PER_UID_MAX`](super::peer_cred::REFUSAL_ROWS_PER_UID_MAX) per uid and
+/// [`REFUSAL_ROWS_MAX`](super::peer_cred::REFUSAL_ROWS_MAX) in all; the row that spends a bound
+/// says so.
 /// Before this a refusal reached only the caller: #1751 put nothing on the chain for it.
 fn record_refused_acquisition(
     s: &super::state::ServerState,
@@ -1293,10 +1295,10 @@ fn record_refused_acquisition(
     use super::peer_cred::{refused_claim, refused_data, ACQUISITION_REFUSED_EVENT};
     let claimed = claimed.map(refused_claim).unwrap_or_default();
     let dir = s.sessions.directory();
-    let Some(last) = dir.acquisition_rows.claim_refused(uid, code, &claimed) else {
+    let Some(cap) = dir.acquisition_rows.claim_refused(uid, code, &claimed) else {
         return;
     };
-    let data = refused_data(code, &claimed, uid, transport, via, last);
+    let data = refused_data(code, &claimed, uid, transport, via, cap);
     if let Err(e) = s.append_chain(ACQUISITION_REFUSED_EVENT, data) {
         dir.acquisition_rows.release_refused(uid, code, &claimed);
         tracing::warn!("session_acquisition_refused row not written ({code}): {e:#}");
@@ -10744,7 +10746,12 @@ async fn read_resource_body_for(
                                 &s,
                                 code,
                                 Some(&only.plugin_id),
-                                detail.get("uid").and_then(Value::as_u64).map(|u| u as u32),
+                                // The kernel's uid, already in hand: not read back out of the
+                                // refusal's detail, whose shape this does not depend on.
+                                match transport {
+                                    Some(Transport::Unix(cred)) => Some(cred.uid),
+                                    _ => None,
+                                },
                                 transport,
                                 via::SESSION_OWN,
                             );
@@ -43413,7 +43420,7 @@ mod session_acquisition_tests {
     use crate::server::history_witness as hw;
     use crate::server::peer_cred::{
         daemon_uid, CallerCred, Transport, ACQUIRED_EVENT, ACQUISITION_REFUSED_EVENT,
-        CALLER_UID_MAP_FILE, REFUSAL_ROWS_MAX, REFUSED_CLAIM_MAX,
+        CALLER_UID_MAP_FILE, REFUSAL_ROWS_PER_UID_MAX, REFUSED_CLAIM_MAX,
     };
     use crate::vault::Vault;
     use tempfile::TempDir;
@@ -43525,6 +43532,7 @@ mod session_acquisition_tests {
             "via": "connect",
             "reused": false,
             "lowered_from": null,
+            "lowered_to": null,
         }));
         // The id and the soft LCT are bearer values; neither is on the row.
         let text = serde_json::to_string(&rows[0].event_data).unwrap();
@@ -43662,6 +43670,7 @@ mod session_acquisition_tests {
             "via": "connect",
             "reused": true,
             "lowered_from": {"basis": "peercred:daemon-uid", "uid": uid},
+            "lowered_to": {"basis": "asserted", "uid": null},
         }));
         assert!(!rows[1].to_string().contains(&session));
         let row = witness(&state, &session, "self_log", 1).await;
@@ -43681,6 +43690,41 @@ mod session_acquisition_tests {
         let row = witness(&state, &tcp, "tune_log", 0).await;
         assert_eq!(caller_of(&row), (json!("token"), Value::Null), "{row}");
         assert_eq!(acquired(&state).await.len(), 2, "both tuples were already recorded");
+    }
+
+    /// The operator mapping the daemon uid to a member mid-session (the member-by-member move
+    /// the map exists for) does not cost that uid's live sessions `token` rows: the same kernel
+    /// uid on the other peercred basis keeps the weaker peercred basis (nomad, #1774 review).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mapping_the_daemon_uid_mid_session_keeps_its_sessions_on_peercred() {
+        let (dir, state) = test_state();
+        let uid = daemon_uid();
+        let session = sid(&connect_as(&state, "legion-being", Some("hs-1"), unix(uid)).await);
+        map_uid_to(dir.path(), uid, "legion-being");
+        let again = connect_as(&state, "legion-being", Some("hs-1"), unix(uid)).await;
+        assert_eq!(sid(&again), session);
+        assert_eq!(again["caller"], json!({"basis": "peercred", "uid": uid}), "{again}");
+        let row = witness(&state, &session, "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("peercred:daemon-uid"), json!(uid)), "minted basis kept: {row}");
+        // The new tuple is still recorded once, and nothing fell.
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1]["basis"].clone(), rows[1]["lowered_from"].clone()), (json!("peercred"), Value::Null));
+
+        // The reverse move: minted under the map, then unmapped. It falls to daemon-uid, not
+        // token, and the row says the session's basis in `lowered_to`, not the caller's.
+        let mapped = sid(&connect_as(&state, "legion-being", Some("hs-2"), unix(uid)).await);
+        std::fs::remove_file(dir.path().join(CALLER_UID_MAP_FILE)).unwrap();
+        assert_eq!(sid(&connect_as(&state, "legion-being", Some("hs-2"), unix(uid)).await), mapped);
+        let row = witness(&state, &mapped, "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("peercred:daemon-uid"), json!(uid)), "{row}");
+        let rows = acquired(&state).await;
+        let last = rows.last().unwrap();
+        assert_eq!(
+            (last["lowered_from"].clone(), last["lowered_to"].clone()),
+            (json!({"basis": "peercred", "uid": uid}), json!({"basis": "peercred:daemon-uid", "uid": uid}))
+        );
     }
 
     /// The dry run and `hestia://session/own` hand out a real session id too. For the caller
@@ -43769,6 +43813,7 @@ mod session_acquisition_tests {
             "transport": "unix",
             "via": "connect",
             "further_refusals_unrecorded": false,
+            "unrecorded_scope": null,
         }));
         assert!(acquired(&state).await.is_empty(), "a refusal acquires nothing");
 
@@ -43786,11 +43831,12 @@ mod session_acquisition_tests {
     }
 
     /// A refused claim names a member that need not exist, so the names are the caller's to
-    /// choose: each is cut, and the run records at most `REFUSAL_ROWS_MAX` of them.
+    /// choose: each is cut, and one uid records at most `REFUSAL_ROWS_PER_UID_MAX` of them (the
+    /// run-wide `REFUSAL_ROWS_MAX` is pinned in `peer_cred`'s unit test).
     #[cfg(unix)]
     #[tokio::test]
     async fn refusal_rows_are_bounded_in_size_and_stop_at_the_cap_saying_so() {
-        let (_dir, state) = test_state();
+        let (dir, state) = test_state();
         let long = "m".repeat(10_000);
         let out = connect_as(&state, &long, None, unix(foreign())).await;
         assert_eq!(code(&out), "hestia.caller.unmapped", "{out}");
@@ -43798,18 +43844,34 @@ mod session_acquisition_tests {
         assert_eq!(rows[0].event_data["claimed_plugin_id"].as_str().unwrap().len(), REFUSED_CLAIM_MAX);
         assert!(serde_json::to_string(&rows[0].event_data).unwrap().len() < 1_000);
 
-        for i in 0..REFUSAL_ROWS_MAX + 20 {
+        for i in 0..REFUSAL_ROWS_PER_UID_MAX + 20 {
             let out = connect_as(&state, &format!("claimed-{i}"), None, unix(foreign())).await;
             assert_eq!(code(&out), "hestia.caller.unmapped", "{i}: {out}");
         }
         let rows = rows_of(&state, ACQUISITION_REFUSED_EVENT).await;
-        assert_eq!(rows.len(), REFUSAL_ROWS_MAX);
-        let said: Vec<bool> = rows
+        assert_eq!(rows.len(), REFUSAL_ROWS_PER_UID_MAX, "one uid stops at its own cap");
+        let said: Vec<(bool, Value)> = rows
             .iter()
-            .map(|r| r.event_data["further_refusals_unrecorded"].as_bool().unwrap())
+            .map(|r| {
+                (
+                    r.event_data["further_refusals_unrecorded"].as_bool().unwrap(),
+                    r.event_data["unrecorded_scope"].clone(),
+                )
+            })
             .collect();
-        assert!(said[REFUSAL_ROWS_MAX - 1], "the last recorded refusal says the cap is spent");
-        assert!(said[..REFUSAL_ROWS_MAX - 1].iter().all(|s| !s));
+        assert_eq!(said[REFUSAL_ROWS_PER_UID_MAX - 1], (true, json!("uid")), "the row that spent it says whose");
+        assert!(said[..REFUSAL_ROWS_PER_UID_MAX - 1].iter().all(|s| *s == (false, Value::Null)));
+
+        // THE POINT OF THE PER-UID CAP: that spray does not silence another uid's real refusal.
+        map_uid_to(dir.path(), foreign() + 1, "member-a");
+        let out = connect_as(&state, "member-b", None, unix(foreign() + 1)).await;
+        assert_eq!(code(&out), "hestia.caller.mismatch", "{out}");
+        let rows = rows_of(&state, ACQUISITION_REFUSED_EVENT).await;
+        assert_eq!(rows.len(), REFUSAL_ROWS_PER_UID_MAX + 1);
+        assert_eq!(
+            (rows.last().unwrap().event_data["code"].clone(), rows.last().unwrap().event_data["uid"].clone()),
+            (json!("hestia.caller.mismatch"), json!(foreign() + 1))
+        );
     }
 
     #[tokio::test]

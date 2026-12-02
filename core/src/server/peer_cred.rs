@@ -300,10 +300,19 @@ pub const ROW_BASIS_TOKEN: &str = "token";
 ///
 /// It is set at mint and afterwards can only FALL. A session id is a bearer value and the daemon
 /// hands the same one out again on reuse, to the dry run, and to `hestia://session/own`; once it
-/// has gone to a caller on any other basis or uid than the one it was minted under, a row saying
-/// `peercred` would claim more than the daemon knows, so the session reads [`Acquisition::Asserted`]
-/// from then on. It never rises: a socket caller reusing a TCP-minted session does not make the
-/// TCP caller that also holds it a kernel-checked one.
+/// has gone to a caller on another uid, or over TCP, a row saying `peercred` would claim more than
+/// the daemon knows, so the session reads [`Acquisition::Asserted`] from then on. It never rises:
+/// a socket caller reusing a TCP-minted session does not make the TCP caller that also holds it a
+/// kernel-checked one.
+///
+/// THE SAME UID ON THE OTHER PEERCRED BASIS IS NOT A FALL TO `token`. The operator mapping the
+/// daemon's uid to a member (or unmapping it) changes which peercred basis that uid's next connect
+/// is admitted on, but every holder is still that one kernel uid. Lowering to `asserted` there
+/// would cost every live session `token` rows during exactly the member-by-member move the map
+/// exists for (nomad, #1774 review). So the session keeps the WEAKER of the two peercred bases for
+/// that uid: minted `peercred:daemon-uid` stays so when handed to the mapped caller (no row
+/// change, nothing lowered); minted `peercred` handed to the unmapped daemon uid falls to
+/// `peercred:daemon-uid`, and that fall is a row like any other.
 #[derive(Clone, Debug, Default)]
 pub struct AcquisitionCell(std::sync::Arc<std::sync::atomic::AtomicU64>);
 
@@ -316,18 +325,45 @@ impl AcquisitionCell {
         Acquisition::decode(self.0.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// The session id is being handed to a caller admitted as `to`. Returns what the session
-    /// read before, when this hand-out lowered it; `None` when nothing changed.
-    pub fn hand_out(&self, to: Acquisition) -> Option<Acquisition> {
+    /// The session id is being handed to a caller admitted as `to`. When this hand-out lowered
+    /// the session, returns what it read before and what it reads now; `None` when nothing
+    /// changed.
+    pub fn hand_out(&self, to: Acquisition) -> Option<Lowered> {
         use std::sync::atomic::Ordering;
         let before = self
             .0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
-                (bits != to.encode() && bits != Acquisition::Asserted.encode())
-                    .then_some(Acquisition::Asserted.encode())
+                let after = Acquisition::decode(bits).after_hand_out(to);
+                (after.encode() != bits).then_some(after.encode())
             })
-            .ok()?;
-        Some(Acquisition::decode(before))
+            .ok()
+            .map(Acquisition::decode)?;
+        Some(Lowered { from: before, to: before.after_hand_out(to) })
+    }
+}
+
+/// A session's basis fell on a hand-out: `from` is what it read before, `to` what it reads now.
+/// `to` is the SESSION's basis, not the caller's the id just went to; the row says both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lowered {
+    pub from: Acquisition,
+    pub to: Acquisition,
+}
+
+impl Acquisition {
+    /// What a session acquired as `self` reads after its id is handed to a caller admitted as
+    /// `to`. Only ever equal or lower; see [`AcquisitionCell`].
+    fn after_hand_out(self, to: Acquisition) -> Acquisition {
+        match (self, to) {
+            (a, b) if a == b => a,
+            (Self::PeercredDaemonUid { uid }, Self::Peercred { uid: u })
+            | (Self::Peercred { uid }, Self::PeercredDaemonUid { uid: u })
+                if uid == u =>
+            {
+                Self::PeercredDaemonUid { uid }
+            }
+            _ => Self::Asserted,
+        }
     }
 }
 
@@ -350,6 +386,10 @@ pub const ACQUISITION_SCHEMA: &str = "hestia:session-acquisition:v1";
 /// Most distinct refusals recorded in one daemon run. A refused claim names a member that need
 /// not exist, so the names are caller-chosen and nothing else bounds how many there are.
 pub const REFUSAL_ROWS_MAX: usize = 256;
+/// Most distinct refusals recorded for one uid (TCP and markerless calls share the `None` uid) in
+/// one daemon run. Without it, one local uid spraying junk claims spends [`REFUSAL_ROWS_MAX`] and
+/// silences every later refusal, another uid's real `mismatch` included (nomad, #1774 review).
+pub const REFUSAL_ROWS_PER_UID_MAX: usize = 64;
 /// Bound on the claimed member id copied onto a refusal row, in chars.
 pub const REFUSED_CLAIM_MAX: usize = 128;
 
@@ -380,6 +420,24 @@ pub struct AcquisitionRows {
 struct AcquisitionRowsInner {
     acquired: std::collections::HashSet<(String, Acquisition, &'static str)>,
     refused: std::collections::HashSet<(Option<u32>, String, String)>,
+    refused_per_uid: std::collections::HashMap<Option<u32>, usize>,
+}
+
+/// Which bound a refusal row spent, as `unrecorded_scope` on it: from then on, further refusals
+/// from this uid (`Uid`) or from any uid (`Run`) go unrecorded this daemon run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalCap {
+    Uid,
+    Run,
+}
+
+impl RefusalCap {
+    pub fn label(self) -> &'static str {
+        match self {
+            RefusalCap::Uid => "uid",
+            RefusalCap::Run => "run",
+        }
+    }
 }
 
 impl AcquisitionRows {
@@ -399,34 +457,58 @@ impl AcquisitionRows {
     }
 
     /// Claim the one row for this refusal. `None`: already recorded, or the run's
-    /// [`REFUSAL_ROWS_MAX`] is spent. `Some(last)`: write it, and `last` says this row takes
-    /// the final slot, so the row itself can say later refusals go unrecorded.
-    pub fn claim_refused(&self, uid: Option<u32>, code: &str, claimed: &str) -> Option<bool> {
+    /// [`REFUSAL_ROWS_MAX`] or this uid's [`REFUSAL_ROWS_PER_UID_MAX`] is spent. `Some(cap)`:
+    /// write it, and `cap` is the bound this row takes the final slot of, if any, so the row
+    /// itself can say which later refusals go unrecorded (the run's, when both fill at once).
+    pub fn claim_refused(&self, uid: Option<u32>, code: &str, claimed: &str) -> Option<Option<RefusalCap>> {
         let mut g = self.g();
-        if g.refused.len() >= REFUSAL_ROWS_MAX {
+        let for_uid = g.refused_per_uid.get(&uid).copied().unwrap_or(0);
+        if g.refused.len() >= REFUSAL_ROWS_MAX || for_uid >= REFUSAL_ROWS_PER_UID_MAX {
             return None;
         }
-        g.refused
-            .insert((uid, code.to_string(), claimed.to_string()))
-            .then(|| g.refused.len() == REFUSAL_ROWS_MAX)
+        if !g.refused.insert((uid, code.to_string(), claimed.to_string())) {
+            return None;
+        }
+        g.refused_per_uid.insert(uid, for_uid + 1);
+        Some(if g.refused.len() == REFUSAL_ROWS_MAX {
+            Some(RefusalCap::Run)
+        } else if for_uid + 1 == REFUSAL_ROWS_PER_UID_MAX {
+            Some(RefusalCap::Uid)
+        } else {
+            None
+        })
     }
 
     pub fn release_refused(&self, uid: Option<u32>, code: &str, claimed: &str) {
-        self.g().refused.remove(&(uid, code.to_string(), claimed.to_string()));
+        let mut g = self.g();
+        if g.refused.remove(&(uid, code.to_string(), claimed.to_string())) {
+            if let Some(n) = g.refused_per_uid.get_mut(&uid) {
+                *n = n.saturating_sub(1);
+            }
+        }
     }
 }
 
 /// The `event_data` of a [`ACQUIRED_EVENT`] row. The session id is a bearer value and is never
-/// on it; `reused` says whether the caller was handed a session that already existed, and
-/// `lowered_from` is set when this hand-out took an existing session's basis down.
+/// on it; `reused` says whether the caller was handed a session that already existed.
+///
+/// `basis`/`uid` are the CALLER's: how the one the id just went to was admitted. When this
+/// hand-out took an existing session's basis down, `lowered_from` is what the session read before
+/// and `lowered_to` what it reads from now on, which is what its later rows carry. They differ
+/// from `basis`/`uid` whenever the caller is not the session's minter: a session minted
+/// `peercred` and handed to a TCP caller writes `basis: "asserted"` with `lowered_to`
+/// `asserted`, but one handed to a uid-1002 socket caller writes `basis: "peercred"`, `uid: 1002`
+/// with `lowered_to` `asserted` — read the session from `lowered_to`, never from `basis`. Both
+/// are null when nothing fell.
 pub fn acquired_data(
     member: &str,
     acquired: Acquisition,
     transport: Transport,
     via: &str,
     reused: bool,
-    lowered_from: Option<Acquisition>,
+    lowered: Option<Lowered>,
 ) -> Value {
+    let pair = |a: Acquisition| json!({ "basis": a.basis(), "uid": a.uid() });
     json!({
         "schema": ACQUISITION_SCHEMA,
         "plugin_id": member,
@@ -435,7 +517,8 @@ pub fn acquired_data(
         "transport": transport.label(),
         "via": via,
         "reused": reused,
-        "lowered_from": lowered_from.map(|a| json!({ "basis": a.basis(), "uid": a.uid() })),
+        "lowered_from": lowered.map(|l| pair(l.from)),
+        "lowered_to": lowered.map(|l| pair(l.to)),
     })
 }
 
@@ -445,14 +528,16 @@ pub fn refused_claim(plugin_id: &str) -> String {
 }
 
 /// The `event_data` of a [`ACQUISITION_REFUSED_EVENT`] row. `transport` is `None` for the
-/// `hestia.caller.transport_unknown` refusal, which is the absence of one.
+/// `hestia.caller.transport_unknown` refusal, which is the absence of one. `cap` is set on the
+/// row that spent a bound: `further_refusals_unrecorded` then says later refusals go unrecorded,
+/// and `unrecorded_scope` whose — this row's uid (`"uid"`) or every uid (`"run"`).
 pub fn refused_data(
     code: &str,
     claimed: &str,
     uid: Option<u32>,
     transport: Option<Transport>,
     via: &str,
-    last_recorded: bool,
+    cap: Option<RefusalCap>,
 ) -> Value {
     json!({
         "schema": ACQUISITION_SCHEMA,
@@ -462,7 +547,8 @@ pub fn refused_data(
         "uid": uid,
         "transport": transport.map(Transport::label),
         "via": via,
-        "further_refusals_unrecorded": last_recorded,
+        "further_refusals_unrecorded": cap.is_some(),
+        "unrecorded_scope": cap.map(RefusalCap::label),
     })
 }
 
@@ -1074,13 +1160,25 @@ mod tests {
         // and the fall is reported once.
         for other in [Acquisition::Asserted, daemon, Acquisition::Peercred { uid: 1002 }] {
             let cell = AcquisitionCell::new(mapped);
-            assert_eq!(cell.hand_out(other), Some(mapped), "{other:?}");
+            let fell = Lowered { from: mapped, to: Acquisition::Asserted };
+            assert_eq!(cell.hand_out(other), Some(fell), "{other:?}");
             assert_eq!(cell.get(), Acquisition::Asserted);
             assert_eq!(cell.hand_out(other), None);
             // It never rises, not even for the caller it was minted for.
             assert_eq!(cell.hand_out(mapped), None);
             assert_eq!(cell.get(), Acquisition::Asserted);
         }
+        // The same uid on the other peercred basis (the operator mapped or unmapped the daemon
+        // uid) keeps the weaker peercred basis, never `asserted`.
+        let daemon_mapped = Acquisition::Peercred { uid: 1000 };
+        let cell = AcquisitionCell::new(daemon);
+        assert_eq!(cell.hand_out(daemon_mapped), None, "minted daemon-uid stays daemon-uid");
+        assert_eq!(cell.get(), daemon);
+        let cell = AcquisitionCell::new(daemon_mapped);
+        assert_eq!(cell.hand_out(daemon), Some(Lowered { from: daemon_mapped, to: daemon }));
+        assert_eq!(cell.get(), daemon);
+        assert_eq!(cell.hand_out(daemon_mapped), None, "and does not rise back");
+        assert_eq!(cell.hand_out(Acquisition::Asserted), Some(Lowered { from: daemon, to: Acquisition::Asserted }));
         // A clone is the same cell: the session and its directory entry cannot disagree.
         let cell = AcquisitionCell::new(daemon);
         let shared = cell.clone();
@@ -1127,14 +1225,35 @@ mod tests {
         rows.release_acquired("a", mapped, unix);
         assert!(rows.claim_acquired("a", mapped, unix));
 
-        assert_eq!(rows.claim_refused(Some(1002), "hestia.caller.unmapped", "x"), Some(false));
-        assert_eq!(rows.claim_refused(Some(1002), "hestia.caller.unmapped", "x"), None);
-        for i in 1..REFUSAL_ROWS_MAX {
-            let last = rows.claim_refused(Some(1002), "hestia.caller.unmapped", &format!("m{i}"));
-            assert_eq!(last, Some(i == REFUSAL_ROWS_MAX - 1), "{i}");
+        const UNMAPPED: &str = "hestia.caller.unmapped";
+        assert_eq!(rows.claim_refused(Some(1002), UNMAPPED, "x"), Some(None));
+        assert_eq!(rows.claim_refused(Some(1002), UNMAPPED, "x"), None);
+        // One uid spraying claims spends ITS cap, and the row that does says so...
+        for i in 1..REFUSAL_ROWS_PER_UID_MAX {
+            let cap = rows.claim_refused(Some(1002), UNMAPPED, &format!("m{i}"));
+            assert_eq!(cap, Some((i == REFUSAL_ROWS_PER_UID_MAX - 1).then_some(RefusalCap::Uid)), "{i}");
         }
-        assert_eq!(rows.claim_refused(Some(1002), "hestia.caller.unmapped", "one-more"), None);
-        assert_eq!(rows.claim_refused(Some(1003), "hestia.caller.mismatch", "x"), None);
+        assert_eq!(rows.claim_refused(Some(1002), UNMAPPED, "one-more"), None);
+        // ...and another uid's refusal is still recorded.
+        assert_eq!(rows.claim_refused(Some(1003), "hestia.caller.mismatch", "x"), Some(None));
+        // A released row gives its uid's slot back.
+        rows.release_refused(Some(1003), "hestia.caller.mismatch", "x");
+        assert_eq!(rows.claim_refused(Some(1003), "hestia.caller.mismatch", "x"), Some(None));
+        // The run cap still bounds the total across uids, and the row that spends it says `run`.
+        let mut caps = vec![];
+        for u in 2000.. {
+            for i in 0..REFUSAL_ROWS_PER_UID_MAX {
+                match rows.claim_refused(Some(u), UNMAPPED, &format!("m{i}")) {
+                    Some(cap) => caps.push(cap),
+                    None => break,
+                }
+            }
+            if caps.last() == Some(&Some(RefusalCap::Run)) {
+                break;
+            }
+        }
+        assert_eq!(caps.iter().filter(|c| **c == Some(RefusalCap::Run)).count(), 1);
+        assert_eq!(rows.claim_refused(Some(9999), "hestia.caller.mismatch", "x"), None);
     }
 
     /// Gaps 1 and 2 of #1773 over real listeners: the uid the kernel reports for the socket
