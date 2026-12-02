@@ -26,8 +26,8 @@ One directory, `~/.hestia`, did three jobs. It splits three ways.
 ## The tool
 
 ```
-hestia-system-layout.sh --from /home/OP/.hestia --operator OP            # prints the plan
-sudo hestia-system-layout.sh --from /home/OP/.hestia --operator OP --apply
+hestia-system-layout.sh --from OPERATOR_HOME/.hestia --operator OP            # prints the plan
+sudo hestia-system-layout.sh --from OPERATOR_HOME/.hestia --operator OP --apply
 hestia-system-layout.sh --from DIR --operator OP --destdir /tmp/x --apply   # stage it, no root
 ```
 

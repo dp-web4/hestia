@@ -14,8 +14,8 @@
 # Linux with systemd only. macOS (launchd, /usr/local/var, /var/run) is a separate slice.
 #
 # Usage:
-#   hestia-system-layout.sh --from /home/OP/.hestia --operator OP            # plan
-#   sudo hestia-system-layout.sh --from /home/OP/.hestia --operator OP --apply
+#   hestia-system-layout.sh --from OPERATOR_HOME/.hestia --operator OP            # plan
+#   sudo hestia-system-layout.sh --from OPERATOR_HOME/.hestia --operator OP --apply
 #   hestia-system-layout.sh --from DIR --operator OP --destdir /tmp/x --apply   # staging, no root
 #   hestia-system-layout.sh --from DIR --operator OP --tombstone [--apply]      # AFTER cutover
 #   hestia-system-layout.sh --from DIR --operator OP --untombstone [--apply]    # the way back
