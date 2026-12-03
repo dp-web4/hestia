@@ -1715,6 +1715,13 @@ impl ServerState {
             }));
         }
 
+        // WIRED IS KNOWN (dp, 2026-12-02, #1782): a member whose gate is wired and verified is
+        // a harness on this seat whether or not it has acted. The two sources above draw a
+        // chip only for what is running or acted in the window, so a gated member the registry
+        // does not know (antigravity) vanished the moment it went quiet.
+        let wired = wired_harness_chips(&self.gate_wired_verified, &orchestrators, &retired_ids, &running);
+        orchestrators.extend(wired);
+
         DashboardSnapshot {
             orchestrators,
             policy,
@@ -2095,8 +2102,66 @@ pub struct FailuresSnapshot {
     pub generated_at: DateTime<Utc>,
 }
 
+/// Chips for members known from a wired, verified gate and not already drawn (#1782).
+///
+/// Liveness is observed, never assumed: `engaged` is false because the caller drew every member
+/// that acted in the window already, and `connected` is the same alive-and-wired formula the
+/// registry branch uses. `wired` is the new fact, and the only reason the chip exists. A retired
+/// member is not drawn unless it is running, the rule the other two sources follow.
+fn wired_harness_chips(
+    wired_verified: &[String],
+    already: &[serde_json::Value],
+    retired: &[String],
+    running: &std::collections::HashSet<String>,
+) -> Vec<serde_json::Value> {
+    let drawn: std::collections::HashSet<&str> = already.iter().filter_map(|o| o["id"].as_str()).collect();
+    wired_verified
+        .iter()
+        .filter(|id| !drawn.contains(id.as_str()))
+        .filter(|id| running.contains(id.as_str()) || !retired.iter().any(|r| r == *id))
+        .map(|id| {
+            let known = crate::orchestrators::lookup(id);
+            let running_now = running.contains(id.as_str());
+            serde_json::json!({
+                "id": id,
+                "name": known.map(|o| o.name).unwrap_or(id.as_str()),
+                "running": running_now,
+                "engaged": false,
+                "installed": true,
+                "connected": running_now,
+                "wired": true,
+                "plugin_available": known.map(|o| o.plugin_available).unwrap_or(true),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wired_verified_member_gets_a_chip_without_having_acted() {
+        let already = vec![serde_json::json!({"id": "claude-code", "connected": true})];
+        let wired = vec!["antigravity".to_string(), "claude-code".to_string(), "codex".to_string(), "old-seat".to_string()];
+        let retired = vec!["old-seat".to_string()];
+        let running: std::collections::HashSet<String> = ["codex".to_string()].into_iter().collect();
+        let chips = wired_harness_chips(&wired, &already, &retired, &running);
+        let ids: Vec<&str> = chips.iter().filter_map(|c| c["id"].as_str()).collect();
+        // claude-code is already drawn; the retired, not-running seat is not drawn.
+        assert_eq!(ids, vec!["antigravity", "codex"]);
+        // Never acted, not running: known and wired, and nothing more is claimed.
+        assert_eq!(chips[0]["wired"], true);
+        assert_eq!(chips[0]["engaged"], false);
+        assert_eq!(chips[0]["connected"], false);
+        assert_eq!(chips[0]["name"], "antigravity");
+        // A registry member keeps its display name, and alive-and-wired reads connected.
+        assert_eq!(chips[1]["name"], "Codex");
+        assert_eq!(chips[1]["connected"], true);
+        // A retired member that is running is news, not something to hide.
+        let running_retired: std::collections::HashSet<String> = ["old-seat".to_string()].into_iter().collect();
+        let again = wired_harness_chips(&["old-seat".to_string()], &[], &retired, &running_retired);
+        assert_eq!(again.len(), 1);
+    }
+
     use super::*;
     use crate::Vault;
     use serde_json::json;

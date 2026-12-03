@@ -898,6 +898,11 @@ pub struct ServerState {
     /// at startup for the same reason as `config_findings_open`: a restart that forgot an open
     /// finding would re-witness it, and lose the duration of its eventual resolution.
     pub gate_findings_open: HashMap<String, crate::server::gate_watch::OpenGateFinding>,
+    /// Members whose own wired gate files all verified on the last `gate_watch` pass (#1782).
+    /// This is the agents screen's "known harness" list (dp, 2026-12-02: if it is wired, it
+    /// is known). RAM-only: empty until the first pass, which runs at startup, and empty
+    /// again whenever the gate set cannot be established.
+    pub gate_wired_verified: Vec<String>,
     /// Member → the projection digest it PRESENTED on its last connect, against what the vault
     /// expected at that moment (#944 liveness). RAM-only and rebuilt by the next connect: a
     /// seat that has not connected since the restart has no liveness claim, which is the truth.
@@ -1586,6 +1591,7 @@ impl ServerState {
             // and the chain keeps asserting an open finding forever.
             config_findings_open: crate::server::seat_config::rehydrate_open_findings(&chain_store),
             gate_findings_open: crate::server::gate_watch::rehydrate(&chain_store),
+            gate_wired_verified: Vec::new(),
             seat_live: HashMap::new(),
             scope_tally: std::collections::HashMap::new(),
             vault,
