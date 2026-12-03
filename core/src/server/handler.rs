@@ -8947,6 +8947,13 @@ async fn tool_transport_binding(state: &SharedState, args: &Value) -> ToolResult
 /// The order is the contract (`server::channel`): attribute, binding, gate on the binding's
 /// target, innate secret sweep, unanswered budget, record (chain row, then outbox row).
 async fn tool_channel_send(state: &SharedState, args: &Value) -> ToolResult {
+    tool_channel_send_with_clock(state, args, crate::server::gate_escalation::now_secs).await
+}
+
+async fn tool_channel_send_with_clock<F>(state: &SharedState, args: &Value, clock: F) -> ToolResult
+where
+    F: FnOnce() -> u64 + Send,
+{
     use crate::server::channel::{forbidden_token, window, MAX_CONTENT_CHARS, UNANSWERED_LIMIT};
     let channel_id = require_string(args, "channel_id")?.trim().to_string();
     let content = require_string(args, "content")?;
@@ -9022,7 +9029,8 @@ async fn tool_channel_send(state: &SharedState, args: &Value) -> ToolResult {
         ));
     }
     // 5. THE UNANSWERED BUDGET, counted from the outbox rows of the current clock hour.
-    let now = crate::server::gate_escalation::now_secs();
+    // One sample drives the budget, chain row and outbox row; later steps reuse it.
+    let now = clock();
     let (start, resets_at) = window(now);
     // THE SENDER AND ITS ALIASES SHARE ONE BUDGET: a count keyed on one spelling of the member
     // would give each alias its own three (a name-gate failing open; see member_presence_census).
@@ -42361,9 +42369,11 @@ mod channel_send_tests {
     //! #1344 slice 1 acceptance: the order is the contract, nothing leaves, the budget is
     //! derived from outbox rows (so it survives a restart), and a member sees only its own.
     use super::*;
-    use crate::server::channel::{ChannelBinding, UNANSWERED_LIMIT};
+    use crate::server::channel::{ChannelBinding, UNANSWERED_LIMIT, WINDOW_SECS};
     use crate::vault::Vault;
     use tempfile::TempDir;
+
+    const TEST_NOW: u64 = 7200;
 
     async fn test_state() -> (TempDir, SharedState) {
         let dir = TempDir::new().unwrap();
@@ -42390,9 +42400,17 @@ mod channel_send_tests {
     }
 
     async fn send(state: &SharedState, sid: &str, channel: &str, content: &str) -> Value {
-        tool_channel_send(state, &json!({"channel_id": channel, "content": content, "session_id": sid}))
-            .await
-            .unwrap()
+        send_at(state, sid, channel, content, TEST_NOW).await
+    }
+
+    async fn send_at(state: &SharedState, sid: &str, channel: &str, content: &str, now: u64) -> Value {
+        tool_channel_send_with_clock(
+            state,
+            &json!({"channel_id": channel, "content": content, "session_id": sid}),
+            move || now,
+        )
+        .await
+        .unwrap()
     }
 
     async fn events(state: &SharedState, kind: &str) -> Vec<Value> {
@@ -42572,6 +42590,32 @@ mod channel_send_tests {
         let out = send(&state, &being, "dp", "after the restart").await;
         assert_eq!(out["budget"]["unanswered"], UNANSWERED_LIMIT, "{out}");
         assert_eq!(out["budget"]["would_deny"], true);
+    }
+
+    #[tokio::test]
+    async fn the_unanswered_count_resets_at_the_clock_hour_boundary() {
+        let (_d, state) = test_state().await;
+        bind(&state, "legion-being", "dp").await;
+        let being = connect(&state, "legion-being").await;
+        for i in 0..UNANSWERED_LIMIT {
+            send(&state, &being, "dp", &format!("m{i}")).await;
+        }
+        let full = send(&state, &being, "dp", "still in the first hour").await;
+        assert_eq!(full["budget"]["unanswered"], UNANSWERED_LIMIT, "{full}");
+        assert_eq!(full["budget"]["would_deny"], true, "{full}");
+
+        let last_second = send_at(
+            &state, &being, "dp", "last second of the first hour", TEST_NOW + WINDOW_SECS - 1,
+        )
+        .await;
+        assert_eq!(last_second["budget"]["unanswered"], UNANSWERED_LIMIT, "{last_second}");
+        assert_eq!(last_second["budget"]["would_deny"], true, "{last_second}");
+        assert_eq!(last_second["budget"]["window_resets_at"], TEST_NOW + WINDOW_SECS, "{last_second}");
+
+        let next = send_at(&state, &being, "dp", "after the hour", TEST_NOW + WINDOW_SECS).await;
+        assert_eq!(next["budget"]["unanswered"], 0, "{next}");
+        assert_eq!(next["budget"]["would_deny"], false, "{next}");
+        assert_eq!(next["budget"]["window_resets_at"], TEST_NOW + 2 * WINDOW_SECS, "{next}");
     }
 
     /// Two spellings of one member share ONE budget: the operator's alias record joins them
