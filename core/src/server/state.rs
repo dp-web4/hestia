@@ -86,6 +86,12 @@ pub struct Session {
     /// Guard B (HUB ruling 2026-07-24): this is NEVER an authorization discriminator — no policy/authz
     /// decision may key off it (nor off `soft_lct`). It names a session; it never confers capability.
     pub host_session_id: Option<String>,
+    /// HOW this session id was handed out (#1773): set at mint from the connect's caller
+    /// decision, and lowered — never raised — when the same id is handed to a caller on another
+    /// basis (see [`AcquisitionCell`](super::peer_cred::AcquisitionCell)). Not serialized: the
+    /// chain row and the connect reply are where it is read.
+    #[serde(skip)]
+    pub acquired: super::peer_cred::AcquisitionCell,
 }
 
 /// In-flight R6 action.
@@ -2439,6 +2445,21 @@ impl ServerState {
         Ok(RetirementCommit { standing, live, delegations })
     }
 
+    /// `(caller_basis, caller_uid)` for a row written under `session`: how that session id was
+    /// acquired, in the row vocabulary of
+    /// [`Acquisition::row_caller`](super::peer_cred::Acquisition::row_caller). A session that is
+    /// gone, or none at all, is `("token", None)` — the weakest claim, never a guess upward.
+    ///
+    /// It describes the SESSION, not the call: the id is a bearer value, and a call presenting
+    /// it is not re-checked against the uid it was acquired by (not planned: #1773).
+    pub fn session_caller(&self, session: Option<&Uuid>) -> (&'static str, Option<u32>) {
+        session
+            .and_then(|id| self.sessions.get(id))
+            .map(|s| s.acquired.get())
+            .unwrap_or(super::peer_cred::Acquisition::Asserted)
+            .row_caller()
+    }
+
     /// Append a chain entry under the sovereign LCT.
     pub fn append_chain(
         &self,
@@ -2469,6 +2490,26 @@ impl ServerState {
             self.chain_store
                 .append_once(event_key, event_type, event_data, &self.sovereign_lct)
                 .map(|(entry, _)| entry)
+        })
+    }
+
+    /// [`append_chain_once`](Self::append_chain_once) with more lookup keys bound to the same
+    /// row in the same transaction. Returns the row and whether this call inserted it
+    /// (`false` = a replay of `event_key` whose aliases all already name that row).
+    pub fn append_chain_once_aliased(
+        &self,
+        event_key: &str,
+        alias_keys: &[&str],
+        event_type: &str,
+        event_data: serde_json::Value,
+    ) -> Result<(ChainEntry, bool)> {
+        #[cfg(test)]
+        if self.chain_fault_on.contains(event_type) {
+            anyhow::bail!("injected chain fault on {event_type} (test seam)");
+        }
+        super::state_lock::time_section("chain.append", || {
+            self.chain_store
+                .append_once_aliased(event_key, alias_keys, event_type, event_data, &self.sovereign_lct)
         })
     }
 
@@ -4178,6 +4219,7 @@ mod tests {
                 soft_lct: "lct:test:a".into(),
                 connected_at: Utc::now(),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
         state.sessions.insert(
@@ -4196,6 +4238,7 @@ mod tests {
                 soft_lct: "lct:test:b".into(),
                 connected_at: Utc::now() + chrono::Duration::seconds(1),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
 

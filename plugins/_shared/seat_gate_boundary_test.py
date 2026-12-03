@@ -231,18 +231,22 @@ def native(seat, tool, ti, n=1, cwd=None):
     """The act in this harness's own event shape. `cwd`, when given, is where the act runs."""
     sid = "seat-boundary-session"
     if seat == "antigravity":
-        # camelCase envelope, PascalCase args, no event name, session id or cwd (antigravity's
-        # documented PreToolUse payload); a shell's directory is run_command's own `Cwd`.
-        atool = {"Read": "view_file", "Write": "write_to_file", "Edit": "replace_file_content",
+        # The CLI's MEASURED PreToolUse payload (captured from agy itself, 2026-12-01): camelCase
+        # envelope, PascalCase args, read_file/write_file/edit_file keyed `Path`, the directory on
+        # the event (`cwd`, with the one workspace root), no per-call Cwd. The shim shipped with
+        # the IDE's documented names only and every file act here went by unjudged; the fixture
+        # spoke those names too, which is why no boundary test saw it.
+        atool = {"Read": "read_file", "Write": "write_file", "Edit": "edit_file",
                  "Bash": "run_command"}.get(tool, tool)
-        key = {"file_path": "AbsolutePath" if atool == "view_file" else "TargetFile",
-               "command": "CommandLine", "content": "CodeContent", "old_string": "TargetContent",
-               "new_string": "ReplacementContent"}
+        key = {"file_path": "Path", "command": "CommandLine", "content": "Content",
+               "old_string": "Target", "new_string": "Replacement"}
         args = {key.get(k, k): v for k, v in ti.items()}
-        if cwd and atool == "run_command":
-            args["Cwd"] = cwd
-        return {"conversationId": sid, "stepIdx": n, "workspacePaths": [cwd] if cwd else [],
-                "toolCall": {"name": atool, "args": args}}
+        event = {"conversationId": sid, "stepIdx": n, "hookEventName": "PreToolUse",
+                 "workspacePaths": [cwd] if cwd else [],
+                 "toolCall": {"name": atool, "args": args, "id": f"call_sb{n}"}}
+        if cwd:
+            event["cwd"] = cwd
+        return event
     if cwd:
         return {**native(seat, tool, ti, n=n), "cwd": cwd}
     if seat == "codex":

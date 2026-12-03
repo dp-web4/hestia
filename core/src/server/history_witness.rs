@@ -15,8 +15,35 @@
 //! | `seq` | the log's own 0-based record index; hestia keeps no counter of its own |
 //! | `entry_sha256` | lowercase hex64, sha256 of the record's line without its LF |
 //! | `prev_sha256` | `entry_sha256` of `seq-1`; 64 zeros at `seq = 0` |
-//! | `caller_uid` | `null` until the SO_PEERCRED listener (#954) |
-//! | `caller_basis` | `"token"` today: the session token was held, nothing about the uid |
+//! | `caller_uid` | the kernel uid the witnessing session was acquired by, or `null` |
+//! | `caller_basis` | how the witnessing session was acquired: see below |
+//!
+//! **`caller_basis` and `caller_uid` come from the session** (#1773), never from arguments.
+//! `hestia_connect` records how each session id was handed out, and a row written under the
+//! session carries that:
+//!
+//! | session acquired | connect reply `caller.basis` | row `caller_basis` | row `caller_uid` |
+//! |---|---|---|---|
+//! | over TCP, or in-process | `asserted` | `"token"` | `null` |
+//! | over the unix socket, uid mapped to the member | `peercred` | `"peercred"` | the uid |
+//! | over the unix socket, the daemon's own unmapped uid | `peercred:daemon-uid` | `"peercred:daemon-uid"` | the uid |
+//!
+//! `"token"` is kept for the first case, not renamed to `asserted`: it is what every row
+//! written before the socket existed says, it is still true (the session token was held,
+//! nothing is known about the uid), and readers that match it stay valid. A session whose id
+//! has since been handed to a different uid, or over TCP, reads `"token"` from then on; one
+//! handed to the same uid on the other peercred basis reads the weaker of the two
+//! (`"peercred:daemon-uid"`).
+//!
+//! What a `peercred` row does NOT say: that the call which wrote it came from that uid. The
+//! session id is a bearer value and a call presenting it is not re-checked; the row says which
+//! uid the session was acquired by.
+//!
+//! Nor does it say that no other basis COULD reach the session. A caller over TCP that knows a
+//! member's `(plugin_id, host_session_id)` (both are on the public chain) can be handed the same
+//! id, which lowers it to `"token"`; that lowering is visible as a row. So on a machine where
+//! acquisition over TCP is still open for the member (#1773 gap 3), a `peercred` row means "no
+//! hand-out on another basis was observed", not "none was possible".
 //!
 //! The append rules, which [`decide`] holds without a daemon:
 //!
@@ -53,8 +80,9 @@ pub const REFUSED_EVENT: &str = "history_witness_refused";
 pub const LOG_NAMES: [&str; 4] = ["settled_log", "self_log", "tune_log", "skills_log"];
 /// `prev_sha256` at `seq = 0`.
 pub const ZERO_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-/// The only caller basis v1 can claim. `"peercred"` arrives with the #954 listener.
-pub const CALLER_BASIS: &str = "token";
+/// The caller basis of a session with no peer credential, and of every row written before the
+/// unix socket listener. See the module doc for the others.
+pub const CALLER_BASIS: &str = crate::server::peer_cred::ROW_BASIS_TOKEN;
 /// Most rows one read returns; the reply says whether more follow.
 pub const READ_LIMIT_MAX: u64 = 1000;
 /// Bound on each offered string copied onto a refusal row (a hex64 is 64).
@@ -102,7 +130,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(code: &'static str, message: impl Into<String>, detail: Value) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>, detail: Value) -> Self {
         Self { code, message: message.into(), detail }
     }
 }
@@ -157,8 +185,14 @@ pub fn event_key(entity_lct: &str, log_name: &str, seq: u64) -> String {
 /// The offered fields, bounded, as they ride on a refusal row: strings cut to
 /// [`OFFERED_FIELD_MAX`] chars, numbers/bools/null kept, anything else named by its type.
 pub fn offered_fields(args: &Value) -> Value {
+    bounded_offered(args, &["log_name", "seq", "entry_sha256", "prev_sha256"])
+}
+
+/// [`offered_fields`]' bound over any named key set (the action receipt reuses it): only
+/// `keys` are copied, under the same cuts.
+pub fn bounded_offered(args: &Value, keys: &[&str]) -> Value {
     let mut out = serde_json::Map::new();
-    for k in ["log_name", "seq", "entry_sha256", "prev_sha256"] {
+    for &k in keys {
         let v = match args.get(k) {
             None => continue,
             Some(Value::String(s)) => Value::String(s.chars().take(OFFERED_FIELD_MAX).collect()),
@@ -370,8 +404,9 @@ where
     }
 }
 
-/// The `event_data` of a witness row — exactly the v1 table, nothing else.
-pub fn witness_data(entity_lct: &str, offer: &Offer) -> Value {
+/// The `event_data` of a witness row — exactly the v1 table, nothing else. `caller` is the
+/// witnessing session's `(caller_basis, caller_uid)`, from `ServerState::session_caller`.
+pub fn witness_data(entity_lct: &str, offer: &Offer, caller: (&str, Option<u32>)) -> Value {
     json!({
         "schema": SCHEMA,
         "entity_lct": entity_lct,
@@ -379,14 +414,19 @@ pub fn witness_data(entity_lct: &str, offer: &Offer) -> Value {
         "seq": offer.seq,
         "entry_sha256": offer.entry_sha256,
         "prev_sha256": offer.prev_sha256,
-        "caller_uid": Value::Null,
-        "caller_basis": CALLER_BASIS,
+        "caller_uid": caller.1,
+        "caller_basis": caller.0,
     })
 }
 
 /// The `event_data` of a refusal row: the code, the bounded offered fields, and the detail
 /// the ruling relied on (the witnessed hash a fork contradicts, the last seq a gap skips).
-pub fn refusal_data(entity_lct: &str, refusal: &Refusal, offered: Value) -> Value {
+pub fn refusal_data(
+    entity_lct: &str,
+    refusal: &Refusal,
+    offered: Value,
+    caller: (&str, Option<u32>),
+) -> Value {
     json!({
         "schema": SCHEMA,
         "entity_lct": entity_lct,
@@ -394,8 +434,8 @@ pub fn refusal_data(entity_lct: &str, refusal: &Refusal, offered: Value) -> Valu
         "message": refusal.message,
         "offered": offered,
         "detail": refusal.detail,
-        "caller_uid": Value::Null,
-        "caller_basis": CALLER_BASIS,
+        "caller_uid": caller.1,
+        "caller_basis": caller.0,
     })
 }
 
@@ -407,6 +447,9 @@ mod tests {
     fn h(c: char) -> String {
         c.to_string().repeat(64)
     }
+
+    /// The caller of a session with no peer credential.
+    const TOKEN: (&str, Option<u32>) = (CALLER_BASIS, None);
 
     fn row(seq: u64, entry: &str, prev: &str) -> ChainEntry {
         ChainEntry {
@@ -422,6 +465,7 @@ mod tests {
                     entry_sha256: entry.into(),
                     prev_sha256: prev.into(),
                 },
+                TOKEN,
             ),
             signer_lct: String::new(),
             chain_position: seq,
@@ -510,7 +554,7 @@ mod tests {
         let row_len = |args: &Value| {
             let r = parse_offer(args).unwrap_err();
             assert_eq!(r.code, code::UNKNOWN_ARGUMENT);
-            let data = refusal_data("lct:test", &r, offered_fields(args));
+            let data = refusal_data("lct:test", &r, offered_fields(args), TOKEN);
             (serde_json::to_string(&data).unwrap().len(), r)
         };
 
@@ -629,7 +673,7 @@ mod tests {
 
     #[test]
     fn a_witness_row_is_exactly_the_v1_table() {
-        let d = witness_data("lct:e", &offer(0, &h('a'), ZERO_SHA256));
+        let d = witness_data("lct:e", &offer(0, &h('a'), ZERO_SHA256), TOKEN);
         let mut keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
@@ -639,5 +683,28 @@ mod tests {
         assert_eq!(d["schema"], SCHEMA);
         assert_eq!(d["caller_uid"], Value::Null);
         assert_eq!(d["caller_basis"], "token");
+    }
+
+    /// The session's acquisition fills the two caller fields and changes nothing else: the key
+    /// set of a socket-acquired row is the key set of a token row.
+    #[test]
+    fn a_row_carries_the_callers_basis_and_uid_in_the_same_two_fields() {
+        let o = offer(0, &h('a'), ZERO_SHA256);
+        let token = witness_data("lct:e", &o, TOKEN);
+        for (basis, uid) in [("peercred", 1001u32), ("peercred:daemon-uid", 1000)] {
+            let d = witness_data("lct:e", &o, (basis, Some(uid)));
+            assert_eq!(d["caller_basis"], basis);
+            assert_eq!(d["caller_uid"], uid);
+            let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+            assert_eq!(keys(&d), keys(&token));
+
+            let r = Refusal::new(code::GAP, "gap", json!({}));
+            let refused = refusal_data("lct:e", &r, json!({}), (basis, Some(uid)));
+            assert_eq!(refused["caller_basis"], basis);
+            assert_eq!(refused["caller_uid"], uid);
+            assert_eq!(keys(&refused), keys(&refusal_data("lct:e", &r, json!({}), TOKEN)));
+        }
+        let refused = refusal_data("lct:e", &Refusal::new(code::GAP, "gap", json!({})), json!({}), TOKEN);
+        assert_eq!((refused["caller_basis"].clone(), refused["caller_uid"].clone()), (json!("token"), Value::Null));
     }
 }
