@@ -607,12 +607,189 @@ pub fn check_claim(
             code: "hestia.caller.unmapped",
             message: format!(
                 "uid {} is not in {CALLER_UID_MAP_FILE}; a socket caller at a uid other than the \
-                 daemon's must be mapped to the one member it may connect as",
-                cred.uid
+                 daemon's must be mapped to the one member it may connect as{}",
+                cred.uid,
+                // The start check below cannot see every case (a container's partial map, a
+                // `/proc` it could not read), so the connect side names the symptom too (#1784).
+                if cred.uid == OVERFLOW_UID {
+                    ". 65534 is the kernel's overflow uid: the caller's real uid is probably not \
+                     mapped in the daemon's user namespace (a sandboxed systemd user unit, #1784), \
+                     and adding 65534 to the map would admit every such uid as one member"
+                } else {
+                    ""
+                }
             ),
             detail: json!({ "uid": cred.uid, "plugin_id": plugin_id }),
         },
     }
+}
+
+/// What the kernel reports for a peer whose uid has no mapping in the reader's user namespace
+/// (`/proc/sys/kernel/overflowuid`; 65534 unless an administrator changed it).
+pub const OVERFLOW_UID: u32 = 65534;
+
+/// Which peer uids this process can tell apart, as `/proc/self/uid_map` describes it.
+/// `SO_PEERCRED` is translated into the READER's user namespace: a peer whose uid has no mapping
+/// there reads as [`OVERFLOW_UID`], whatever it really is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UidNamespace {
+    /// The initial namespace's map, `0 0 4294967295`: every uid reads as itself.
+    Initial,
+    /// A user namespace that maps uids besides the daemon's own and root (a container). Peers at
+    /// the `mapped` uids (inclusive ranges, as seen from inside) are identified; any other reads
+    /// as the overflow uid.
+    Partial { mapped: Vec<(u32, u32)> },
+    /// A user namespace that maps no uid but the daemon's own, and perhaps root. What a systemd
+    /// USER manager builds for a unit with a sandbox option (`ProtectSystem=`, `ProtectHome=`,
+    /// `PrivateTmp=`, ...): it has no privilege to build the mount namespace any other way, and
+    /// `systemctl --user show` still says `PrivateUsers=no` (#1784, #1789).
+    OwnUidOnly { mapped: Vec<(u32, u32)> },
+    /// The text is not a uid map, or could not be read. Nothing is known.
+    Unreadable { reason: String },
+}
+
+/// Classify the text of `/proc/self/uid_map` (lines of `<inside> <outside> <count>`) for a
+/// process whose uid is `own_uid`. Pure, so every shape is testable without a namespace.
+pub fn classify_uid_namespace(uid_map: &str, own_uid: u32) -> UidNamespace {
+    let mut rows: Vec<(u32, u32, u64)> = Vec::new();
+    for line in uid_map.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let parsed = match fields.as_slice() {
+            [inside, outside, count] => inside
+                .parse::<u32>()
+                .ok()
+                .zip(outside.parse::<u32>().ok())
+                .zip(count.parse::<u64>().ok())
+                .map(|((i, o), c)| (i, o, c)),
+            _ => None,
+        };
+        match parsed {
+            Some((i, o, c)) if c > 0 => rows.push((i, o, c)),
+            _ => return UidNamespace::Unreadable { reason: format!("not a uid_map line: {line:?}") },
+        }
+    }
+    if rows == [(0, 0, u64::from(u32::MAX))] {
+        return UidNamespace::Initial;
+    }
+    // Inclusive ranges of the uids as this process sees them. The kernel rejects overlapping
+    // rows, so the counts add up to the number of mapped uids.
+    let mapped: Vec<(u32, u32)> = rows
+        .iter()
+        .map(|&(i, _, c)| (i, (u64::from(i) + c - 1).min(u64::from(u32::MAX)) as u32))
+        .collect();
+    let covers = |uid: u32| mapped.iter().any(|&(lo, hi)| lo <= uid && uid <= hi);
+    let total: u64 = mapped.iter().map(|&(lo, hi)| u64::from(hi - lo) + 1).sum();
+    // Root does not count as a second caller: a map of root and the daemon's uid still cannot
+    // tell any two members' accounts apart.
+    let own_and_root = u64::from(covers(own_uid)) + u64::from(own_uid != 0 && covers(0));
+    if total > own_and_root {
+        UidNamespace::Partial { mapped }
+    } else {
+        UidNamespace::OwnUidOnly { mapped }
+    }
+}
+
+fn ranges_text(mapped: &[(u32, u32)]) -> String {
+    if mapped.is_empty() {
+        return "none".into();
+    }
+    let parts: Vec<String> = mapped
+        .iter()
+        .map(|&(lo, hi)| if lo == hi { lo.to_string() } else { format!("{lo}-{hi}") })
+        .collect();
+    parts.join(", ")
+}
+
+/// Why `serve --unix` must not start in this namespace, or `None` when it may. `caller_uids` are
+/// the uids the operator's map names, when it could be read.
+///
+/// - [`UidNamespace::OwnUidOnly`] always refuses, an empty caller map included: the map is read
+///   fresh on every connect, so an empty one at start promises nothing about the next edit, and
+///   a socket that starts here would look exactly like one a second uid can reach.
+/// - [`UidNamespace::Partial`] refuses only when the map names a uid the namespace cannot show.
+/// - [`UidNamespace::Unreadable`] does not refuse (the caller warns): no `/proc` is not evidence
+///   of a namespace, and the connect-side refusal still names the overflow uid.
+pub fn unix_socket_refusal(ns: &UidNamespace, own_uid: u32, caller_uids: &[u32]) -> Option<String> {
+    const CAUSE_AND_FIX: &str = "The usual cause is a systemd USER unit with a sandbox option \
+        (ProtectSystem=, ProtectHome=, PrivateTmp=, ReadWritePaths=, ...): a user manager can \
+        build those only inside a user namespace, though `systemctl --user show` still reports \
+        PrivateUsers=no.\n  \
+        Fix: run hestia as a SYSTEM unit with User=<operator> (the same sandbox options work \
+        there and peers keep their real uids), or drop the sandbox options from the user unit, \
+        or start without --unix. See hestia #1789 / #1784.";
+    match ns {
+        UidNamespace::Initial | UidNamespace::Unreadable { .. } => None,
+        UidNamespace::OwnUidOnly { mapped } => Some(format!(
+            "refusing --unix: this process (uid {own_uid}) is in a user namespace that maps no \
+             other caller uid (uids mapped in /proc/self/uid_map: {}).\n  \
+             A peer credential is translated into the reader's namespace, so a socket caller at \
+             ANY other uid would read as the overflow uid {OVERFLOW_UID} and be refused \
+             hestia.caller.unmapped: no second uid could ever connect over this socket.\n  \
+             {CAUSE_AND_FIX}",
+            ranges_text(mapped)
+        )),
+        UidNamespace::Partial { mapped } => {
+            let hidden: Vec<String> = caller_uids
+                .iter()
+                .filter(|&&u| !mapped.iter().any(|&(lo, hi)| lo <= u && u <= hi))
+                .map(u32::to_string)
+                .collect();
+            if hidden.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "refusing --unix: {CALLER_UID_MAP_FILE} names uid(s) {} but this process (uid \
+                 {own_uid}) is in a user namespace that does not map them (uids mapped in \
+                 /proc/self/uid_map: {}).\n  \
+                 A peer credential is translated into the reader's namespace, so those callers \
+                 would read as the overflow uid {OVERFLOW_UID} and be refused \
+                 hestia.caller.unmapped.\n  \
+                 {CAUSE_AND_FIX}",
+                hidden.join(", "),
+                ranges_text(mapped)
+            ))
+        }
+    }
+}
+
+/// Run before `serve --unix` does anything else: fail the start when this process's user
+/// namespace hides the uids the socket exists to tell apart ([`unix_socket_refusal`]). Without
+/// it the daemon starts, the socket answers the daemon's own uid, and the first the operator
+/// hears is a second uid's refused connect naming uid 65534 (#1789).
+#[cfg(target_os = "linux")]
+pub fn refuse_unix_where_peer_uids_are_hidden(home: &Path) -> Result<()> {
+    let own_uid = daemon_uid();
+    let ns = match std::fs::read_to_string("/proc/self/uid_map") {
+        Ok(text) => classify_uid_namespace(&text, own_uid),
+        Err(e) => UidNamespace::Unreadable { reason: format!("reading /proc/self/uid_map: {e}") },
+    };
+    // An unreadable or unsafe caller map is refused per connect, with its own reason; here it
+    // only means there are no named uids to check against a partial map.
+    let caller_uids: Vec<u32> =
+        load_uid_map(home).map(|m| m.keys().copied().collect()).unwrap_or_default();
+    if let Some(why) = unix_socket_refusal(&ns, own_uid, &caller_uids) {
+        anyhow::bail!(why);
+    }
+    match &ns {
+        UidNamespace::Unreadable { reason } => eprintln!(
+            "WARNING: --unix: could not tell whether this process is in a user namespace \
+             ({reason}). If it is, socket callers at other uids read as uid {OVERFLOW_UID} and \
+             are refused hestia.caller.unmapped (hestia #1789)."
+        ),
+        UidNamespace::Partial { mapped } => eprintln!(
+            "NOTE: --unix: this process is in a user namespace; only socket callers at uids {} \
+             can be identified, any other reads as uid {OVERFLOW_UID}.",
+            ranges_text(mapped)
+        ),
+        UidNamespace::Initial | UidNamespace::OwnUidOnly { .. } => {}
+    }
+    Ok(())
+}
+
+/// Only Linux has user namespaces; elsewhere a peer credential is the peer's uid.
+#[cfg(not(target_os = "linux"))]
+pub fn refuse_unix_where_peer_uids_are_hidden(_home: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Bind the unix socket at `path`. A stale socket file is removed first; anything else at the
@@ -757,6 +934,108 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(check_claim(cred(1000), "x", &m, 1000), ClaimCheck::PeercredDaemonUid { uid: 1000 });
+    }
+
+    /// The initial namespace: every uid reads as itself, nothing to refuse.
+    #[test]
+    fn the_initial_namespace_identifies_every_uid() {
+        let ns = classify_uid_namespace("         0          0 4294967295\n", 1000);
+        assert_eq!(ns, UidNamespace::Initial);
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[3000]), None);
+    }
+
+    /// What a sandboxed systemd user unit reads (#1789): only the unit's own uid is mapped, so
+    /// the start is refused, and the refusal says what was found, what a caller would read as,
+    /// the usual cause and the fix.
+    #[test]
+    fn a_map_of_only_the_daemon_uid_refuses_the_socket() {
+        let ns = classify_uid_namespace("      1000       1000          1\n", 1000);
+        assert_eq!(ns, UidNamespace::OwnUidOnly { mapped: vec![(1000, 1000)] });
+        let why = unix_socket_refusal(&ns, 1000, &[3000]).expect("refused");
+        for needle in [
+            "uid 1000",
+            "uids mapped in /proc/self/uid_map: 1000)",
+            "overflow uid 65534",
+            "hestia.caller.unmapped",
+            "systemd USER unit",
+            "SYSTEM unit with User=",
+            "#1789",
+        ] {
+            assert!(why.contains(needle), "missing {needle:?} in: {why}");
+        }
+        // An empty caller map changes nothing: it is read per connect, and may gain a uid later.
+        assert!(unix_socket_refusal(&ns, 1000, &[]).is_some());
+    }
+
+    /// Root beside the daemon's uid is still no second member's account.
+    #[test]
+    fn a_map_of_root_and_the_daemon_uid_refuses_the_socket() {
+        for text in ["0 0 1\n1000 1000 1\n", "1000 1000 1\n0 0 1\n"] {
+            let ns = classify_uid_namespace(text, 1000);
+            assert!(matches!(ns, UidNamespace::OwnUidOnly { .. }), "{text:?}: {ns:?}");
+            assert!(unix_socket_refusal(&ns, 1000, &[]).is_some());
+        }
+        // A daemon that is root in a one-uid namespace (`unshare -r`) is the same case.
+        let ns = classify_uid_namespace("0 1000 1\n", 0);
+        assert_eq!(ns, UidNamespace::OwnUidOnly { mapped: vec![(0, 0)] });
+        // So is a namespace whose map has not been written: nothing is mapped at all.
+        let ns = classify_uid_namespace("", 65534);
+        assert_eq!(ns, UidNamespace::OwnUidOnly { mapped: vec![] });
+        assert!(unix_socket_refusal(&ns, 65534, &[]).expect("refused").contains("mapped in /proc/self/uid_map: none"));
+    }
+
+    /// A container's map shows other uids. The socket starts, unless the caller map names a uid
+    /// the namespace cannot show: that one entry could never match.
+    #[test]
+    fn a_multi_line_map_refuses_only_for_caller_uids_it_hides() {
+        let ns = classify_uid_namespace("0 100000 1000\n1000 1000 1\n1001 101001 64535\n", 1000);
+        assert_eq!(ns, UidNamespace::Partial { mapped: vec![(0, 999), (1000, 1000), (1001, 65535)] });
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[]), None);
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[3000, 65535]), None);
+        let why = unix_socket_refusal(&ns, 1000, &[3000, 70000]).expect("refused");
+        assert!(why.contains("names uid(s) 70000 "), "{why}");
+        assert!(why.contains("0-999, 1000, 1001-65535"), "{why}");
+
+        // One line, but not the initial map: a rootless container's `0 100000 65536`.
+        let ns = classify_uid_namespace("0 100000 65536\n", 1000);
+        assert_eq!(ns, UidNamespace::Partial { mapped: vec![(0, 65535)] });
+        // A full-width row that is not the identity map is still not the initial namespace, and
+        // a count that runs past the last uid does not overflow.
+        let ns = classify_uid_namespace("2 2 4294967295\n", 1000);
+        assert_eq!(ns, UidNamespace::Partial { mapped: vec![(2, u32::MAX)] });
+    }
+
+    /// Text that is not a uid map decides nothing, and so refuses nothing: the start warns.
+    #[test]
+    fn an_unreadable_map_does_not_refuse() {
+        for text in ["0 0\n", "a b c\n", "0 0 1 9\n", "0 0 0\n", "-1 0 1\n", "0 0 1\n\u{0}\n"] {
+            let ns = classify_uid_namespace(text, 1000);
+            assert!(matches!(ns, UidNamespace::Unreadable { .. }), "{text:?}: {ns:?}");
+            assert_eq!(unix_socket_refusal(&ns, 1000, &[3000]), None);
+        }
+        let ns = UidNamespace::Unreadable { reason: "reading /proc/self/uid_map: denied".into() };
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[3000]), None);
+    }
+
+    /// The connect side names the overflow uid too, for the cases the start check cannot see.
+    #[test]
+    fn an_unmapped_overflow_uid_says_what_it_probably_is() {
+        let message = |uid| match check_claim(cred(uid), "legion-being", &map(&[(3000, "legion-being")]), 1000) {
+            ClaimCheck::Refused { code: "hestia.caller.unmapped", message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(message(OVERFLOW_UID).contains("overflow uid"), "{}", message(OVERFLOW_UID));
+        assert!(!message(1002).contains("overflow uid"), "{}", message(1002));
+    }
+
+    /// The real file, on the machine running the test: whatever it holds, it parses. (Where
+    /// there is no `/proc` there is nothing to parse.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_process_uid_map_parses() {
+        let Ok(text) = std::fs::read_to_string("/proc/self/uid_map") else { return };
+        let ns = classify_uid_namespace(&text, daemon_uid());
+        assert!(!matches!(ns, UidNamespace::Unreadable { .. }), "{text:?}: {ns:?}");
     }
 
     /// The listener stamps the kernel's uid on the request: a raw HTTP/1.1 GET over the socket
