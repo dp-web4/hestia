@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: d86f39b2399ccedab559f38e3410ecf26dc0e2e69fc9d40501691cb988a77b61  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: bdfdd1f522211bbdd294690f10222a20f4e7a4105aae75acd69aec2ececca3ea  (published ground truth; manifest: hooks-gt)
 """Deliver a governance disposition to the asker's LIVE session, on the seat's own hook stream.
 
 dp, 2026-09-02: "regardless of window, the mechanism is supposed to notify the asker of the
@@ -8,9 +8,10 @@ disposition the moment it takes place."  PRD_DISPOSITION_DELIVERY R4, claude-cod
 WHAT THIS IS NOT.  It is not a gate: it decides nothing, refuses nothing, and cannot block a
 tool call.  It renders one line the DAEMON composed, on the one channel this harness reads
 mid-turn (`hookSpecificOutput.additionalContext`, accepted on PreToolUse, PostToolUse and
-UserPromptSubmit).  SHIM_LEDGER class: refusal-channel.  Every judgement -- what was decided,
-whether a grant still authorises anything, until when, and what the asker may do -- is the
-daemon's, carried verbatim in the lane line's `render` field.
+UserPromptSubmit).  SHIM_LEDGER class: refusal-channel.  Every ruling and every horizon is the
+daemon's, carried in the lane line.  This reader composes no legal judgment or deadline: for a
+claim instruction it only compares the daemon-recorded horizon with the current time before
+rendering the daemon's text verbatim, and only to the addressed session or agent (#1780).
 
 IT IS ALSO NOT PROOF OF RECEIPT.  Rendering is availability, not an acknowledgement: nothing
 here is witnessed, so no clock may start from it.  The ACK that makes receipt a fact is the
@@ -37,8 +38,11 @@ everything, and each new session inherits the backlog of every unaddressed line 
 Start it at end-of-lane instead, and an asker whose ruling landed before its first hook event
 never learns of it -- measured against the bystander probe, which writes the ruling first and
 fires afterwards: every arm read `delivered=False`.  So first sight scans from the start and
-renders only lines whose `for_session` IS this session; unaddressed lines are delivered from
-the second sight on, when "I was here already" is true.
+renders lines whose `for_session` IS this session, or whose concrete `for_agent` is this agent
+when no session address exists.  An unaddressed line is NEVER delivered, before or after first
+sight: lane timing cannot prove who asked (#1780).  A claimable approval also requires its
+recorded `pre_migration_horizon` to be later than the render time; a stale or unproven approval
+is skipped rather than delivered as a live re-issue instruction.
 
 A SUBAGENT SHARES ITS PARENT'S SESSION ID, SO THE CURSOR IS PER (SESSION, AGENT).  Measured on
 Claude Code 2.1.290, 2026-10-06, with a hook that dumped its raw input: a subagent's PreToolUse
@@ -124,9 +128,8 @@ def read_cursor(path: str) -> dict:
 def write_cursor(path: str, offset: int, inode: int, boundary: int = 0) -> None:
     """Best effort, atomic. A lost cursor re-delivers to ONE session; a corrupt one is ignored.
 
-    `boundary` is the lane's size when this session FIRST saw it, kept for the session's life:
-    an unaddressed row that starts before it predates the session and is never its to render,
-    however many bounded passes the backlog takes to drain (GPT re-review of e053cc4)."""
+    `boundary` remains in the cursor JSON for compatibility with existing state files. Since
+    #1780 it is not a delivery-eligibility signal: only an explicit session or agent address is."""
     try:
         os.makedirs(CURSOR_DIR, exist_ok=True)
         tmp = path + ".tmp"
@@ -140,17 +143,13 @@ def write_cursor(path: str, offset: int, inode: int, boundary: int = 0) -> None:
 def unread_records(lane: str, cursor: dict):
     """([(line, start, end)], inode, boundary, offset, first_sight) for THIS session.
 
-    Each COMPLETE unread line comes with its start and end byte offsets, so the caller can judge
-    it against the session's boundary and advance exactly as far as it processed.
+    Each COMPLETE unread line comes with its start and end byte offsets, so the caller can advance
+    exactly as far as it processed. A session with no cursor reads the lane from the start, which
+    lets a ruling that landed before its first hook event still reach its explicit addressee.
 
-    A session with no cursor for this lane reads it whole, and its BOUNDARY is set to the lane's
-    size at that moment and persisted: only what names the session is rendered from before it,
-    and an unaddressed row is eligible only if it STARTS at or after it. The first cut derived
-    that from "is there a cursor yet", which the first bounded pass writes -- so a backlog of
-    more than MAX_LINES addressed rows handed the new session the pre-existing unaddressed rows
-    on its second pass (GPT re-review of e053cc4). A cursor written before the boundary existed
-    carries none and reads as boundary 0, which is exactly its old behaviour. Keyed on the inode
-    as well as the offset, so a rotated or truncated lane starts over (with a new boundary)."""
+    `boundary` is still recorded for cursor-format compatibility, but no unaddressed row becomes
+    eligible by being newer than it (#1780). Keying on the inode as well as the offset makes a
+    rotated or truncated lane start over."""
     try:
         st = os.stat(lane)
     except OSError:
@@ -178,7 +177,7 @@ def unread_records(lane: str, cursor: dict):
     return out, st.st_ino, boundary, offset, first_sight
 
 
-def select(records, session_id: str, boundary: float = 0, agent_id: str = "", framed=None):
+def select(records, session_id: str, boundary: float = 0, agent_id: str = "", framed=None, now=None):
     """(texts to render, offset to advance to) -- addressing FIRST, then the bound.
 
     The first cut sliced `lines[-MAX_LINES:]` BEFORE filtering on `for_session`, while the cursor
@@ -190,15 +189,24 @@ def select(records, session_id: str, boundary: float = 0, agent_id: str = "", fr
     next hook event renders it. Oldest first: a backlog drains in order across events, and no
     addressed ruling is ever passed without being shown.
 
-    `records` are (line, start, end). A row naming this session is always ours; a row naming
-    another never is; an UNADDRESSED row is ours only if it starts at or after `boundary`, the
-    lane's size when this session first saw it.
+    `records` are (line, start, end). A row must name this session, or name a concrete agent when
+    no session address exists. An unaddressed row is never rendered: its position relative to the
+    legacy cursor `boundary` cannot turn an unknown asker into this one (#1780). The parameter
+    remains for compatibility with existing callers and cursor files.
 
     Agent addressing (a subagent shares its parent's session_id): a row carrying a `for_agent` KEY
     names one agent of the session, `null`/"" being the parent, and is ours only when it equals
     this event's `agent_id`. A row naming the session without that key cannot say which agent
     asked; it is shown to each agent of the session once, and its index is added to `framed`
-    (when a list is passed) so the caller can say so."""
+    (when a list is passed) so the caller can say so.
+
+    Claimability is judged at render time too. An approved row with `claimable` absent is legacy
+    evidence without a live-grant assertion, so it is not an instruction. A claimable row requires
+    a finite-in-practice daemon u64 horizon later than now; an expired or malformed one is skipped
+    rather than rendered as a live approval. Rows already marked non-claimable carry the daemon's
+    own safe terminal text and remain deliverable."""
+    if now is None:
+        now = time.time()
     out, advance = [], None
     for raw, start, end in records:
         try:
@@ -209,16 +217,21 @@ def select(records, session_id: str, boundary: float = 0, agent_id: str = "", fr
         if not isinstance(row, dict):
             advance = end
             continue
+        decision = row.get("decision")
+        claimable = row.get("claimable")
+        if claimable is not False and (decision == "approved" or claimable is True):
+            horizon = row.get("pre_migration_horizon")
+            live_horizon = type(horizon) in (int, float) and now < horizon < 2**64
+            if claimable is not True or not live_horizon:
+                advance = end
+                continue
         want = row.get("for_session")
         text = row.get("render")
         agent_known = "for_agent" in row
         agent_ok = (not agent_known) or ((row.get("for_agent") or "") == (agent_id or ""))
-        # The agent test stands on its own: a `for_agent` row whose session address is absent
-        # (or whose reader has no session_id) is still one agent's, not everyone's (codex, 1248).
         named = bool(want and session_id and want == session_id and agent_ok)
-        other = bool(want and session_id and want != session_id) or not agent_ok
-        ours = named or (not other and start >= boundary)
-        # (an unaddressed row before the boundary predates this session: not ours to render)
+        agent_named = bool(agent_known and not want and row.get("for_agent") and agent_ok)
+        ours = named or agent_named
         if ours and isinstance(text, str) and text.strip():
             if len(out) >= MAX_LINES:
                 break         # the bound: this record waits for the next event, unpassed
@@ -231,12 +244,8 @@ def select(records, session_id: str, boundary: float = 0, agent_id: str = "", fr
 
 def deliverable(lines, session_id: str, first_sight: bool = False):
     """The lines addressed to THIS asker, rendered by the daemon -- the same judgement as `select`,
-    over a plain list (kept for callers and the review's composed case).
-
-    `for_session` absent means the daemon could not prove the asker's session (`asker_basis`
-    asserted): those are delivered to any session of the seat, because the alternative is not
-    delivering a ruling at all. `for_session` present and different is another asker's mail,
-    and skipping it costs that asker nothing now that the cursor is its own."""
+    over a plain list (kept for callers and the review's composed case). `first_sight` remains for
+    compatibility; it no longer makes an unaddressed row eligible."""
     boundary = float("inf") if first_sight else 0
     return select([(ln, i, i + 1) for i, ln in enumerate(lines)], session_id, boundary)[0]
 
@@ -260,8 +269,8 @@ def main() -> int:
         # This session's own position only, and only as far as it PROCESSED: an addressed
         # ruling held back by the bound is not passed (GPT, f5baa33). No other session's
         # delivery is affected, which is the property #851 falsified in the first cut. On first
-        # sight the boundary is recorded even when nothing was rendered, so an unaddressed row
-        # appended later is recognisably newer than the session (e053cc4 re-review).
+        # sight the cursor is recorded even when nothing was rendered, so an unchanged lane is
+        # not rescanned on every event; its legacy boundary grants no delivery eligibility.
         write_cursor(path, advance if advance is not None else offset, inode, boundary)
     if not texts:
         return 0

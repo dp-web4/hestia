@@ -7,7 +7,7 @@
   "files": [
     {
       "path": "hooks/disposition_deliver.py",
-      "sha256": "d86f39b2399ccedab559f38e3410ecf26dc0e2e69fc9d40501691cb988a77b61",
+      "sha256": "bdfdd1f522211bbdd294690f10222a20f4e7a4105aae75acd69aec2ececca3ea",
       "source": "plugins/claude-code/hooks/disposition_deliver.py"
     },
     {
@@ -78,5 +78,5 @@
       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
     }
   ],
-  "gt_version": "dd94e7c7f9677ea66d76afcee36c0e0e0b16b69acfe36b6c947b7a1695d76188"
+  "gt_version": "2f282e7fadfaf9866384e11afd0c7aa007828bcca9680c77b2ee3fe395ef0887"
 }

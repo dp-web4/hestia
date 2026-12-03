@@ -36,6 +36,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -74,10 +75,11 @@ def host_session_id_the_gate_sends(event: dict) -> str:
 
 def lane_row(esc: str, for_session, render: str, **extra) -> str:
     """One lane line in the shape `ensure_disposition_lane` (handler.rs) writes."""
-    row = {"v": 1, "written_at": 1791270000, "escalation_id": esc, "plugin_id": "claude-code",
-           "for_session": for_session, "decision": "approved", "decided_at": 1791269990,
+    now = int(time.time())
+    row = {"v": 1, "written_at": now, "escalation_id": esc, "plugin_id": "claude-code",
+           "for_session": for_session, "decision": "approved", "decided_at": now - 10,
            "decided_by": "operator", "ruling_hash": "ab" * 32, "pointer": "p", "claimable": True,
-           "consumed_at": None, "pre_migration_horizon": 1791270590,
+           "consumed_at": None, "pre_migration_horizon": now + 600,
            "pre_migration_horizon_basis": "decided_at", "act_digest": "cd" * 32,
            "render": render}
     row.update(extra)
@@ -203,6 +205,18 @@ def test_another_sessions_row_reaches_no_agent_of_this_one():
         assert seat.fire(parent_event()) == "" and seat.fire(subagent_event(tool="Read")) == ""
 
 
+def test_nonclaimable_terminal_ruling_remains_deliverable():
+    with tempfile.TemporaryDirectory() as d:
+        seat = Seat(d)
+        seat.append(lane_row(
+            "e-spent", PARENT,
+            "APPROVED - escalation e-spent. Nothing is claimable: this grant was already spent.",
+            claimable=False, pre_migration_horizon=0,
+        ))
+        rendered = seat.fire(parent_event())
+        assert "Nothing is claimable" in rendered and "RE-ISSUE" not in rendered, rendered
+
+
 TESTS = [
     test_the_gate_addresses_a_subagents_escalation_to_the_parents_session,
     test_todays_row_reaches_the_subagent_even_when_the_parent_fires_first,
@@ -211,6 +225,7 @@ TESTS = [
     test_a_parent_addressed_row_is_not_a_subagents,
     test_an_agent_addressed_row_with_no_session_address_is_still_one_agents,
     test_another_sessions_row_reaches_no_agent_of_this_one,
+    test_nonclaimable_terminal_ruling_remains_deliverable,
 ]
 
 if __name__ == "__main__":
