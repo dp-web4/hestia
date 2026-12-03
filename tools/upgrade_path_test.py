@@ -690,7 +690,7 @@ class Machine:
             row: dict[str, Any] = {"member": member}
             rows.append(row)
             reg_path = self.home.joinpath(*reg["path"])
-            if not (self.home / reg["path"][0]).is_dir():
+            if not harness_dir(self.home, reg["path"]).is_dir():
                 # The harness is not on this box (--without-harness): nothing to install or probe.
                 row.update(status="absent", reason="harness not on this box")
                 continue
@@ -766,9 +766,17 @@ def expected_seats(m: Machine, tree: Path) -> list[str]:
     for expects in sorted((tree / "plugins").glob("*/expects.json")):
         install = json.loads(expects.read_text()).get("install") or {}
         reg = (install.get("registration") or {}).get("path") or []
-        if install.get("member") and reg and (m.home / reg[0]).is_dir():
+        if install.get("member") and reg and harness_dir(m.home, reg).is_dir():
             seats.append(install["member"])
     return seats
+
+
+def harness_dir(home: Path, reg: list) -> Path:
+    """The directory whose presence says a harness is on this box: the one its registration file
+    lives in -- the registrar's own rule (deploy/register-members.py `cfg_dir`) and
+    tools/seed_seat_config.py's. Not reg[0]: antigravity registers at ~/.gemini/config/hooks.json,
+    and ~/.gemini alone is a Gemini CLI home (#1754)."""
+    return home.joinpath(*reg[:-1]) if len(reg) > 1 else home / reg[0]
 
 
 def seed_location(files: list[dict]) -> Path:
@@ -797,7 +805,7 @@ def seed_findings(m: Machine, tree: Path) -> tuple[list[dict], list[str]]:
         member = seed.parent.parent.name
         reg = ((json.loads((seed.parent.parent / "expects.json").read_text()).get("install") or {})
                .get("registration") or {}).get("path") or []
-        if reg and not (m.home / reg[0]).is_dir():
+        if reg and not harness_dir(m.home, reg).is_dir():
             rows.append({"member": member, "status": "absent"})
             continue
         row = installed.get(member)
