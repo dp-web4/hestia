@@ -153,6 +153,7 @@ const CATEGORY_COVERAGE: &[(&str, Coverage, &[&str])] = &[
         ),
         &[
             "server/handler.rs::tool_member_inbox",
+            "server/handler.rs::tool_member_claim",
             "server/handler.rs::tool_member_notify",
             "server/handler.rs::tool_member_unanswered",
             "server/handler.rs::tool_transport_binding",
@@ -203,6 +204,12 @@ const CATEGORY_COVERAGE: &[(&str, Coverage, &[&str])] = &[
         &[
             "policy/extract.rs::classify",
             "server/handler.rs::tool_request_witness",
+            // history_witness v1 (entity accounts S2a): the same act, a structured append.
+            // Same coverage, same pending law change.
+            "server/handler.rs::tool_witness_history_append",
+            // action_receipt v1 (entity accounts S2a, receipts): a structured append again.
+            // Same coverage, same pending law change.
+            "server/handler.rs::tool_receipt_append",
         ],
     ),
 ];
