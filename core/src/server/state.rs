@@ -2472,6 +2472,26 @@ impl ServerState {
         })
     }
 
+    /// [`append_chain_once`](Self::append_chain_once) with more lookup keys bound to the same
+    /// row in the same transaction. Returns the row and whether this call inserted it
+    /// (`false` = a replay of `event_key` whose aliases all already name that row).
+    pub fn append_chain_once_aliased(
+        &self,
+        event_key: &str,
+        alias_keys: &[&str],
+        event_type: &str,
+        event_data: serde_json::Value,
+    ) -> Result<(ChainEntry, bool)> {
+        #[cfg(test)]
+        if self.chain_fault_on.contains(event_type) {
+            anyhow::bail!("injected chain fault on {event_type} (test seam)");
+        }
+        super::state_lock::time_section("chain.append", || {
+            self.chain_store
+                .append_once_aliased(event_key, alias_keys, event_type, event_data, &self.sovereign_lct)
+        })
+    }
+
     /// Confer citizenship on `subject_lct_id` — birth into THIS society's MRH —
     /// by recording a birth certificate in this society's **ledger** (the witness
     /// chain), the authoritative home per the citizenship-is-birth model (dp,

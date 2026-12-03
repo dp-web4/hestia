@@ -207,6 +207,9 @@ const CATEGORY_COVERAGE: &[(&str, Coverage, &[&str])] = &[
             // history_witness v1 (entity accounts S2a): the same act, a structured append.
             // Same coverage, same pending law change.
             "server/handler.rs::tool_witness_history_append",
+            // action_receipt v1 (entity accounts S2a, receipts): a structured append again.
+            // Same coverage, same pending law change.
+            "server/handler.rs::tool_receipt_append",
         ],
     ),
 ];
