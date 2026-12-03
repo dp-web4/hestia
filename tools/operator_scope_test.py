@@ -11,7 +11,10 @@ What is pinned:
   - no route past sign-in is reached without the token, and the key never appears in any request;
   - `decide` without --apply sends NOTHING to /api/scope/decide;
   - the body is the page's scopeDecideBody: a refusal carries no duration/breadth, `--once` no breadth;
-  - a grant needs a reason, a non-pending request is not ruled, `--grant-path` needs `--recursive`.
+  - a durable grant states its modes (the daemon reads an omitted `modes` as all four);
+  - a grant needs a reason, a non-pending request is not ruled, `--grant-path` needs `--recursive`;
+  - the key signs only a challenge in the daemon's 64-hex shape: a mis-pointed endpoint offering other
+    bytes gets no signature (the signer is never called), and a non-loopback endpoint is refused unasked.
 
 Run: python3 tools/operator_scope_test.py   (or via pytest)
 """
@@ -41,7 +44,7 @@ LCT = "lct:web4:test-operator"
 SEED = bytes(range(32))
 TOKEN = "tok-" + secrets.token_hex(8)
 REQUESTS = [
-    {"request_id": "scope-aaa", "plugin_id": "being", "path": "/home/being-01/instance", "status": "pending",
+    {"request_id": "scope-aaa", "plugin_id": "being", "path": "/home/member/instance", "status": "pending",
      "reason": "its own home", "allowed_decisions": ["once", "session", "standing"]},
     {"request_id": "scope-bbb", "plugin_id": "being", "path": "/etc", "status": "refused", "reason": "x"},
 ]
@@ -53,8 +56,9 @@ def fake_signer(seed):
 
 
 class Fake:
-    def __init__(self):
+    def __init__(self, challenge=None):
         self.seen = []          # (method, path, headers, body)
+        self.forced_challenge = challenge   # serve this instead of a real nonce (a mis-pointed endpoint)
         self.challenges = set()
         self.pub = Ed25519PrivateKey.from_private_bytes(SEED).public_key() if HAVE_ED25519 else None
         fake = self
@@ -87,7 +91,7 @@ class Fake:
                 body = json.loads(self.rfile.read(n) or b"{}")
                 fake.seen.append(("POST", self.path, dict(self.headers), body))
                 if self.path == "/api/operator/challenge":
-                    c = secrets.token_hex(32)
+                    c = fake.forced_challenge if fake.forced_challenge is not None else secrets.token_hex(32)
                     fake.challenges.add(c)
                     return self._send(200, {"challenge": c})
                 if self.path == "/api/operator/session":
@@ -125,11 +129,11 @@ def _home():
     return d
 
 
-def run(fake, *args):
+def run(fake, *args, signer=None, endpoint=None):
     out = io.StringIO()
-    signer = ops.ed25519_signer if HAVE_ED25519 else fake_signer
+    signer = signer or (ops.ed25519_signer if HAVE_ED25519 else fake_signer)
     try:
-        rc = ops.main(["--endpoint", fake.url, "--home", _home(), *args], signer_factory=signer, out=out)
+        rc = ops.main(["--endpoint", endpoint or fake.url, "--home", _home(), *args], signer_factory=signer, out=out)
     except SystemExit as e:
         return ("exit", str(e.code)), out.getvalue()
     return rc, out.getvalue()
@@ -145,24 +149,25 @@ def test_list_signs_in_and_shows_only_pending():
 
 def test_the_key_is_never_sent():
     f = Fake()
-    run(f, "decide", "scope-aaa", "--grant", "--standing", "--recursive", "--reason", "own home", "--apply")
+    run(f, "decide", "scope-aaa", "--grant", "--standing", "--recursive", "--modes", "rwed", "--reason", "own home", "--apply")
     wire = json.dumps([(m, p, h, b) for m, p, h, b in f.seen])
     assert SEED.hex() not in wire
 
 
 def test_decide_without_apply_sends_nothing():
     f = Fake()
-    rc, out = run(f, "decide", "scope-aaa", "--grant", "--standing", "--recursive", "--reason", "own home")
+    rc, out = run(f, "decide", "scope-aaa", "--grant", "--standing", "--recursive", "--modes", "rwed", "--reason", "own home")
     assert rc == 0 and "dry run, nothing sent" in out, out
     assert f.posts("/api/scope/decide") == []
 
 
 def test_standing_recursive_grant_body():
     f = Fake()
-    rc, out = run(f, "decide", "scope-aaa", "--grant", "--standing", "--recursive", "--reason", "own home", "--apply")
+    rc, out = run(f, "decide", "scope-aaa", "--grant", "--standing", "--recursive", "--modes", "rwed", "--reason", "own home", "--apply")
     assert rc == 0, out
     assert f.posts("/api/scope/decide") == [
-        {"request_id": "scope-aaa", "granted": True, "reason": "own home", "standing": True, "recursive": True}]
+        {"request_id": "scope-aaa", "granted": True, "reason": "own home", "standing": True, "recursive": True,
+         "modes": "rwed"}]
     assert all(h.get("Authorization") == "Bearer " + TOKEN or h.get("authorization") == "Bearer " + TOKEN
                for m, p, h, b in f.seen if p == "/api/scope/decide")
 
@@ -177,7 +182,12 @@ def test_refusal_and_once_bodies_carry_no_breadth():
 def test_guards_before_anything_is_sent():
     for args, why in ((["decide", "scope-aaa", "--grant", "--standing"], "--reason is required"),
                       (["decide", "scope-aaa", "--refuse", "--standing"], "no duration or breadth"),
-                      (["decide", "scope-aaa", "--grant", "--grant-path", "/home", "--reason", "x"], "needs --recursive")):
+                      (["decide", "scope-aaa", "--refuse", "--modes", "r"], "no duration or breadth"),
+                      (["decide", "scope-aaa", "--grant", "--grant-path", "/home", "--reason", "x"], "needs --recursive"),
+                      (["decide", "scope-aaa", "--grant", "--standing", "--reason", "x"], "--modes is required"),
+                      (["decide", "scope-aaa", "--grant", "--once", "--modes", "r", "--reason", "x"], "--once takes no"),
+                      (["decide", "scope-aaa", "--grant", "--modes", "rr", "--reason", "x"], "at most once"),
+                      (["decide", "scope-aaa", "--grant", "--modes", "rx", "--reason", "x"], "at most once")):
         f = Fake()
         rc, _ = run(f, *args)
         assert rc[0] == "exit" and why in rc[1], (args, rc)
@@ -193,9 +203,71 @@ def test_a_request_that_is_not_pending_is_not_ruled():
     assert rc[0] == "exit" and "no such request" in rc[1]
 
 
-if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    for t in tests:
+def test_a_read_only_grant_says_so():
+    f = Fake()
+    rc, out = run(f, "decide", "scope-aaa", "--grant", "--standing", "--modes", "r", "--reason", "look only", "--apply")
+    assert rc == 0, out
+    assert f.posts("/api/scope/decide")[0]["modes"] == "r"
+    assert ops.decide_body("r", True, "why", once=True, modes="r") == \
+        {"request_id": "r", "granted": True, "reason": "why", "once": True}
+
+
+def test_only_the_daemons_challenge_shape_is_signed():
+    # #1794's activation statement is also signed by this key: an endpoint that serves it (or any non-nonce
+    # bytes) as a "challenge" must get no signature. The signer must not even be called.
+    hostile = ("hestia-activation\x00" + "a" * 40, "A" * 64, "0" * 63, "0" * 65, "g" * 64, "")
+    for c in hostile:
+        calls = []
+
+        def spy(seed):
+            return lambda msg: calls.append(msg) or b"x"
+        f = Fake(challenge=c)
+        rc, _ = run(f, "list", signer=spy)
+        assert rc[0] == "exit" and "refusing to sign" in rc[1], (c, rc)
+        assert calls == [], c
+        assert f.posts("/api/operator/session") == [], c
+
+
+def test_a_remote_endpoint_is_refused_unless_asked():
+    f = Fake()
+    for ep in ("http://203.0.113.9:7711", "http://example.invalid:7711"):
+        rc, _ = run(f, "list", endpoint=ep)
+        assert rc[0] == "exit" and "not loopback" in rc[1], (ep, rc)
+    assert f.seen == []
+    assert ops.is_loopback("http://127.0.0.1:7711") and ops.is_loopback("http://[::1]:7711")
+    assert ops.is_loopback("http://localhost:7711")
+    rc, out = run(f, "--allow-remote-endpoint", "list")
+    assert rc == 0, out
+
+
+# Named, not swept: tools/ci_selfexec_test.py reads references by name (see tools/claimable_test.py).
+TESTS = [
+    test_list_signs_in_and_shows_only_pending,
+    test_the_key_is_never_sent,
+    test_decide_without_apply_sends_nothing,
+    test_standing_recursive_grant_body,
+    test_refusal_and_once_bodies_carry_no_breadth,
+    test_guards_before_anything_is_sent,
+    test_a_request_that_is_not_pending_is_not_ruled,
+    test_a_read_only_grant_says_so,
+    test_only_the_daemons_challenge_shape_is_signed,
+    test_a_remote_endpoint_is_refused_unless_asked,
+]
+
+
+def main():
+    listed = {t.__name__ for t in TESTS}
+    defined = {k for k in globals() if k.startswith("test_")}
+    if listed != defined:
+        print(f"FAIL TESTS is stale: defined-not-listed={sorted(defined - listed)} "
+              f"listed-not-defined={sorted(listed - defined)}")
+        return 1
+    for t in TESTS:
         t()
         print("ok", t.__name__)
-    print(f"{len(tests)} passed" + ("" if HAVE_ED25519 else " (no Ed25519 library: signature checked by stand-in)"))
+    print(f"{len(TESTS)} passed" + ("" if HAVE_ED25519 else " (no Ed25519 library: signature checked by stand-in)"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

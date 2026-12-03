@@ -16,8 +16,17 @@ This does exactly what the page does, on the same wire:
 Nothing here adds authority: it is the operator's own key on the operator's own session surface, and the
 daemon applies every rule it applies to the page (allowed decisions, breadth, duration).
 
+The key signs ONE thing: a challenge in the daemon's issued shape (32 random bytes, lowercase hex, 64
+characters; operator_auth.rs `issue`). Anything else the endpoint offers is refused before the signer is
+called, because the same key's signature authorises other operator acts (#1794's activation statement):
+a mis-pointed endpoint must not obtain the key's signature over bytes of its choosing. The endpoint must
+also be loopback unless --allow-remote-endpoint is given.
+
+A durable grant states its modes (--modes, letters of r w e d). The daemon reads an omitted `modes` as all
+four, and so does the page; this tool makes the ruling say which, so a grant is never wider than stated.
+
   python3 tools/operator_scope.py list                         pending requests (--all for every status)
-  python3 tools/operator_scope.py decide <id> --grant --standing --recursive --reason "..."
+  python3 tools/operator_scope.py decide <id> --grant --standing --recursive --modes rwed --reason "..."
                                                                shows the request; sends nothing
   python3 tools/operator_scope.py decide <id> ... --apply      sends the ruling
   python3 tools/operator_scope.py decide <id> --refuse [--reason "..."] --apply
@@ -25,13 +34,28 @@ daemon applies every rule it applies to the page (allowed decisions, breadth, du
 Options: --endpoint (default http://127.0.0.1:7711), --home (default $HESTIA_HOME, else ~/.hestia).
 """
 import argparse
+import ipaddress
 import json
 import os
+import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:7711"
+CHALLENGE_SHAPE = re.compile(r"[0-9a-f]{64}")   # operator_auth.rs: hex::encode of 32 random bytes
+MODES_SHAPE = re.compile(r"(?!.*(.).*\1)[rwed]{1,4}")   # each of r w e d at most once
+
+
+def is_loopback(endpoint):
+    host = urllib.parse.urlsplit(endpoint).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def load_credential(home):
@@ -85,15 +109,21 @@ class Session:
         st, ch = self.call("/api/operator/challenge", {})
         if st != 200 or "challenge" not in ch:
             raise SystemExit(f"challenge refused: HTTP {st} {ch.get('error', ch)}")
-        sig = sign(ch["challenge"].encode()).hex()
+        c = ch["challenge"]
+        if not (isinstance(c, str) and CHALLENGE_SHAPE.fullmatch(c)):
+            raise SystemExit("refusing to sign: the endpoint's challenge is not the daemon's 64-hex nonce, so it "
+                             "is not hestia's operator challenge (wrong --endpoint?). Nothing was signed.")
+        sig = sign(c.encode()).hex()
         st, s = self.call("/api/operator/session", {"lct_id": lct_id, "challenge": ch["challenge"], "signature": sig})
         if st != 200 or "token" not in s:
             raise SystemExit(f"operator sign-in refused: HTTP {st} {s.get('error', s)}")
         self.token = s["token"]
 
 
-def decide_body(request_id, grant, reason, standing=False, once=False, recursive=False, grant_path=None):
-    """The page's scopeDecideBody: a refusal carries no duration and no breadth."""
+def decide_body(request_id, grant, reason, standing=False, once=False, recursive=False, grant_path=None,
+                modes=None):
+    """The page's scopeDecideBody, plus explicit `modes` on a durable grant: a refusal carries no duration and
+    no breadth, and a once-grant no breadth and no modes (the daemon refuses modes on `once`)."""
     body = {"request_id": request_id, "granted": bool(grant), "reason": reason or None}
     if not grant:
         return body
@@ -104,6 +134,8 @@ def decide_body(request_id, grant, reason, standing=False, once=False, recursive
     body["recursive"] = bool(recursive)
     if grant_path:
         body["grant_path"] = grant_path
+    if modes:
+        body["modes"] = modes
     return body
 
 
@@ -119,6 +151,8 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     ap.add_argument("--home", default=os.environ.get("HESTIA_HOME") or os.path.expanduser("~/.hestia"))
+    ap.add_argument("--allow-remote-endpoint", action="store_true",
+                    help="permit a non-loopback --endpoint (the operator key signs its challenge)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     ls = sub.add_parser("list")
     ls.add_argument("--all", action="store_true", help="every status, not only pending")
@@ -132,6 +166,9 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
     dur.add_argument("--once", action="store_true", help="this act once")
     d.add_argument("--recursive", action="store_true", help="everything below the granted path")
     d.add_argument("--grant-path", default=None, help="grant at a directory above the asked path")
+    d.add_argument("--modes", default=None,
+                   help="what the grant allows, letters of r w e d (read, write, execute, delete); "
+                        "required for a grant that is not --once")
     d.add_argument("--reason", default="")
     d.add_argument("--apply", action="store_true", help="send the ruling (without it nothing is sent)")
     a = ap.parse_args(argv)
@@ -143,6 +180,18 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
             raise SystemExit("a refusal carries no duration or breadth")
         if a.grant_path and not a.recursive:
             raise SystemExit("--grant-path needs --recursive (a grant above the asked path reaches it only recursively)")
+        if a.refuse and a.modes:
+            raise SystemExit("a refusal carries no duration or breadth")
+        if a.grant and a.once and a.modes:
+            raise SystemExit("--once takes no --modes: a once-grant is the asked act, which the daemon fixes")
+        if a.grant and not a.once and not a.modes:
+            raise SystemExit("--modes is required for a grant (r, w, e, d; e.g. r or rwed): the daemon reads an "
+                             "omitted modes as all four, so this tool makes the ruling say which")
+        if a.modes and not MODES_SHAPE.fullmatch(a.modes):
+            raise SystemExit("--modes takes each of r, w, e, d at most once (e.g. r, rw, rwed)")
+    if not a.allow_remote_endpoint and not is_loopback(a.endpoint):
+        raise SystemExit(f"{a.endpoint} is not loopback: the operator key would sign its challenge. "
+                         "Pass --allow-remote-endpoint if you mean it.")
 
     lct_id, seed = load_credential(a.home)
     s = Session(a.endpoint)
@@ -165,7 +214,8 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
     print(describe(r), file=out)
     if r.get("status") != "pending":
         raise SystemExit(f"{a.request_id} is {r.get('status')}, not pending: nothing to rule")
-    body = decide_body(a.request_id, a.grant, a.reason.strip(), a.standing, a.once, a.recursive, a.grant_path)
+    body = decide_body(a.request_id, a.grant, a.reason.strip(), a.standing, a.once, a.recursive, a.grant_path,
+                       a.modes)
     if not a.apply:
         print("dry run, nothing sent. Would POST /api/scope/decide " + json.dumps(body), file=out)
         return 0
