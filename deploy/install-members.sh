@@ -223,6 +223,10 @@ done
 # One address for the whole set: the build directory's name IS the digests of its contents.
 build_digest="$(printf '%s' "$set_fingerprint" | sha256sum | cut -c1-16)"
 builds_dir="$HESTIA_HOME/shared.builds"
+# SYSTEM MODE (#1763 slice 2): with HESTIA_HOOKS_ROOT set, the engine and every gate entry file
+# under that root are installed by the root step (deploy/system/hestia-system-install.py), and
+# this account cannot write there. This run then VERIFIES them and writes nothing under the root.
+HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-}"
 build_dir="$builds_dir/$build_digest"
 shared_link="$HESTIA_HOME/shared"
 
@@ -254,6 +258,17 @@ shared_engine_json="$shared_engine_json]"
 engine_active=0
 activate_shared_engine() {
   [ "$engine_active" = 1 ] && return 0
+  if [ -n "$HOOKS_ROOT" ]; then
+    local active
+    active="$(readlink -f "$shared_link" 2>/dev/null || true)"
+    if [ -n "$active" ] && engine_build_ok "$active"; then
+      log "  ok    shared -> $(readlink "$shared_link") (installed by the root step, verified)"
+    else
+      die "system mode: the active engine at $shared_link is not this checkout's build $build_digest; run the root install step (hestia-system-install) for this release first"
+    fi
+    engine_active=1
+    return 0
+  fi
   # Bash variables are global unless declared. The caller is mid-loop over member files
   # with $base bound to the hook it is about to install and RECORD; this body's own loop
   # over engine names reused the name and the first probe run ledgered hook.py as
@@ -527,7 +542,14 @@ print(os.path.expanduser(p) if p else "")' "$expects")"
     # re-verified) before its bytes are touched or confirmed current. Once per run, lazily.
     activate_shared_engine
     src_hash="$(sha256sum "$src" | cut -d' ' -f1)"
-    if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
+    if [ -n "$HOOKS_ROOT" ] && [ "${target#"$HOOKS_ROOT"/}" != "$target" ]; then
+      # Under the root: the root step installed it. Verify; never write.
+      if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
+        log "  ok    $base (installed by the root step) -> $target_dir"
+      else
+        die "system mode: $target is not this checkout's $member/$base; run the root install step (hestia-system-install) for this release first"
+      fi
+    elif [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
       log "  ok    $base (already current) -> $target_dir"
     elif [ "$DRY_RUN" = "1" ]; then
       log "  would $base -> $target_dir"
@@ -661,7 +683,11 @@ print((json.load(open(sys.argv[1])).get("install") or {}).get("mesh_member") or 
   # manifest's `identity_seeds` as installed or present, and never digested as a governed byte: a
   # seed is continuity, not law.
   seed_src="$REPO_ROOT/plugins/$member/instance/identity.seed.json"
-  if [ -f "$seed_src" ] && [ -n "$seed_anchor" ]; then
+  if [ -n "$HOOKS_ROOT" ] && [ -n "$seed_anchor" ] && [ "${seed_anchor#"$HOOKS_ROOT"/}" != "$seed_anchor" ]; then
+    # The seed lands in <hook dir>/../instance, which under the root is shared by every member and
+    # is root's. Not placed in system mode yet (#1763 slice 2 open item); said, not skipped silently.
+    [ -f "$seed_src" ] && log "  skip  identity seed for $member: system mode does not place it yet"
+  elif [ -f "$seed_src" ] && [ -n "$seed_anchor" ]; then
     seed_dir="$(dirname "$seed_anchor")/instance"
     seed_dst="$seed_dir/identity.seed.json"
     seed_hash="$(sha256sum "$seed_src" | cut -d' ' -f1)"

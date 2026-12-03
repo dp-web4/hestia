@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Slice 2 of #1763: stage a release as the operator, install it with the root helper under --destdir.
+
+No root, no systemd. The "daemon" is a small HTTP server that answers MCP `initialize` with whatever
+build the fake restart command last wrote, so the helper's health check, its success path and its
+rollback are all exercised end to end. Run from anywhere: python3 deploy/system/system_deploy_test.py
+"""
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+STAGE = os.path.join(HERE, "hestia-system-stage.py")
+INSTALL = os.path.join(HERE, "hestia-system-install.py")
+
+failures = 0
+
+
+def check(name, cond, detail=""):
+    global failures
+    print(("ok  : " if cond else "FAIL: ") + name + ("" if cond else f"  {detail}"))
+    failures += 0 if cond else 1
+
+
+def run(*args, **kw):
+    return subprocess.run([sys.executable, *args], capture_output=True, text=True, **kw)
+
+
+class Daemon(http.server.BaseHTTPRequestHandler):
+    state_file = None
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        try:
+            build = open(self.state_file, encoding="utf-8").read().strip()
+        except OSError:
+            build = ""
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "serverInfo": {"name": "hestia", "version": f"0.3.0 ({build})"}}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def fake_binary(path, build):
+    with open(path, "w") as f:
+        f.write(f"#!/bin/sh\necho 'hestia 0.3.0 ({build})'\n")
+    os.chmod(path, 0o755)
+
+
+def stage(tmp, build):
+    binary = os.path.join(tmp, f"hestia-{build}")
+    fake_binary(binary, build)
+    out = run(STAGE, "--repo", REPO, "--binary", binary, "--out", os.path.join(tmp, "staged"))
+    assert out.returncode == 0, out.stderr
+    digest = [ln.split()[-1] for ln in out.stdout.splitlines() if ln.startswith("manifest sha256")][0]
+    return os.path.join(tmp, "staged", build), digest, out.stdout
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="hestia-sysdeploy-")
+    os.chmod(tmp, 0o755)
+    dest = os.path.join(tmp, "root")
+    state = os.path.join(tmp, "daemon-build")
+    for d in ("opt/hestia", "var/lib/hestia", "usr/local/bin"):
+        os.makedirs(os.path.join(dest, d), mode=0o755)
+    for d in (dest, os.path.join(dest, "opt"), os.path.join(dest, "usr"), os.path.join(dest, "usr/local"),
+              os.path.join(dest, "var"), os.path.join(dest, "var/lib")):
+        os.chmod(d, 0o755)
+    Daemon.state_file = state
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Daemon)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with open(os.path.join(dest, "opt/hestia/endpoint"), "w") as f:
+        f.write(f"http://127.0.0.1:{srv.server_address[1]}/mcp\n")
+
+    bin_path = os.path.join(dest, "usr/local/bin/hestia")
+    # restart = "the service starts whatever binary is installed now"
+    restart_ok = f"{bin_path} --version | sed -e 's/.*(//' -e 's/).*//' > {state}"
+
+    def install(bundle, digest, *extra, restart=restart_ok):
+        return run(INSTALL, bundle, "--expect", digest, "--destdir", dest,
+                   "--restart-cmd", restart, "--ready-secs", "4", *extra)
+
+    # ---- stage
+    b1, d1, out1 = stage(tmp, "v0.4.0-rc.1-1-gaaaaaaa")
+    m1 = json.load(open(os.path.join(b1, "MANIFEST.json")))
+    check("stage: lists the binary, an engine and each member's gate files",
+          "bin/hestia" in {r["path"] for r in m1["files"]}
+          and any(r["path"].startswith("shared.builds/") for r in m1["files"])
+          and {"antigravity", "claude-code", "codex", "gemini", "kimi"} <= set(m1["members"]), m1["members"])
+    check("stage: prints the digest and the sudo command", d1 in out1 and "sudo hestia-system-install" in out1)
+    again = run(STAGE, "--repo", REPO, "--binary", os.path.join(tmp, "hestia-v0.4.0-rc.1-1-gaaaaaaa"),
+                "--out", os.path.join(tmp, "staged"))
+    check("stage: never rewrites a staged bundle in place", again.returncode != 0 and "already exists" in again.stderr)
+
+    # ---- refusals change nothing
+    r = install(b1, "0" * 64, "--apply")
+    check("install: a manifest that is not the reviewed one is refused",
+          r.returncode == 1 and "not the one reviewed" in r.stderr and not os.path.exists(bin_path), r.stderr)
+    plan = install(b1, d1)
+    check("install: without --apply it verifies, prints the plan and changes nothing",
+          plan.returncode == 0 and "nothing changed" in plan.stdout and not os.path.exists(bin_path), plan.stdout + plan.stderr)
+    no_restart_override = run(INSTALL, b1, "--expect", d1, "--restart-cmd", "true")
+    check("install: --restart-cmd is refused outside --destdir", no_restart_override.returncode == 2)
+
+    tampered_dir = os.path.join(tmp, "tampered")
+    shutil.copytree(b1, tampered_dir)
+    hook = os.path.join(tampered_dir, "hooks", "claude-code", "pre_tool_use.py")
+    with open(hook, "a") as f:
+        f.write("# changed after review\n")
+    r = install(tampered_dir, d1, "--apply")
+    check("install: a file changed after review is refused before anything moves",
+          r.returncode == 1 and "does not match the manifest" in r.stderr and not os.path.exists(bin_path), r.stderr)
+
+    extra_dir = os.path.join(tmp, "extra")
+    shutil.copytree(b1, extra_dir)
+    with open(os.path.join(extra_dir, "hooks", "codex", "smuggled.py"), "w") as f:
+        f.write("print('x')\n")
+    os.chmod(os.path.join(extra_dir, "hooks", "codex", "smuggled.py"), 0o755)
+    r = install(extra_dir, d1, "--apply")
+    check("install: an unlisted file is refused", r.returncode == 1 and "does not list" in r.stderr, r.stderr)
+
+    gw_dir = os.path.join(tmp, "groupwritable")
+    shutil.copytree(b1, gw_dir)
+    os.chmod(os.path.join(gw_dir, "bin", "hestia"), 0o775)
+    r = install(gw_dir, d1, "--apply")
+    check("install: a group-writable entry is refused", r.returncode == 1 and "writable" in r.stderr, r.stderr)
+
+    link_dir = os.path.join(tmp, "symlinked")
+    shutil.copytree(b1, link_dir)
+    victim = os.path.join(link_dir, "hooks", "kimi", "witness.py")
+    os.unlink(victim)
+    os.symlink("/etc/hostname", victim)
+    r = install(link_dir, d1, "--apply")
+    check("install: a symlink inside the bundle is refused", r.returncode == 1 and "symlink" in r.stderr, r.stderr)
+
+    # ---- first install
+    r = install(b1, d1, "--apply")
+    check("install: the first release installs, restarts and answers as its build",
+          r.returncode == 0 and "DEPLOYED none -> v0.4.0-rc.1-1-gaaaaaaa" in r.stdout, r.stdout + r.stderr)
+    hooks = os.path.join(dest, "opt/hestia/hooks")
+    check("install: /opt/hestia/hooks is a link to this build's gate files",
+          os.readlink(hooks) == "hooks.builds/v0.4.0-rc.1-1-gaaaaaaa"
+          and os.path.isfile(os.path.join(hooks, "claude-code", "pre_tool_use.py")))
+    check("install: /opt/hestia/shared is a link to the engine build",
+          os.readlink(os.path.join(dest, "opt/hestia/shared")) == f"shared.builds/{m1['engine_digest']}")
+    gate = os.path.join(hooks, "antigravity", "pre_tool_use.py")
+    check("install: gate files are not writable by group or others", (os.stat(gate).st_mode & 0o022) == 0)
+    rec = json.load(open(os.path.join(dest, "opt/hestia/releases/installed.json")))
+    check("install: the release is recorded with the reviewed manifest digest",
+          rec["build"] == "v0.4.0-rc.1-1-gaaaaaaa" and rec["manifest_sha256"] == d1, rec)
+
+    # ---- a second release whose daemon never comes up: everything goes back
+    b2, d2, _ = stage(tmp, "v0.4.0-rc.2-1-gbbbbbbb")
+    r = install(b2, d2, "--apply", restart="echo broken > " + state)
+    check("rollback: a daemon that does not answer as the new build fails the deploy",
+          r.returncode == 1 and "did not answer as v0.4.0-rc.2" in r.stderr, r.stdout + r.stderr)
+    out = subprocess.run([bin_path, "--version"], capture_output=True, text=True).stdout
+    check("rollback: the previous binary is back", "v0.4.0-rc.1-1-gaaaaaaa" in out, out)
+    check("rollback: the gate files link points at the previous build again",
+          os.readlink(hooks) == "hooks.builds/v0.4.0-rc.1-1-gaaaaaaa")
+    rec2 = json.load(open(os.path.join(dest, "opt/hestia/releases/installed.json")))
+    check("rollback: the record still names the previous build", rec2["build"] == "v0.4.0-rc.1-1-gaaaaaaa", rec2)
+
+    # ---- the same release, healthy this time
+    r = install(b2, d2, "--apply")
+    check("install: the second release installs over the first",
+          r.returncode == 0 and "DEPLOYED v0.4.0-rc.1-1-gaaaaaaa -> v0.4.0-rc.2-1-gbbbbbbb" in r.stdout, r.stdout + r.stderr)
+
+    # ---- a gate file someone made writable fails the post-install check, and rolls back
+    b3, d3, _ = stage(tmp, "v0.4.0-rc.3-1-gccccccc")
+    loosen = f"chmod 0777 {dest}/opt/hestia/hooks.builds/v0.4.0-rc.3-1-gccccccc/codex/witness.py; {restart_ok}"
+    r = install(b3, d3, "--apply", restart=loosen)
+    check("guarantee 1: a writable gate file after install fails the deploy and rolls back",
+          r.returncode == 1 and "not protected" in r.stderr and os.readlink(hooks) == "hooks.builds/v0.4.0-rc.2-1-gbbbbbbb",
+          r.stdout + r.stderr)
+
+    srv.shutdown()
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"failures={failures}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

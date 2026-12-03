@@ -1354,6 +1354,29 @@ same_build "$newv" "$target" || die "built binary describes itself as '$newv', c
 log "built $newv in $(( $(date +%s) - T0 ))s"
 [ "$MODE" = "--build-only" ] && { log "BUILD-ONLY done"; exit 0; }
 
+# ---- system mode: stage for the root install step, install nothing (#1763 slice 2) -------------
+# On a host where hestia runs as a system service, this account cannot install the binary, the
+# engine or the gate entry files, and must not restart a unit it does not own. The cycle stops at a
+# verified bundle and names the one reviewed root step that installs it. The root helper
+# (deploy/system/hestia-system-install.py) is installed once by the operator, root-owned; no bundle
+# can change it.
+if [ "${HESTIA_DEPLOY_TARGET:-user}" = "system" ]; then
+  stage_out="$HESTIA_HOME/system-release"
+  if [ -d "$stage_out/$newv" ]; then
+    log "system: $newv already staged at $stage_out/$newv"
+  else
+    stage_log="$(python3 "$DEPLOY_ROOT/hestia/deploy/system/hestia-system-stage.py" \
+      --repo "$DEPLOY_ROOT/hestia" --binary "$new" --out "$stage_out" --build "$newv" 2>&1)" \
+      || die "system stage: $stage_log"
+    printf '%s\n' "$stage_log" >> "$LOG"
+  fi
+  digest="$(sha256sum "$stage_out/$newv/MANIFEST.json" | cut -d' ' -f1)"
+  log "STAGED $newv for the root step (manifest sha256 $digest). Nothing was installed or restarted."
+  log "  review, then: sudo hestia-system-install $stage_out/$newv --expect $digest --apply"
+  DEPLOY_COMPLETED=1
+  exit 0
+fi
+
 # ---- install + restart, with rollback ---------------------------------------------------------
 prev="$HESTIA_HOME/hestia.prev-$(date +%Y%m%d-%H%M%S)"
 [ -f "$BIN" ] && cp -f "$BIN" "$prev"
