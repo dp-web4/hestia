@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: bdfdd1f522211bbdd294690f10222a20f4e7a4105aae75acd69aec2ececca3ea  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 810a6efc81314955499bf6513d21b5efa386eb0a1ca119fadaa68d6348d7cdfe  (published ground truth; manifest: hooks-gt)
 """Deliver a governance disposition to the asker's LIVE session, on the seat's own hook stream.
 
 dp, 2026-09-02: "regardless of window, the mechanism is supposed to notify the asker of the
@@ -8,10 +8,11 @@ disposition the moment it takes place."  PRD_DISPOSITION_DELIVERY R4, claude-cod
 WHAT THIS IS NOT.  It is not a gate: it decides nothing, refuses nothing, and cannot block a
 tool call.  It renders one line the DAEMON composed, on the one channel this harness reads
 mid-turn (`hookSpecificOutput.additionalContext`, accepted on PreToolUse, PostToolUse and
-UserPromptSubmit).  SHIM_LEDGER class: refusal-channel.  Every ruling and every horizon is the
-daemon's, carried in the lane line.  This reader composes no legal judgment or deadline: for a
-claim instruction it only compares the daemon-recorded horizon with the current time before
-rendering the daemon's text verbatim, and only to the addressed session or agent (#1780).
+UserPromptSubmit).  SHIM_LEDGER class: refusal-channel.  Every ruling and every horizon input is
+the daemon's, carried in the lane line.  This reader composes no legal judgment: for a claim
+instruction it compares the current time with the recorded horizon, extended to the daemon's
+`expires_at + 600` outer cap only for a `decided_at`-basis row whose exact re-issue can still
+observe it (#366), then renders only to the addressed session or agent (#1780).
 
 IT IS ALSO NOT PROOF OF RECEIPT.  Rendering is availability, not an acknowledgement: nothing
 here is witnessed, so no clock may start from it.  The ACK that makes receipt a fact is the
@@ -40,9 +41,11 @@ never learns of it -- measured against the bystander probe, which writes the rul
 fires afterwards: every arm read `delivered=False`.  So first sight scans from the start and
 renders lines whose `for_session` IS this session, or whose concrete `for_agent` is this agent
 when no session address exists.  An unaddressed line is NEVER delivered, before or after first
-sight: lane timing cannot prove who asked (#1780).  A claimable approval also requires its
-recorded `pre_migration_horizon` to be later than the render time; a stale or unproven approval
-is skipped rather than delivered as a live re-issue instruction.
+sight: lane timing cannot prove who asked (#1780).  A claimable approval also requires an
+applicable live horizon.  A `decided_at`-basis row with integer `expires_at` remains deliverable
+until `expires_at + 600` because its exact re-issue can still observe an unspent grant (#366);
+with a non-integer `expires_at` it falls back to its recorded horizon.  An `observed_at`-basis row
+also uses its recorded horizon.  A row past the applicable horizon or without one is skipped.
 
 A SUBAGENT SHARES ITS PARENT'S SESSION ID, SO THE CURSOR IS PER (SESSION, AGENT).  Measured on
 Claude Code 2.1.290, 2026-10-06, with a hook that dumped its raw input: a subagent's PreToolUse
@@ -196,15 +199,20 @@ def select(records, session_id: str, boundary: float = 0, agent_id: str = "", fr
 
     Agent addressing (a subagent shares its parent's session_id): a row carrying a `for_agent` KEY
     names one agent of the session, `null`/"" being the parent, and is ours only when it equals
-    this event's `agent_id`. A row naming the session without that key cannot say which agent
+    this event's `agent_id`. No daemon writer emits that key yet; this is defence for the proposed
+    writer and for non-daemon rows. A row naming the session without that key cannot say which agent
     asked; it is shown to each agent of the session once, and its index is added to `framed`
     (when a list is passed) so the caller can say so.
 
     Claimability is judged at render time too. An approved row with `claimable` absent is legacy
     evidence without a live-grant assertion, so it is not an instruction. A claimable row requires
-    a finite-in-practice daemon u64 horizon later than now; an expired or malformed one is skipped
-    rather than rendered as a live approval. Rows already marked non-claimable carry the daemon's
-    own safe terminal text and remain deliverable."""
+    a finite-in-practice daemon u64 horizon later than now. A `decided_at`-basis row with integer
+    `expires_at` uses the daemon's `expires_at + 600` outer cap because its exact re-issue can
+    observe a never-observed, unspent grant after the frozen decision horizon (#366); with a
+    non-integer `expires_at`, it falls back to its recorded horizon. An observed row also keeps
+    its recorded horizon. Rows past the applicable horizon or without a valid one are skipped.
+    Rows already marked non-claimable carry the daemon's own safe terminal text and remain
+    deliverable."""
     if now is None:
         now = time.time()
     out, advance = [], None
@@ -219,8 +227,17 @@ def select(records, session_id: str, boundary: float = 0, agent_id: str = "", fr
             continue
         decision = row.get("decision")
         claimable = row.get("claimable")
+        reissue_observation = False
         if claimable is not False and (decision == "approved" or claimable is True):
             horizon = row.get("pre_migration_horizon")
+            if row.get("pre_migration_horizon_basis") == "decided_at":
+                expires_at = row.get("expires_at")
+                if (type(expires_at) is int and type(horizon) in (int, float)
+                        and 0 <= horizon < 2**64):
+                    outer_horizon = expires_at + 600
+                    reissue_observation = (type(horizon) in (int, float)
+                                           and horizon <= now < outer_horizon)
+                    horizon = outer_horizon
             live_horizon = type(horizon) in (int, float) and now < horizon < 2**64
             if claimable is not True or not live_horizon:
                 advance = end
@@ -235,6 +252,11 @@ def select(records, session_id: str, boundary: float = 0, agent_id: str = "", fr
         if ours and isinstance(text, str) and text.strip():
             if len(out) >= MAX_LINES:
                 break         # the bound: this record waits for the next event, unpassed
+            if reissue_observation:
+                text = ("[the decision-anchored horizon below has passed; this is a historical "
+                        "projection, so its unspent and deadline claims may be stale. Verify with "
+                        "hestia_my_approvals before re-issuing; a never-observed grant can still "
+                        "be observed by an exact re-issue before its outer cap (#366)] " + text)
             if named and not agent_known and framed is not None:
                 framed.append(len(out))
             out.append(text.strip()[:MAX_RENDER])

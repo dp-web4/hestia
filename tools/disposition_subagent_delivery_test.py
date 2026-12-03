@@ -80,7 +80,8 @@ def lane_row(esc: str, for_session, render: str, **extra) -> str:
            "for_session": for_session, "decision": "approved", "decided_at": now - 10,
            "decided_by": "operator", "ruling_hash": "ab" * 32, "pointer": "p", "claimable": True,
            "consumed_at": None, "pre_migration_horizon": now + 600,
-           "pre_migration_horizon_basis": "decided_at", "act_digest": "cd" * 32,
+           "pre_migration_horizon_basis": "decided_at", "expires_at": now + 3590,
+           "act_digest": "cd" * 32,
            "render": render}
     row.update(extra)
     return json.dumps(row) + "\n"
