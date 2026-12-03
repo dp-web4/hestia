@@ -2,7 +2,9 @@
 
 | file | sha256 |
 |---|---|
-| `0fcee81b9cebf525e77daf9d5b79bb3b6dff7bfd9b33dbd51d3b3bf4e5f69218.patch` | `0fcee81b9cebf525e77daf9d5b79bb3b6dff7bfd9b33dbd51d3b3bf4e5f69218` (base main `ffb877679919cf4a6a523db5e0d0d50514b706d9`) |
+| `912b5c0eaa99c41ee2b96a18b6f95489c83d22329380d937a5d47c7736e2eda3.patch` | `912b5c0eaa99c41ee2b96a18b6f95489c83d22329380d937a5d47c7736e2eda3` (base main `f0e38c2be5b279843372352c330d06d8f5c55c7c`) |
+
+**Re-cut 2026-12-02 on main `f0e38c2b`** (was `0fcee81b…9218` on `ffb87767`). #1770 changed the antigravity shim, so its `hooks-gt` manifest (and the seat boundary test) moved and the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the cwd differential (54 shapes, 0 wrong); the patched seat test with the three patched modules (PASS, 19 tests x 5 seats) and against unpatched modules (fails 2 tests, so it bites); `one_gate_decide_contract_test` 26 + 31x4; the eight closure suites; `claim_self_write_test` 45/45; `git apply --check`. The three patched modules are byte-identical to the previous cut's; the patched seat test differs because #1770 changed that file on main. Still 13 patch files. Statements below that name `ffb87767` describe the previous base.
 
 **Re-cut 2026-12-01 on main `ffb87767`** (was `b97146b6…9c7f` on `5be95c50`; that was the third cut described below). #1754 added the antigravity seat (a sixth `hooks-gt` manifest and two entries in the closure's own tables), so the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ, and the patch now carries six manifests. Reviews of the logic carry over; the hash to apply is this one. It is now 13 patch files.
 

@@ -543,8 +543,8 @@ diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.
      ]
    },
    "requires": [],
--  "gt_version": "b2178a3257aa4e325e110f089d4adfdde07d42b9384b7c57d1d1aaf12c5823e6"
-+  "gt_version": "37e485f2bc589b00555f6cfbdb060bebad29b36e86669baa167663e5c5028c0c"
+-  "gt_version": "a388ebfdec40bf4ca4b81969853f6e550e7965d9bd48eec301a440be0ffe5ba8"
++  "gt_version": "4b5fd2e5643ab83cd5cd9cae44350502710d2b671cfcda6a9ef46c209fe00bd8"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -717,7 +717,7 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_gate_boundary_test.py
 --- a/plugins/_shared/seat_gate_boundary_test.py
 +++ b/plugins/_shared/seat_gate_boundary_test.py
-@@ -337,7 +337,9 @@
+@@ -341,7 +341,9 @@
          stub = Stub()
          try:
              home = fx.home(seat, stub.url)
@@ -728,7 +728,7 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
              check(f"{seat}-denied", v == "deny", text)
              check(f"{seat}-rule", "gate.self_access" in text, text)
              check(f"{seat}-escalation-surfaced", "esc-stub-1" in text, text)
-@@ -348,6 +350,9 @@
+@@ -352,6 +354,9 @@
              check(f"{seat}-claim-declares-hard-stop", claims and claims[0].get("supersession") == "hard_stop", claims)
              # #810 (recut of #812): the claim carries the closure's resolved targets — the
              # write-position paths, which name the file even when the marker is a directory.
@@ -738,7 +738,7 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
              check(f"{seat}-claim-carries-resolved-target",
                    claims and claims[0].get("resolved_targets") == [gate_file(fx, seat)], claims)
              check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
-@@ -539,8 +544,18 @@
+@@ -543,8 +548,18 @@
              forms = [
                  ("relative-write", "Write", {"file_path": base, "content": "x"}, dest),
                  ("cd-then-touch", "Bash", {"command": f"cd {dest} && touch {base}"}, None),
@@ -757,7 +757,7 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
              for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
                  mark = len(stub.calls)
                  ev = native(seat, tool, ti, n=n, cwd=cwd)
-@@ -550,6 +565,24 @@
+@@ -554,6 +569,24 @@
                  check(f"{seat}-{label}-claim-carries-resolved-location",
                        claims and want in (claims[0].get("resolved_targets") or []),
                        (want, claims and claims[0].get("resolved_targets")))
