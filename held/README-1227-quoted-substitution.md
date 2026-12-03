@@ -2,7 +2,9 @@
 
 | file | sha256 |
 |---|---|
-| `8f66a74ab14e4e0b84b02aee2b78d5b9728b19ff8515ec1d34de6a082ab6e7a6.patch` | `8f66a74ab14e4e0b84b02aee2b78d5b9728b19ff8515ec1d34de6a082ab6e7a6` (base main `ffb877679919cf4a6a523db5e0d0d50514b706d9`) |
+| `280cf75cd36b82d5205d39e460ecf1bcf1ff0152a56c561b54cb0e77951dbc0f.patch` | `280cf75cd36b82d5205d39e460ecf1bcf1ff0152a56c561b54cb0e77951dbc0f` (base main `f0e38c2be5b279843372352c330d06d8f5c55c7c`) |
+
+**Re-cut 2026-12-02 on main `f0e38c2b`** (was `8f66a74a…e7a6` on `ffb87767`). #1770 changed the antigravity shim, so its `hooks-gt` manifest (and the seat boundary test) moved and the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 219 rows; 108 rows fail on unpatched main); the gate probe on 5 seats (every substitution row denied `gate.self_access`, the quoted read still allowed); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 26 + 31x4, `claim_self_write_test` 45/45; the eight closure suites; `git apply --check`; a second build is byte-identical. The generated closure is byte-identical to the third cut's, so the real-Bash differential (594 to 0 of 733) is unchanged and was not re-run. Still nine patch files. Statements below that name `ffb87767` describe the previous base.
 
 Third cut. It changes the closure source, its `hooks-gt` mirror and six manifests, and adds
 `tools/closure_quoted_substitution_test.py`. Nothing here is applied.
