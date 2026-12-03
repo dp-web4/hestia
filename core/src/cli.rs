@@ -120,6 +120,9 @@ enum Command {
         /// mode 0711): a 0666 socket inside a 0700 home is unreachable for every other uid.
         /// The map is refused unless it and the home are owned by the daemon's uid and neither
         /// is group- or other-writable (`chmod 700` a home that `init` created under umask 002).
+        /// On Linux the start is refused inside a user namespace that maps no other uid (a
+        /// systemd USER unit with sandbox options): every other caller would read as uid 65534.
+        /// Run as a system unit with `User=` instead (#1789).
         #[arg(long)]
         unix: Option<std::path::PathBuf>,
 
@@ -1868,6 +1871,11 @@ fn cmd_serve(
              address ({bind}) via --allow-remote. Anything that can route to this \
              port has full vault/policy/chain access."
         );
+    }
+    // Before the passphrase, the vault and the chain replay: a socket that could never identify
+    // a second uid fails the start in a moment, with the reason, like a bind failure (#1789).
+    if unix.is_some() {
+        hestia::server::peer_cred::refuse_unix_where_peer_uids_are_hidden(home)?;
     }
 
     let path = hestia::vault::vault_path(home);
