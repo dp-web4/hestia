@@ -382,9 +382,15 @@ daemon_exe() {
       esac ;;
     *)
       command -v systemctl >/dev/null 2>&1 || return 0
+      local lexe
       pid="$(systemctl "--$SYSTEMD_SCOPE" show "$UNIT" -p MainPID --value 2>/dev/null || true)"
       [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 0
-      readlink "/proc/$pid/exe" 2>/dev/null | sed 's/ (deleted)$//' || true ;;
+      lexe="$(readlink "/proc/$pid/exe" 2>/dev/null | sed 's/ (deleted)$//' || true)"
+      # A RUNNING daemon whose image this user cannot read (it runs as another uid: /proc/<pid>/exe
+      # needs the same uid or CAP_SYS_PTRACE) is not "unknown": answering nothing there would let the
+      # guard pass having compared nothing, the gap HESTIA_SYSTEMD_SCOPE closes (mcnugget on #1801;
+      # #1778's User=hestia layout). The guard refuses this answer by name.
+      if [ -n "$lexe" ]; then printf '%s\n' "$lexe"; else printf 'unreadable:%s\n' "$pid"; fi ;;
   esac
 }
 
@@ -1305,6 +1311,10 @@ install_check_units() {
 # that names both paths.
 [ -f "$BIN" ] || die "no daemon binary at $BIN; set HESTIA_BIN to the file the daemon execs"
 exe="$(daemon_exe)"
+case "$exe" in
+  unreadable:*)
+    die "the daemon ($UNIT, pid ${exe#unreadable:}) is running but $(id -un) cannot read its executable (it runs as another user); this deploy cannot verify BIN=$BIN. Run the deploy as the daemon's user, or use the root release step (#1788)" ;;
+esac
 if [ -n "$exe" ] && [ "$(canon "$exe")" != "$(canon "$BIN")" ]; then
   die "BIN=$BIN but the daemon ($UNIT / $LAUNCHD_LABEL) is executing $exe; set HESTIA_BIN to that path"
 fi

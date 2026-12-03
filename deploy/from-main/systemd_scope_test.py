@@ -18,6 +18,8 @@ block cut from it by its own markers), with `systemctl` mocked on PATH:
   D  the restart default follows the scope; HESTIA_RESTART_CMD still wins outright
   E  a value outside user|system exits 2 at start, before any side effect
   F  the real guard refuses a mismatch found through the system manager
+  G  a RUNNING daemon whose image this user cannot read (pid 1, root's) is refused by the guard by name,
+     not passed as unknown (mcnugget's P2 on #1801)
 
 Run: python3 systemd_scope_test.py     (no pytest needed; exit 1 on failure)
 """
@@ -136,6 +138,19 @@ try:
         check("F refusal names the running image", f"executing {image}" in err, True)
         rc, out, err, calls = run(body, {}, "--system", child.pid)
         check("F without the scope the guard sees nothing (the pre-fix gap)", (rc, err), (0, "guard passed"))
+    # G: running but unreadable. pid 1 runs as root; its exe link is unreadable to an ordinary user.
+    if os.geteuid() != 0:
+        rc, out, err, calls = run(BLOCK + FNS + "daemon_exe\n", {"HESTIA_SYSTEMD_SCOPE": "system"}, "--system", 1)
+        check("G daemon_exe names an unreadable running daemon", (rc, out), (0, "unreadable:1"))
+        with tempfile.TemporaryDirectory() as h:
+            b = Path(h) / "hestia"
+            b.write_text("")
+            body = BLOCK + FNS + f'BIN="{b}"\n' + guard() + 'echo "guard passed" >&2\n'
+            rc, out, err, calls = run(body, {"HESTIA_SYSTEMD_SCOPE": "system"}, "--system", 1)
+            check("G guard refuses an unreadable running daemon", rc, 1)
+            check("G refusal says why", "cannot read its executable" in err, True)
+    else:
+        print("note: G skipped under root (root can read every exe link)")
 finally:
     child.kill()
     child.wait()
@@ -143,4 +158,4 @@ finally:
 if FAILS:
     print("FAIL\n  " + "\n  ".join(FAILS))
     sys.exit(1)
-print("ok: HESTIA_SYSTEMD_SCOPE drives the restart and the MainPID lookup (A-F)")
+print("ok: HESTIA_SYSTEMD_SCOPE drives the restart and the MainPID lookup (A-G)")
