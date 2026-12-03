@@ -1317,7 +1317,16 @@ impl ServerState {
             // Track per-(instance, role) last-seen across any event that carries a
             // plugin_id. Outcomes are the main signal now that session_started is
             // no longer written; historical chains may still contain older entries.
-            if let Some(pid) = e.plugin_id.as_deref() {
+            //
+            // Except a `session_acquired` row. It carries `plugin_id` because it says whose
+            // session was handed out, and it is written for EVERY id that connects, once per
+            // daemon run. Connecting is not acting: read as activity, it gave a trust row and
+            // a chip to ids that only connect and append a witness row (`agent-inventory`,
+            // whose own row nests its id under `requested_by` and so never listed it), and
+            // because the row has no `role_lct` it gave every harness on a non-default role
+            // a second, empty grain at the default one.
+            let acted = e.event_type != crate::server::peer_cred::ACQUIRED_EVENT;
+            if let Some(pid) = e.plugin_id.as_deref().filter(|_| acted) {
                 let role = e.role_lct.as_deref()
                     .unwrap_or(crate::reputation::DEFAULT_CONSTELLATION_ROLE);
                 let key = self.trust_entity_key(pid, role);
@@ -2775,5 +2784,48 @@ mod tests {
         // Recent feed still includes both — the chain is authoritative,
         // we only filter aggregations.
         assert_eq!(s.recent.len(), 2);
+    }
+
+    /// A `session_acquired` row names the id that connected. It is not an act: an id that
+    /// only connects (the hourly inventory script) gets no trust row and no chip from it, and
+    /// a harness acting under a non-default role gets no second grain at the default role.
+    /// The row is built by the function the connect path uses, so its shape is the real one.
+    #[test]
+    fn a_session_acquired_row_lists_no_one() {
+        use crate::server::peer_cred::{acquired_data, via, Acquisition, Transport, ACQUIRED_EVENT};
+        let (_dir, state) = make_state();
+        let acquired = |id: &str| {
+            acquired_data(id, Acquisition::Asserted, Transport::Tcp, via::CONNECT, false, None)
+        };
+
+        state
+            .append_chain(
+                "outcome",
+                json!({"tool_name": "Read", "success": true, "magnitude": 0.2,
+                       "plugin_id": "worker", "role_lct": "role:constellation:reviewer"}),
+            )
+            .unwrap();
+        state.append_chain(ACQUIRED_EVENT, acquired("worker")).unwrap();
+        state.append_chain(ACQUIRED_EVENT, acquired("agent-inventory")).unwrap();
+        // What the inventory script itself appends: its id is nested, never top-level.
+        state
+            .append_chain(
+                "agent_inventory",
+                json!({"requested_by": {"plugin_id": "agent-inventory"}, "data": {}}),
+            )
+            .unwrap();
+
+        let s = state.dashboard_snapshot(20);
+        let listed: Vec<(&str, &str)> =
+            s.trust.iter().map(|t| (t.plugin_id.as_str(), t.entity_id.as_str())).collect();
+        assert_eq!(s.trust.len(), 1, "one grain, the one that acted: {listed:?}");
+        assert_eq!(s.trust[0].plugin_id, "worker");
+        assert!(s.trust[0].entity_id.ends_with("#role:constellation:reviewer"), "{listed:?}");
+        let chips: Vec<&str> =
+            s.orchestrators.iter().filter_map(|o| o["id"].as_str()).collect();
+        assert!(!chips.contains(&"agent-inventory"), "{chips:?}");
+        assert!(chips.contains(&"worker"), "{chips:?}");
+        // The rows are still on the feed: the chain is authoritative, only the fold changed.
+        assert_eq!(s.recent.iter().filter(|r| r.event_type == ACQUIRED_EVENT).count(), 2);
     }
 }
