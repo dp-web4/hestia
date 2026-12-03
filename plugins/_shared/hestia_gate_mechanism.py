@@ -201,7 +201,7 @@ class _McpHttp:
         req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
         cap = self._cap()
         timeout = max(0.01, remaining) if cap is None else min(cap, max(0.01, remaining))
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _daemon_urlopen(req, timeout) as resp:
             if not self.session_id:
                 sid = resp.headers.get("mcp-session-id")
                 if sid:
@@ -227,6 +227,14 @@ class _McpHttp:
             "jsonrpc": "2.0", "id": self._id(), "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }) or {}
+
+
+def _daemon_urlopen(req, timeout):
+    """Every request this module sends the daemon goes through here: the ONE transport rule lives in
+    hestia_witness_core.daemon_urlopen (HESTIA_SOCKET when the launcher names one, no fallback to TCP).
+    Imported at call time, as this module's other uses of the witness core are."""
+    import hestia_witness_core  # type: ignore
+    return hestia_witness_core.daemon_urlopen(req, timeout)
 
 
 def _discover_endpoint() -> Optional[str]:
@@ -1418,7 +1426,7 @@ def emit_attestation(allows, denies, *, plugin_id, role_lct, endpoint=None, dead
             endpoint, data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
                      "Accept": "application/json, text/event-stream", **(hdrs or {})})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _daemon_urlopen(req, timeout) as r:
             return r.read(), r.headers.get("mcp-session-id")
 
     _, sid = post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -1530,7 +1538,7 @@ def gate_self_call(tool, args, *, plugin_id, role, client_name, host_session_id=
             endpoint, data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
                      "Accept": "application/json, text/event-stream", **hdrs})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _daemon_urlopen(req, timeout) as r:
             return r.read(), r.headers.get("mcp-session-id")
 
     def unwrap(raw):
@@ -1816,7 +1824,7 @@ def scope_call(tool, args, *, plugin_id, role, client_name, host_session_id=None
             endpoint, data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
                      "Accept": "application/json, text/event-stream", **hdrs})
-        with urllib.request.urlopen(req, timeout=left(cap)) as r:
+        with _daemon_urlopen(req, left(cap)) as r:
             return r.read(), r.headers.get("mcp-session-id")
 
     def unwrap(raw):
