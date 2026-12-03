@@ -130,7 +130,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(code: &'static str, message: impl Into<String>, detail: Value) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>, detail: Value) -> Self {
         Self { code, message: message.into(), detail }
     }
 }
@@ -185,8 +185,14 @@ pub fn event_key(entity_lct: &str, log_name: &str, seq: u64) -> String {
 /// The offered fields, bounded, as they ride on a refusal row: strings cut to
 /// [`OFFERED_FIELD_MAX`] chars, numbers/bools/null kept, anything else named by its type.
 pub fn offered_fields(args: &Value) -> Value {
+    bounded_offered(args, &["log_name", "seq", "entry_sha256", "prev_sha256"])
+}
+
+/// [`offered_fields`]' bound over any named key set (the action receipt reuses it): only
+/// `keys` are copied, under the same cuts.
+pub fn bounded_offered(args: &Value, keys: &[&str]) -> Value {
     let mut out = serde_json::Map::new();
-    for k in ["log_name", "seq", "entry_sha256", "prev_sha256"] {
+    for &k in keys {
         let v = match args.get(k) {
             None => continue,
             Some(Value::String(s)) => Value::String(s.chars().take(OFFERED_FIELD_MAX).collect()),

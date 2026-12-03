@@ -779,6 +779,14 @@ fn refuse_snapshot_alias(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+const LATEST_POLICY_DECISION_FOR_MEMBER_SQL: &str =
+    "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+     FROM chain_entries
+     WHERE chain_position >= ?4
+       AND +event_type IN (?2, ?3)
+       AND json_extract(event_data, '$.plugin_id') = ?1
+     ORDER BY chain_position DESC";
+
 impl SqliteChainStore {
     /// Copy one consistent encrypted chain snapshot while its live daemon may
     /// continue appending in WAL mode.
@@ -1177,7 +1185,7 @@ impl SqliteChainStore {
         event_data: serde_json::Value,
         signer_lct: &str,
     ) -> Result<ChainEntry> {
-        self.append_inner(None, event_type, event_data, signer_lct)
+        self.append_inner(None, &[], event_type, event_data, signer_lct)
             .map(|(entry, _inserted)| entry)
     }
 
@@ -1215,12 +1223,43 @@ impl SqliteChainStore {
         signer_lct: &str,
     ) -> Result<(ChainEntry, bool)> {
         anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
-        self.append_inner(Some(event_key), event_type, event_data, signer_lct)
+        self.append_inner(Some(event_key), &[], event_type, event_data, signer_lct)
+    }
+
+    /// [`append_once`](Self::append_once), with MORE keys bound to the same row in the same
+    /// transaction, for a fact that is looked up several ways (an action receipt: by the
+    /// reporter's seq, by the reporter's own key, and by its position among the receipts
+    /// about one subject).
+    ///
+    /// `event_key` keeps `append_once`'s replay rule, and a replay must also name only keys
+    /// of that row: an alias that is unbound or bound elsewhere refuses the replay (it is
+    /// never bound late). Each of `alias_keys` is a lookup only: it is bound when the row is
+    /// inserted, and an alias already bound to another row refuses the append, so nothing
+    /// lands. Either every key names the row or none does; a
+    /// crash cannot leave a row reachable by one and not another.
+    pub fn append_once_aliased(
+        &self,
+        event_key: &str,
+        alias_keys: &[&str],
+        event_type: &str,
+        event_data: serde_json::Value,
+        signer_lct: &str,
+    ) -> Result<(ChainEntry, bool)> {
+        anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
+        for (i, alias) in alias_keys.iter().enumerate() {
+            anyhow::ensure!(!alias.trim().is_empty(), "witness alias_key must not be empty");
+            anyhow::ensure!(
+                *alias != event_key && !alias_keys[..i].contains(alias),
+                "witness alias_key '{alias}' repeats another key of the same row"
+            );
+        }
+        self.append_inner(Some(event_key), alias_keys, event_type, event_data, signer_lct)
     }
 
     fn append_inner(
         &self,
         event_key: Option<&str>,
+        alias_keys: &[&str],
         event_type: &str,
         event_data: serde_json::Value,
         signer_lct: &str,
@@ -1265,10 +1304,40 @@ impl SqliteChainStore {
                         && same_signer(&entry.signer_lct),
                     "witness event_key '{key}' was replayed with a different fact"
                 );
+                // A replay names the same keys too: an alias the first append bound to this
+                // row must still name it, and a new alias is refused rather than bound late.
+                for alias in alias_keys {
+                    let bound: Option<i64> = tx
+                        .query_row(
+                            "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                            params![alias],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    anyhow::ensure!(
+                        bound == Some(entry.chain_position as i64),
+                        "witness event_key '{key}' was replayed with alias_key '{alias}', \
+                         which does not name that row"
+                    );
+                }
                 // A replay answers with a row that may be committed but not yet fsynced: the
                 // retrying request must wait for it exactly as the first one does.
                 super::durability::note_appended(&self.durability, entry.chain_position + 1);
                 return Ok((entry, false));
+            }
+        }
+        for alias in alias_keys {
+            let bound: Option<i64> = tx
+                .query_row(
+                    "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                    params![alias],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(pos) = bound {
+                anyhow::bail!(
+                    "witness alias_key '{alias}' is already bound to the row at position {pos}"
+                );
             }
         }
 
@@ -1339,6 +1408,13 @@ impl SqliteChainStore {
                 "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
                  VALUES (?1, ?2, ?3)",
                 params![key, chain_position as i64, hash],
+            )?;
+        }
+        for alias in alias_keys {
+            tx.execute(
+                "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
+                 VALUES (?1, ?2, ?3)",
+                params![alias, chain_position as i64, hash],
             )?;
         }
         if let Some(signer) = &signer {
@@ -1926,20 +2002,19 @@ impl SqliteChainStore {
         }
     }
 
+    /// Find the newest decision or allow at or after `since_position` for which `matches` holds.
     pub fn find_latest_policy_decision_for_member(
         &self,
         plugin_id: &str,
+        since_position: u64,
         mut matches: impl FnMut(&ChainEntry) -> bool,
     ) -> Result<Option<ChainEntry>> {
         let conn = self.observed(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
-             FROM chain_entries
-             WHERE event_type IN (?2, ?3)
-               AND json_extract(event_data, '$.plugin_id') = ?1
-             ORDER BY chain_position DESC",
+        let mut stmt = conn.prepare(LATEST_POLICY_DECISION_FOR_MEMBER_SQL)?;
+        let rows = stmt.query_map(
+            params![plugin_id, DECISION_EVENT, ALLOW_EVENT, since_position as i64],
+            row_to_entry,
         )?;
-        let rows = stmt.query_map(params![plugin_id, DECISION_EVENT, ALLOW_EVENT], row_to_entry)?;
         for row in rows {
             let entry = row??;
             if matches(&entry) {
@@ -3987,6 +4062,68 @@ mod tests {
         assert!(err.to_string().contains("partial"), "{err}");
     }
 
+    #[test]
+    fn dispatcher_decision_lookup_uses_the_presented_deny_floor() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/before", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let deny = store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let target_matches = |entry: &ChainEntry| entry.event_data["target"] == json!("/current");
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, deny.hash, "the floor includes the presented deny");
+
+        let allow = store.append(
+            ALLOW_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "allow"}),
+            "lct:test",
+        )
+        .unwrap();
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, allow.hash);
+
+        let mut visited = 0;
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", allow.chain_position + 1, |_| {
+                visited += 1;
+                true
+            })
+            .unwrap();
+        assert!(found.is_none());
+        assert_eq!(visited, 0, "rows below the floor must not reach the matcher");
+
+        let conn = store.observed(&store.read_conn).unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {LATEST_POLICY_DECISION_FOR_MEMBER_SQL}");
+        let plan: Vec<String> = conn
+            .prepare(&explain)
+            .unwrap()
+            .query_map(
+                params!["kimi-code", DECISION_EVENT, ALLOW_EVENT, deny.chain_position as i64],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("INTEGER PRIMARY KEY (rowid>?)"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
     /// #1555: the bounded liveness scan stays on the rowid range. If the planner took the
     /// event_type index instead, it would visit every actor row in the chain again and the
     /// window would bound nothing.
@@ -4912,6 +5049,54 @@ mod tests {
         let (again, inserted) = s.append_once("k1", "evt", json!({"n": 1}), anchor).unwrap();
         assert!(!inserted);
         assert_eq!(again.hash, first.hash);
+    }
+
+    /// Every key of an aliased append names the one row; a replay of the first key appends
+    /// nothing; an alias bound elsewhere refuses the append whole.
+    #[test]
+    fn an_aliased_append_binds_every_key_to_one_row_or_none() {
+        let dir = TempDir::new().unwrap();
+        let s = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        let (row, inserted) = s
+            .append_once_aliased("seq|0", &["key|a", "about|0"], "evt", json!({"n": 0}), "lct:a")
+            .unwrap();
+        assert!(inserted);
+        for k in ["seq|0", "key|a", "about|0"] {
+            assert_eq!(s.event_by_key(k).unwrap().unwrap().hash, row.hash, "{k}");
+        }
+        let (again, inserted) = s
+            .append_once_aliased("seq|0", &["key|a", "about|0"], "evt", json!({"n": 0}), "lct:a")
+            .unwrap();
+        assert!(!inserted);
+        assert_eq!(again.hash, row.hash);
+        // A replay whose aliases do not all name the row is refused, and binds nothing:
+        // an alias of another row, and a fresh alias that would be bound late.
+        s.append_once_aliased("seq|9", &["key|z"], "evt", json!({"n": 9}), "lct:a").unwrap();
+        for aliases in [["key|a", "key|z"], ["key|a", "about|7"]] {
+            let err = s.append_once_aliased("seq|0", &aliases, "evt", json!({"n": 0}), "lct:a");
+            assert!(err.is_err(), "replay with {aliases:?}");
+        }
+        assert!(s.event_by_key("about|7").unwrap().is_none(), "no alias bound by a replay");
+        assert_eq!(s.len().unwrap(), 2);
+        // One alias is taken, whichever it is: a new row under fresh other keys must not
+        // land, and the fresh alias beside the taken one must not be left bound.
+        for aliases in [["key|a", "about|1"], ["key|b", "about|0"]] {
+            let err = s.append_once_aliased("seq|1", &aliases, "evt", json!({"n": 1}), "lct:a");
+            assert!(err.is_err(), "{aliases:?}");
+            assert_eq!(s.len().unwrap(), 2);
+            for k in ["seq|1", "key|b", "about|1"] {
+                assert!(s.event_by_key(k).unwrap().is_none(), "no half-bound row: {k}");
+            }
+        }
+        // A key cannot repeat within one row, and an empty alias is refused.
+        assert!(s.append_once_aliased("k", &["k"], "evt", json!({}), "lct:a").is_err());
+        assert!(s.append_once_aliased("k", &["x", "x"], "evt", json!({}), "lct:a").is_err());
+        assert!(s.append_once_aliased("k", &["x", " "], "evt", json!({}), "lct:a").is_err());
+        assert_eq!(s.len().unwrap(), 2);
+        // No aliases is a plain append_once.
+        let (plain, inserted) = s.append_once_aliased("k", &[], "evt", json!({}), "lct:a").unwrap();
+        assert!(inserted);
+        assert_eq!(s.event_by_key("k").unwrap().unwrap().hash, plain.hash);
     }
 
     /// #339 test 10: a pinned signature from a fixed key over the wire golden fields. Ed25519 is
