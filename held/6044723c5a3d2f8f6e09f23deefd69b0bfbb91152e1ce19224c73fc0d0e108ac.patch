@@ -585,8 +585,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "dd94e7c7f9677ea66d76afcee36c0e0e0b16b69acfe36b6c947b7a1695d76188"
-+  "gt_version": "0999eb087d924d185eea893e6ad7a907312af13f395ad83d4a6ef885c4ab65fd"
+-  "gt_version": "8a45b7dea9c9e4d051bc2d1490c824791dc9d11ed2ee9ab6df63ac6dd4593239"
++  "gt_version": "7b2e9679facb7740d48d37e135ffc1d8288807c2850890fa012e1e591d6dc86e"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
