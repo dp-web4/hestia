@@ -360,7 +360,8 @@ impl PolicyPublication {
 // --------------------------------------------------------------------- session directory
 
 /// A session's identity as lock-free readers need it. Immutable after mint (Guard A: a reused
-/// session keeps the role, LCT and basis it was minted with) except `last_seen`.
+/// session keeps the role, LCT and basis it was minted with) except `last_seen` and `acquired`,
+/// which only ever falls.
 pub struct SessionIdent {
     pub session_id: Uuid,
     pub plugin_id: String,
@@ -371,6 +372,9 @@ pub struct SessionIdent {
     pub role_basis: Option<String>,
     pub identity_basis: crate::server::state::IdentityBasis,
     pub canonical_principal: Option<String>,
+    /// How the session id was handed out (#1773). The SAME cell as the locked map's
+    /// `Session::acquired`, so a lock-free reuse that lowers it is seen by every reader.
+    pub acquired: crate::server::peer_cred::AcquisitionCell,
     /// Unix millis of the latest connect seen for this session, including lock-free reuses.
     last_seen_ms: AtomicI64,
 }
@@ -387,6 +391,7 @@ impl SessionIdent {
             role_basis: s.role_basis.clone(),
             identity_basis: s.identity_basis,
             canonical_principal: s.canonical_principal.clone(),
+            acquired: s.acquired.clone(),
             last_seen_ms: AtomicI64::new(s.connected_at.timestamp_millis()),
         }
     }
@@ -411,6 +416,9 @@ struct DirInner {
 #[derive(Default)]
 pub struct SessionDirectory {
     inner: RwLock<DirInner>,
+    /// Which `session_acquired` rows this daemon run has written (#1773). Here because every
+    /// connect consults it, the lock-free reuse arm included.
+    pub acquisition_rows: crate::server::peer_cred::AcquisitionRows,
 }
 
 impl SessionDirectory {
