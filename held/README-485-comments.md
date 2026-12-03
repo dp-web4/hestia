@@ -2,9 +2,11 @@
 
 | file | sha256 |
 |---|---|
-| `93b0faa986a37af1182d794ec5151aaba415a8105cfefa7b3234b1d287a00cf6.patch` | `93b0faa986a37af1182d794ec5151aaba415a8105cfefa7b3234b1d287a00cf6` |
+| `ef34d6005cd937fd9e94d909d2cd67f26590fc29f58d8688e4a9ae19c1808e0a.patch` | `ef34d6005cd937fd9e94d909d2cd67f26590fc29f58d8688e4a9ae19c1808e0a` |
 
-Base: main `ffb877679919cf4a6a523db5e0d0d50514b706d9`.
+Base: main `f0e38c2be5b279843372352c330d06d8f5c55c7c`.
+
+**Re-cut 2026-12-02 on main `f0e38c2b`** (was `93b0faa9…0cf6` on `ffb87767`). #1770 changed the antigravity shim, so its `hooks-gt` manifest (and the seat boundary test) moved and the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 4 tests; the same file fails 2 tests on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 26 + 31x4, `claim_self_write_test` 45/45; the eight closure suites with the closure preloaded; `git apply --check`. The generated closure is byte-identical to the previous cut's, so the real-Bash differential figure (369 of 37,354, all the class #1755 covers) is unchanged and was not re-run. Statements below that name `ffb87767` describe the previous base.
 
 **Re-cut 2026-12-01 on main `ffb87767`** (was `509ea958…59c6` on `5be95c50`). #1754 added the antigravity seat (a sixth `hooks-gt` manifest and two entries in the closure's own tables), so the previous hash no longer applies. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ, and the patch now carries six manifests. Reviews of the logic carry over; the hash to apply is this one.
 
