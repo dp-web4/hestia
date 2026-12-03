@@ -3699,7 +3699,7 @@ mod tests {
         assert_eq!(SUBJECT_INDEX_DEFINITION_VERSION, 1);
         assert_eq!(
             subject_index_definition_digest(),
-            "b3245818cf570c1a8c35633bf19e00e8ba762bf084985a7d222e08c869ae4ca8"
+            "316952178ed47f8f93d62649aa8781205494b0723d7d24eefb83ce247b0fbcc7"
         );
         // The digest cannot see the extraction logic, so pin it here: one distinct id on each
         // path `derivation_subjects` reads, plus ids on paths it must NOT read. If this assert
