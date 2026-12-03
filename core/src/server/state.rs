@@ -930,6 +930,12 @@ pub struct ServerState {
     /// The dry-run session lookup returns a real bearer id for a claimed member/host pair,
     /// so it is admitted only when the HTTP listener is loopback. Off-host ownership is #824.
     pub allow_connect_dry_run: bool,
+    /// #1773 gap 3: refuse every session acquisition that arrives over TCP (`serve
+    /// --refuse-tcp-sessions`). Over TCP a caller is named only by the member it asserts, so
+    /// any local process could take any member's session; with this set, a session is had
+    /// only over the unix socket, where the kernel names the caller. Off by default: a machine
+    /// turns it on once its clients reach the socket.
+    pub refuse_tcp_sessions: bool,
     pub actions: HashMap<Uuid, InFlightAction>,
     /// BEHIND AN `Arc` SO A HEAVY READ NEED NOT HOLD THE GLOBAL STATE LOCK.
     ///
@@ -1598,6 +1604,7 @@ impl ServerState {
             sessions: crate::server::published::Sessions::default(),
             // In-process/IPC handlers are local; the HTTP bind may narrow this before serving.
             allow_connect_dry_run: true,
+            refuse_tcp_sessions: false,
             actions: HashMap::new(),
             // Rebuilt from the chain + settle record, so a late witness for an action from before
             // this restart finds its row and its charge state (one-gate stage A). Evaluated
