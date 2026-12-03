@@ -122,6 +122,14 @@ enum Command {
         /// is group- or other-writable (`chmod 700` a home that `init` created under umask 002).
         #[arg(long)]
         unix: Option<std::path::PathBuf>,
+
+        /// Hand out sessions ONLY over the unix socket (#1773 gap 3). A `hestia_connect` (or
+        /// session hand-out) over TCP is refused with `hestia.caller.tcp_refused` and recorded.
+        /// Over TCP a caller is named only by the member it asserts, so any local process could
+        /// take any member's session; turn this on once a machine's clients reach the socket.
+        /// Requires --unix. The TCP listener stays up for the dashboard and its REST surface.
+        #[arg(long, requires = "unix")]
+        refuse_tcp_sessions: bool,
     },
 
     /// Launch the terminal dashboard against a running daemon
@@ -1293,7 +1301,9 @@ pub fn run() -> AnyResult<()> {
             cmd_chain_verify(&home, segment.as_deref(), trusted_witness_key,
                              expect_chain_id, expect_previous_hash, expect_end_hash)
         }
-        Command::Serve { bind, allow_remote, callback, unix } => cmd_serve(&home, &bind, allow_remote, callback, unix),
+        Command::Serve { bind, allow_remote, callback, unix, refuse_tcp_sessions } => {
+            cmd_serve(&home, &bind, allow_remote, callback, unix, refuse_tcp_sessions)
+        }
         Command::Dashboard { endpoint } => hestia::tui::run(&endpoint),
         Command::Scope(ScopeCmd::Arbitrate { request_id, grant, deny, reason, as_member, endpoint, target }) => {
             if grant == deny {
@@ -1834,6 +1844,7 @@ fn cmd_serve(
     allow_remote: bool,
     callback: bool,
     unix: Option<std::path::PathBuf>,
+    refuse_tcp_sessions: bool,
 ) -> AnyResult<()> {
     // Default-refuse off-device binds: the daemon's REST surface
     // (/api/vault, /api/policy, /api/chain, ...) is unauthenticated, so a
@@ -1901,6 +1912,10 @@ fn cmd_serve(
         .enable_all()
         .build()
         .context("building tokio runtime")?;
+    if refuse_tcp_sessions {
+        println!("Sessions are handed out only over the unix socket (--refuse-tcp-sessions).");
+        runtime.block_on(async { state.lock().await.refuse_tcp_sessions = true });
+    }
     runtime.block_on(hestia::server::serve_with_options(state, bind, callback_kp, unix))?;
 
     // Cleanup

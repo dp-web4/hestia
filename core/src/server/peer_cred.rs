@@ -198,6 +198,19 @@ pub fn daemon_uid() -> u32 {
     u32::MAX
 }
 
+/// The refusal for a session asked for over TCP on a daemon that accepts sessions only over its
+/// unix socket (#1773 gap 3). Over TCP a caller is named only by the member it asserts.
+pub fn tcp_session_refused(plugin_id: Option<&str>) -> ClaimCheck {
+    ClaimCheck::Refused {
+        code: "hestia.caller.tcp_refused",
+        message: "this daemon hands out sessions only over its unix socket, where the kernel \
+                  names the caller; over TCP any local process could claim any member. \
+                  Connect through the socket (HESTIA_SOCKET, or the daemon's --unix path)"
+            .to_string(),
+        detail: json!({ "plugin_id": plugin_id, "transport": "tcp" }),
+    }
+}
+
 /// The outcome of checking a connect claim against the caller's kernel uid.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClaimCheck {

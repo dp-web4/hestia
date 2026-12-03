@@ -1416,6 +1416,15 @@ async fn caller_claim(
         }
     };
     let check = match (cred, plugin_id) {
+        // TCP. Refused outright on a daemon that hands out sessions only over its socket.
+        (None, _) if state.lock().await.refuse_tcp_sessions => {
+            let check = super::peer_cred::tcp_session_refused(plugin_id);
+            if let ClaimCheck::Refused { code, .. } = &check {
+                let s = state.lock().await;
+                record_refused_acquisition(&s, code, plugin_id, None, transport, via);
+            }
+            check
+        }
         (None, _) => ClaimCheck::Asserted,
         (Some(_), None) => return Ok(None),
         (Some(c), Some(plugin_id)) => {
@@ -11084,6 +11093,9 @@ async fn read_resource_body_for(
                                 &load_uid_map(&s.home),
                                 daemon_uid(),
                             )),
+                            Some(Transport::Tcp) if s.refuse_tcp_sessions => {
+                                Some(super::peer_cred::tcp_session_refused(Some(&only.plugin_id)))
+                            }
                             Some(Transport::Tcp) => Some(ClaimCheck::Asserted),
                             None => None,
                         };
@@ -43857,6 +43869,31 @@ mod session_acquisition_tests {
             args["host_session_id"] = json!(h);
         }
         tool_connect_as(state, &args, transport).await.unwrap()
+    }
+
+    /// #1773 gap 3: with `refuse_tcp_sessions`, a connect over TCP is refused and recorded, and a
+    /// socket caller is still admitted. Without it, TCP is unchanged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_refuses_tcp_sessions_admits_only_the_socket() {
+        let (dir, state) = test_state();
+        map_uid_to(dir.path(), foreign(), "legion-being");
+        assert!(connect_as(&state, "claude-code", None, TCP).await["sessionId"].is_string(),
+                "off by default: TCP is unchanged");
+
+        state.lock().await.refuse_tcp_sessions = true;
+        let refused = connect_as(&state, "claude-code", None, TCP).await;
+        assert_eq!(code(&refused), "hestia.caller.tcp_refused", "{refused}");
+        assert!(refused["sessionId"].is_null(), "no session over TCP: {refused}");
+        assert!(
+            rows_of(&state, ACQUISITION_REFUSED_EVENT).await.iter().any(|r| r.event_data.to_string().contains("tcp_refused")),
+            "the refusal is on the chain"
+        );
+
+        let ok = connect_as(&state, "legion-being", None, unix(foreign())).await;
+        assert!(ok["sessionId"].is_string(), "the socket is still admitted: {ok}");
+        let own = connect_as(&state, "anyone", None, unix(daemon_uid())).await;
+        assert!(own["sessionId"].is_string(), "the daemon's own uid over the socket too: {own}");
     }
 
     fn sid(out: &Value) -> String {
