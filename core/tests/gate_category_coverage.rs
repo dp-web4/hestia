@@ -191,7 +191,7 @@ const CATEGORY_COVERAGE: &[(&str, Coverage, &[&str])] = &[
              witnessed and kept in the outbox; the unanswered budget is recorded, not \
              enforced. Moves to Ruled, with a preset rule, in the delivery slice",
         ),
-        &["policy/extract.rs::classify", "server/handler.rs::tool_channel_send"],
+        &["policy/extract.rs::classify", "server/handler.rs::tool_channel_send_with_clock"],
     ),
     (
         "witness_append",
