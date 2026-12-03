@@ -9029,6 +9029,7 @@ where
         ));
     }
     // 5. THE UNANSWERED BUDGET, counted from the outbox rows of the current clock hour.
+    // One sample drives the budget, chain row and outbox row; later steps reuse it.
     let now = clock();
     let (start, resets_at) = window(now);
     // THE SENDER AND ITS ALIASES SHARE ONE BUDGET: a count keyed on one spelling of the member
@@ -42602,6 +42603,14 @@ mod channel_send_tests {
         let full = send(&state, &being, "dp", "still in the first hour").await;
         assert_eq!(full["budget"]["unanswered"], UNANSWERED_LIMIT, "{full}");
         assert_eq!(full["budget"]["would_deny"], true, "{full}");
+
+        let last_second = send_at(
+            &state, &being, "dp", "last second of the first hour", TEST_NOW + WINDOW_SECS - 1,
+        )
+        .await;
+        assert_eq!(last_second["budget"]["unanswered"], UNANSWERED_LIMIT, "{last_second}");
+        assert_eq!(last_second["budget"]["would_deny"], true, "{last_second}");
+        assert_eq!(last_second["budget"]["window_resets_at"], TEST_NOW + WINDOW_SECS, "{last_second}");
 
         let next = send_at(&state, &being, "dp", "after the hour", TEST_NOW + WINDOW_SECS).await;
         assert_eq!(next["budget"]["unanswered"], 0, "{next}");
