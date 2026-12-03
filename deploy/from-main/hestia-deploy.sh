@@ -88,6 +88,14 @@ KEEP_BACKUPS="${HESTIA_DEPLOY_KEEP_BACKUPS:-5}"
 READY_SECS="${HESTIA_DEPLOY_READY_SECS:-120}"
 PROBE_TIMEOUT_S=12   # one preflight gate probe's bound; gate-preflight.py's PROBE_TIMEOUT_S
 MODE="${1:-full}"
+# SYSTEM MODE (#1763 slice 2): hestia runs as a system service. This account builds, stages and
+# verifies; the root step (hestia-system-install) installs. Gate entry files live under the
+# root-owned hooks root, so registrations point there.
+SYSTEM_MODE=0
+if [ "${HESTIA_DEPLOY_TARGET:-user}" = "system" ]; then
+  SYSTEM_MODE=1
+  export HESTIA_HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-/opt/hestia/hooks}"
+fi
 case "$MODE" in
   full|--check|--build-only|--hooks-only|--preflight) ;;
   *) echo "usage: hestia-deploy [--check|--build-only|--hooks-only|--preflight]" >&2; exit 2 ;;
@@ -885,6 +893,11 @@ sync_atlas() {
 # the checkout moves on; `cmp` against the checkout is the only thing that says it did not.
 inventory=""
 install_inventory() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    inventory="skipped(system mode: the inventory still installs as a user unit; #1763)"
+    log "inventory: $inventory"
+    return 0
+  fi
   inventory="skipped"
   [ "${HESTIA_DEPLOY_INVENTORY:-1}" = "1" ] || { inventory="skipped(HESTIA_DEPLOY_INVENTORY=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -952,6 +965,11 @@ install_inventory() {
 # weeks, and no line anywhere said so; `mesh=` on every DEPLOYED/CURRENT line is that line.
 mesh=""
 install_mesh() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    mesh="skipped(system mode: mesh watchers are user units ordered after a user daemon; #1763)"
+    log "mesh: $mesh"
+    return 0
+  fi
   mesh="skipped"
   [ "${HESTIA_DEPLOY_MESH:-1}" = "1" ] || { mesh="skipped(HESTIA_DEPLOY_MESH=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -1013,6 +1031,11 @@ _post_deploy_operator_only() {
 }
 
 run_post_deploy() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    post_deploy="skipped(system mode)"
+    log "post-deploy: $post_deploy"
+    return 0
+  fi
   post_deploy="none"
   [ "${HESTIA_DEPLOY_POST:-1}" = "1" ] || { post_deploy="skipped(HESTIA_DEPLOY_POST=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -1360,7 +1383,7 @@ log "built $newv in $(( $(date +%s) - T0 ))s"
 # verified bundle and names the one reviewed root step that installs it. The root helper
 # (deploy/system/hestia-system-install.py) is installed once by the operator, root-owned; no bundle
 # can change it.
-if [ "${HESTIA_DEPLOY_TARGET:-user}" = "system" ]; then
+if [ "${SYSTEM_MODE:-0}" = 1 ]; then
   stage_out="$HESTIA_HOME/system-release"
   if [ -d "$stage_out/$newv" ]; then
     log "system: $newv already staged at $stage_out/$newv"
@@ -1373,6 +1396,7 @@ if [ "${HESTIA_DEPLOY_TARGET:-user}" = "system" ]; then
   digest="$(sha256sum "$stage_out/$newv/MANIFEST.json" | cut -d' ' -f1)"
   log "STAGED $newv for the root step (manifest sha256 $digest). Nothing was installed or restarted."
   log "  review, then: sudo hestia-system-install $stage_out/$newv --expect $digest --apply"
+  log "  then, as this account: HESTIA_DEPLOY_TARGET=system hestia-deploy --hooks-only (verifies the installed gates and registers members under $HESTIA_HOOKS_ROOT)"
   DEPLOY_COMPLETED=1
   exit 0
 fi

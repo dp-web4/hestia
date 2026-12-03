@@ -88,6 +88,8 @@ class Paths:
         self.endpoint = self.client + "/endpoint"
         self.releases = self.client + "/releases"
         self.prev_bin = self.releases + "/hestia.prev"
+        # The daemon's deploy record, read through HESTIA_CURRENT_BUILD_FILE (deploy/system/hestia.service).
+        self.current_build = self.state + "/current-build.json"
 
 
 # ---- 1. verify ---------------------------------------------------------------------------------
@@ -323,6 +325,41 @@ def gates_protected(p, destdir):
         raise Failed(f"gate entry files or their directories are not protected: {problems[:5]}")
 
 
+def deploy_record(p, m, listed):
+    """The record the daemon compares installed gates against (`deployed_gate_digests`), in the
+    shape install-members.sh writes for a user host. Paths are the STABLE names a registration
+    carries (/opt/hestia/hooks/<member>/<file>, /opt/hestia/shared/<file>), not build directories."""
+    members, shared = {}, []
+    for rel, (digest, _) in sorted(listed.items()):
+        parts = rel.split("/")
+        if parts[0] == "hooks":
+            members.setdefault(parts[1], []).append(
+                {"file": parts[2], "path": f"{p.hooks}/{parts[1]}/{parts[2]}", "sha256": digest})
+        elif parts[0] == "shared.builds":
+            shared.append({"file": parts[2], "path": f"{p.shared}/{parts[2]}", "sha256": digest})
+    now = time.time()
+    return {
+        "build_id": m["build"],
+        "head_sha": m.get("head_sha", ""),
+        "installed_at": int(now),
+        "installed_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "members": [{"member": k, "declared_dest": f"{p.hooks}/{k}", "files": v} for k, v in sorted(members.items())],
+        "shared_engine": shared,
+        "identity_seeds": [],
+        "installed_by": "hestia-system-install",
+    }
+
+
+def write_json(path, doc, destdir, mode=0o644):
+    tmp = path + ".new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+    os.chmod(tmp, mode)
+    if not destdir:
+        os.chown(tmp, 0, 0)
+    os.replace(tmp, path)
+
+
 def read_link(link):
     return os.readlink(link) if os.path.islink(link) else None
 
@@ -344,6 +381,9 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
             prev["build"] = None
     if prev["bin"]:
         put_file(p.bin, p.prev_bin, 0o755, destdir)
+    prev["record"] = None
+    if os.path.isfile(p.current_build):
+        prev["record"] = open(p.current_build, encoding="utf-8").read()
 
     changed = False
     try:
@@ -358,6 +398,7 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
         put_file(os.path.join(bundle, "bin/hestia"), p.bin, 0o755, destdir)
         flip_link(p.shared, f"shared.builds/{engine}")
         flip_link(p.hooks, f"hooks.builds/{build}")
+        write_json(p.current_build, deploy_record(p, m, listed), destdir)
         log(f"installed {build}: binary, engine {engine}, gate entry files for {', '.join(m.get('members') or [])}")
         restart(restart_cmd)
         wait_for(p.endpoint, build, ready_secs)
@@ -385,6 +426,12 @@ def rollback(p, prev, restart_cmd, ready_secs, destdir):
     try:
         if prev["bin"] and os.path.isfile(p.prev_bin):
             put_file(p.prev_bin, p.bin, 0o755, destdir)
+        if prev.get("record") is not None:
+            with open(p.current_build + ".new", "w", encoding="utf-8") as f:
+                f.write(prev["record"])
+            os.replace(p.current_build + ".new", p.current_build)
+        elif os.path.isfile(p.current_build):
+            os.unlink(p.current_build)
         for link, target in ((p.shared, prev["shared"]), (p.hooks, prev["hooks"])):
             if target:
                 flip_link(link, target)

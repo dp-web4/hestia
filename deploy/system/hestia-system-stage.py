@@ -130,9 +130,12 @@ def main(argv=None):
         for base, src in files:
             add(f"hooks/{member}/{base}", src, 0o755)
 
+    head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True)
+    head_sha = head.stdout.strip() if head.returncode == 0 else ""
     manifest = {
         "format": "hestia-system-bundle/1",
         "build": build,
+        "head_sha": head_sha,
         "engine_digest": engine_digest,
         "members": sorted(members),
         "files": rows,

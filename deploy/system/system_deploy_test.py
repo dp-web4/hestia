@@ -157,6 +157,13 @@ def main():
           os.readlink(os.path.join(dest, "opt/hestia/shared")) == f"shared.builds/{m1['engine_digest']}")
     gate = os.path.join(hooks, "antigravity", "pre_tool_use.py")
     check("install: gate files are not writable by group or others", (os.stat(gate).st_mode & 0o022) == 0)
+    cb = json.load(open(os.path.join(dest, "var/lib/hestia/current-build.json")))
+    cc = [m for m in cb["members"] if m["member"] == "claude-code"][0]
+    check("install: the daemon's deploy record names this build and the STABLE gate paths",
+          cb["build_id"] == "v0.4.0-rc.1-1-gaaaaaaa"
+          and all(f["path"].startswith(os.path.join(dest, "opt/hestia/hooks/claude-code/")) for f in cc["files"])
+          and "hooks.builds" not in json.dumps(cb)
+          and all(f["path"].startswith(os.path.join(dest, "opt/hestia/shared/")) for f in cb["shared_engine"]), cb)
     rec = json.load(open(os.path.join(dest, "opt/hestia/releases/installed.json")))
     check("install: the release is recorded with the reviewed manifest digest",
           rec["build"] == "v0.4.0-rc.1-1-gaaaaaaa" and rec["manifest_sha256"] == d1, rec)
@@ -172,6 +179,9 @@ def main():
           os.readlink(hooks) == "hooks.builds/v0.4.0-rc.1-1-gaaaaaaa")
     rec2 = json.load(open(os.path.join(dest, "opt/hestia/releases/installed.json")))
     check("rollback: the record still names the previous build", rec2["build"] == "v0.4.0-rc.1-1-gaaaaaaa", rec2)
+    cb2 = json.load(open(os.path.join(dest, "var/lib/hestia/current-build.json")))
+    check("rollback: the daemon's deploy record is the previous build's again",
+          cb2["build_id"] == "v0.4.0-rc.1-1-gaaaaaaa", cb2.get("build_id"))
 
     # ---- the same release, healthy this time
     r = install(b2, d2, "--apply")

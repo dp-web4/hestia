@@ -47,7 +47,10 @@ The operator's workflow keeps building and testing as the operator. On a system 
 HESTIA_DEPLOY_TARGET=system hestia-deploy        # builds, stages, prints the manifest digest; installs nothing
 sudo hestia-system-install BUNDLE --expect DIGEST            # verifies, prints the plan, changes nothing
 sudo hestia-system-install BUNDLE --expect DIGEST --apply    # installs, restarts, checks, or rolls back
+HESTIA_DEPLOY_TARGET=system hestia-deploy --hooks-only       # as the operator: verifies the installed engine and gates, registers members under the hooks root
 ```
+
+In system mode the deploy script sets `HESTIA_HOOKS_ROOT=/opt/hestia/hooks` unless it is already set, and skips the steps that still install user units (agent inventory, member mesh, post-deploy hooks), each logged as `skipped(system mode ...)` rather than silently.
 
 - **`hestia-system-stage.py`** (the operator, no root) collects the built binary, the engine (`plugins/_shared`, by `RUNTIME_MANIFEST.txt`) and each member's gate entry files (`expects.json` `install.files`) into `~/.hestia/system-release/<build>/`, with a `MANIFEST.json` listing every file's sha256 and mode. It prints the manifest's sha256. A staged bundle is never rewritten.
 - **`hestia-system-install.py`** (root) is installed once and changes only when the operator installs a new copy:
@@ -68,7 +71,8 @@ sudo hestia-system-install BUNDLE --expect DIGEST --apply    # installs, restart
   3. **Restarts `hestia.service`** and waits for the daemon to answer as the bundle's build.
   4. **Checks guarantee 1:** every gate entry file is root's, and neither it nor any directory above it is writable by anyone else.
   5. **Rolls back on any failure after the first change:** the previous binary and both previous links go back, the service is restarted on them, and the helper waits for the previous build to answer. A failed deploy leaves the previous service running (guarantee 5).
-  6. **Records the release** in `/opt/hestia/releases/installed.json` and `history.jsonl`, with the reviewed manifest digest, and keeps the last three builds.
+  6. **Writes the daemon's deploy record**, `/var/lib/hestia/current-build.json` (what `HESTIA_CURRENT_BUILD_FILE` names), with the stable gate paths, so the gates screen compares what is installed with what this release installed. A rollback puts the previous record back.
+  7. **Records the release** in `/opt/hestia/releases/installed.json` and `history.jsonl`, with the reviewed manifest digest, and keeps the last three builds.
 - **Registrations point at the stable name**, `/opt/hestia/hooks/<member>/<file>`, never at a build directory. The registrar no longer resolves `HESTIA_HOOKS_ROOT` through its link, and counts the link, the build directory and the directory the builds sit in when it checks that the account cannot reach them.
 - **The member installer verifies, and writes nothing under the root** when `HESTIA_HOOKS_ROOT` is set: the active engine and each gate file under the root must already be this checkout's, or it stops and names the root step.
 
@@ -79,9 +83,9 @@ sudo hestia-system-install BUNDLE --expect DIGEST --apply    # installs, restart
 Each of these has to have an answer before a machine cuts over. They follow from the daemon no longer being the operator's user, not from this layout.
 
 - **The rest of the deploy cycle in system mode.** The binary, engine and gate files are covered by the release step. Still open:
-  - the post-install registration pass (`hestia-deploy --hooks-only` with `HESTIA_HOOKS_ROOT`) writes its authority manifest under `HESTIA_HOME`, which on a system host is the root-owned client tree;
-  - member identity seeds (`<hook dir>/../instance`) are not placed under the root;
-  - the inventory, mesh and post-deploy steps still assume the operator's user units;
+  - **registration runs as the operator.** The registrar edits each harness's settings in the account that runs it. For a member still running as the operator that works; for a member in its own account, its registration is written by that account or by root at cutover (being-accounts S8), not by this cycle;
+  - member identity seeds (`<hook dir>/../instance`) are not placed under the root: under it, `../instance` is shared by every member. A member keeps the identity already in its own instance directory, and a fresh account has none until its cutover copies one;
+  - the inventory, mesh and post-deploy steps still install user units, so system mode skips them, aloud;
   - the deploy timer cannot run the root step, so on a system host it stages and stops.
   - The member installer's verify-only path has no test of its own yet.
 - **Dashboard unwire and rewire** edit a harness config in a user's home. This daemon cannot reach there (`ProtectHome=yes`).
