@@ -66,8 +66,8 @@
 #   lock     flock(1)                         |  atomic mkdir lock with pid reaping
 #   mtime    stat -c %Y                       |  stat -f %m
 #   exe      /proc/<MainPID>/exe              |  `launchctl print` -> program =
-# Overrides: HESTIA_RESTART_CMD (wins outright), HESTIA_UNIT, HESTIA_LAUNCHD_LABEL, HESTIA_BIN,
-# HESTIA_BASH. The invariant that matters: a MISSING primitive fails loudly instead of looking
+# Overrides: HESTIA_RESTART_CMD (wins outright), HESTIA_UNIT, HESTIA_SYSTEMD_SCOPE, HESTIA_LAUNCHD_LABEL,
+# HESTIA_BIN, HESTIA_BASH. The invariant that matters: a MISSING primitive fails loudly instead of looking
 # like a healthy SKIP. HESTIA_BIN is not cosmetic: mcnugget's daemon agent executes
 # /opt/homebrew/bin/hestia, and deploying to the ~/.local/bin default would have installed a
 # current binary that nothing on that box runs — a deploy that reads green and changes nothing.
@@ -96,10 +96,31 @@ esac
 # The restart is the only thing a cycle does that anyone else on the box can see, and it is
 # the one line that is not portable. Resolved ONCE, here, so the rollback arm below restarts
 # the same way the deploy did — a rollback that cannot restart is not a rollback.
+#
+# Which systemd manager runs the daemon: `user` (the default, `systemctl --user`) or `system` (a
+# system unit with User= set -- hestia #1784: an unprivileged user manager can only build the
+# mount sandbox inside a user namespace, where every other uid on the unix socket reads as 65534).
+# ONE value for both places the manager is named: the restart below and the MainPID lookup in
+# daemon_exe. Before this, a seat that moved the daemon to a system unit could repoint the restart
+# with HESTIA_RESTART_CMD, but daemon_exe still asked the user manager, got no MainPID, and the
+# BIN guard silently had nothing to compare (codex on Thor's move, 2026-12-03). A value outside the
+# two is refused here, before anything runs, never read as the default.
+SYSTEMD_SCOPE="${HESTIA_SYSTEMD_SCOPE:-user}"
+case "$SYSTEMD_SCOPE" in
+  user|system) ;;
+  *) echo "hestia-deploy: HESTIA_SYSTEMD_SCOPE must be 'user' or 'system', not '$SYSTEMD_SCOPE'" >&2; exit 2 ;;
+esac
 OS="$(uname -s)"
 case "$OS" in
   Darwin) DEFAULT_RESTART="launchctl kickstart -k gui/$(id -u)/$LAUNCHD_LABEL" ;;
-  *)      DEFAULT_RESTART="systemctl --user restart $UNIT" ;;
+  *)
+    # A system unit is restarted by root. The deploy runs as the daemon's user, so the seat grants
+    # exactly this one command through sudoers (NOPASSWD); -n makes a missing grant fail the restart
+    # (and so roll back) instead of waiting on a password prompt nobody will answer.
+    case "$SYSTEMD_SCOPE" in
+      system) DEFAULT_RESTART="sudo -n systemctl restart $UNIT" ;;
+      *)      DEFAULT_RESTART="systemctl --user restart $UNIT" ;;
+    esac ;;
 esac
 RESTART_CMD="${HESTIA_RESTART_CMD:-$DEFAULT_RESTART}"
 
@@ -361,7 +382,7 @@ daemon_exe() {
       esac ;;
     *)
       command -v systemctl >/dev/null 2>&1 || return 0
-      pid="$(systemctl --user show "$UNIT" -p MainPID --value 2>/dev/null || true)"
+      pid="$(systemctl "--$SYSTEMD_SCOPE" show "$UNIT" -p MainPID --value 2>/dev/null || true)"
       [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 0
       readlink "/proc/$pid/exe" 2>/dev/null | sed 's/ (deleted)$//' || true ;;
   esac
