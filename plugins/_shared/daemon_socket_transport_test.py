@@ -14,6 +14,8 @@ module's own `_McpHttp`:
   D  an `http_proxy` in the environment does not capture or rewrite a socket request;
   E  neither module calls `urllib.request.urlopen` outside the one transport function.
   F  socket requests use HTTP only; other schemes and redirects cannot select another transport.
+  G  the gate mechanism still reaches the daemon when it is loaded by file path with its directory
+     not on the import path (as tools/chain_segment_smoke.py loads it).
 
 Negative control: arms B, C, D and E are red on the head before this change (e5d8ebf2).
 
@@ -246,6 +248,28 @@ def main() -> int:
               str(core_src.count(needle)))
         check("E that place is daemon_urlopen",
               needle in core_src.split("def daemon_urlopen(", 1)[-1].split("\ndef ", 1)[0])
+
+        print("G  loaded by file path, with its directory not on the import path")
+        # tools/chain_segment_smoke.py loads the gate mechanism this way; the first cut of this change
+        # imported the witness core by bare name there and every request raised ModuleNotFoundError
+        # (cargo test, chain_segment_cli, 2026-12-03).
+        import subprocess
+        child = (
+            "import importlib.util, json, sys, time\n"
+            "assert not any(p.rstrip('/').endswith('_shared') for p in sys.path), sys.path\n"
+            "spec = importlib.util.spec_from_file_location('loaded_by_path', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(spec); sys.modules['loaded_by_path'] = m\n"
+            "spec.loader.exec_module(m)\n"
+            "c = m._McpHttp(sys.argv[2], time.monotonic() + 5.0)\n"
+            "print(json.dumps(c.initialize()))\n")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("HESTIA_SOCKET", "http_proxy", "HTTP_PROXY", "PYTHONPATH")}
+        tcp_seen.clear()
+        r = subprocess.run([sys.executable, "-B", "-c", child, str(HERE / "hestia_gate_mechanism.py"), endpoint],
+                           cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
+        check("G the gate mechanism reaches the daemon when loaded by path",
+              r.returncode == 0 and '"where": "tcp"' in r.stdout, (r.stdout + r.stderr)[-300:])
+        check("G that request arrived", len(tcp_seen) == 1, json.dumps(tcp_seen))
     finally:
         tcp.shutdown()
         unix.shutdown()

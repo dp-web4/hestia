@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: b03bd5efe39200774cffe3404e7bddf1cc17aac391da9dd525630d0b65fc768f  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402  (published ground truth; manifest: hooks-gt)
 """Shared in-process daemon-query mechanism — the society-safety verdict path.
 
 PRD gate-consolidation §6.E (the shared TRANSPORT / mechanism module). Extracted from the
@@ -233,9 +233,9 @@ class _McpHttp:
 def _daemon_urlopen(req, timeout):
     """Every request this module sends the daemon goes through here: the ONE transport rule lives in
     hestia_witness_core.daemon_urlopen (HESTIA_SOCKET when the launcher names one, no fallback to TCP).
-    Imported at call time, as this module's other uses of the witness core are."""
-    import hestia_witness_core  # type: ignore
-    return hestia_witness_core.daemon_urlopen(req, timeout)
+    Reached through _witness_core(), which puts this module's own directory on the path first: a caller
+    that loads this file by path (tools/chain_segment_smoke.py) has no other way to the core beside it."""
+    return _witness_core().daemon_urlopen(req, timeout)
 
 
 def _discover_endpoint() -> Optional[str]:

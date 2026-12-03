@@ -232,9 +232,9 @@ class _McpHttp:
 def _daemon_urlopen(req, timeout):
     """Every request this module sends the daemon goes through here: the ONE transport rule lives in
     hestia_witness_core.daemon_urlopen (HESTIA_SOCKET when the launcher names one, no fallback to TCP).
-    Imported at call time, as this module's other uses of the witness core are."""
-    import hestia_witness_core  # type: ignore
-    return hestia_witness_core.daemon_urlopen(req, timeout)
+    Reached through _witness_core(), which puts this module's own directory on the path first: a caller
+    that loads this file by path (tools/chain_segment_smoke.py) has no other way to the core beside it."""
+    return _witness_core().daemon_urlopen(req, timeout)
 
 
 def _discover_endpoint() -> Optional[str]:
