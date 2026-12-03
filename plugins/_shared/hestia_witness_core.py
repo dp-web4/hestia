@@ -49,8 +49,10 @@ transport for gate, mechanism and witness is the follow-up that removes the copi
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -105,6 +107,70 @@ def _debug_log(msg: str) -> None:
             f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
     except OSError:
         pass
+
+
+#: A member that runs under its OWN uid reaches the daemon through its unix socket (#1751): there the
+#: kernel names the caller's uid and the daemon refuses a connect whose claimed member is not that uid's.
+#: The launcher names the socket here. The listener landed without this client learning the transport,
+#: so the first being cut over to its own account (Thor, 2026-12-03) had a proven path to the daemon
+#: for its witnesses and none for its gate: no endpoint under its home, every act `gate.degraded`.
+SOCKET_ENV = "HESTIA_SOCKET"
+
+
+def daemon_socket() -> str:
+    """The unix socket the daemon is reached through, or "" when the launcher names none."""
+    return (os.environ.get(SOCKET_ENV) or "").strip()
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: Any) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._unix_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.timeout is not None:
+            sock.settimeout(self.timeout)
+        sock.connect(self._unix_path)
+        self.sock = sock
+
+
+class _UnixHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self._unix_path = path
+
+    def http_open(self, req):  # type: ignore[override]
+        return self.do_open(lambda host, timeout=None, **kw: _UnixHTTPConnection(self._unix_path, timeout), req)
+
+
+def daemon_urlopen(req: urllib.request.Request, timeout: Any):
+    """Open one request to the daemon: through HESTIA_SOCKET when the launcher names one, else as before.
+
+    NO FALLBACK TO TCP. With a socket named, a socket that cannot be reached raises, exactly as an
+    unreachable TCP endpoint does, and the caller's existing degraded path takes it. Falling back would
+    turn a proven identity into a claimed one on precisely the machines that asked for proof.
+
+    The request's URL still comes from the configured endpoint (#944: never a guessed port): over the
+    socket its host and port are not used, its path is. An empty ProxyHandler keeps an `http_proxy` in
+    the environment from rewriting the request into proxy form on the way to the socket. Socket
+    requests use HTTP; other schemes, including redirect targets, are refused rather than selecting
+    another transport."""
+    path = daemon_socket()
+    if not path:
+        return urllib.request.urlopen(req, timeout=timeout)
+    if req.type != "http":
+        raise urllib.error.URLError("HESTIA_SOCKET requires an http daemon endpoint")
+    # build_opener installs HTTPS/FTP/file/data handlers implicitly. A redirect can enter
+    # those handlers without coming through daemon_urlopen again, so the socket opener
+    # contains only HTTP support and its normal error/redirect handling. Unknown schemes
+    # raise; an HTTP redirect still reaches the same selected Unix socket.
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(),
+                    _UnixHTTPHandler(path), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPRedirectHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener.open(req, timeout=timeout)
 
 
 def _discover_endpoint() -> Optional[str]:
@@ -387,7 +453,7 @@ class _McpHttp:
         if self.session_id:
             headers["mcp-session-id"] = self.session_id
         req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout_s()) as resp:
+        with daemon_urlopen(req, timeout=timeout_s()) as resp:
             if not self.session_id:
                 sid = resp.headers.get("mcp-session-id")
                 if sid:
