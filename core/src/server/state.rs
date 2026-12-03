@@ -86,6 +86,12 @@ pub struct Session {
     /// Guard B (HUB ruling 2026-07-24): this is NEVER an authorization discriminator — no policy/authz
     /// decision may key off it (nor off `soft_lct`). It names a session; it never confers capability.
     pub host_session_id: Option<String>,
+    /// HOW this session id was handed out (#1773): set at mint from the connect's caller
+    /// decision, and lowered — never raised — when the same id is handed to a caller on another
+    /// basis (see [`AcquisitionCell`](super::peer_cred::AcquisitionCell)). Not serialized: the
+    /// chain row and the connect reply are where it is read.
+    #[serde(skip)]
+    pub acquired: super::peer_cred::AcquisitionCell,
 }
 
 /// In-flight R6 action.
@@ -924,6 +930,12 @@ pub struct ServerState {
     /// The dry-run session lookup returns a real bearer id for a claimed member/host pair,
     /// so it is admitted only when the HTTP listener is loopback. Off-host ownership is #824.
     pub allow_connect_dry_run: bool,
+    /// #1773 gap 3: refuse every session acquisition that arrives over TCP (`serve
+    /// --refuse-tcp-sessions`). Over TCP a caller is named only by the member it asserts, so
+    /// any local process could take any member's session; with this set, a session is had
+    /// only over the unix socket, where the kernel names the caller. Off by default: a machine
+    /// turns it on once its clients reach the socket.
+    pub refuse_tcp_sessions: bool,
     pub actions: HashMap<Uuid, InFlightAction>,
     /// BEHIND AN `Arc` SO A HEAVY READ NEED NOT HOLD THE GLOBAL STATE LOCK.
     ///
@@ -1592,6 +1604,7 @@ impl ServerState {
             sessions: crate::server::published::Sessions::default(),
             // In-process/IPC handlers are local; the HTTP bind may narrow this before serving.
             allow_connect_dry_run: true,
+            refuse_tcp_sessions: false,
             actions: HashMap::new(),
             // Rebuilt from the chain + settle record, so a late witness for an action from before
             // this restart finds its row and its charge state (one-gate stage A). Evaluated
@@ -2437,6 +2450,21 @@ impl ServerState {
         }
         standing.sort(); live.sort(); delegations.sort();
         Ok(RetirementCommit { standing, live, delegations })
+    }
+
+    /// `(caller_basis, caller_uid)` for a row written under `session`: how that session id was
+    /// acquired, in the row vocabulary of
+    /// [`Acquisition::row_caller`](super::peer_cred::Acquisition::row_caller). A session that is
+    /// gone, or none at all, is `("token", None)` — the weakest claim, never a guess upward.
+    ///
+    /// It describes the SESSION, not the call: the id is a bearer value, and a call presenting
+    /// it is not re-checked against the uid it was acquired by (not planned: #1773).
+    pub fn session_caller(&self, session: Option<&Uuid>) -> (&'static str, Option<u32>) {
+        session
+            .and_then(|id| self.sessions.get(id))
+            .map(|s| s.acquired.get())
+            .unwrap_or(super::peer_cred::Acquisition::Asserted)
+            .row_caller()
     }
 
     /// Append a chain entry under the sovereign LCT.
@@ -4198,6 +4226,7 @@ mod tests {
                 soft_lct: "lct:test:a".into(),
                 connected_at: Utc::now(),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
         state.sessions.insert(
@@ -4216,6 +4245,7 @@ mod tests {
                 soft_lct: "lct:test:b".into(),
                 connected_at: Utc::now() + chrono::Duration::seconds(1),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
 
