@@ -153,11 +153,23 @@ def daemon_urlopen(req: urllib.request.Request, timeout: Any):
 
     The request's URL still comes from the configured endpoint (#944: never a guessed port): over the
     socket its host and port are not used, its path is. An empty ProxyHandler keeps an `http_proxy` in
-    the environment from rewriting the request into proxy form on the way to the socket."""
+    the environment from rewriting the request into proxy form on the way to the socket. Socket
+    requests use HTTP; other schemes, including redirect targets, are refused rather than selecting
+    another transport."""
     path = daemon_socket()
     if not path:
         return urllib.request.urlopen(req, timeout=timeout)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _UnixHTTPHandler(path))
+    if req.type != "http":
+        raise urllib.error.URLError("HESTIA_SOCKET requires an http daemon endpoint")
+    # build_opener installs HTTPS/FTP/file/data handlers implicitly. A redirect can enter
+    # those handlers without coming through daemon_urlopen again, so the socket opener
+    # contains only HTTP support and its normal error/redirect handling. Unknown schemes
+    # raise; an HTTP redirect still reaches the same selected Unix socket.
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(),
+                    _UnixHTTPHandler(path), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPRedirectHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
     return opener.open(req, timeout=timeout)
 
 

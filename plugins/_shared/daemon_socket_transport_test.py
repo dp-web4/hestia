@@ -13,6 +13,7 @@ module's own `_McpHttp`:
   C  NO FALLBACK: a named socket that cannot be reached raises, and nothing reaches TCP;
   D  an `http_proxy` in the environment does not capture or rewrite a socket request;
   E  neither module calls `urllib.request.urlopen` outside the one transport function.
+  F  socket requests use HTTP only; other schemes and redirects cannot select another transport.
 
 Negative control: arms B, C, D and E are red on the head before this change (e5d8ebf2).
 
@@ -20,6 +21,7 @@ Run:  python3 plugins/_shared/daemon_socket_transport_test.py
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import socketserver
@@ -27,8 +29,11 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -84,7 +89,87 @@ def where_of(reply) -> str:
     return str(((reply or {}).get("result") or {}).get("where"))
 
 
+def scheme_and_redirect_checks() -> None:
+    """Exercise urllib's real dispatch/redirect chain without a platform socket listener.
+
+    Only the Unix connection's I/O is replaced by an in-memory HTTP response. Any fallback
+    to a stock TCP connection is recorded and refused before it can contact an endpoint.
+    The real Unix listener and peer path are separately exercised by arms A-D below.
+    """
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"where": "unix"}}).encode()
+    ok_response = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   b"mcp-session-id: sess-unix\r\nConnection: close\r\nContent-Length: "
+                   + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+
+    class ReplySocket:
+        def __init__(self, response: bytes) -> None:
+            self.response = response
+            self.sent = bytearray()
+
+        def sendall(self, data) -> None:
+            self.sent.extend(data)
+
+        def makefile(self, *args, **kwargs):
+            return io.BytesIO(self.response)
+
+        def close(self) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="hsock-routes-") as tmp:
+        local = Path(tmp) / "reply.json"
+        local.write_bytes(payload)
+        socket_path = os.path.join(tmp, "selected.sock")
+        unsupported = ["https://127.0.0.1:9/mcp", "ftp://127.0.0.1:9/mcp",
+                       local.as_uri(), "data:application/json," + urllib.parse.quote(payload.decode())]
+        with patch.dict(os.environ, {"HESTIA_SOCKET": socket_path}):
+            for endpoint, redirect in [("http://daemon.invalid/mcp", None),
+                                       *[(url, None) for url in unsupported],
+                                       *[("http://daemon.invalid/mcp", url) for url in
+                                         [*unsupported, "http://other.invalid/next?phase=2"]]]:
+                for name, client in clients(endpoint):
+                    tcp_attempts, unix_requests = [], []
+                    replies = [ok_response]
+                    if redirect:
+                        replies.insert(0, ("HTTP/1.1 302 Found\r\nLocation: " + redirect
+                                           + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").encode())
+
+                    def connect(connection):
+                        assert connection._unix_path == socket_path
+                        connection.sock = ReplySocket(replies.pop(0))
+                        unix_requests.append(connection.sock)
+
+                    def forbid_tcp(address, *args, **kwargs):
+                        tcp_attempts.append(address)
+                        raise OSError("unexpected TCP transport")
+
+                    raised, reply = None, {}
+                    with patch.object(core._UnixHTTPConnection, "connect", connect), \
+                            patch("socket.create_connection", side_effect=forbid_tcp):
+                        try:
+                            reply = client.initialize()
+                        except Exception as exc:
+                            raised = exc
+                    label = f"F {name} " + (f"redirect to {redirect}" if redirect else endpoint.split(":", 1)[0])
+                    permits_http = endpoint.startswith("http:") and (not redirect or redirect.startswith("http:"))
+                    if permits_http:
+                        check(label + " stays on the selected socket",
+                              raised is None and where_of(reply) == "unix" and not tcp_attempts,
+                              f"error={raised!r}, tcp={tcp_attempts}")
+                        expected = ([b"POST /mcp HTTP/1.1", b"GET /next?phase=2 HTTP/1.1"] if redirect
+                                    else [b"POST /mcp HTTP/1.1"])
+                        check(label + " uses origin-form paths",
+                              [bytes(s.sent).split(b"\r\n", 1)[0] for s in unix_requests] == expected)
+                    else:
+                        check(label + " refuses without a TCP attempt",
+                              isinstance(raised, urllib.error.URLError) and not tcp_attempts,
+                              f"error={raised!r}, tcp={tcp_attempts}")
+                        check(label + " opens only the original HTTP socket request",
+                              len(unix_requests) == (1 if redirect else 0), str(len(unix_requests)))
+
+
 def main() -> int:
+    print("F  URL schemes and redirects cannot select another transport")
+    scheme_and_redirect_checks()
     saved = {k: os.environ.get(k) for k in ("HESTIA_SOCKET", "http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY")}
     for k in saved:
         os.environ.pop(k, None)
