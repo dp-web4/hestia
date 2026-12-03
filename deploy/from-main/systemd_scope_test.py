@@ -18,7 +18,7 @@ block cut from it by its own markers), with `systemctl` mocked on PATH:
   D  the restart default follows the scope; HESTIA_RESTART_CMD still wins outright
   E  a value outside user|system exits 2 at start, before any side effect
   F  the real guard refuses a mismatch found through the system manager
-  G  a RUNNING daemon whose image this user cannot read (pid 1, root's) is refused by the guard by name,
+  G  a RUNNING daemon whose image this user cannot read (controlled readlink) is refused by the guard by name,
      not passed as unknown (mcnugget's P2 on #1801)
 
 Run: python3 systemd_scope_test.py     (no pytest needed; exit 1 on failure)
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,15 +71,27 @@ def guard() -> str:
     return m.group(0)
 
 
-def run(body: str, env_extra: dict, answers: str | None, pid: int = 0):
+REAL_READLINK = shutil.which("readlink")
+
+
+def run(body: str, env_extra: dict, answers: str | None, pid: int = 0, exe_unreadable: bool = False):
     """Run prelude + body under set -euo pipefail. `answers` is the manager flag the mock systemctl
-    answers MainPID for ('--system' or '--user'); any other flag gets MainPID 0."""
+    answers MainPID for ('--system' or '--user'); any other flag gets MainPID 0. exe_unreadable puts a
+    readlink on PATH that fails for every /proc/<pid>/exe (as it does for another uid's process) and
+    defers to the real one otherwise, so canon is unaffected. Deterministic under any uid, root included
+    (codex 20:00Z: pid 1 is readable in some environments)."""
     with tempfile.TemporaryDirectory() as d:
         mock = Path(d) / "systemctl"
         mock.write_text("#!/bin/sh\n"
                         f'echo "$*" >> "{d}/calls"\n'
                         f'if [ "$1" = "{answers}" ]; then echo {pid}; else echo 0; fi\n')
         mock.chmod(0o755)
+        if exe_unreadable:
+            rl = Path(d) / "readlink"
+            rl.write_text("#!/bin/sh\n"
+                          'case "$*" in */proc/*/exe*) echo "readlink: Permission denied" >&2; exit 1 ;; esac\n'
+                          f'exec {REAL_READLINK} "$@"\n')
+            rl.chmod(0o755)
         prelude = ("set -euo pipefail\nOS=Linux\nUNIT=hestia.service\nLAUNCHD_LABEL=x\n"
                    'die() { echo "FAIL $*" >&2; exit 1; }\n')
         env = {"PATH": f"{d}:/usr/bin:/bin", "HOME": d, **env_extra}
@@ -138,19 +151,20 @@ try:
         check("F refusal names the running image", f"executing {image}" in err, True)
         rc, out, err, calls = run(body, {}, "--system", child.pid)
         check("F without the scope the guard sees nothing (the pre-fix gap)", (rc, err), (0, "guard passed"))
-    # G: running but unreadable. pid 1 runs as root; its exe link is unreadable to an ordinary user.
-    if os.geteuid() != 0:
-        rc, out, err, calls = run(BLOCK + FNS + "daemon_exe\n", {"HESTIA_SYSTEMD_SCOPE": "system"}, "--system", 1)
-        check("G daemon_exe names an unreadable running daemon", (rc, out), (0, "unreadable:1"))
-        with tempfile.TemporaryDirectory() as h:
-            b = Path(h) / "hestia"
-            b.write_text("")
-            body = BLOCK + FNS + f'BIN="{b}"\n' + guard() + 'echo "guard passed" >&2\n'
-            rc, out, err, calls = run(body, {"HESTIA_SYSTEMD_SCOPE": "system"}, "--system", 1)
-            check("G guard refuses an unreadable running daemon", rc, 1)
-            check("G refusal says why", "cannot read its executable" in err, True)
-    else:
-        print("note: G skipped under root (root can read every exe link)")
+    # G: a RUNNING daemon (the live child) whose exe link cannot be read, through a controlled readlink.
+    sc = {"HESTIA_SYSTEMD_SCOPE": "system"}
+    rc, out, err, calls = run(BLOCK + FNS + "daemon_exe\n", sc, "--system", child.pid, exe_unreadable=True)
+    check("G daemon_exe names an unreadable running daemon", (rc, out), (0, f"unreadable:{child.pid}"))
+    with tempfile.TemporaryDirectory() as h:
+        b = Path(h) / "hestia"
+        b.write_text("")
+        body = BLOCK + FNS + f'BIN="{b}"\n' + guard() + 'echo "guard passed" >&2\n'
+        rc, out, err, calls = run(body, sc, "--system", child.pid, exe_unreadable=True)
+        check("G guard refuses an unreadable running daemon", rc, 1)
+        check("G refusal says why", "cannot read its executable" in err, True)
+        # the same fixture with the daemon NOT running stays "unknown" and passes
+        rc, out, err, calls = run(body, sc, "--system", 0, exe_unreadable=True)
+        check("G a stopped daemon is still unknown, not refused", (rc, err), (0, "guard passed"))
 finally:
     child.kill()
     child.wait()
