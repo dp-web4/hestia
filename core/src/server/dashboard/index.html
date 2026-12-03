@@ -5143,6 +5143,21 @@
     }
   }
 
+  // #1760: an approval whose claim window passed unspent is still an approval. The asker's
+  // byte-identical re-issue revives and claims it until expires_at + the claim window
+  // (gate_escalation::decided_horizon's outer cap); after that it can no longer be spent.
+  // Said here so the operator is not invited to approve the same act a second time.
+  const LEDGER_CLAIM_WINDOW_SECS = 600;
+  function ledgerLapseNote(r) {
+    const when = escapeHtml(ledgerFmtWhen(r.lapsed_unclaimed_at));
+    const last = (typeof r.expires_at === 'number') ? r.expires_at + LEDGER_CLAIM_WINDOW_SECS : null;
+    if (last && Date.now() / 1000 < last) {
+      return `unclaimed when its claim window passed (${when}); the asker's exact re-issue can still `
+        + `claim it until ${escapeHtml(new Date(last * 1000).toLocaleTimeString())} — no need to approve it again`;
+    }
+    return `unclaimed when its claim window passed (${when}); it can no longer be spent`;
+  }
+
   function renderLedgerRow(r) {
     const who = [r.role, r.plugin_id].filter(Boolean).join('@') || 'unknown';
     const decidable = r.status === 'open' && (r.kind === 'escalation' || r.kind === 'scope_request');
@@ -5168,6 +5183,7 @@
         ${r.detail ? `<div class="esc-what">${escapeHtml(r.detail)}</div>` : ''}
         ${r.open_not_in_window ? '<div class="ledger-verdict"><em>the original request is outside this window</em></div>' : ''}
         ${r.claimed_at ? `<div class="ledger-verdict">approval was claimed ${escapeHtml(ledgerFmtWhen(r.claimed_at))}</div>` : ''}
+        ${r.lapsed_unclaimed_at && !r.claimed_at ? `<div class="ledger-verdict">${ledgerLapseNote(r)}</div>` : ''}
         ${r.corroborations && r.corroborations.length
             ? `<div class="ledger-verdict">corroborated by ${escapeHtml(r.corroborations.join(', '))}</div>` : ''}
         ${verdict ? `<div class="ledger-verdict">${verdict}</div>` : ''}
