@@ -12,6 +12,11 @@
 //! HONEST SCOPE of this first slice:
 //! - The check binds the CLAIM AT CONNECT. A `session_id` minted over the socket is still a
 //!   bearer token afterwards; binding later calls to the minting uid is the next slice.
+//! - What the session DOES keep (#1773 gaps 1 and 2) is how its id was handed out
+//!   ([`Acquisition`], on the session in an [`AcquisitionCell`]). That is written to the chain
+//!   as a [`ACQUIRED_EVENT`] row, bounded as [`AcquisitionRows`] describes, and rows written
+//!   under the session carry it (`history_witness`). A refused claim is a
+//!   [`ACQUISITION_REFUSED_EVENT`] row, also bounded.
 //! - The TCP listener is unchanged and stays open. Callers move to the socket member by member;
 //!   closing TCP to members is a deploy decision once they have.
 //! - The uid that runs hestia is the operator's. On Legion today every seat shares that uid
@@ -193,6 +198,19 @@ pub fn daemon_uid() -> u32 {
     u32::MAX
 }
 
+/// The refusal for a session asked for over TCP on a daemon that accepts sessions only over its
+/// unix socket (#1773 gap 3). Over TCP a caller is named only by the member it asserts.
+pub fn tcp_session_refused(plugin_id: Option<&str>) -> ClaimCheck {
+    ClaimCheck::Refused {
+        code: "hestia.caller.tcp_refused",
+        message: "this daemon hands out sessions only over its unix socket, where the kernel \
+                  names the caller; over TCP any local process could claim any member. \
+                  Connect through the socket (HESTIA_SOCKET, or the daemon's --unix path)"
+            .to_string(),
+        detail: json!({ "plugin_id": plugin_id, "transport": "tcp" }),
+    }
+}
+
 /// The outcome of checking a connect claim against the caller's kernel uid.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClaimCheck {
@@ -217,6 +235,334 @@ impl ClaimCheck {
             ClaimCheck::Refused { .. } => None,
         }
     }
+}
+
+/// How a session id was handed to a caller: the admitted outcomes of [`check_claim`], kept on
+/// the session (#1773 gaps 1 and 2) so the chain can say it and later rows can carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Acquisition {
+    /// Over TCP, or by an in-process caller: the member is named only by assertion.
+    Asserted,
+    /// Over the socket, by the uid the operator's map binds to this member.
+    Peercred { uid: u32 },
+    /// Over the socket, by the daemon's own unmapped uid: a proven uid, unnarrowed.
+    PeercredDaemonUid { uid: u32 },
+}
+
+impl Acquisition {
+    /// `None` for a refusal: nothing was handed out.
+    pub fn of(check: &ClaimCheck) -> Option<Self> {
+        match check {
+            ClaimCheck::Asserted => Some(Self::Asserted),
+            ClaimCheck::PeercredMapped { uid } => Some(Self::Peercred { uid: *uid }),
+            ClaimCheck::PeercredDaemonUid { uid } => Some(Self::PeercredDaemonUid { uid: *uid }),
+            ClaimCheck::Refused { .. } => None,
+        }
+    }
+
+    /// The connect vocabulary, as [`ClaimCheck::caller_json`] spells it.
+    pub fn basis(self) -> &'static str {
+        match self {
+            Self::Asserted => "asserted",
+            Self::Peercred { .. } => "peercred",
+            Self::PeercredDaemonUid { .. } => "peercred:daemon-uid",
+        }
+    }
+
+    pub fn uid(self) -> Option<u32> {
+        match self {
+            Self::Asserted => None,
+            Self::Peercred { uid } | Self::PeercredDaemonUid { uid } => Some(uid),
+        }
+    }
+
+    /// `(caller_basis, caller_uid)` as a row written under the session carries them. A session
+    /// with no peer credential keeps the value those rows have always had, `"token"` with a
+    /// null uid: the session token was held, nothing is known about the uid. It is NOT renamed
+    /// to `asserted`, so rows written before the socket existed and their readers stay valid.
+    pub fn row_caller(self) -> (&'static str, Option<u32>) {
+        match self {
+            Self::Asserted => (ROW_BASIS_TOKEN, None),
+            other => (other.basis(), other.uid()),
+        }
+    }
+
+    fn encode(self) -> u64 {
+        match self {
+            Self::Asserted => 0,
+            Self::Peercred { uid } => (1 << 32) | u64::from(uid),
+            Self::PeercredDaemonUid { uid } => (2 << 32) | u64::from(uid),
+        }
+    }
+
+    fn decode(bits: u64) -> Self {
+        let uid = bits as u32;
+        match bits >> 32 {
+            1 => Self::Peercred { uid },
+            2 => Self::PeercredDaemonUid { uid },
+            _ => Self::Asserted,
+        }
+    }
+}
+
+/// `caller_basis` on a row written under a session that carries no peer credential.
+pub const ROW_BASIS_TOKEN: &str = "token";
+
+/// A session's acquisition, shared by the session and its lock-free directory entry so the
+/// connect reuse arm can lower it without the state lock.
+///
+/// It is set at mint and afterwards can only FALL. A session id is a bearer value and the daemon
+/// hands the same one out again on reuse, to the dry run, and to `hestia://session/own`; once it
+/// has gone to a caller on another uid, or over TCP, a row saying `peercred` would claim more than
+/// the daemon knows, so the session reads [`Acquisition::Asserted`] from then on. It never rises:
+/// a socket caller reusing a TCP-minted session does not make the TCP caller that also holds it a
+/// kernel-checked one.
+///
+/// THE SAME UID ON THE OTHER PEERCRED BASIS IS NOT A FALL TO `token`. The operator mapping the
+/// daemon's uid to a member (or unmapping it) changes which peercred basis that uid's next connect
+/// is admitted on, but every holder is still that one kernel uid. Lowering to `asserted` there
+/// would cost every live session `token` rows during exactly the member-by-member move the map
+/// exists for (nomad, #1774 review). So the session keeps the WEAKER of the two peercred bases for
+/// that uid: minted `peercred:daemon-uid` stays so when handed to the mapped caller (no row
+/// change, nothing lowered); minted `peercred` handed to the unmapped daemon uid falls to
+/// `peercred:daemon-uid`, and that fall is a row like any other.
+#[derive(Clone, Debug, Default)]
+pub struct AcquisitionCell(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl AcquisitionCell {
+    pub fn new(acquired: Acquisition) -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(acquired.encode())))
+    }
+
+    pub fn get(&self) -> Acquisition {
+        Acquisition::decode(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// The session id is being handed to a caller admitted as `to`. When this hand-out lowered
+    /// the session, returns what it read before and what it reads now; `None` when nothing
+    /// changed.
+    pub fn hand_out(&self, to: Acquisition) -> Option<Lowered> {
+        use std::sync::atomic::Ordering;
+        let before = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                let after = Acquisition::decode(bits).after_hand_out(to);
+                (after.encode() != bits).then_some(after.encode())
+            })
+            .ok()
+            .map(Acquisition::decode)?;
+        Some(Lowered { from: before, to: before.after_hand_out(to) })
+    }
+}
+
+/// A session's basis fell on a hand-out: `from` is what it read before, `to` what it reads now.
+/// `to` is the SESSION's basis, not the caller's the id just went to; the row says both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lowered {
+    pub from: Acquisition,
+    pub to: Acquisition,
+}
+
+impl Acquisition {
+    /// What a session acquired as `self` reads after its id is handed to a caller admitted as
+    /// `to`. Only ever equal or lower; see [`AcquisitionCell`].
+    fn after_hand_out(self, to: Acquisition) -> Acquisition {
+        match (self, to) {
+            (a, b) if a == b => a,
+            (Self::PeercredDaemonUid { uid }, Self::Peercred { uid: u })
+            | (Self::Peercred { uid }, Self::PeercredDaemonUid { uid: u })
+                if uid == u =>
+            {
+                Self::PeercredDaemonUid { uid }
+            }
+            _ => Self::Asserted,
+        }
+    }
+}
+
+impl Transport {
+    /// The listener's name on a chain row.
+    pub fn label(self) -> &'static str {
+        match self {
+            Transport::Tcp => "tcp",
+            Transport::Unix(_) => "unix",
+        }
+    }
+}
+
+/// One chain row for how a member's session was acquired. Reserved: `hestia_request_witness`
+/// cannot forge it.
+pub const ACQUIRED_EVENT: &str = "session_acquired";
+/// One chain row for a refused acquisition. Reserved, for the same reason.
+pub const ACQUISITION_REFUSED_EVENT: &str = "session_acquisition_refused";
+pub const ACQUISITION_SCHEMA: &str = "hestia:session-acquisition:v1";
+/// Most distinct refusals recorded in one daemon run. A refused claim names a member that need
+/// not exist, so the names are caller-chosen and nothing else bounds how many there are.
+pub const REFUSAL_ROWS_MAX: usize = 256;
+/// Most distinct refusals recorded for one uid (TCP and markerless calls share the `None` uid) in
+/// one daemon run. Without it, one local uid spraying junk claims spends [`REFUSAL_ROWS_MAX`] and
+/// silences every later refusal, another uid's real `mismatch` included (nomad, #1774 review).
+pub const REFUSAL_ROWS_PER_UID_MAX: usize = 64;
+/// Bound on the claimed member id copied onto a refusal row, in chars.
+pub const REFUSED_CLAIM_MAX: usize = 128;
+
+/// Where a session id is handed out, as `via` on the rows.
+pub mod via {
+    pub const CONNECT: &str = "connect";
+    pub const DRY_RUN: &str = "connect_dry_run";
+    pub const SESSION_OWN: &str = "session_own";
+}
+
+/// Which acquisition rows this daemon run has already written.
+///
+/// WHY NOT A ROW PER CONNECT. The gate hook connects on every tool call; with a
+/// `host_session_id` that is a reuse of one session, and a CLI call without one mints a fresh
+/// session each time. A row per connect would be the `session_started` flood `tool_connect`
+/// already declines to write. What an auditor needs is which members were handed sessions on
+/// which basis, by which uid, over which listener — a small set — so each distinct
+/// `(member, basis, uid, transport)` is recorded ONCE per daemon run, at its first hand-out.
+/// Sessions are RAM-only and die with the daemon, so a new run records them again: the rows
+/// also say that sessions were re-acquired after a restart. The members that can appear are
+/// the ones a connect admitted, each of which is already durable state (the member registry).
+#[derive(Default)]
+pub struct AcquisitionRows {
+    inner: std::sync::Mutex<AcquisitionRowsInner>,
+}
+
+#[derive(Default)]
+struct AcquisitionRowsInner {
+    acquired: std::collections::HashSet<(String, Acquisition, &'static str)>,
+    refused: std::collections::HashSet<(Option<u32>, String, String)>,
+    refused_per_uid: std::collections::HashMap<Option<u32>, usize>,
+}
+
+/// Which bound a refusal row spent, as `unrecorded_scope` on it: from then on, further refusals
+/// from this uid (`Uid`) or from any uid (`Run`) go unrecorded this daemon run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalCap {
+    Uid,
+    Run,
+}
+
+impl RefusalCap {
+    pub fn label(self) -> &'static str {
+        match self {
+            RefusalCap::Uid => "uid",
+            RefusalCap::Run => "run",
+        }
+    }
+}
+
+impl AcquisitionRows {
+    fn g(&self) -> std::sync::MutexGuard<'_, AcquisitionRowsInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Claim the one row for this tuple. True exactly once per daemon run, unless
+    /// [`Self::release_acquired`] gives it back.
+    pub fn claim_acquired(&self, member: &str, acquired: Acquisition, transport: Transport) -> bool {
+        self.g().acquired.insert((member.to_string(), acquired, transport.label()))
+    }
+
+    /// The row could not be written: let the next hand-out try again.
+    pub fn release_acquired(&self, member: &str, acquired: Acquisition, transport: Transport) {
+        self.g().acquired.remove(&(member.to_string(), acquired, transport.label()));
+    }
+
+    /// Claim the one row for this refusal. `None`: already recorded, or the run's
+    /// [`REFUSAL_ROWS_MAX`] or this uid's [`REFUSAL_ROWS_PER_UID_MAX`] is spent. `Some(cap)`:
+    /// write it, and `cap` is the bound this row takes the final slot of, if any, so the row
+    /// itself can say which later refusals go unrecorded (the run's, when both fill at once).
+    pub fn claim_refused(&self, uid: Option<u32>, code: &str, claimed: &str) -> Option<Option<RefusalCap>> {
+        let mut g = self.g();
+        let for_uid = g.refused_per_uid.get(&uid).copied().unwrap_or(0);
+        if g.refused.len() >= REFUSAL_ROWS_MAX || for_uid >= REFUSAL_ROWS_PER_UID_MAX {
+            return None;
+        }
+        if !g.refused.insert((uid, code.to_string(), claimed.to_string())) {
+            return None;
+        }
+        g.refused_per_uid.insert(uid, for_uid + 1);
+        Some(if g.refused.len() == REFUSAL_ROWS_MAX {
+            Some(RefusalCap::Run)
+        } else if for_uid + 1 == REFUSAL_ROWS_PER_UID_MAX {
+            Some(RefusalCap::Uid)
+        } else {
+            None
+        })
+    }
+
+    pub fn release_refused(&self, uid: Option<u32>, code: &str, claimed: &str) {
+        let mut g = self.g();
+        if g.refused.remove(&(uid, code.to_string(), claimed.to_string())) {
+            if let Some(n) = g.refused_per_uid.get_mut(&uid) {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// The `event_data` of a [`ACQUIRED_EVENT`] row. The session id is a bearer value and is never
+/// on it; `reused` says whether the caller was handed a session that already existed.
+///
+/// `basis`/`uid` are the CALLER's: how the one the id just went to was admitted. When this
+/// hand-out took an existing session's basis down, `lowered_from` is what the session read before
+/// and `lowered_to` what it reads from now on, which is what its later rows carry. They differ
+/// from `basis`/`uid` whenever the caller is not the session's minter: a session minted
+/// `peercred` and handed to a TCP caller writes `basis: "asserted"` with `lowered_to`
+/// `asserted`, but one handed to a uid-1002 socket caller writes `basis: "peercred"`, `uid: 1002`
+/// with `lowered_to` `asserted` — read the session from `lowered_to`, never from `basis`. Both
+/// are null when nothing fell.
+pub fn acquired_data(
+    member: &str,
+    acquired: Acquisition,
+    transport: Transport,
+    via: &str,
+    reused: bool,
+    lowered: Option<Lowered>,
+) -> Value {
+    let pair = |a: Acquisition| json!({ "basis": a.basis(), "uid": a.uid() });
+    json!({
+        "schema": ACQUISITION_SCHEMA,
+        "plugin_id": member,
+        "basis": acquired.basis(),
+        "uid": acquired.uid(),
+        "transport": transport.label(),
+        "via": via,
+        "reused": reused,
+        "lowered_from": lowered.map(|l| pair(l.from)),
+        "lowered_to": lowered.map(|l| pair(l.to)),
+    })
+}
+
+/// The claimed member id as a refusal row carries it: cut to [`REFUSED_CLAIM_MAX`] chars.
+pub fn refused_claim(plugin_id: &str) -> String {
+    plugin_id.chars().take(REFUSED_CLAIM_MAX).collect()
+}
+
+/// The `event_data` of a [`ACQUISITION_REFUSED_EVENT`] row. `transport` is `None` for the
+/// `hestia.caller.transport_unknown` refusal, which is the absence of one. `cap` is set on the
+/// row that spent a bound: `further_refusals_unrecorded` then says later refusals go unrecorded,
+/// and `unrecorded_scope` whose — this row's uid (`"uid"`) or every uid (`"run"`).
+pub fn refused_data(
+    code: &str,
+    claimed: &str,
+    uid: Option<u32>,
+    transport: Option<Transport>,
+    via: &str,
+    cap: Option<RefusalCap>,
+) -> Value {
+    json!({
+        "schema": ACQUISITION_SCHEMA,
+        "code": code,
+        // Null when the refused call named no member (`session/own` with no transport marker).
+        "claimed_plugin_id": (!claimed.is_empty()).then_some(claimed),
+        "uid": uid,
+        "transport": transport.map(Transport::label),
+        "via": via,
+        "further_refusals_unrecorded": cap.is_some(),
+        "unrecorded_scope": cap.map(RefusalCap::label),
+    })
 }
 
 /// Decide whether `cred` may connect as `plugin_id`, given the operator's map and the daemon uid.
@@ -274,12 +620,189 @@ pub fn check_claim(
             code: "hestia.caller.unmapped",
             message: format!(
                 "uid {} is not in {CALLER_UID_MAP_FILE}; a socket caller at a uid other than the \
-                 daemon's must be mapped to the one member it may connect as",
-                cred.uid
+                 daemon's must be mapped to the one member it may connect as{}",
+                cred.uid,
+                // The start check below cannot see every case (a container's partial map, a
+                // `/proc` it could not read), so the connect side names the symptom too (#1784).
+                if cred.uid == OVERFLOW_UID {
+                    ". 65534 is the kernel's overflow uid: the caller's real uid is probably not \
+                     mapped in the daemon's user namespace (a sandboxed systemd user unit, #1784), \
+                     and adding 65534 to the map would admit every such uid as one member"
+                } else {
+                    ""
+                }
             ),
             detail: json!({ "uid": cred.uid, "plugin_id": plugin_id }),
         },
     }
+}
+
+/// What the kernel reports for a peer whose uid has no mapping in the reader's user namespace
+/// (`/proc/sys/kernel/overflowuid`; 65534 unless an administrator changed it).
+pub const OVERFLOW_UID: u32 = 65534;
+
+/// Which peer uids this process can tell apart, as `/proc/self/uid_map` describes it.
+/// `SO_PEERCRED` is translated into the READER's user namespace: a peer whose uid has no mapping
+/// there reads as [`OVERFLOW_UID`], whatever it really is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UidNamespace {
+    /// The initial namespace's map, `0 0 4294967295`: every uid reads as itself.
+    Initial,
+    /// A user namespace that maps uids besides the daemon's own and root (a container). Peers at
+    /// the `mapped` uids (inclusive ranges, as seen from inside) are identified; any other reads
+    /// as the overflow uid.
+    Partial { mapped: Vec<(u32, u32)> },
+    /// A user namespace that maps no uid but the daemon's own, and perhaps root. What a systemd
+    /// USER manager builds for a unit with a sandbox option (`ProtectSystem=`, `ProtectHome=`,
+    /// `PrivateTmp=`, ...): it has no privilege to build the mount namespace any other way, and
+    /// `systemctl --user show` still says `PrivateUsers=no` (#1784, #1789).
+    OwnUidOnly { mapped: Vec<(u32, u32)> },
+    /// The text is not a uid map, or could not be read. Nothing is known.
+    Unreadable { reason: String },
+}
+
+/// Classify the text of `/proc/self/uid_map` (lines of `<inside> <outside> <count>`) for a
+/// process whose uid is `own_uid`. Pure, so every shape is testable without a namespace.
+pub fn classify_uid_namespace(uid_map: &str, own_uid: u32) -> UidNamespace {
+    let mut rows: Vec<(u32, u32, u64)> = Vec::new();
+    for line in uid_map.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let parsed = match fields.as_slice() {
+            [inside, outside, count] => inside
+                .parse::<u32>()
+                .ok()
+                .zip(outside.parse::<u32>().ok())
+                .zip(count.parse::<u64>().ok())
+                .map(|((i, o), c)| (i, o, c)),
+            _ => None,
+        };
+        match parsed {
+            Some((i, o, c)) if c > 0 => rows.push((i, o, c)),
+            _ => return UidNamespace::Unreadable { reason: format!("not a uid_map line: {line:?}") },
+        }
+    }
+    if rows == [(0, 0, u64::from(u32::MAX))] {
+        return UidNamespace::Initial;
+    }
+    // Inclusive ranges of the uids as this process sees them. The kernel rejects overlapping
+    // rows, so the counts add up to the number of mapped uids.
+    let mapped: Vec<(u32, u32)> = rows
+        .iter()
+        .map(|&(i, _, c)| (i, (u64::from(i) + c - 1).min(u64::from(u32::MAX)) as u32))
+        .collect();
+    let covers = |uid: u32| mapped.iter().any(|&(lo, hi)| lo <= uid && uid <= hi);
+    let total: u64 = mapped.iter().map(|&(lo, hi)| u64::from(hi - lo) + 1).sum();
+    // Root does not count as a second caller: a map of root and the daemon's uid still cannot
+    // tell any two members' accounts apart.
+    let own_and_root = u64::from(covers(own_uid)) + u64::from(own_uid != 0 && covers(0));
+    if total > own_and_root {
+        UidNamespace::Partial { mapped }
+    } else {
+        UidNamespace::OwnUidOnly { mapped }
+    }
+}
+
+fn ranges_text(mapped: &[(u32, u32)]) -> String {
+    if mapped.is_empty() {
+        return "none".into();
+    }
+    let parts: Vec<String> = mapped
+        .iter()
+        .map(|&(lo, hi)| if lo == hi { lo.to_string() } else { format!("{lo}-{hi}") })
+        .collect();
+    parts.join(", ")
+}
+
+/// Why `serve --unix` must not start in this namespace, or `None` when it may. `caller_uids` are
+/// the uids the operator's map names, when it could be read.
+///
+/// - [`UidNamespace::OwnUidOnly`] always refuses, an empty caller map included: the map is read
+///   fresh on every connect, so an empty one at start promises nothing about the next edit, and
+///   a socket that starts here would look exactly like one a second uid can reach.
+/// - [`UidNamespace::Partial`] refuses only when the map names a uid the namespace cannot show.
+/// - [`UidNamespace::Unreadable`] does not refuse (the caller warns): no `/proc` is not evidence
+///   of a namespace, and the connect-side refusal still names the overflow uid.
+pub fn unix_socket_refusal(ns: &UidNamespace, own_uid: u32, caller_uids: &[u32]) -> Option<String> {
+    const CAUSE_AND_FIX: &str = "The usual cause is a systemd USER unit with a sandbox option \
+        (ProtectSystem=, ProtectHome=, PrivateTmp=, ReadWritePaths=, ...): a user manager can \
+        build those only inside a user namespace, though `systemctl --user show` still reports \
+        PrivateUsers=no.\n  \
+        Fix: run hestia as a SYSTEM unit with User=<operator> (the same sandbox options work \
+        there and peers keep their real uids), or drop the sandbox options from the user unit, \
+        or start without --unix. See hestia #1789 / #1784.";
+    match ns {
+        UidNamespace::Initial | UidNamespace::Unreadable { .. } => None,
+        UidNamespace::OwnUidOnly { mapped } => Some(format!(
+            "refusing --unix: this process (uid {own_uid}) is in a user namespace that maps no \
+             other caller uid (uids mapped in /proc/self/uid_map: {}).\n  \
+             A peer credential is translated into the reader's namespace, so a socket caller at \
+             ANY other uid would read as the overflow uid {OVERFLOW_UID} and be refused \
+             hestia.caller.unmapped: no second uid could ever connect over this socket.\n  \
+             {CAUSE_AND_FIX}",
+            ranges_text(mapped)
+        )),
+        UidNamespace::Partial { mapped } => {
+            let hidden: Vec<String> = caller_uids
+                .iter()
+                .filter(|&&u| !mapped.iter().any(|&(lo, hi)| lo <= u && u <= hi))
+                .map(u32::to_string)
+                .collect();
+            if hidden.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "refusing --unix: {CALLER_UID_MAP_FILE} names uid(s) {} but this process (uid \
+                 {own_uid}) is in a user namespace that does not map them (uids mapped in \
+                 /proc/self/uid_map: {}).\n  \
+                 A peer credential is translated into the reader's namespace, so those callers \
+                 would read as the overflow uid {OVERFLOW_UID} and be refused \
+                 hestia.caller.unmapped.\n  \
+                 {CAUSE_AND_FIX}",
+                hidden.join(", "),
+                ranges_text(mapped)
+            ))
+        }
+    }
+}
+
+/// Run before `serve --unix` does anything else: fail the start when this process's user
+/// namespace hides the uids the socket exists to tell apart ([`unix_socket_refusal`]). Without
+/// it the daemon starts, the socket answers the daemon's own uid, and the first the operator
+/// hears is a second uid's refused connect naming uid 65534 (#1789).
+#[cfg(target_os = "linux")]
+pub fn refuse_unix_where_peer_uids_are_hidden(home: &Path) -> Result<()> {
+    let own_uid = daemon_uid();
+    let ns = match std::fs::read_to_string("/proc/self/uid_map") {
+        Ok(text) => classify_uid_namespace(&text, own_uid),
+        Err(e) => UidNamespace::Unreadable { reason: format!("reading /proc/self/uid_map: {e}") },
+    };
+    // An unreadable or unsafe caller map is refused per connect, with its own reason; here it
+    // only means there are no named uids to check against a partial map.
+    let caller_uids: Vec<u32> =
+        load_uid_map(home).map(|m| m.keys().copied().collect()).unwrap_or_default();
+    if let Some(why) = unix_socket_refusal(&ns, own_uid, &caller_uids) {
+        anyhow::bail!(why);
+    }
+    match &ns {
+        UidNamespace::Unreadable { reason } => eprintln!(
+            "WARNING: --unix: could not tell whether this process is in a user namespace \
+             ({reason}). If it is, socket callers at other uids read as uid {OVERFLOW_UID} and \
+             are refused hestia.caller.unmapped (hestia #1789)."
+        ),
+        UidNamespace::Partial { mapped } => eprintln!(
+            "NOTE: --unix: this process is in a user namespace; only socket callers at uids {} \
+             can be identified, any other reads as uid {OVERFLOW_UID}.",
+            ranges_text(mapped)
+        ),
+        UidNamespace::Initial | UidNamespace::OwnUidOnly { .. } => {}
+    }
+    Ok(())
+}
+
+/// Only Linux has user namespaces; elsewhere a peer credential is the peer's uid.
+#[cfg(not(target_os = "linux"))]
+pub fn refuse_unix_where_peer_uids_are_hidden(_home: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Bind the unix socket at `path`. A stale socket file is removed first; anything else at the
@@ -424,6 +947,108 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(check_claim(cred(1000), "x", &m, 1000), ClaimCheck::PeercredDaemonUid { uid: 1000 });
+    }
+
+    /// The initial namespace: every uid reads as itself, nothing to refuse.
+    #[test]
+    fn the_initial_namespace_identifies_every_uid() {
+        let ns = classify_uid_namespace("         0          0 4294967295\n", 1000);
+        assert_eq!(ns, UidNamespace::Initial);
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[3000]), None);
+    }
+
+    /// What a sandboxed systemd user unit reads (#1789): only the unit's own uid is mapped, so
+    /// the start is refused, and the refusal says what was found, what a caller would read as,
+    /// the usual cause and the fix.
+    #[test]
+    fn a_map_of_only_the_daemon_uid_refuses_the_socket() {
+        let ns = classify_uid_namespace("      1000       1000          1\n", 1000);
+        assert_eq!(ns, UidNamespace::OwnUidOnly { mapped: vec![(1000, 1000)] });
+        let why = unix_socket_refusal(&ns, 1000, &[3000]).expect("refused");
+        for needle in [
+            "uid 1000",
+            "uids mapped in /proc/self/uid_map: 1000)",
+            "overflow uid 65534",
+            "hestia.caller.unmapped",
+            "systemd USER unit",
+            "SYSTEM unit with User=",
+            "#1789",
+        ] {
+            assert!(why.contains(needle), "missing {needle:?} in: {why}");
+        }
+        // An empty caller map changes nothing: it is read per connect, and may gain a uid later.
+        assert!(unix_socket_refusal(&ns, 1000, &[]).is_some());
+    }
+
+    /// Root beside the daemon's uid is still no second member's account.
+    #[test]
+    fn a_map_of_root_and_the_daemon_uid_refuses_the_socket() {
+        for text in ["0 0 1\n1000 1000 1\n", "1000 1000 1\n0 0 1\n"] {
+            let ns = classify_uid_namespace(text, 1000);
+            assert!(matches!(ns, UidNamespace::OwnUidOnly { .. }), "{text:?}: {ns:?}");
+            assert!(unix_socket_refusal(&ns, 1000, &[]).is_some());
+        }
+        // A daemon that is root in a one-uid namespace (`unshare -r`) is the same case.
+        let ns = classify_uid_namespace("0 1000 1\n", 0);
+        assert_eq!(ns, UidNamespace::OwnUidOnly { mapped: vec![(0, 0)] });
+        // So is a namespace whose map has not been written: nothing is mapped at all.
+        let ns = classify_uid_namespace("", 65534);
+        assert_eq!(ns, UidNamespace::OwnUidOnly { mapped: vec![] });
+        assert!(unix_socket_refusal(&ns, 65534, &[]).expect("refused").contains("mapped in /proc/self/uid_map: none"));
+    }
+
+    /// A container's map shows other uids. The socket starts, unless the caller map names a uid
+    /// the namespace cannot show: that one entry could never match.
+    #[test]
+    fn a_multi_line_map_refuses_only_for_caller_uids_it_hides() {
+        let ns = classify_uid_namespace("0 100000 1000\n1000 1000 1\n1001 101001 64535\n", 1000);
+        assert_eq!(ns, UidNamespace::Partial { mapped: vec![(0, 999), (1000, 1000), (1001, 65535)] });
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[]), None);
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[3000, 65535]), None);
+        let why = unix_socket_refusal(&ns, 1000, &[3000, 70000]).expect("refused");
+        assert!(why.contains("names uid(s) 70000 "), "{why}");
+        assert!(why.contains("0-999, 1000, 1001-65535"), "{why}");
+
+        // One line, but not the initial map: a rootless container's `0 100000 65536`.
+        let ns = classify_uid_namespace("0 100000 65536\n", 1000);
+        assert_eq!(ns, UidNamespace::Partial { mapped: vec![(0, 65535)] });
+        // A full-width row that is not the identity map is still not the initial namespace, and
+        // a count that runs past the last uid does not overflow.
+        let ns = classify_uid_namespace("2 2 4294967295\n", 1000);
+        assert_eq!(ns, UidNamespace::Partial { mapped: vec![(2, u32::MAX)] });
+    }
+
+    /// Text that is not a uid map decides nothing, and so refuses nothing: the start warns.
+    #[test]
+    fn an_unreadable_map_does_not_refuse() {
+        for text in ["0 0\n", "a b c\n", "0 0 1 9\n", "0 0 0\n", "-1 0 1\n", "0 0 1\n\u{0}\n"] {
+            let ns = classify_uid_namespace(text, 1000);
+            assert!(matches!(ns, UidNamespace::Unreadable { .. }), "{text:?}: {ns:?}");
+            assert_eq!(unix_socket_refusal(&ns, 1000, &[3000]), None);
+        }
+        let ns = UidNamespace::Unreadable { reason: "reading /proc/self/uid_map: denied".into() };
+        assert_eq!(unix_socket_refusal(&ns, 1000, &[3000]), None);
+    }
+
+    /// The connect side names the overflow uid too, for the cases the start check cannot see.
+    #[test]
+    fn an_unmapped_overflow_uid_says_what_it_probably_is() {
+        let message = |uid| match check_claim(cred(uid), "legion-being", &map(&[(3000, "legion-being")]), 1000) {
+            ClaimCheck::Refused { code: "hestia.caller.unmapped", message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(message(OVERFLOW_UID).contains("overflow uid"), "{}", message(OVERFLOW_UID));
+        assert!(!message(1002).contains("overflow uid"), "{}", message(1002));
+    }
+
+    /// The real file, on the machine running the test: whatever it holds, it parses. (Where
+    /// there is no `/proc` there is nothing to parse.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_process_uid_map_parses() {
+        let Ok(text) = std::fs::read_to_string("/proc/self/uid_map") else { return };
+        let ns = classify_uid_namespace(&text, daemon_uid());
+        assert!(!matches!(ns, UidNamespace::Unreadable { .. }), "{text:?}: {ns:?}");
     }
 
     /// The listener stamps the kernel's uid on the request: a raw HTTP/1.1 GET over the socket
@@ -805,6 +1430,192 @@ mod tests {
         let out = unmarked.read(OWN).await;
         assert_eq!(out["_hestia_error"]["code"], "hestia.caller.transport_unknown", "{out}");
         assert!(!out.to_string().contains(&sid_b), "{out}");
+
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_session_acquisition_only_falls_and_falls_to_asserted() {
+        let mapped = Acquisition::Peercred { uid: 1001 };
+        let daemon = Acquisition::PeercredDaemonUid { uid: 1000 };
+        for a in [Acquisition::Asserted, mapped, daemon, Acquisition::Peercred { uid: u32::MAX }] {
+            assert_eq!(AcquisitionCell::new(a).get(), a, "the cell holds what it was minted with");
+        }
+        assert_eq!(AcquisitionCell::default().get(), Acquisition::Asserted);
+
+        // The same caller again changes nothing.
+        let cell = AcquisitionCell::new(mapped);
+        assert_eq!(cell.hand_out(mapped), None);
+        assert_eq!(cell.get(), mapped);
+        // Any other caller — TCP, the daemon uid, another mapped uid — takes it to asserted,
+        // and the fall is reported once.
+        for other in [Acquisition::Asserted, daemon, Acquisition::Peercred { uid: 1002 }] {
+            let cell = AcquisitionCell::new(mapped);
+            let fell = Lowered { from: mapped, to: Acquisition::Asserted };
+            assert_eq!(cell.hand_out(other), Some(fell), "{other:?}");
+            assert_eq!(cell.get(), Acquisition::Asserted);
+            assert_eq!(cell.hand_out(other), None);
+            // It never rises, not even for the caller it was minted for.
+            assert_eq!(cell.hand_out(mapped), None);
+            assert_eq!(cell.get(), Acquisition::Asserted);
+        }
+        // The same uid on the other peercred basis (the operator mapped or unmapped the daemon
+        // uid) keeps the weaker peercred basis, never `asserted`.
+        let daemon_mapped = Acquisition::Peercred { uid: 1000 };
+        let cell = AcquisitionCell::new(daemon);
+        assert_eq!(cell.hand_out(daemon_mapped), None, "minted daemon-uid stays daemon-uid");
+        assert_eq!(cell.get(), daemon);
+        let cell = AcquisitionCell::new(daemon_mapped);
+        assert_eq!(cell.hand_out(daemon), Some(Lowered { from: daemon_mapped, to: daemon }));
+        assert_eq!(cell.get(), daemon);
+        assert_eq!(cell.hand_out(daemon_mapped), None, "and does not rise back");
+        assert_eq!(cell.hand_out(Acquisition::Asserted), Some(Lowered { from: daemon, to: Acquisition::Asserted }));
+        // A clone is the same cell: the session and its directory entry cannot disagree.
+        let cell = AcquisitionCell::new(daemon);
+        let shared = cell.clone();
+        cell.hand_out(Acquisition::Asserted);
+        assert_eq!(shared.get(), Acquisition::Asserted);
+    }
+
+    #[test]
+    fn a_row_says_token_for_a_session_with_no_peer_credential() {
+        assert_eq!(Acquisition::Asserted.row_caller(), ("token", None));
+        assert_eq!(Acquisition::Peercred { uid: 1001 }.row_caller(), ("peercred", Some(1001)));
+        assert_eq!(
+            Acquisition::PeercredDaemonUid { uid: 1000 }.row_caller(),
+            ("peercred:daemon-uid", Some(1000))
+        );
+        // The connect vocabulary is the one `caller_json` already speaks.
+        for check in [
+            ClaimCheck::Asserted,
+            ClaimCheck::PeercredMapped { uid: 7 },
+            ClaimCheck::PeercredDaemonUid { uid: 8 },
+        ] {
+            let a = Acquisition::of(&check).unwrap();
+            let caller = check.caller_json().unwrap();
+            assert_eq!(caller["basis"], a.basis());
+            assert_eq!(caller.get("uid").cloned().unwrap_or(Value::Null), json!(a.uid()));
+        }
+        let refused = ClaimCheck::Refused { code: "x", message: String::new(), detail: json!({}) };
+        assert_eq!(Acquisition::of(&refused), None);
+    }
+
+    #[test]
+    fn each_acquisition_tuple_claims_its_row_once_and_refusals_stop_at_the_cap() {
+        let rows = AcquisitionRows::default();
+        let unix = Transport::Unix(CallerCred { uid: 1001, gid: 1001, pid: None });
+        let mapped = Acquisition::Peercred { uid: 1001 };
+        assert!(rows.claim_acquired("a", mapped, unix));
+        assert!(!rows.claim_acquired("a", mapped, unix));
+        // Each of member, basis, uid and transport makes a different tuple.
+        assert!(rows.claim_acquired("b", mapped, unix));
+        assert!(rows.claim_acquired("a", Acquisition::Peercred { uid: 1002 }, unix));
+        assert!(rows.claim_acquired("a", Acquisition::PeercredDaemonUid { uid: 1001 }, unix));
+        assert!(rows.claim_acquired("a", Acquisition::Asserted, Transport::Tcp));
+        // A released tuple (its row could not be written) is claimable again.
+        rows.release_acquired("a", mapped, unix);
+        assert!(rows.claim_acquired("a", mapped, unix));
+
+        const UNMAPPED: &str = "hestia.caller.unmapped";
+        assert_eq!(rows.claim_refused(Some(1002), UNMAPPED, "x"), Some(None));
+        assert_eq!(rows.claim_refused(Some(1002), UNMAPPED, "x"), None);
+        // One uid spraying claims spends ITS cap, and the row that does says so...
+        for i in 1..REFUSAL_ROWS_PER_UID_MAX {
+            let cap = rows.claim_refused(Some(1002), UNMAPPED, &format!("m{i}"));
+            assert_eq!(cap, Some((i == REFUSAL_ROWS_PER_UID_MAX - 1).then_some(RefusalCap::Uid)), "{i}");
+        }
+        assert_eq!(rows.claim_refused(Some(1002), UNMAPPED, "one-more"), None);
+        // ...and another uid's refusal is still recorded.
+        assert_eq!(rows.claim_refused(Some(1003), "hestia.caller.mismatch", "x"), Some(None));
+        // A released row gives its uid's slot back.
+        rows.release_refused(Some(1003), "hestia.caller.mismatch", "x");
+        assert_eq!(rows.claim_refused(Some(1003), "hestia.caller.mismatch", "x"), Some(None));
+        // The run cap still bounds the total across uids, and the row that spends it says `run`.
+        let mut caps = vec![];
+        for u in 2000.. {
+            for i in 0..REFUSAL_ROWS_PER_UID_MAX {
+                match rows.claim_refused(Some(u), UNMAPPED, &format!("m{i}")) {
+                    Some(cap) => caps.push(cap),
+                    None => break,
+                }
+            }
+            if caps.last() == Some(&Some(RefusalCap::Run)) {
+                break;
+            }
+        }
+        assert_eq!(caps.iter().filter(|c| **c == Some(RefusalCap::Run)).count(), 1);
+        assert_eq!(rows.claim_refused(Some(9999), "hestia.caller.mismatch", "x"), None);
+    }
+
+    /// Gaps 1 and 2 of #1773 over real listeners: the uid the kernel reports for the socket
+    /// connection is on the acquisition row and on the history rows the session writes, and a
+    /// TCP session's rows say `token` with no uid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rows_written_under_a_socket_session_carry_the_kernel_uid_and_tcp_rows_say_token() {
+        const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+        let (dir, state) = mcp_state();
+        let app = axum::Router::new()
+            .nest_service("/mcp", super::super::http::mcp_service(state.clone()));
+        let (sock, stop, task) = serve_on_socket(app.clone(), dir.path()).await;
+        let tcp = serve_on_tcp(mark_tcp(app)).await;
+        let offer = |sid: &Value, log: &str| {
+            json!({"session_id": sid, "log_name": log, "seq": 0,
+                   "entry_sha256": "a".repeat(64), "prev_sha256": ZEROS})
+        };
+
+        let over_sock = sock.mcp_connect("member-a").await;
+        let row = sock
+            .tool("hestia_witness_history_append", offer(&over_sock["sessionId"], "self_log"))
+            .await;
+        assert_eq!(row["witness"]["caller_basis"], "peercred:daemon-uid", "{row}");
+        assert_eq!(row["witness"]["caller_uid"], daemon_uid(), "{row}");
+
+        let over_tcp = tcp.mcp_connect("member-a").await;
+        let row = tcp
+            .tool("hestia_witness_history_append", offer(&over_tcp["sessionId"], "tune_log"))
+            .await;
+        assert_eq!(row["witness"]["caller_basis"], "token", "{row}");
+        assert_eq!(row["witness"]["caller_uid"], Value::Null, "{row}");
+
+        // Once mapped, the same uid is `peercred`, and that is a new tuple with its own row.
+        map_this_uid_to(dir.path(), "member-a");
+        let mapped = sock.mcp_connect("member-a").await;
+        let row = sock
+            .tool("hestia_witness_history_append", offer(&mapped["sessionId"], "skills_log"))
+            .await;
+        assert_eq!(row["witness"]["caller_basis"], "peercred", "{row}");
+        assert_eq!(row["witness"]["caller_uid"], daemon_uid(), "{row}");
+        let refused = sock.mcp_connect("member-b").await;
+        assert_eq!(refused["_hestia_error"]["code"], "hestia.caller.mismatch", "{refused}");
+
+        let s = state.lock().await;
+        let chain = s.recent_chain(10_000);
+        let mut acquired: Vec<_> = chain.iter().filter(|r| r.event_type == ACQUIRED_EVENT).collect();
+        acquired.sort_by_key(|r| r.chain_position);
+        let said: Vec<(Value, Value, Value)> = acquired
+            .iter()
+            .map(|r| {
+                let d = &r.event_data;
+                (d["basis"].clone(), d["uid"].clone(), d["transport"].clone())
+            })
+            .collect();
+        assert_eq!(said, [
+            (json!("peercred:daemon-uid"), json!(daemon_uid()), json!("unix")),
+            (json!("asserted"), Value::Null, json!("tcp")),
+            (json!("peercred"), json!(daemon_uid()), json!("unix")),
+        ]);
+        for sid in [&over_sock, &over_tcp, &mapped] {
+            let sid = sid["sessionId"].as_str().unwrap();
+            assert!(acquired.iter().all(|r| !r.event_data.to_string().contains(sid)));
+        }
+        let refusals: Vec<_> =
+            chain.iter().filter(|r| r.event_type == ACQUISITION_REFUSED_EVENT).collect();
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].event_data["claimed_plugin_id"], "member-b");
+        assert_eq!(refusals[0].event_data["uid"], daemon_uid());
+        drop(s);
 
         stop.cancel();
         task.await.unwrap().unwrap();
