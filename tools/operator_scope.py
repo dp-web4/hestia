@@ -30,6 +30,15 @@ four, and so does the page; this tool makes the ruling say which, so a grant is 
                                                                shows the request; sends nothing
   python3 tools/operator_scope.py decide <id> ... --apply      sends the ruling
   python3 tools/operator_scope.py decide <id> --refuse [--reason "..."] --apply
+  python3 tools/operator_scope.py reroot --from <old root> --to <new root> --member <id> --reason "..."
+                                                               the daemon's plan (dry_run); changes nothing
+  python3 tools/operator_scope.py reroot ... --apply           moves every matching standing grant, one act
+
+`reroot` is POST /api/scope/reroot: every standing grant at or under --from moves to --to in ONE witnessed act
+(intent, commit, terminal). It names one member (--member) or says --all-members, never neither, and never
+re-roots from / (every grant of every member). It is how a being's grants follow its home when the
+home moves (SAGE #834/#924: an OS-account cutover moved sprout-being's instance and its grants still named the
+old place, so the gate refused it its own files). --json prints the daemon's answer alone, for a caller to read.
 
 Options: --endpoint (default http://127.0.0.1:7711), --home (default $HESTIA_HOME, else ~/.hestia).
 """
@@ -171,7 +180,26 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
                         "required for a grant that is not --once")
     d.add_argument("--reason", default="")
     d.add_argument("--apply", action="store_true", help="send the ruling (without it nothing is sent)")
+    rr = sub.add_parser("reroot")
+    rr.add_argument("--from", dest="from_root", required=True, help="the root the grants name today")
+    rr.add_argument("--to", dest="to_root", required=True, help="the root they should name")
+    who = rr.add_mutually_exclusive_group(required=True)
+    who.add_argument("--member", default="", help="only this member's grants")
+    who.add_argument("--all-members", action="store_true",
+                     help="every member's grants at or under --from (said out loud: a forgotten --member must not mean this)")
+    rr.add_argument("--reason", default="")
+    rr.add_argument("--allow-missing-target", action="store_true",
+                    help="re-root onto a directory that does not exist yet (the daemon refuses that otherwise)")
+    rr.add_argument("--apply", action="store_true", help="move the grants (without it, the daemon's dry run)")
+    rr.add_argument("--json", action="store_true", help="print only the daemon's JSON answer")
     a = ap.parse_args(argv)
+    if a.cmd == "reroot" and not a.reason.strip():
+        raise SystemExit("--reason is required: a re-root rewrites every matching grant at once, and its reason "
+                         "is the record of why")
+    if a.cmd == "reroot" and a.from_root.strip().rstrip("/") == "":
+        raise SystemExit("refusing --from /: every grant is under it, so this would move all of them")
+    if a.cmd == "reroot" and a.member is not None and not a.all_members and not a.member.strip():
+        raise SystemExit("--member names a member: an empty one would re-root every member's grants")
 
     if a.cmd == "decide":
         if a.grant and not a.reason.strip():
@@ -196,6 +224,25 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
     lct_id, seed = load_credential(a.home)
     s = Session(a.endpoint)
     s.sign_in(lct_id, signer_factory(seed))
+
+    if a.cmd == "reroot":
+        body = {"from": a.from_root, "to": a.to_root, "reason": a.reason.strip(), "dry_run": not a.apply}
+        if a.member:
+            body["plugin_id"] = a.member
+        if a.allow_missing_target:
+            body["allow_missing_target"] = True
+        st, res = s.call("/api/scope/reroot", body)
+        if a.json:
+            print(json.dumps({"http": st, **(res if isinstance(res, dict) else {"body": res})}), file=out)
+        else:
+            what = "would move" if not a.apply else "moved"
+            for m in (res.get("moved") or []) if isinstance(res, dict) else []:
+                print(f"  {m.get('plugin_id')}  {m.get('from')} -> {m.get('to')}", file=out)
+            print(f"reroot: HTTP {st}, {what} {res.get('matched', 0) if isinstance(res, dict) else 0} grant(s)"
+                  + (f" ({res.get('note') or res.get('error')})" if isinstance(res, dict) and (res.get('note') or res.get('error')) else "")
+                  + ("" if a.apply else ". Dry run: nothing changed."), file=out)
+        return 0 if st == 200 else 1
+
     st, listing = s.call("/api/scope/requests")
     if st != 200:
         raise SystemExit(f"listing scope requests failed: HTTP {st} {listing.get('error', listing)}")
