@@ -95,6 +95,8 @@ SYSTEM_MODE=0
 if [ "${HESTIA_DEPLOY_TARGET:-user}" = "system" ]; then
   SYSTEM_MODE=1
   export HESTIA_HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-/opt/hestia/hooks}"
+  # The gates' home is the client tree; this script's own logs and locks stay in HESTIA_HOME.
+  export HESTIA_CLIENT_HOME="${HESTIA_CLIENT_HOME:-/opt/hestia}"
 fi
 case "$MODE" in
   full|--check|--build-only|--hooks-only|--preflight) ;;
@@ -130,6 +132,9 @@ UPDATE_REQUEST_ID=""
 UPDATE_TARGET=""
 LOCKD_OWNED=0
 DEPLOY_COMPLETED=0
+# A system-mode cycle that only STAGED a release (#1763): the dashboard request is `staged`, never
+# `succeeded`, because nothing is installed until the operator runs the root step (Nova, #1788).
+STAGED_ONLY=0
 
 write_update_status() {
   [ -n "$UPDATE_REQUEST_ID" ] || return 0
@@ -143,7 +148,8 @@ write_update_status() {
 finish_update_status() {
   local rc="${1:-$?}"
   if [ -n "$UPDATE_REQUEST_ID" ]; then
-    if [ "$rc" -eq 0 ]; then write_update_status succeeded
+    if [ "$rc" -eq 0 ] && [ "${STAGED_ONLY:-0}" = 1 ]; then write_update_status staged
+    elif [ "$rc" -eq 0 ]; then write_update_status succeeded
     else write_update_status failed
     fi
   fi
@@ -1397,7 +1403,9 @@ if [ "${SYSTEM_MODE:-0}" = 1 ]; then
   log "STAGED $newv for the root step (manifest sha256 $digest). Nothing was installed or restarted."
   log "  review, then: sudo hestia-system-install $stage_out/$newv --expect $digest --apply"
   log "  then, as this account: HESTIA_DEPLOY_TARGET=system hestia-deploy --hooks-only (verifies the installed gates and registers members under $HESTIA_HOOKS_ROOT)"
-  DEPLOY_COMPLETED=1
+  # Staged, not deployed: no completion latch, so no follow-up cycle re-enters, and the dashboard
+  # request reads `staged` until the root step installs it.
+  STAGED_ONLY=1
   exit 0
 fi
 

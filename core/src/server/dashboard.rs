@@ -562,6 +562,14 @@ fn deployment_update_status(
             request_id,
             Some("deployment supervisor reported success but the running build is still stale".into()),
         ),
+        // A system host's cycle stages a release and stops (#1763): the install is the operator's
+        // root step. Not a failure, and not done.
+        "staged" if (0..=7 * 24 * 60 * 60).contains(&age_secs) => (
+            true,
+            "staged".into(),
+            request_id,
+            Some("a release is staged and waits for the operator's root install step (sudo hestia-system-install)".into()),
+        ),
         "requested" | "held" | "running" => (
             true,
             "failed".into(),
@@ -2334,7 +2342,7 @@ mod tests {
         std::fs::write(&manifest, format!(r#"{{"build_id":"{}"}}"#, env!("HESTIA_GIT_VERSION"))).unwrap();
         let status = dir.path().join("deploy-status.tsv");
         let now = chrono::Utc::now();
-        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "idle")] {
+        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "idle"), ("staged", "idle")] {
             std::fs::write(&status, format!("{wire}\treq-2\ttarget-build\t{}\n", now.to_rfc3339())).unwrap();
             let health = deployment_health_from_path(Some(&manifest));
             assert_eq!(health.state, "current");
@@ -2424,7 +2432,7 @@ mod tests {
         std::fs::write(&manifest, r#"{"build_id":"authority-build"}"#).unwrap();
         let status = dir.path().join("deploy-status.tsv");
         let now = chrono::Utc::now();
-        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "failed")] {
+        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "failed"), ("staged", "staged")] {
             std::fs::write(&status, format!("{wire}\treq-1\ttarget-build\t{}\n", now.to_rfc3339())).unwrap();
             let health = deployment_health_from_path(Some(&manifest));
             assert_eq!(health.state, "stale");

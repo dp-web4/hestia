@@ -136,12 +136,33 @@ def verify_bundle(bundle, expect, destdir):
     check_entry(bundle, owners, "the bundle directory")
     mpath = os.path.join(bundle, "MANIFEST.json")
     check_entry(mpath, owners, "the manifest")
-    got = sha256(mpath)
     if not re.match(r"^[0-9a-f]{64}$", expect or ""):
         raise Refused("--expect must be the 64-hex sha256 of MANIFEST.json, as the stage step printed it")
+    # ONE READ (Nova's review of #1788): the bytes that are hashed are the bytes that are parsed,
+    # so a manifest swapped between a hash and a later re-read cannot be the one acted on.
+    fd = os.open(mpath, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused("the manifest is not a regular file")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    got = hashlib.sha256(raw).hexdigest()
     if got != expect:
         raise Refused(f"MANIFEST.json is not the one reviewed: sha256 {got}, expected {expect}")
-    m = json.load(open(mpath, encoding="utf-8"))
+    try:
+        m = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"the reviewed manifest does not parse: {e}")
+    if not isinstance(m, dict):
+        raise Refused("the reviewed manifest is not a JSON object")
+    m["_verified_manifest_sha256"] = got
     if m.get("format") != FORMAT:
         raise Refused(f"unknown bundle format {m.get('format')!r}")
     build, engine = m.get("build", ""), m.get("engine_digest", "")
@@ -228,16 +249,25 @@ def put_file(src, dst, mode, destdir, expect_sha256=None):
                 if not chunk:
                     break
                 h.update(chunk)
-                os.write(dst_fd, chunk)
+                view = memoryview(chunk)
+                while view:  # os.write may write fewer bytes than asked (Nova's review)
+                    n = os.write(dst_fd, view)
+                    if n <= 0:
+                        raise Failed(f"writing {tmp} made no progress")
+                    view = view[n:]
             os.fsync(dst_fd)
         finally:
             os.close(dst_fd)
     finally:
         os.close(src_fd)
-    if expect_sha256 is not None and h.hexdigest() != expect_sha256:
-        os.unlink(tmp)
-        raise Failed(f"{src} changed after it was verified (copied {h.hexdigest()}, reviewed "
-                     f"{expect_sha256}); nothing from it was installed")
+    if expect_sha256 is not None:
+        # The bytes read must match, and so must the finished staged file: a write that came up
+        # short or a staged file changed underneath is caught before the rename.
+        staged = sha256(tmp)
+        if h.hexdigest() != expect_sha256 or staged != expect_sha256:
+            os.unlink(tmp)
+            raise Failed(f"{src} does not match what was reviewed (read {h.hexdigest()}, staged "
+                         f"{staged}, reviewed {expect_sha256}); nothing from it was installed")
     os.chmod(tmp, mode)
     if not destdir:
         os.chown(tmp, 0, 0)
@@ -402,9 +432,27 @@ def deploy_record(p, m, listed):
 
 
 def write_json(path, doc, destdir, mode=0o644):
-    tmp = path + ".new"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=2, sort_keys=True)
+    restore_text(path, json.dumps(doc, indent=2, sort_keys=True), destdir, mode)
+
+
+def restore_text(path, text, destdir, mode=0o644):
+    """Put `text` back at `path` atomically with the intended mode and owner, whatever the umask
+    (Nova's review: under umask 077 the restored record was 0600 and unreadable by the daemon)."""
+    tmp = path + ".restore"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError(f"writing {tmp} made no progress")
+            view = view[n:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     os.chmod(tmp, mode)
     if not destdir:
         os.chown(tmp, 0, 0)
@@ -435,14 +483,20 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
     prev["record"] = None
     if os.path.isfile(p.current_build):
         prev["record"] = open(p.current_build, encoding="utf-8").read()
+    prev["installed_path"] = record
+    prev["installed"] = open(record, encoding="utf-8").read() if os.path.isfile(record) else None
 
     changed = False
     try:
         engine_in_place(p, engine, listed, bundle, destdir)
-        hooks_dest = os.path.join(p.hooks_builds, build)
+        # BUILD TREES ARE IMMUTABLE (Nova's review of #1788). Each install stages a NEW directory,
+        # so reinstalling the build that is live never touches the tree the live link points at,
+        # and every live or rollback target survives until the transaction commits.
+        hooks_name = f"{build}.{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.{os.getpid()}"
+        hooks_dest = os.path.join(p.hooks_builds, hooks_name)
         os.makedirs(p.hooks_builds, mode=0o755, exist_ok=True)
         if os.path.lexists(hooks_dest):
-            shutil.rmtree(hooks_dest)
+            raise Failed(f"{hooks_dest} already exists; refusing to touch it")
         install_tree(bundle, "hooks", listed, hooks_dest, destdir)
         # The binary is staged and verified here too, before anything live changes, so a swap
         # of bin/hestia after verification is a refusal, not a rollback.
@@ -452,30 +506,46 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
         changed = True
         os.replace(p.bin + ".staged", p.bin)
         flip_link(p.shared, f"shared.builds/{engine}")
-        flip_link(p.hooks, f"hooks.builds/{build}")
+        flip_link(p.hooks, f"hooks.builds/{hooks_name}")
         write_json(p.current_build, deploy_record(p, m, listed), destdir)
         log(f"installed {build}: binary, engine {engine}, gate entry files for {', '.join(m.get('members') or [])}")
         restart(restart_cmd)
         wait_for(p.endpoint, build, ready_secs)
         gates_protected(p, destdir)
+        # The release record is part of the transaction (Nova's review): a failure writing it
+        # rolls everything back, and the rollback restores the previous record too.
+        entry = {"build": build, "engine_digest": engine, "hooks_tree": hooks_name,
+                 "manifest_sha256": m["_verified_manifest_sha256"],
+                 "installed_at": int(time.time()), "previous": prev["build"],
+                 "operator_uid": os.environ.get("SUDO_UID") or os.getuid()}
+        write_json(record, entry, destdir)
     except (Failed, OSError, subprocess.SubprocessError) as e:
         if not changed:
             if os.path.lexists(p.bin + ".staged"):
                 os.unlink(p.bin + ".staged")
+            staged_tree = locals().get("hooks_dest")
+            if staged_tree and os.path.isdir(staged_tree) and staged_tree != os.path.realpath(p.hooks):
+                shutil.rmtree(staged_tree, ignore_errors=True)
             raise Failed(f"{e} (nothing live was changed)")
         log(f"FAILED: {e}; rolling back")
         rollback(p, prev, restart_cmd, ready_secs, destdir)
         raise Failed(str(e))
 
-    entry = {"build": build, "engine_digest": engine, "manifest_sha256": sha256(os.path.join(bundle, "MANIFEST.json")),
-             "installed_at": int(time.time()), "previous": prev["build"],
-             "operator_uid": os.environ.get("SUDO_UID") or os.getuid()}
-    with open(record + ".new", "w", encoding="utf-8") as f:
-        json.dump(entry, f, indent=2, sort_keys=True)
-    os.replace(record + ".new", record)
-    with open(os.path.join(p.releases, "history.jsonl"), "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, sort_keys=True) + "\n")
-    prune(p, keep={build, prev["build"]} - {None}, keep_engines={engine, (prev["shared"] or "").split("/")[-1]})
+    # COMMITTED. What follows is housekeeping, with stated semantics: the release is installed,
+    # running and recorded, so a failure here is reported as a warning and never rolls back.
+    housekeeping = []
+    try:
+        with open(os.path.join(p.releases, "history.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, sort_keys=True) + "\n")
+    except OSError as e:
+        housekeeping.append(f"history.jsonl not appended: {e}")
+    try:
+        prune(p, keep_hooks={hooks_name, (prev["hooks"] or "").split("/")[-1]},
+              keep_engines={engine, (prev["shared"] or "").split("/")[-1]})
+    except OSError as e:
+        housekeeping.append(f"old builds not pruned: {e}")
+    for h in housekeeping:
+        log(f"WARN {h} (the release itself is installed and recorded)")
     log(f"DEPLOYED {prev['build'] or 'none'} -> {build}")
 
 
@@ -483,12 +553,11 @@ def rollback(p, prev, restart_cmd, ready_secs, destdir):
     try:
         if prev["bin"] and os.path.isfile(p.prev_bin):
             put_file(p.prev_bin, p.bin, 0o755, destdir)
-        if prev.get("record") is not None:
-            with open(p.current_build + ".new", "w", encoding="utf-8") as f:
-                f.write(prev["record"])
-            os.replace(p.current_build + ".new", p.current_build)
-        elif os.path.isfile(p.current_build):
-            os.unlink(p.current_build)
+        for path, text in ((p.current_build, prev.get("record")), (prev["installed_path"], prev.get("installed"))):
+            if text is not None:
+                restore_text(path, text, destdir)
+            elif os.path.isfile(path):
+                os.unlink(path)
         for link, target in ((p.shared, prev["shared"]), (p.hooks, prev["hooks"])):
             if target:
                 flip_link(link, target)
@@ -504,8 +573,8 @@ def rollback(p, prev, restart_cmd, ready_secs, destdir):
         log(f"ROLLBACK INCOMPLETE: {e}. The service may be down: restore {p.prev_bin} by hand.")
 
 
-def prune(p, keep, keep_engines):
-    for base, names in ((p.hooks_builds, keep), (p.shared_builds, keep_engines)):
+def prune(p, keep_hooks, keep_engines):
+    for base, names in ((p.hooks_builds, keep_hooks), (p.shared_builds, keep_engines)):
         if not os.path.isdir(base):
             continue
         entries = sorted((e for e in os.listdir(base) if not e.startswith(".")),
