@@ -241,12 +241,23 @@ fn coverage(reason: String) -> Observation {
 }
 
 /// Members whose wired gate is verified: every gate file discovered for the member hashed to
-/// its ratified expectation on this pass (#1782). The shared engine is not a member. A member
-/// with one modified, missing, unratified or unreadable file is left out: the agents screen
-/// must not present a harness as known-and-gated on the strength of a gate that failed.
+/// its ratified expectation on this pass (#1782). The shared engine is not a member, but every
+/// member's gate decides through it, so its verdict is part of every member's: if any engine
+/// file failed this pass, NO member is listed (Nova's HOLD on #1783, finding 1; the engine
+/// mutation is what `shared_engine_mutation_flips_production_readiness` treats as changing the
+/// effective gate). A member with one modified, missing, unratified or unreadable file is left
+/// out: the agents screen must not present a harness as known-and-gated on the strength of a
+/// gate that failed.
 pub fn wired_verified_members(discovered: &[(String, String)], seen: &[Observation]) -> Vec<String> {
     let verified: std::collections::HashSet<&str> =
         seen.iter().filter(|o| o.status == "verified").map(|o| o.key.as_str()).collect();
+    let engine_ok = discovered
+        .iter()
+        .filter(|(plugin, _)| plugin == ENGINE_PLUGIN_ID)
+        .all(|(_, path)| verified.contains(path.as_str()));
+    if !engine_ok {
+        return Vec::new();
+    }
     let mut all_ok: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
     for (plugin, path) in discovered {
         if plugin == ENGINE_PLUGIN_ID {
@@ -518,6 +529,14 @@ mod tests {
         assert_eq!(wired_verified_members(&discovered, &one_bad), vec!["antigravity"]);
         // No established gate set: nobody is known from gates.
         assert!(wired_verified_members(&[], &[seen(COVERAGE_KEY, "unknown")]).is_empty());
+        // Nova, #1783 finding 1: every shim verified but the SHARED ENGINE modified. The engine
+        // decides for every member, so no member's gate is verified, and nobody is listed.
+        let mut engine_bad = pass.clone();
+        engine_bad[5] = seen("/g/core.py", "modified");
+        assert!(wired_verified_members(&discovered, &engine_bad).is_empty(),
+                "a modified engine must not leave quiet 'verified' chips");
+        engine_bad[5] = seen("/g/core.py", "missing");
+        assert!(wired_verified_members(&discovered, &engine_bad).is_empty());
     }
 
     fn gate(dir: impl AsRef<Path>, name: &str, body: &str) -> String {
