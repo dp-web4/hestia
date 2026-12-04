@@ -96,8 +96,9 @@ candidate gate under `reconciled_commands()` — the registration this install W
 one currently on disk (which the install is about to rewrite).
 
 `--remove --member MEMBER [--owned-target ABSOLUTE_PATH ...]` is the inverse act. It drops only
-the named, exactly matching targets (or the template's current targets when none are named), using
-the same structural edit and TOML proof. A stale target set refuses before any write. Register and
+the named, exactly matching targets, or, when none are named, every line this member owns that is
+registered now (its rendered targets and any legacy target a HESTIA_HOOKS_ROOT move left), using
+the same structural edit and TOML proof. A named target set that is stale refuses before any write. Register and
 remove writers share one advisory lock per config; before committing, the writer re-reads the source
 bytes under that lock and refuses rather than overwrite an intervening edit. That guarantee covers
 cooperating writers only: an external editor can still write after the re-read, so an uncertain
@@ -646,6 +647,15 @@ class Plan:
         self.pending = False
 
 
+def owned_paths(d) -> set:
+    """THE ONE OWNERSHIP RULE for a desired hook (review of #1779, Nova): its rendered target and,
+    while a HESTIA_HOOKS_ROOT move is pending, the legacy target under its declared dest. Every
+    question "is this registered line ours?" (the planner, the witness classification, removal)
+    asks this, so a legacy line is never ours in one place and foreign in another."""
+    norm = lambda q: os.path.normpath(q) if q else q  # noqa: E731
+    return {norm(t) for t in (d.target, d.legacy_target) if t}
+
+
 def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, *,
                    installed, dry: bool, plan_mode: bool) -> Plan:
     """Decide every op. `layout` in json/toml/flat. `installed(target)` says whether a target file is
@@ -660,9 +670,8 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
     sets: list[tuple] = []
     for d in desired:
         same = [r for r in regs if r.event == d.event and r.base == d.base and r.base]
-        owned = [r for r in same if d.target and (
-            norm(r.target) == norm(d.target)
-            or (d.legacy_target and norm(r.target) == norm(d.legacy_target)))]
+        mine = owned_paths(d) if d.target else set()
+        owned = [r for r in same if norm(r.target) in mine]
         foreign = [r for r in same if r not in owned]
         key = f"{d.event}/{d.base}"
         if owned:
@@ -1351,8 +1360,11 @@ def prepare_member(member: str, spec: dict, template: dict, home: str, *, dry: b
     L = got
     flat = L.layout == "flat"
     regs = index_hooks(L.hooks, flat)
-    post_targets = {os.path.normpath(d.target) for d in L.desired
-                    if d.event == "PostToolUse" and d.base == "witness.py" and d.target}
+    # Current AND legacy (owned_paths): on the first HESTIA_HOOKS_ROOT migration the success witness
+    # is still registered at its legacy path. Counting only the new root target read it as FOREIGN,
+    # dropped the failure witness and reported UNCOVERED until a second run (review of #1779, Nova).
+    post_targets = set().union(*[owned_paths(d) for d in L.desired
+                                 if d.event == "PostToolUse" and d.base == "witness.py" and d.target])
     foreign_post = any(r.event == "PostToolUse" and r.base == "witness.py"
                        and os.path.normpath(r.target) not in post_targets for r in regs)
     owned_post = any(r.event == "PostToolUse" and r.base == "witness.py"
@@ -1513,10 +1525,16 @@ def prepare_unregistration(member: str, spec: dict, template: dict, home: str, *
     L = got
     flat = L.layout == "flat"
     norm = lambda p: os.path.normpath(p) if p else p  # noqa: E731
-    owned = {norm(d.target) for d in L.desired if d.target} | {
-        norm(d.legacy_target) for d in L.desired if d.legacy_target}
-    targets = {norm(t) for t in (owned_targets if owned_targets is not None
-                                else [d.target for d in L.desired]) if t}
+    owned = set().union(*[owned_paths(d) for d in L.desired if d.target]) if L.desired else set()
+    regs = index_hooks(L.hooks, flat)
+    if owned_targets is None:
+        # NO LIST NAMED: every line this member owns that is registered now, current or legacy
+        # (review of #1779, Nova). The template's targets alone missed a legacy-only registration
+        # under HESTIA_HOOKS_ROOT and refused it as stale. An EXPLICIT list keeps the strict
+        # stale-inventory check below.
+        targets = {norm(r.target) for r in regs if r.target and norm(r.target) in owned}
+    else:
+        targets = {norm(t) for t in owned_targets if t}
     # OWNERSHIP IS THIS FILE'S RULE, NOT THE CALLER'S WORD. A named target is removable only if it
     # is one this member's template renders under its declared dest (the reconciler's definition
     # of an owned line, point 3 of the header). Without this, `--owned-target` removed whatever
@@ -1527,7 +1545,6 @@ def prepare_unregistration(member: str, spec: dict, template: dict, home: str, *
         return "refused", [f"{L.cfg}: not a target this member's template owns under its declared "
                            f"dest ({', '.join(not_owned)}); a FOREIGN line is never removed here, "
                            "so nothing was removed"]
-    regs = index_hooks(L.hooks, flat)
     found = {norm(r.target) for r in regs if r.target}
     missing = sorted(targets - found)
     if missing:
@@ -1643,8 +1660,9 @@ def unregister_member(member: str, spec: dict, template: dict, home: str, dry: b
         verdict, lines = got
         return {"status": verdict, "hooks_removed": 0, "error": "; ".join(lines)}
     # The same removal, from a shell that can write the home (#1761): what to tell an operator whose
-    # sandboxed daemon could not. Without --owned-target it removes every line this member owns,
-    # which is what the inventory's owned targets are (prepare_unregistration refuses any other).
+    # sandboxed daemon could not. Without --owned-target it removes every line this member owns that
+    # is registered now, current or legacy (owned_paths); with it, exactly the named lines, and a
+    # stale name refuses (prepare_unregistration refuses anything not owned).
     hh = (env or ENV).get("HESTIA_HOME")
     shell = " ".join(([f"HESTIA_HOME={shlex.quote(hh)}"] if hh else []) +
                      ["python3", shlex.quote(os.path.abspath(__file__)), "--remove", "--member",
