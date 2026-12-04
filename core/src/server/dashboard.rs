@@ -1719,6 +1719,10 @@ impl ServerState {
         // a harness on this seat whether or not it has acted. The two sources above draw a
         // chip only for what is running or acted in the window, so a gated member the registry
         // does not know (antigravity) vanished the moment it went quiet.
+        // Nova, #1783 finding 2: the positive evidence also reaches chips ALREADY drawn. A running
+        // registry member whose gate is registered in project/local scope has `installed: false`
+        // from the HOME-config probe, so without this it stays a '+ connect' offer.
+        apply_wired_evidence(&mut orchestrators, &self.gate_wired_verified);
         let wired = wired_harness_chips(&self.gate_wired_verified, &orchestrators, &retired_ids, &running);
         orchestrators.extend(wired);
 
@@ -2108,6 +2112,23 @@ pub struct FailuresSnapshot {
 /// that acted in the window already, and `connected` is the same alive-and-wired formula the
 /// registry branch uses. `wired` is the new fact, and the only reason the chip exists. A retired
 /// member is not drawn unless it is running, the rule the other two sources follow.
+/// Mark already-drawn chips whose member is wired and verified: `wired` and `installed` become true,
+/// and `connected` becomes true when the chip is running (alive and wired, the same formula a new
+/// wired chip uses). `running` and `engaged` are left exactly as observed.
+fn apply_wired_evidence(chips: &mut [serde_json::Value], wired_verified: &[String]) {
+    for chip in chips.iter_mut() {
+        let Some(id) = chip["id"].as_str() else { continue };
+        if !wired_verified.iter().any(|w| w == id) {
+            continue;
+        }
+        let running = chip["running"].as_bool().unwrap_or(false);
+        let connected = chip["connected"].as_bool().unwrap_or(false) || running;
+        chip["wired"] = serde_json::json!(true);
+        chip["installed"] = serde_json::json!(true);
+        chip["connected"] = serde_json::json!(connected);
+    }
+}
+
 fn wired_harness_chips(
     wired_verified: &[String],
     already: &[serde_json::Value],
@@ -2160,6 +2181,34 @@ mod tests {
         let running_retired: std::collections::HashSet<String> = ["old-seat".to_string()].into_iter().collect();
         let again = wired_harness_chips(&["old-seat".to_string()], &[], &retired, &running_retired);
         assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn wired_evidence_reaches_a_chip_that_was_already_drawn() {
+        // Nova, #1783 finding 2: a running registry member whose gate is registered in project
+        // scope was drawn with installed:false / connected:false (a '+ connect' offer).
+        let mut chips = vec![
+            serde_json::json!({"id": "codex", "running": true, "engaged": false,
+                               "installed": false, "connected": false}),
+            serde_json::json!({"id": "kimi-code", "running": false, "engaged": true,
+                               "installed": false, "connected": true}),
+            serde_json::json!({"id": "gemini", "running": true, "engaged": false,
+                               "installed": false, "connected": false}),
+        ];
+        apply_wired_evidence(&mut chips, &["codex".to_string(), "kimi-code".to_string()]);
+        // Alive and wired reads connected; engagement and liveness are untouched.
+        assert_eq!(chips[0]["wired"], true);
+        assert_eq!(chips[0]["installed"], true);
+        assert_eq!(chips[0]["connected"], true);
+        assert_eq!(chips[0]["engaged"], false);
+        assert_eq!(chips[0]["running"], true);
+        // Not running but engaged: connected stays what it was observed to be.
+        assert_eq!(chips[1]["connected"], true);
+        assert_eq!(chips[1]["running"], false);
+        // Not wired-and-verified: nothing is claimed.
+        assert!(chips[2].get("wired").is_none());
+        assert_eq!(chips[2]["installed"], false);
+        assert_eq!(chips[2]["connected"], false);
     }
 
     use super::*;
