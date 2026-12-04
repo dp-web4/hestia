@@ -2793,6 +2793,86 @@ def test_hooks_root_must_be_absolute_and_unset_changes_nothing():
         assert r2.returncode == 0, r2.stdout + r2.stderr
         assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
 
+
+_ROOT_TPL_FAIL = {"hooks": {**_ROOT_TPL["hooks"],
+                            "PostToolUseFailure": [{"matcher": ".*", "hooks": [{"type": "command",
+              "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/witness.py", "timeout": 10}]}]}}
+
+
+def test_hooks_root_first_migration_registers_every_required_witness():
+    # Review of #1779 (Nova): with a legacy PreToolUse + PostToolUse registration and a template that
+    # also wants PostToolUseFailure, the first rooted run counted only the NEW root target as ours,
+    # read its own legacy success witness as FOREIGN, printed UNCOVERED and left the failure witness
+    # out until a second run. One run must register all three, at the root.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        r0 = _run(tmp, plugins, "--member", "claude-code")
+        assert r0.returncode == 0, r0.stdout + r0.stderr
+        assert _commands(cfg, "PostToolUse") == ["python3 " + str(legacy / "witness.py")]
+        assert "PostToolUseFailure" not in json.loads(cfg.read_text())["hooks"]
+        (plugins / "claude-code" / "hooks" / "hooks.json").write_text(json.dumps(_ROOT_TPL_FAIL))
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        assert "UNCOVERED" not in r.stdout, r.stdout
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")], cfg.read_text()
+        assert _commands(cfg, "PostToolUse") == ["python3 " + str(new / "witness.py")], cfg.read_text()
+        assert _commands(cfg, "PostToolUseFailure") == ["python3 " + str(new / "witness.py")], cfg.read_text()
+
+
+def test_hooks_root_a_genuinely_foreign_witness_still_leaves_the_failure_gap_visible():
+    # Control for the test above: a success witness outside both the root and the declared dest is
+    # foreign, and the rooted run must still say UNCOVERED rather than split the outcome lifecycle.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        (plugins / "claude-code" / "hooks" / "hooks.json").write_text(json.dumps(_ROOT_TPL_FAIL))
+        cfg.write_text(json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "python3 /opt/foreign/witness.py", "timeout": 10}]}]}}))
+        _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        assert "UNCOVERED claude-code: PostToolUseFailure/witness.py" in r.stdout, r.stdout
+        assert "PostToolUseFailure" not in json.loads(cfg.read_text())["hooks"]
+
+
+def test_hooks_root_default_removal_takes_the_registered_legacy_lines():
+    # Review of #1779 (Nova): with a legacy-only registration and HESTIA_HOOKS_ROOT set, removal
+    # with no --owned-target selected the template's root targets (not registered) and refused
+    # (exit 7, nothing removed). With no list named it takes every owned line registered now.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        r = _run(tmp, plugins, "--remove", "--member", "claude-code", "--json",
+                 env={"HESTIA_HOOKS_ROOT": str(root)})
+        result = json.loads(r.stdout)
+        assert r.returncode == 0 and result["status"] == "unregistered", (r.returncode, r.stdout, r.stderr)
+        assert result["hooks_removed"] == 2, result
+        assert _commands(cfg, "PreToolUse") == [] and _commands(cfg, "PostToolUse") == [], cfg.read_text()
+
+
+def test_hooks_root_an_explicit_stale_target_list_still_refuses():
+    # Control: an EXPLICIT --owned-target list keeps the strict stale-inventory check. Naming the
+    # (owned but unregistered) root target refuses and writes nothing.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        before = cfg.read_bytes()
+        stale = [str(root / "claude-code" / "pre_tool_use.py")]
+        r = _remove(tmp, plugins, "claude-code", stale, env={"HESTIA_HOOKS_ROOT": str(root)})
+        assert r.returncode == 7, (r.returncode, r.stdout, r.stderr)
+        assert json.loads(r.stdout)["status"] == "refused", r.stdout
+        assert cfg.read_bytes() == before
+
 TESTS = [
     test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes,
     test_unregistration_refuses_a_named_target_the_template_does_not_own,
@@ -2877,6 +2957,10 @@ TESTS = [
     test_hooks_root_leaves_a_foreign_gate_line_foreign,
     test_hooks_root_removal_takes_out_a_legacy_line_even_under_an_unprotected_root,
     test_hooks_root_must_be_absolute_and_unset_changes_nothing,
+    test_hooks_root_first_migration_registers_every_required_witness,
+    test_hooks_root_a_genuinely_foreign_witness_still_leaves_the_failure_gap_visible,
+    test_hooks_root_default_removal_takes_the_registered_legacy_lines,
+    test_hooks_root_an_explicit_stale_target_list_still_refuses,
 ]
 
 if __name__ == "__main__":
