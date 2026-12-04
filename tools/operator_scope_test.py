@@ -112,6 +112,14 @@ class Fake:
                     if not self._authed():
                         return self._send(401, {"error": "no operator session"})
                     return self._send(200, {"ok": True, "request_id": body.get("request_id")})
+                if self.path == "/api/scope/reroot":
+                    if not self._authed():
+                        return self._send(401, {"error": "no operator session"})
+                    moved = [{"plugin_id": "being", "from": body["from"] + "/notes", "to": body["to"] + "/notes"}]
+                    if body.get("from") == "/nothing/here":
+                        return self._send(200, {"ok": True, "matched": 0, "moved": [], "note": "no standing grant"})
+                    return self._send(200, {"ok": True, "matched": 1, "moved": moved,
+                                            **({"dry_run": True} if body.get("dry_run") else {})})
                 self._send(404, {"error": "no route"})
 
         self.srv = HTTPServer(("127.0.0.1", 0), H)
@@ -240,6 +248,30 @@ def test_a_remote_endpoint_is_refused_unless_asked():
     assert rc == 0, out
 
 
+def test_reroot_is_a_dry_run_unless_applied_and_carries_the_member():
+    f = Fake()
+    rc, out = run(f, "reroot", "--from", "/old/inst", "--to", "/home/member/instance", "--member", "being",
+                  "--reason", "home moved")
+    assert rc == 0 and "would move 1 grant(s)" in out and "Dry run" in out, out
+    assert f.posts("/api/scope/reroot") == [{"from": "/old/inst", "to": "/home/member/instance",
+                                             "reason": "home moved", "dry_run": True, "plugin_id": "being"}]
+    rc, out = run(f, "reroot", "--from", "/old/inst", "--to", "/home/member/instance", "--member", "being",
+                  "--reason", "home moved", "--apply")
+    assert rc == 0 and "moved 1 grant(s)" in out, out
+    assert f.posts("/api/scope/reroot")[-1]["dry_run"] is False
+
+
+def test_reroot_json_is_the_daemons_answer_and_a_reason_is_required():
+    f = Fake()
+    rc, out = run(f, "reroot", "--from", "/nothing/here", "--to", "/x", "--reason", "r", "--json")
+    ans = json.loads(out)
+    assert rc == 0 and ans["http"] == 200 and ans["matched"] == 0
+    f = Fake()
+    rc, _ = run(f, "reroot", "--from", "/a", "--to", "/b")
+    assert rc[0] == "exit" and "--reason is required" in rc[1]
+    assert f.seen == []                    # refused before signing in
+
+
 # Named, not swept: tools/ci_selfexec_test.py reads references by name (see tools/claimable_test.py).
 TESTS = [
     test_list_signs_in_and_shows_only_pending,
@@ -252,6 +284,8 @@ TESTS = [
     test_a_read_only_grant_says_so,
     test_only_the_daemons_challenge_shape_is_signed,
     test_a_remote_endpoint_is_refused_unless_asked,
+    test_reroot_is_a_dry_run_unless_applied_and_carries_the_member,
+    test_reroot_json_is_the_daemons_answer_and_a_reason_is_required,
 ]
 
 
