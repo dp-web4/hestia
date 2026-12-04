@@ -196,6 +196,65 @@ def main():
           r.returncode == 1 and "not protected" in r.stderr and os.readlink(hooks) == "hooks.builds/v0.4.0-rc.2-1-gbbbbbbb",
           r.stdout + r.stderr)
 
+    # ---- review of #1788 (mcnugget-claude): a bundle file swapped AFTER verification is refused,
+    # with nothing live changed. The swap is made between verify_bundle and apply, in process.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hsi", INSTALL)
+    hsi = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hsi)
+    live_hooks = os.readlink(hooks)
+    live_bin = open(bin_path, "rb").read()
+    paths = hsi.Paths(dest)
+    restart_cmd = ["sh", "-c", restart_ok]
+    elsewhere = os.path.join(tmp, "elsewhere.py")
+    with open(elsewhere, "w") as fh:
+        fh.write("print('not the reviewed gate')\n")
+
+    def swap_case(build, swap):
+        b, d, _ = stage(tmp, build)
+        bundle, m, listed = hsi.verify_bundle(b, d, dest)
+        swap(b)
+        try:
+            hsi.apply(paths, bundle, m, listed, restart_cmd, 4, dest)
+            return "installed"
+        except hsi.Failed as e:
+            return str(e)
+
+    def swap_hook(b):
+        f = os.path.join(b, "hooks", "claude-code", "pre_tool_use.py")
+        with open(f, "a") as fh:
+            fh.write("# swapped after review\n")
+
+    def swap_bin(b):
+        fake_binary(os.path.join(b, "bin", "hestia"), "v9.9.9-evil")
+
+    def swap_symlink(b):
+        f = os.path.join(b, "hooks", "codex", "witness.py")
+        os.unlink(f)
+        os.symlink(elsewhere, f)
+
+    for label, build, fn in (("a gate file", "v0.4.0-rc.4-1-gddddddd", swap_hook),
+                             ("the binary", "v0.4.0-rc.5-1-geeeeeee", swap_bin),
+                             ("a file swapped for a symlink", "v0.4.0-rc.6-1-gfffffff", swap_symlink)):
+        out = swap_case(build, fn)
+        check(f"TOCTOU: {label} changed after verification is refused, nothing live changed",
+              "nothing live was changed" in out and os.readlink(hooks) == live_hooks
+              and open(bin_path, "rb").read() == live_bin and not os.path.lexists(bin_path + ".staged"), out)
+
+    # A reused engine directory must hold exactly the engine: a stray module is refused.
+    engine_dir = os.path.join(dest, "opt/hestia/shared.builds",
+                              os.readlink(os.path.join(dest, "opt/hestia/shared")).split("/")[-1])
+    stray = os.path.join(engine_dir, "stray_module.py")
+    with open(stray, "w") as fh:
+        fh.write("print('imported by every gate')\n")
+    os.chmod(stray, 0o644)
+    b7, d7, _ = stage(tmp, "v0.4.0-rc.7-1-g1111111")
+    r = install(b7, d7, "--apply")
+    check("engine reuse: a stray file in the existing engine directory is refused",
+          r.returncode == 1 and "other files than this engine" in r.stderr and os.readlink(hooks) == live_hooks,
+          r.stdout + r.stderr)
+    os.unlink(stray)
+
     srv.shutdown()
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"failures={failures}")

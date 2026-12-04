@@ -204,9 +204,40 @@ def verify_layout(p, destdir):
 
 # ---- 2-5. install, restart, check, roll back -----------------------------------------------------
 
-def put_file(src, dst, mode, destdir):
+def put_file(src, dst, mode, destdir, expect_sha256=None):
+    """Copy `src` to `dst` through `dst.new`, then rename.
+
+    With `expect_sha256` (every copy OUT OF THE BUNDLE), the bytes are hashed AS THEY ARE WRITTEN
+    and the rename happens only if they match (review of #1788, mcnugget-claude): the bundle is the
+    operator's, so a process at the operator's uid could swap a file between `verify_bundle` and
+    this copy. The staged copy, which root owns, is what is checked, so a swap after verification
+    is refused instead of installed. The source is opened with O_NOFOLLOW, so a file swapped for a
+    symlink is refused too, not followed."""
     tmp = dst + ".new"
-    shutil.copyfile(src, tmp)
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    h = hashlib.sha256()
+    src_fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(src_fd).st_mode):
+            raise Failed(f"{src} is no longer a regular file")
+        dst_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            while True:
+                chunk = os.read(src_fd, 1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                os.write(dst_fd, chunk)
+            os.fsync(dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+    if expect_sha256 is not None and h.hexdigest() != expect_sha256:
+        os.unlink(tmp)
+        raise Failed(f"{src} changed after it was verified (copied {h.hexdigest()}, reviewed "
+                     f"{expect_sha256}); nothing from it was installed")
     os.chmod(tmp, mode)
     if not destdir:
         os.chown(tmp, 0, 0)
@@ -226,12 +257,16 @@ def install_tree(bundle, prefix, listed, dest, destdir):
     staging = dest + f".staging.{os.getpid()}"
     if os.path.lexists(staging):
         shutil.rmtree(staging)
-    for rel, (_, mode) in listed.items():
+    for rel, (digest, mode) in listed.items():
         if not rel.startswith(prefix + "/"):
             continue
         out = os.path.join(staging, rel[len(prefix) + 1:])
         os.makedirs(os.path.dirname(out), mode=0o755, exist_ok=True)
-        put_file(os.path.join(bundle, rel), out, mode, destdir)
+        try:
+            put_file(os.path.join(bundle, rel), out, mode, destdir, expect_sha256=digest)
+        except Failed:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     for dirpath, dirnames, _ in os.walk(staging):
         for d in [dirpath] + [os.path.join(dirpath, x) for x in dirnames]:
             os.chmod(d, 0o755)
@@ -244,11 +279,27 @@ def engine_in_place(p, engine, listed, bundle, destdir):
     dest = os.path.join(p.shared_builds, engine)
     os.makedirs(p.shared_builds, mode=0o755, exist_ok=True)
     if os.path.isdir(dest):
-        for rel, (digest, _) in listed.items():
-            if rel.startswith(f"shared.builds/{engine}/"):
-                f = os.path.join(p.client, rel)
-                if not os.path.isfile(f) or sha256(f) != digest:
-                    raise Failed(f"{dest} exists and does not hold this engine ({rel}); refusing to reuse it")
+        # Reused only if it holds exactly this engine: every listed file, by hash, and nothing
+        # else, all root's and writable by no one else (review of #1788: a stray module in a
+        # reused engine directory would otherwise be imported by every gate).
+        want = {rel.split("/", 2)[2]: digest for rel, (digest, _) in listed.items()
+                if rel.startswith(f"shared.builds/{engine}/")}
+        owner = os.getuid() if destdir else 0
+        present = set()
+        for name in os.listdir(dest):
+            f = os.path.join(dest, name)
+            st = os.lstat(f)
+            present.add(name)
+            if (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)
+                    or st.st_uid != owner or st.st_mode & 0o022):
+                raise Failed(f"{f} in the existing engine is not a root-owned file writable by no one "
+                             "else; refusing to reuse it")
+        if present != set(want):
+            raise Failed(f"{dest} exists and holds other files than this engine "
+                         f"(extra {sorted(present - set(want))}, missing {sorted(set(want) - present)})")
+        for name, digest in want.items():
+            if sha256(os.path.join(dest, name)) != digest:
+                raise Failed(f"{dest} exists and does not hold this engine ({name}); refusing to reuse it")
         return dest
     install_tree(bundle, f"shared.builds/{engine}", listed, dest, destdir)
     return dest
@@ -393,9 +444,13 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
         if os.path.lexists(hooks_dest):
             shutil.rmtree(hooks_dest)
         install_tree(bundle, "hooks", listed, hooks_dest, destdir)
-        changed = True
+        # The binary is staged and verified here too, before anything live changes, so a swap
+        # of bin/hestia after verification is a refusal, not a rollback.
         os.makedirs(os.path.dirname(p.bin), exist_ok=True)
-        put_file(os.path.join(bundle, "bin/hestia"), p.bin, 0o755, destdir)
+        put_file(os.path.join(bundle, "bin/hestia"), p.bin + ".staged", 0o755, destdir,
+                 expect_sha256=listed["bin/hestia"][0])
+        changed = True
+        os.replace(p.bin + ".staged", p.bin)
         flip_link(p.shared, f"shared.builds/{engine}")
         flip_link(p.hooks, f"hooks.builds/{build}")
         write_json(p.current_build, deploy_record(p, m, listed), destdir)
@@ -405,6 +460,8 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
         gates_protected(p, destdir)
     except (Failed, OSError, subprocess.SubprocessError) as e:
         if not changed:
+            if os.path.lexists(p.bin + ".staged"):
+                os.unlink(p.bin + ".staged")
             raise Failed(f"{e} (nothing live was changed)")
         log(f"FAILED: {e}; rolling back")
         rollback(p, prev, restart_cmd, ready_secs, destdir)

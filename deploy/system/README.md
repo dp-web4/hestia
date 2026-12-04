@@ -61,6 +61,7 @@ In system mode the deploy script sets `HESTIA_HOOKS_ROOT=/opt/hestia/hooks` unle
 
   No bundle can change the step that installs it. Each run:
 
+  1. **Installs only the bytes it verified.** Every file copied out of the bundle (gate files, engine, binary) is hashed as it is written into a root-owned staging path, opened without following symlinks, and renamed into place only if it matches the reviewed manifest. The bundle belongs to the operator, so a process at the operator's uid could otherwise swap a file between the check and the copy (review of #1788). A swap is refused with nothing live changed.
   1. **Verifies before changing anything.** The manifest must hash to `--expect`, the digest the operator reviewed. Every listed file must match, nothing unlisted may be present, nothing may be a symlink, group- or world-writable, or owned by anyone but root or the operator who ran sudo. Only `bin/hestia`, `shared.builds/<engine>/<file>` and `hooks/<member>/<file>` are accepted.
   2. **Installs beside the live copy and flips with a rename:**
      - the binary, `/usr/local/bin/hestia`, with the previous one kept as `/opt/hestia/releases/hestia.prev`;
@@ -68,7 +69,7 @@ In system mode the deploy script sets `HESTIA_HOOKS_ROOT=/opt/hestia/hooks` unle
      - the gate entry files, `/opt/hestia/hooks -> hooks.builds/<build>`.
 
      Everything installed is root's and writable by no one else.
-  3. **Restarts `hestia.service`** and waits for the daemon to answer as the bundle's build.
+  3. **Restarts `hestia.service`** and waits for the daemon to answer as the bundle's build. Between the flip and the restart the running old daemon serves with the new engine and gate files for a moment; the restart that follows is what makes the set consistent again.
   4. **Checks guarantee 1:** every gate entry file is root's, and neither it nor any directory above it is writable by anyone else.
   5. **Rolls back on any failure after the first change:** the previous binary and both previous links go back, the service is restarted on them, and the helper waits for the previous build to answer. A failed deploy leaves the previous service running (guarantee 5).
   6. **Writes the daemon's deploy record**, `/var/lib/hestia/current-build.json` (what `HESTIA_CURRENT_BUILD_FILE` names), with the stable gate paths, so the gates screen compares what is installed with what this release installed. A rollback puts the previous record back.
