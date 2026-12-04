@@ -227,8 +227,18 @@ builds_dir="$HESTIA_HOME/shared.builds"
 # under that root are installed by the root step (deploy/system/hestia-system-install.py), and
 # this account cannot write there. This run then VERIFIES them and writes nothing under the root.
 HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-}"
+# THE GATES' HOME IS NOT THE OPERATOR'S (Nova's review of #1788). On a system host the gates read
+# their engine, projections and telemetry from the client tree (HESTIA_CLIENT_HOME, /opt/hestia),
+# while this run's own state (the authority record, logs) stays in the operator's HESTIA_HOME.
+# The engine is verified at the client tree's link, and the registrar renders the client tree onto
+# every gate line. Unset, both are HESTIA_HOME, exactly as before.
+CLIENT_HOME="${HESTIA_CLIENT_HOME:-$HESTIA_HOME}"
 build_dir="$builds_dir/$build_digest"
-shared_link="$HESTIA_HOME/shared"
+if [ -n "$HOOKS_ROOT" ]; then
+  shared_link="$CLIENT_HOME/shared"
+else
+  shared_link="$HESTIA_HOME/shared"
+fi
 
 # Every declared file present in $1, each hashing to its declared digest. Applied to the
 # STAGED set before it may become active, and to an existing build before it may be reused.
@@ -368,7 +378,7 @@ if [ "${HESTIA_SKIP_REGISTER:-0}" != "1" ]; then
   # HESTIA_HOME is passed explicitly: the registrar renders it onto every gate and witness line
   # (@HESTIA_HOME@, resolved to an absolute path) and refuses when it is unset, and this script's
   # env-first-else-standard resolution above does not export a defaulted value.
-  plan_out="$(HESTIA_HOME="$HESTIA_HOME" python3 "$REPO_ROOT/deploy/register-members.py" --plan 2>&1)" || plan_rc=$?
+  plan_out="$(HESTIA_HOME="$CLIENT_HOME" python3 "$REPO_ROOT/deploy/register-members.py" --plan 2>&1)" || plan_rc=$?
   if [ "$plan_rc" != "0" ]; then
     log "  WARN register-members.py --plan failed (rc=$plan_rc): ${plan_out:0:200}"
     any_skipped=1
@@ -751,7 +761,7 @@ log ""
 if [ "${HESTIA_SKIP_REGISTER:-0}" != "1" ]; then
   log "REGISTER (deploy/register-members.py)"
   reg_rc=0
-  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$HESTIA_HOME" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
+  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$CLIENT_HOME" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
   printf '%s\n' "$reg_log" | sed 's/^/  /'
   case "$reg_rc" in
     0) ;;
