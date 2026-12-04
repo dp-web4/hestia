@@ -35,7 +35,8 @@ four, and so does the page; this tool makes the ruling say which, so a grant is 
   python3 tools/operator_scope.py reroot ... --apply           moves every matching standing grant, one act
 
 `reroot` is POST /api/scope/reroot: every standing grant at or under --from moves to --to in ONE witnessed act
-(intent, commit, terminal), for one member with --member. It is how a being's grants follow its home when the
+(intent, commit, terminal). It names one member (--member) or says --all-members, never neither, and never
+re-roots from / (every grant of every member). It is how a being's grants follow its home when the
 home moves (SAGE #834/#924: an OS-account cutover moved sprout-being's instance and its grants still named the
 old place, so the gate refused it its own files). --json prints the daemon's answer alone, for a caller to read.
 
@@ -182,7 +183,10 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
     rr = sub.add_parser("reroot")
     rr.add_argument("--from", dest="from_root", required=True, help="the root the grants name today")
     rr.add_argument("--to", dest="to_root", required=True, help="the root they should name")
-    rr.add_argument("--member", default="", help="only this member's grants (default: every member's)")
+    who = rr.add_mutually_exclusive_group(required=True)
+    who.add_argument("--member", default="", help="only this member's grants")
+    who.add_argument("--all-members", action="store_true",
+                     help="every member's grants at or under --from (said out loud: a forgotten --member must not mean this)")
     rr.add_argument("--reason", default="")
     rr.add_argument("--allow-missing-target", action="store_true",
                     help="re-root onto a directory that does not exist yet (the daemon refuses that otherwise)")
@@ -192,6 +196,10 @@ def main(argv=None, signer_factory=ed25519_signer, out=sys.stdout):
     if a.cmd == "reroot" and not a.reason.strip():
         raise SystemExit("--reason is required: a re-root rewrites every matching grant at once, and its reason "
                          "is the record of why")
+    if a.cmd == "reroot" and a.from_root.strip().rstrip("/") == "":
+        raise SystemExit("refusing --from /: every grant is under it, so this would move all of them")
+    if a.cmd == "reroot" and a.member is not None and not a.all_members and not a.member.strip():
+        raise SystemExit("--member names a member: an empty one would re-root every member's grants")
 
     if a.cmd == "decide":
         if a.grant and not a.reason.strip():

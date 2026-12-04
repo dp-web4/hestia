@@ -263,13 +263,28 @@ def test_reroot_is_a_dry_run_unless_applied_and_carries_the_member():
 
 def test_reroot_json_is_the_daemons_answer_and_a_reason_is_required():
     f = Fake()
-    rc, out = run(f, "reroot", "--from", "/nothing/here", "--to", "/x", "--reason", "r", "--json")
+    rc, out = run(f, "reroot", "--from", "/nothing/here", "--to", "/x", "--member", "being", "--reason", "r", "--json")
     ans = json.loads(out)
     assert rc == 0 and ans["http"] == 200 and ans["matched"] == 0
     f = Fake()
-    rc, _ = run(f, "reroot", "--from", "/a", "--to", "/b")
+    rc, _ = run(f, "reroot", "--from", "/a", "--to", "/b", "--member", "being")
     assert rc[0] == "exit" and "--reason is required" in rc[1]
     assert f.seen == []                    # refused before signing in
+
+
+def test_reroot_names_its_members_and_never_moves_everything():
+    # mcnugget-claude on #1807: a forgotten --member, or a short --from, must not re-root every member's grants.
+    for args, why in ((["--from", "/a", "--to", "/b"], "2"),          # argparse: one of --member/--all-members required
+                      (["--from", "/a", "--to", "/b", "--member", " "], "empty one"),
+                      (["--from", "/", "--to", "/b", "--member", "being"], "refusing --from /"),
+                      (["--from", "//", "--to", "/b", "--all-members"], "refusing --from /")):
+        f = Fake()
+        rc, _ = run(f, "reroot", *args, "--reason", "r")
+        assert rc[0] == "exit" and why in rc[1], (args, rc)
+        assert f.seen == [], args
+    f = Fake()
+    rc, out = run(f, "reroot", "--from", "/a", "--to", "/b", "--all-members", "--reason", "r")
+    assert rc == 0 and "plugin_id" not in f.posts("/api/scope/reroot")[0], out
 
 
 # Named, not swept: tools/ci_selfexec_test.py reads references by name (see tools/claimable_test.py).
@@ -286,6 +301,7 @@ TESTS = [
     test_a_remote_endpoint_is_refused_unless_asked,
     test_reroot_is_a_dry_run_unless_applied_and_carries_the_member,
     test_reroot_json_is_the_daemons_answer_and_a_reason_is_required,
+    test_reroot_names_its_members_and_never_moves_everything,
 ]
 
 
