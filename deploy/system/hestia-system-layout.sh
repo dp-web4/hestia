@@ -110,7 +110,7 @@ if [ "$MODE" = tombstone ]; then
       step "rename $e -> $e$TOMB_SUFFIX" mv -T "$FROM/$e" "$FROM/$e$TOMB_SUFFIX"
     fi
   done < <(tombstone_entries)
-  step "write $FROM/MOVED-TO-SYSTEM" sh -c "printf '%s\\n' 'hestia runs as a system service. Its state is $STATE; gates read $CLIENT.' 'Entries named *$TOMB_SUFFIX here are frozen copies. To go back: hestia-system-layout.sh --untombstone.' > \"$FROM/MOVED-TO-SYSTEM\""
+  step "write $FROM/MOVED-TO-SYSTEM" sh -c 'printf "%s\n" "hestia runs as a system service. Its state is $2; gates read $3." "Entries named *$4 here are frozen copies. To go back: hestia-system-layout.sh --untombstone." > "$1/MOVED-TO-SYSTEM"' sh "$FROM" "$STATE" "$CLIENT" "$TOMB_SUFFIX"
   say "  kept operator.key   (the operator's tools and the dashboard sign-in read it here)"
   exit 0
 fi
@@ -137,7 +137,7 @@ fi
 
 say "1. accounts"
 host_step "system account 'hestia' (no login, home $STATE)" \
-  sh -c "getent passwd hestia >/dev/null || useradd --system --home-dir $STATE --shell /usr/sbin/nologin --user-group hestia"
+  sh -c 'getent passwd hestia >/dev/null || useradd --system --home-dir "$1" --shell /usr/sbin/nologin --user-group hestia' sh "$STATE"
 host_step "group 'hestia-members' (accounts whose gates may append telemetry)" \
   sh -c "getent group hestia-members >/dev/null || groupadd --system hestia-members"
 host_step "add operator '$OPERATOR' to hestia-members" usermod -a -G hestia-members "$OPERATOR"
@@ -153,7 +153,7 @@ say "3. client tree -> $CLIENT (what a gate reads; its HESTIA_HOME)"
 step "mkdir $C" install -d -m 0755 "$C"
 step "mkdir $C/seats" install -d -m 2750 "$C/seats"
 if [ -d "$FROM/seats" ]; then
-  step "copy seat projections" sh -c "cp -a \"$FROM/seats/.\" \"$C/seats/\""
+  step "copy seat projections" sh -c 'cp -a "$1/seats/." "$2/seats/"' sh "$FROM" "$C"
 fi
 # 2750, group hestia-members: a projection is operator-authored environment with no secret
 # filter, so it is not for every local account. Setgid, so a file the daemon renders (a temp file
@@ -162,7 +162,7 @@ fi
 step "seats/ is 2750 (the copy carries the old mode)" chmod 2750 "$C/seats"
 step "mkdir $C/shared.builds" install -d -m 0755 "$C/shared.builds"
 if [ -d "$FROM/shared.builds" ]; then
-  step "copy shared.builds" sh -c "cp -a \"$FROM/shared.builds/.\" \"$C/shared.builds/\""
+  step "copy shared.builds" sh -c 'cp -a "$1/shared.builds/." "$2/shared.builds/"' sh "$FROM" "$C"
 fi
 if [ -L "$FROM/shared" ]; then
   # Keep the deploy's structure: `shared` is a link to one build. Re-point it inside the client
@@ -185,11 +185,11 @@ else
 fi
 step "mkdir $C/telemetry (setgid)" install -d -m 2775 "$C/telemetry"
 if [ -d "$FROM/telemetry" ]; then
-  step "copy telemetry" sh -c "cp -a \"$FROM/telemetry/.\" \"$C/telemetry/\""
+  step "copy telemetry" sh -c 'cp -a "$1/telemetry/." "$2/telemetry/"' sh "$FROM" "$C"
 fi
 step "telemetry/ is 2775 (the copy carries the old mode)" chmod 2775 "$C/telemetry"
 # Static, because `serve` removes its endpoint file on shutdown and would delete a link.
-step "write $C/endpoint" sh -c "printf '%s' 'http://$BIND/mcp' > \"$C/endpoint\" && chmod 0644 \"$C/endpoint\""
+step "write $C/endpoint" sh -c 'printf "%s" "http://$2/mcp" > "$1/endpoint" && chmod 0644 "$1/endpoint"' sh "$C" "$BIND"
 
 say "4. links from the daemon's home into the client tree"
 for e in seats shared shared.builds telemetry; do
@@ -197,12 +197,12 @@ for e in seats shared shared.builds telemetry; do
 done
 
 say "5. ownership and access"
-host_step "$STATE owned by hestia, 0700" sh -c "chown -R hestia:hestia $STATE && chmod 0700 $STATE"
+host_step "$STATE owned by hestia, 0700" sh -c 'chown -R hestia:hestia "$1" && chmod 0700 "$1"' sh "$STATE"
 host_step "$CLIENT owned by root; seats/ by hestia, group hestia-members, no access for others" \
-  sh -c "chown -R root:root $CLIENT && chown -R hestia:hestia-members $CLIENT/seats && chmod 2750 $CLIENT/seats && find $CLIENT/seats -type f -exec chmod 0640 {} +"
+  sh -c 'chown -R root:root "$1" && chown -R hestia:hestia-members "$1/seats" && chmod 2750 "$1/seats" && find "$1/seats" -type f -exec chmod 0640 {} +' sh "$CLIENT"
 host_step "add 'hestia' to hestia-members (it reads telemetry and owns seats/)" usermod -a -G hestia-members hestia
 host_step "telemetry/ group hestia-members, new files group-writable by default ACL" \
-  sh -c "chgrp -R hestia-members $CLIENT/telemetry && chmod 2775 $CLIENT/telemetry && setfacl -m g:hestia-members:rwx,d:g:hestia-members:rw $CLIENT/telemetry && find $CLIENT/telemetry -type f -exec chmod 0664 {} +"
+  sh -c 'chgrp -R hestia-members "$1/telemetry" && chmod 2775 "$1/telemetry" && setfacl -m g:hestia-members:rwx,d:g:hestia-members:rw "$1/telemetry" && find "$1/telemetry" -type f -exec chmod 0664 {} +' sh "$CLIENT"
 
 say "6. the unit"
 step "install $UNITDIR/hestia.service" install -D -m 0644 "$SELF_DIR/hestia.service" "$U/hestia.service"

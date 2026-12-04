@@ -249,6 +249,25 @@ def main() -> int:
           "\nReadWritePaths=/opt/hestia/seats\n" in service_sec, True)
     check("it has no reach into any user's home", "\nProtectHome=yes\n" in service_sec, True)
 
+    # Nova's #1778 review: path data must never be read as a shell program. A source home whose
+    # directory name carries a literal command substitution is copied, and nothing runs.
+    print("--- path data is data, not a shell program ---")
+    with tempfile.TemporaryDirectory() as tmp2:
+        t2 = Path(tmp2)
+        sentinel = t2 / "NOVA_LITERAL_PATH_RAN"
+        odd_home = t2 / ("source$(touch " + str(sentinel) + ")") / ".hestia"
+        odd_dest = t2 / "dest"
+        make_old_home(odd_home, odd_dest / "opt/hestia")
+        r = subprocess.run(["bash", str(SCRIPT), "--from", str(odd_home), "--operator", "op",
+                            "--destdir", str(odd_dest), "--apply"],
+                           capture_output=True, text=True, cwd=str(t2))
+        check("a home path with a literal $(...) applies", r.returncode, 0)
+        if r.returncode != 0:
+            print(r.stdout[-1200:], r.stderr[-1200:])
+        check("and the substitution in it never ran", sentinel.exists(), False)
+        check("its seat projections were copied",
+              any((odd_dest / "opt/hestia/seats").glob("*.env")), True)
+
     print(f"\nfailures={len(FAILS)}")
     return 1 if FAILS else 0
 
