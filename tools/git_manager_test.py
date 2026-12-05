@@ -36,7 +36,7 @@ ADDR = "t@t"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": ADDR, "GIT_COMMITTER_NAME": "t",
        "GIT_COMMITTER_EMAIL": ADDR, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 GREEN = ["known_repo", "own_prefix", "law", "not_default_branch", "bundle", "new_commits", "fast_forward",
-         "attributed", "author_identity", "no_secret_paths", "no_token_content", "size"]
+         "attributed", "author_identity", "no_secret_paths", "no_workflow_changes", "no_token_content", "size"]
 
 
 def sh(cwd, *args, env=None):
@@ -362,6 +362,27 @@ def test_a_secret_added_then_removed_is_still_refused():
         assert sh(f.work, "diff", "--name-only", "origin/main", "HEAD").stdout.strip() == ""
         a = refused(f.push("tester/x"), "secret_shaped_path")
         assert a["detail"] == [path], a
+    finally:
+        f.close()
+
+
+def test_a_workflow_change_is_the_supervisors():
+    """cbp, r2: adding, changing or deleting a workflow is refused; CI runs what a branch's workflow says."""
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/ci.yml", "on: push\n", "ci\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "workflow_change")
+        assert a["detail"] == [".github/workflows/ci.yml"], a
+    finally:
+        f.close()
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/ci.yml", "on: push\n", "ci\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:main")               # the supervisor added it
+        (f.work / ".github/workflows/ci.yml").unlink()
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "drop ci\n\nSeat: tester")
+        refused(f.push("tester/y"), "workflow_change")              # deleting one is a change too
     finally:
         f.close()
 

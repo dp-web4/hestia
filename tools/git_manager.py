@@ -440,14 +440,25 @@ class Manager:
         passed("author_identity")
 
         # Paths and content: every new commit against each of its parents (-m), so add-then-remove is still seen.
-        names = git(mirror, "log", "-m", "--format=", "--name-only", "--diff-filter=AMR", quarantine, *UNPUBLISHED,
-                    check=True).stdout.split("\n")
-        hits = sorted({p for p in names if p and secret_shaped(p)})
+        names = git(mirror, "log", "-m", "--format=", "--name-only", "--diff-filter=AMRD", quarantine,
+                    *UNPUBLISHED, check=True).stdout.split("\n")
+        added = git(mirror, "log", "-m", "--format=", "--name-only", "--diff-filter=AMR", quarantine,
+                    *UNPUBLISHED, check=True).stdout.split("\n")
+        hits = sorted({p for p in added if p and secret_shaped(p)})
         if hits:
             failed(Refusal("secret_shaped_path", f"{len(hits)} path(s) match a name the gate treats as secret.",
                            predicate="no_secret_paths", to_satisfy="remove those files from every commit",
                            next_="rewrite the commits, then push", detail=hits[:20]))
         passed("no_secret_paths")
+        # A workflow change is the supervisor's: CI runs what a branch's workflow says, with the repository's
+        # credentials, and the App deliberately has no `workflows` permission either (cbp, r2).
+        wf = sorted({p for p in names if p.startswith(".github/workflows/")})
+        if wf:
+            failed(Refusal("workflow_change", f"{len(wf)} change(s) under .github/workflows/; workflow changes are "
+                           "the supervisor's.", predicate="no_workflow_changes",
+                           to_satisfy="leave .github/workflows/ out of the commits; propose the change to the "
+                           "supervisor", next_="rewrite the commits, then push", detail=wf[:20]))
+        passed("no_workflow_changes")
         found = self._token_shapes(mirror, quarantine)
         if found:
             failed(Refusal("token_shaped_content", f"{len(found)} added line(s) look like a credential.",
