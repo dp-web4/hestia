@@ -4,32 +4,46 @@
 dp, 2026-12-05: "everyone - seats, beings, human user accounts - would submit git requests to the manager that
 checks the authorization and only pushes if gate is met, otherwise returns a reasoned refusal. no credential
 access at user account level, the role runs as account with the access". This revives the July git-manager
-role (shared-context forum, cbp, 2026-07-28; dp ruled for it 2026-08-01). The design is a private PRD.
+role (shared-context forum, cbp, 2026-07-28; dp ruled for it 2026-08-01). The design is a private PRD; its r2
+reviews (cbp, nomad, sprout) set what M1 checks.
 
 WHAT M1 IS. The service and its surface, with NOTHING published: the manager holds no GitHub credential yet,
-so `push` runs every mechanical check and answers what it WOULD publish (`published: false`). The law check
-(is this member allowed this repository?) and the live push arrive in later slices. Callers can be built and
-tested against this surface now, and a refusal already reads the way it will when it is real.
+so `push` runs every mechanical check and answers what it WOULD publish (`published: false`). The law is an
+interface with no law behind it yet (`law: not consulted`); its refusal shape, `law.unavailable`, is fixed now.
 
 THE SURFACE. A unix socket any local account may connect to. The caller is known by the kernel
-(SO_PEERCRED), never by what it says, except on an account the members file marks ASSERTING (today: the
-operator's account, which every seat shares until each harness has an account of its own). There the request
-must name `asserted_member`, and every record says `proof: asserted`, never `uid`.
+(SO_PEERCRED), never by what it says. The exception is an account the members file marks ASSERTING (today:
+the operator's, which every seat shares until each harness has an account of its own). There the request
+must name `asserted_member`, the name must be on the members file's ASSERTABLE list, a member that has its own
+account can never be asserted, an asserted caller cannot force-push, and every record says `proof: asserted`.
+FOR SEATS, UNTIL THEY HAVE ACCOUNTS, THE MANAGER IS A RECORD, NOT A BOUNDARY: the shared account still holds
+the operator's own credential.
+
+The peer uid is only true when the manager runs as a SYSTEM unit with no user namespace: under `--user`, or
+with `PrivateUsers=`, other accounts read as the overflow uid 65534 (hestia #1784).
 
 One request per connection: a JSON header line, then `bundle_bytes` bytes of git bundle (for `push`), then one
 JSON answer line. Commits travel as a bundle so the manager never reads a caller's tree and no caller writes
-the manager's: no shared directory, no new ACL.
+the manager's: no shared directory, no new ACL. The manager refreshes its copy BEFORE verifying a bundle, so a
+missing prerequisite is real, not stale.
+
+THE CHECKS read every new commit on its own, against each of its parents, merges included: a file added in
+one commit and deleted in the next was still published in the first. "New" means reachable from the bundle's
+head and from no ref the manager's copy holds.
 
 A REFUSAL NAMES ITS PREDICATE, WHAT WOULD SATISFY IT, AND A VERB THAT EXISTS (cbp, July: a deny that points
-at a tool that exists nowhere is a wall with a sign on it). Every answer, refusals included, is a line in the
-journal under the state directory; hestia receipts replace it when the manager has a member identity.
+at a tool that exists nowhere is a wall with a sign on it). A content hit names the file and line, never the
+matched text. Every answer, refusals included, is a line in the journal under the state directory; hestia
+receipts replace it when the manager has a member identity.
 
 Usage:
     git_manager.py serve  --socket PATH --state DIR --members FILE --repo NAME=SOURCE [--repo ...]
     git_manager.py status --socket PATH [--repo NAME] [--as MEMBER]
     git_manager.py push   --socket PATH --repo NAME --branch BRANCH [--ref REF] [--base REF] [--as MEMBER] [--force]
 
-The members file: {"uids": {"3000": "legion-being"}, "asserting_uids": [1000]}.
+The members file:
+    {"uids": {"3000": "legion-being"}, "asserting_uids": [1000], "assertable": ["legion-claude"],
+     "emails": {"legion-being": "<its noreply address>", "legion-claude": "<its noreply address>"}}
 """
 from __future__ import annotations
 
@@ -52,14 +66,27 @@ from pathlib import Path
 from typing import Optional
 
 HEADER_MAX = 64 * 1024
-BUNDLE_MAX = 64 * 1024 * 1024
+BUNDLE_MAX = 20 * 1024 * 1024     # under GitHub's ~25 MiB push cutoff (sprout, r2)
 BLOB_MAX = 10 * 1024 * 1024
 VERBS = ("status", "push")
 PROTECTED = ("main", "master")
 MEMBER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 TRAILER_RE = re.compile(r"^(Seat|Being):\s*(\S+)\s*$", re.M)
+# Reachable from no ref the copy holds, the bundle's own quarantine ref excepted.
+UNPUBLISHED = ("--not", "--exclude=refs/quarantine/*", "--all")
 ADVISORY = ("M1: nothing is published. The manager holds no GitHub credential yet; this is what it would "
             "publish once it does.")
+
+# Token-shaped strings in ADDED lines (nomad, r2). Patterns, not a model; a hit is named by file and line only.
+TOKEN_SHAPES = (
+    ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}")),
+    ("github-pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{50,}")),
+    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("private-key-block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
+)
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 class Refusal(Exception):
@@ -88,8 +115,7 @@ GATE_CORE = Path(__file__).resolve().parents[1] / "plugins" / "_shared" / "hesti
 def gate_core():
     global _core
     if _core is None:
-        path = GATE_CORE
-        spec = importlib.util.spec_from_file_location("hestia_gate_core", path)
+        spec = importlib.util.spec_from_file_location("hestia_gate_core", GATE_CORE)
         mod = importlib.util.module_from_spec(spec)
         sys.modules.setdefault("hestia_gate_core", mod)
         spec.loader.exec_module(mod)
@@ -120,40 +146,79 @@ def git(repo: Path, *args: str, timeout: float = 120, check: bool = False) -> su
 
 # ── who is asking ───────────────────────────────────────────────────────────────────────────────────────────
 class Members:
-    def __init__(self, uids: dict, asserting_uids):
+    def __init__(self, uids: dict, asserting_uids=(), assertable=(), emails: Optional[dict] = None):
         self.uids = {int(k): v for k, v in uids.items()}
         self.asserting = {int(u) for u in asserting_uids}
-        for name in self.uids.values():
+        self.assertable = set(assertable)
+        self.emails = dict(emails or {})
+        for name in [*self.uids.values(), *self.assertable]:
             if not MEMBER_RE.match(name):
                 raise ValueError(f"members file: {name!r} is not a member name")
+        both = self.assertable & set(self.uids.values())
+        if both:
+            raise ValueError(f"members file: {sorted(both)} have their own account and cannot also be assertable")
 
     @classmethod
     def load(cls, path: Path) -> "Members":
         d = json.loads(path.read_text())
-        return cls(d.get("uids") or {}, d.get("asserting_uids") or [])
+        return cls(d.get("uids") or {}, d.get("asserting_uids") or [], d.get("assertable") or [],
+                   d.get("emails") or {})
 
     def resolve(self, uid: int, asserted) -> tuple:
-        """(member, proof). The uid decides; an asserting account must name a member, and is recorded as asserted."""
+        """(member, proof). The uid decides. An asserting account must name an ASSERTABLE member, and is recorded
+        as asserted; a member with an account of its own is never assertable (cbp, r2)."""
         if uid in self.uids:
             return self.uids[uid], "uid"
         if uid in self.asserting:
             if not asserted or not isinstance(asserted, str) or not MEMBER_RE.match(asserted):
                 raise Refusal("member_not_named",
                               f"uid {uid} is shared by several agents, so the request must name which one asks.",
-                              to_satisfy="send asserted_member (your seat or member name, e.g. legion-claude)",
+                              to_satisfy="send asserted_member (your seat name, e.g. legion-claude)",
                               next_="the same request with --as MEMBER")
+            if asserted in self.uids.values():
+                raise Refusal("not_assertable", f"{asserted} has an account of its own; only that account can "
+                              f"act as {asserted}.", to_satisfy=f"ask from {asserted}'s own account",
+                              next_="none exists from this account")
+            if asserted not in self.assertable:
+                raise Refusal("not_assertable", f"{asserted} is not a member this account may speak for.",
+                              to_satisfy="the operator lists it as assertable, or gives it an account",
+                              next_="none exists for the caller; ask the operator")
             return asserted, "asserted"
         raise Refusal("unknown_caller", f"uid {uid} is not a member this manager knows.",
                       to_satisfy="the operator adds the account to the manager's members file",
                       next_="none exists for the caller; ask the operator")
 
 
+# ── the law ─────────────────────────────────────────────────────────────────────────────────────────────────
+class LawUnavailable(Exception):
+    pass
+
+
+class NoLaw:
+    """M1: no law is consulted yet. M2 puts hestia behind this interface: `ready()` answers only when a policy
+    query does (a socket connect is not readiness), and `decide()` returns (allowed, rule_id) or raises
+    LawUnavailable. A degraded gate is unavailable, never a deny (sprout, r2)."""
+
+    def ready(self) -> bool:
+        return True
+
+    def decide(self, member: str, verb: str, target: str):
+        return None
+
+
+def law_unavailable(why: str) -> Refusal:
+    return Refusal("law.unavailable", f"the law could not be asked: {why}", predicate="law",
+                   to_satisfy="hestia is starting (replaying its chain) or down; retry in minutes",
+                   next_="status, then the same request")
+
+
 # ── the manager ─────────────────────────────────────────────────────────────────────────────────────────────
 class Manager:
     def __init__(self, state: Path, repos: dict, members: Members, bundle_max: int = BUNDLE_MAX,
-                 blob_max: int = BLOB_MAX, fetch: bool = True):
+                 blob_max: int = BLOB_MAX, fetch: bool = True, mirror_filter: Optional[str] = None, law=None):
         self.state, self.repos, self.members = Path(state), dict(repos), members
         self.bundle_max, self.blob_max, self.fetch = bundle_max, blob_max, fetch
+        self.mirror_filter, self.law = mirror_filter, law or NoLaw()
         (self.state / "mirrors").mkdir(parents=True, exist_ok=True)
         (self.state / "incoming").mkdir(parents=True, exist_ok=True)
         os.chmod(self.state / "incoming", 0o700)
@@ -166,22 +231,28 @@ class Manager:
             return self._locks.setdefault(repo, threading.Lock())
 
     def mirror(self, name: str) -> tuple:
-        """(path, note): a bare copy of the repository's BRANCHES, refreshed when it can be. A failed refresh is a
-        note, not a refusal. Branches only: a `--mirror` of a GitHub repository also takes every refs/pull/*."""
+        """(path, note): a bare copy of the repository's BRANCHES and tags, refreshed BEFORE a bundle is verified.
+        A failed refresh is a note, not a refusal. Branches only: a `--mirror` of a GitHub repository would also
+        take every refs/pull/*. Objects arriving by fetch are fsck'd."""
         path = self.state / "mirrors" / f"{name}.git"
         if not path.exists():
-            r = subprocess.run(["git", "clone", "-q", "--bare", self.repos[name], str(path)],
-                               capture_output=True, text=True, timeout=600, env={**os.environ, **GIT_ENV})
+            cmd = ["git", "clone", "-q", "--bare"]
+            if self.mirror_filter:
+                cmd.append(f"--filter={self.mirror_filter}")
+            r = subprocess.run([*cmd, self.repos[name], str(path)], capture_output=True, text=True, timeout=600,
+                               env={**os.environ, **GIT_ENV})
             if r.returncode != 0:
                 raise Refusal("mirror_unavailable", f"the manager could not clone {name}: {r.stderr.strip()[-300:]}",
                               to_satisfy="the repository source is reachable from the manager's account",
                               next_="status, later; tell the operator if it persists")
             git(path, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*", check=True)
+            git(path, "config", "fetch.fsckObjects", "true", check=True)
+            git(path, "config", "transfer.fsckObjects", "true", check=True)
             return path, None
         if self.fetch:
             r = git(path, "fetch", "-q", "--prune", "origin", timeout=300)
             if r.returncode != 0:
-                return path, f"mirror refresh failed, checks ran on the last copy: {r.stderr.strip()[-200:]}"
+                return path, f"refresh failed, checks ran on the last copy: {r.stderr.strip()[-200:]}"
         return path, None
 
     def record(self, entry: dict) -> None:
@@ -203,7 +274,7 @@ class Manager:
             if verb == "status":
                 answer = self.status(member, proof, header)
             elif verb == "push":
-                answer = self.push(member, header, bundle, checks)
+                answer = self.push(member, proof, header, bundle, checks)
             else:
                 raise Refusal("unknown_verb", f"{verb!r} is not a verb this manager has.",
                               to_satisfy=f"one of: {', '.join(VERBS)}", next_="status")
@@ -218,9 +289,11 @@ class Manager:
         return answer
 
     def status(self, member: str, proof: str, header: dict) -> dict:
+        """What the manager knows. `recent` carries the caller's last answers, refusals included, so a producer
+        that keeps being refused is visible from any seat (sprout, r2: a 34 h silent failure)."""
         mine = []
         if self.journal.exists():
-            for line in self.journal.read_text().splitlines()[-200:]:
+            for line in self.journal.read_text().splitlines()[-500:]:
                 e = json.loads(line)
                 if e.get("member") == member:
                     mine.append({k: e.get(k) for k in ("id", "at", "verb", "repo", "branch")}
@@ -232,10 +305,14 @@ class Manager:
             if path.exists():
                 head = git(path, "symbolic-ref", "--short", "HEAD")
                 repos[name]["default_branch"] = head.stdout.strip() or None
+        try:
+            law = "ready" if self.law.ready() else "unavailable"
+        except LawUnavailable as e:
+            law = f"unavailable: {e}"
         return {"ok": True, "member": member, "proof": proof, "prefix": f"{member}/", "publishes": False,
-                "mode": ADVISORY, "verbs": list(VERBS), "repos": repos, "recent": mine[-5:]}
+                "mode": ADVISORY, "law": law, "verbs": list(VERBS), "repos": repos, "recent": mine[-10:]}
 
-    def push(self, member: str, header: dict, bundle: Optional[Path], checks: list) -> dict:
+    def push(self, member: str, proof: str, header: dict, bundle: Optional[Path], checks: list) -> dict:
         def passed(name, detail=None):
             checks.append({"predicate": name, "ok": True, **({"detail": detail} if detail else {})})
 
@@ -262,6 +339,24 @@ class Manager:
                            f"else's work.", predicate="own_prefix", to_satisfy=f"a branch under {member}/",
                            next_=f"push --branch {member}/{branch.rsplit('/', 1)[-1]}"))
         passed("own_prefix")
+        if force and proof == "asserted":
+            failed(Refusal("force_asserted", "an asserted identity cannot force-push: nothing proves the branch is "
+                           "the asker's.", predicate="fast_forward",
+                           to_satisfy="a fast-forward push, or an account of your own", next_="push without --force"))
+        try:
+            if not self.law.ready():
+                failed(law_unavailable("not ready"))
+            decision = self.law.decide(member, "push", f"{name}:branch:{branch}")
+        except LawUnavailable as e:
+            failed(law_unavailable(str(e)))
+        if decision is None:
+            passed("law", "not consulted (M1)")
+        elif not decision[0]:
+            failed(Refusal("law_denied", f"the law does not let {member} push {name}:{branch}.", predicate="law",
+                           to_satisfy="a rule that allows it", next_="none exists for the caller; ask the operator",
+                           detail={"rule": decision[1]}))
+        else:
+            passed("law", decision[1])
         if bundle is None:
             failed(Refusal("bundle_missing", "a push carries its commits as a git bundle; none arrived.",
                            predicate="bundle", to_satisfy="bundle_bytes > 0, followed by the bundle",
@@ -277,8 +372,8 @@ class Manager:
             v = git(mirror, "bundle", "verify", str(bundle))
             if v.returncode != 0:
                 failed(Refusal("bundle_prerequisites_missing",
-                               "the bundle builds on commits the manager's copy does not have.",
-                               predicate="bundle", to_satisfy=f"fetch, rebase onto origin/{default}, bundle again",
+                               "the bundle builds on commits the repository does not have.",
+                               predicate="bundle", to_satisfy=f"rebase onto origin/{default}, then bundle again",
                                next_="push --base origin/" + default, detail=v.stderr.strip()[-400:]))
             heads = [ln.split()[0] for ln in git(mirror, "bundle", "list-heads", str(bundle)).stdout.splitlines()
                      if ln.strip()]
@@ -286,17 +381,21 @@ class Manager:
                 failed(Refusal("bundle_heads", f"the bundle carries {len(set(heads))} heads; a push publishes one.",
                                predicate="bundle", to_satisfy="bundle exactly one ref", next_="push --ref REF"))
             head = heads[0]
-            passed("bundle", head)
             quarantine = f"refs/quarantine/{uuid.uuid4().hex[:12]}"
             try:
-                git(mirror, "fetch", "-q", str(bundle), f"{head}:{quarantine}", check=True)
+                f = git(mirror, "fetch", "-q", str(bundle), f"{head}:{quarantine}")
+                if f.returncode != 0:
+                    failed(Refusal("bundle_objects", "the bundle's objects failed git's integrity check.",
+                                   predicate="bundle", to_satisfy="a bundle made by git from a sound repository",
+                                   next_="push (the client makes the bundle)", detail=f.stderr.strip()[-400:]))
+                passed("bundle", head)
                 return self._check_range(mirror, member, name, branch, head, quarantine, force, note, passed,
                                          failed)
             finally:
                 git(mirror, "update-ref", "-d", quarantine)
 
     def _check_range(self, mirror, member, name, branch, head, quarantine, force, note, passed, failed) -> dict:
-        new = git(mirror, "rev-list", quarantine, "--not", "--branches", check=True).stdout.split()
+        new = git(mirror, "rev-list", quarantine, *UNPUBLISHED, check=True).stdout.split()
         if not new:
             failed(Refusal("nothing_to_publish", "every commit in the bundle is already published.",
                            predicate="new_commits", to_satisfy="at least one new commit", next_="status"))
@@ -311,27 +410,52 @@ class Manager:
                                next_="push --force"))
             forced = True
         passed("fast_forward", "forced on own prefix" if forced else None)
-        log = git(mirror, "log", "--format=%H%x00%B%x1e", quarantine, "--not", "--branches", check=True).stdout
-        unattributed = []
+
+        # Attribution: a trailer naming the caller, and the caller's own address as author AND committer (cbp, r2:
+        # both are bytes the caller wrote, so each is checked against the caller the kernel or the record names).
+        log = git(mirror, "log", "--format=%H%x00%ae%x00%ce%x00%B%x1e", quarantine, *UNPUBLISHED, check=True).stdout
+        email = self.members.emails.get(member)
+        if not email:
+            failed(Refusal("identity_unconfigured", f"no commit address is configured for {member}.",
+                           predicate="author_identity", to_satisfy=f"the operator sets {member}'s address in the "
+                           "members file", next_="none exists for the caller; ask the operator"))
+        unattributed, wrong_identity = [], []
         for rec in filter(None, (r.strip("\n") for r in log.split("\x1e"))):
-            sha, _, body = rec.partition("\x00")
+            sha, author, committer, body = (rec.split("\x00", 3) + ["", "", ""])[:4]
             if member not in {m.group(2) for m in TRAILER_RE.finditer(body)}:
                 unattributed.append(sha[:12])
+            if author != email or committer != email:
+                wrong_identity.append(sha[:12])
         if unattributed:
             failed(Refusal("unattributed", f"{len(unattributed)} commit(s) carry no Seat: or Being: trailer "
                            f"naming {member}.", predicate="attributed",
                            to_satisfy=f"a trailer line 'Seat: {member}' or 'Being: {member}' on each commit",
                            next_="amend the commits, then push", detail=unattributed[:20]))
         passed("attributed")
-        names = git(mirror, "log", "--format=", "--name-only", "--diff-filter=AMR", quarantine, "--not",
-                    "--branches", check=True).stdout.split("\n")
-        hits = sorted({(p, t) for p in names if p for t in [secret_shaped(p)] if t})
+        if wrong_identity:
+            failed(Refusal("author_identity", f"{len(wrong_identity)} commit(s) are authored or committed under an "
+                           f"address that is not {member}'s.", predicate="author_identity",
+                           to_satisfy=f"author and committer {email} on each commit",
+                           next_="rewrite the commits with that address, then push", detail=wrong_identity[:20]))
+        passed("author_identity")
+
+        # Paths and content: every new commit against each of its parents (-m), so add-then-remove is still seen.
+        names = git(mirror, "log", "-m", "--format=", "--name-only", "--diff-filter=AMR", quarantine, *UNPUBLISHED,
+                    check=True).stdout.split("\n")
+        hits = sorted({p for p in names if p and secret_shaped(p)})
         if hits:
             failed(Refusal("secret_shaped_path", f"{len(hits)} path(s) match a name the gate treats as secret.",
-                           predicate="no_secret_paths", to_satisfy="remove those files from the commits",
-                           next_="rewrite the commits, then push", detail=[p for p, _ in hits][:20]))
+                           predicate="no_secret_paths", to_satisfy="remove those files from every commit",
+                           next_="rewrite the commits, then push", detail=hits[:20]))
         passed("no_secret_paths")
-        objs = git(mirror, "rev-list", "--objects", quarantine, "--not", "--branches", check=True).stdout
+        found = self._token_shapes(mirror, quarantine)
+        if found:
+            failed(Refusal("token_shaped_content", f"{len(found)} added line(s) look like a credential.",
+                           predicate="no_token_content", to_satisfy="remove them from every commit",
+                           next_="rewrite the commits, then push", detail=found[:20]))
+        passed("no_token_content")
+
+        objs = git(mirror, "rev-list", "--objects", quarantine, *UNPUBLISHED, check=True).stdout
         batch = subprocess.run(["git", "-C", str(mirror), "cat-file",
                                 "--batch-check=%(objecttype) %(objectsize) %(rest)"],
                                input=objs, capture_output=True, text=True, env={**os.environ, **GIT_ENV},
@@ -351,6 +475,26 @@ class Manager:
         if note:
             answer["note"] = note
         return answer
+
+    @staticmethod
+    def _token_shapes(mirror: Path, quarantine: str) -> list:
+        """`path:line (shape)` for each added line that matches a token shape. Never the text itself."""
+        diff = git(mirror, "log", "-m", "-p", "--unified=0", "--no-color", "--format=", quarantine, *UNPUBLISHED,
+                   check=True).stdout
+        found, path, line = [], None, 0
+        for ln in diff.splitlines():
+            if ln.startswith("+++ "):
+                path = ln[6:] if ln.startswith("+++ b/") else None
+            elif ln.startswith("@@"):
+                m = HUNK_RE.match(ln)
+                line = int(m.group(1)) if m else 0
+            elif ln.startswith("+") and path:
+                for shape, rx in TOKEN_SHAPES:
+                    if rx.search(ln):
+                        found.append(f"{path}:{line} ({shape})")
+                        break
+                line += 1
+        return sorted(set(found))
 
 
 # ── the socket ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -375,17 +519,14 @@ class Handler(socketserver.StreamRequestHandler):
             n = int(header.get("bundle_bytes") or 0)
             if n < 0 or n > mgr.bundle_max:
                 raise Refusal("bundle_too_large", f"the bundle is {n} bytes; the limit is {mgr.bundle_max}.",
-                              predicate="size", to_satisfy="a smaller change, or large files kept out",
-                              next_="split the change, then push")
+                              predicate="size", to_satisfy=f"split into commits under {mgr.bundle_max} bytes, then "
+                              "push each in turn", next_="push one part at a time (--ref an earlier commit)")
         except Refusal as r:
-            answer = r.answer()
-            mgr.record({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "uid": uid, "answer": answer})
-            self._reply(answer)
+            self._early(mgr, uid, r.answer())
             return
         except (ValueError, TypeError) as e:
-            answer = Refusal("bad_request", f"the request header is not JSON: {e}", next_="status").answer()
-            mgr.record({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "uid": uid, "answer": answer})
-            self._reply(answer)
+            self._early(mgr, uid, Refusal("bad_request", f"the request header is not JSON: {e}",
+                                          next_="status").answer())
             return
         bundle = None
         if n:
@@ -401,14 +542,18 @@ class Handler(socketserver.StreamRequestHandler):
                     left -= len(chunk)
             if left:
                 bundle.unlink(missing_ok=True)
-                self._reply(Refusal("bad_request", f"the connection closed {left} bytes short of the bundle.",
-                                    next_="push again").answer())
+                self._early(mgr, uid, Refusal("bad_request", f"the connection closed {left} bytes short of the "
+                                              "bundle.", next_="push again").answer())
                 return
         try:
             self._reply(mgr.handle(uid, header, bundle))
         finally:
             if bundle:
                 bundle.unlink(missing_ok=True)
+
+    def _early(self, mgr: Manager, uid: int, answer: dict):
+        mgr.record({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "uid": uid, "answer": answer})
+        self._reply(answer)
 
     def _reply(self, answer: dict):
         self.wfile.write((json.dumps(answer) + "\n").encode())
@@ -484,6 +629,7 @@ def main(argv=None) -> int:
     sv.add_argument("--members", required=True)
     sv.add_argument("--repo", action="append", default=[], help="NAME=SOURCE (a URL or a path)")
     sv.add_argument("--gate-core", help="hestia_gate_core.py, when not at ../plugins/_shared from this file")
+    sv.add_argument("--mirror-filter", help="a partial-clone filter for the manager's copies, e.g. blob:none")
     for name in ("status", "push"):
         p = sub.add_parser(name)
         p.add_argument("--socket", required=True)
@@ -501,7 +647,7 @@ def main(argv=None) -> int:
             GATE_CORE = Path(args.gate_core)
         gate_core()  # fail at start, not on the first push, if the list it refuses by is missing
         repos = dict(r.split("=", 1) for r in args.repo)
-        mgr = Manager(Path(args.state), repos, Members.load(Path(args.members)))
+        mgr = Manager(Path(args.state), repos, Members.load(Path(args.members)), mirror_filter=args.mirror_filter)
         srv = make_server(args.socket, mgr)
         print(f"git-manager: {ADVISORY} Listening on {args.socket}; repos: {', '.join(sorted(repos)) or 'none'}",
               flush=True)
