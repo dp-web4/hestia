@@ -3481,6 +3481,47 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
             .min_by(|a, b| a.opened_at.cmp(&b.opened_at).then_with(|| a.id.cmp(&b.id)))
     }
 
+    /// An approval for THIS act (same member, marker, act digest, payload rule) that was granted,
+    /// never spent, and whose claim window has closed: the one a late re-issue would have claimed.
+    ///
+    /// #1771: the operator approved, the asker was idle, and the byte-identical re-issue arrived
+    /// after the window. It got the ordinary refusal, which said nothing about an approval having
+    /// existed, so the member could not tell "never approved" from "approved and lapsed". Named
+    /// so the refusal can say which, and when. Returns the escalation and the instant its window
+    /// closed; the most recently decided one if there are several.
+    pub fn approval_lapsed(
+        &self,
+        plugin_id: &str,
+        marker: &str,
+        attempted_act: Option<&str>,
+        attempted_payload: Option<&str>,
+        now: u64,
+    ) -> Option<(&Escalation, u64)> {
+        let want_digest = attempted_act
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(Self::act_digest_of)?;
+        let want_payload = Self::normalize_payload(attempted_payload);
+        self.by_id
+            .values()
+            .filter(|e| {
+                e.plugin_id == plugin_id.trim()
+                    && e.marker == marker.trim()
+                    && e.act_digest.as_deref() == Some(want_digest.as_str())
+                    && match (&e.payload_sha256, &want_payload) {
+                        (Some(bound), Some(asked)) => bound == asked,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    }
+                    && e.status == Status::Approved
+                    && e.bar_met()
+                    && e.consumed_at.is_none()
+                    && now >= e.decided_horizon()
+            })
+            .max_by(|a, b| a.decided_at.cmp(&b.decided_at).then_with(|| a.id.cmp(&b.id)))
+            .map(|e| (e, e.decided_horizon()))
+    }
+
     /// A claimable approval for THIS act whose bound payload is not the one being presented.
     ///
     /// Without this, a substituted payload is indistinguishable from no approval at all, and
@@ -6785,6 +6826,43 @@ mod tests {
         // `old` lapses first; the list must stop offering it as decidable.
         let ids: Vec<&str> = s.pending(T0 + 121).iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec![new.id.as_str()]);
+    }
+
+    /// #1771: a re-issue after the claim window can name the approval it missed, and nothing else.
+    #[test]
+    fn a_lapsed_approval_for_this_act_is_named_and_a_live_spent_or_other_one_is_not() {
+        let (mut s, id) = store_with_one_simple_marker();
+        assert!(s.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "never approved: nothing lapsed, and saying so would invent a ruling");
+        s.decide(&id, true, "operator", "role:constellation:sovereign",
+                 Channel::OperatorSession, None, Some("yes"), T0 + 10)
+            .expect("approve");
+        assert!(s.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 20).is_none(),
+                "a live approval is claimable, not lapsed");
+        let (e, closed_at) = s
+            .approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700)
+            .expect("approved, unspent, window closed: named");
+        assert_eq!(e.id, id);
+        assert!(closed_at <= T0 + 700 && closed_at > T0 + 10, "the instant the window closed: {closed_at}");
+        assert!(s.approval_lapsed("claude-code", "law_inject.py", Some("Bash -> some other act"), None, T0 + 700).is_none(),
+                "a different act did not miss this approval");
+        assert!(s.approval_lapsed("codex", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "another member did not miss it either");
+
+        let (mut spent, spent_id) = store_with_one_simple_marker();
+        spent.decide(&spent_id, true, "operator", "role:constellation:sovereign",
+                     Channel::OperatorSession, None, Some("yes"), T0 + 10)
+            .expect("approve");
+        assert!(spent.claim("claude-code", "law_inject.py", Some(TEST_ACT), T0 + 20).is_some());
+        assert!(spent.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "a spent approval did not lapse");
+
+        let (mut denied, denied_id) = store_with_one_simple_marker();
+        denied.decide(&denied_id, false, "operator", "role:constellation:sovereign",
+                      Channel::OperatorSession, None, Some("no"), T0 + 10)
+            .expect("deny");
+        assert!(denied.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "a denial is not an approval that lapsed");
     }
 
     #[test]
