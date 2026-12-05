@@ -1,0 +1,53 @@
+# git manager (M1) — a system service in its own account. Install by hand, after review:
+#
+#   sudo useradd --system --home-dir /var/lib/git-manager --shell /usr/sbin/nologin git-manager
+#   sudo install -d -o root -g root -m 0755 /opt/git-manager
+#   sudo install -o root -g root -m 0644 tools/git_manager.py plugins/_shared/hestia_gate_core.py /opt/git-manager/
+#     (the gate core is the list of secret-shaped names it refuses to publish; one list with the gate's)
+#   sudo install -o root -g git-manager -m 0640 members.json /etc/git-manager/members.json
+#   sudo cp tools/git_manager.service.example /etc/systemd/system/git-manager.service && sudo systemctl daemon-reload
+#   sudo systemctl enable --now git-manager
+#
+# members.json: {"uids": {"3000": "legion-being"}, "asserting_uids": [1000]}
+#
+# M1 holds NO GitHub credential and publishes nothing. The credential line arrives with the slice that pushes, and
+# the account holds git access and nothing else (dp, 2026-12-05).
+[Unit]
+Description=git manager: one account publishes, every other account asks (M1, advisory)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=git-manager
+Group=git-manager
+StateDirectory=git-manager
+StateDirectoryMode=0700
+RuntimeDirectory=git-manager
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /opt/git-manager/git_manager.py serve \
+    --socket /run/git-manager/git.sock \
+    --state /var/lib/git-manager \
+    --members /etc/git-manager/members.json \
+    --gate-core /opt/git-manager/hestia_gate_core.py \
+    --repo SAGE=https://github.com/dp-web4/SAGE.git
+Restart=on-failure
+RestartSec=5
+
+# It needs git, its state directory and the network; nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=1G
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
