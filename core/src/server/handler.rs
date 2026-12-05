@@ -14392,7 +14392,17 @@ mod inbox_tests {
 
     pub(super) fn open_state(dir: &TempDir) -> SharedState {
         let vault = Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
-        crate::server::build_state(vault, dir.path(), "p").unwrap()
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        state.try_lock().expect("fresh state is unlocked").gate_wired_verified = test_known_harnesses();
+        state
+    }
+
+    /// The fixture fleet's known harnesses (#1808): a test world whose seats have wired, verified
+    /// gates, as a real fleet does after its first gate_watch pass. Only invitees and peer arbiters
+    /// read it. A test about the known-harness rule itself sets the list explicitly.
+    pub(super) fn test_known_harnesses() -> Vec<String> {
+        ["claude-code", "codex", "codex-cli", "kimi-code", "gemini", "gemini-cli", "antigravity"]
+            .iter().map(|s| s.to_string()).collect()
     }
 
     /// Seat a live session for `plugin_id` (the attributed-caller shape the
@@ -17994,7 +18004,9 @@ mod tests {
                 hex::encode(web4_core::crypto::KeyPair::generate().secret_key_bytes()),
             ))
             .unwrap();
-        let state = super::super::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let mut state = super::super::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        // A fleet whose seats' gates are wired and verified (#1808); see `test_known_harnesses`.
+        state.gate_wired_verified = super::inbox_tests::test_known_harnesses();
         (dir, std::sync::Arc::new(crate::server::state_lock::StateCell::new(state)))
     }
 
@@ -19258,8 +19270,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_known_harness_is_invited_and_the_rest_are_recorded() {
+        // #1808 / #1747: on cbp's live daemon, escalations invited `totally-not-an-attacker`,
+        // `a-completely-different-impostor`, `contention-probe`, `hestia-cli` and the
+        // `agent-inventory` plugin alongside the real seats. None has a wired gate.
+        let (_dir, shared) = make_shared_state();
+        let mut sessions = std::collections::HashMap::new();
+        for id in ["claude-code", "codex", "kimi-code", "totally-not-an-attacker", "hestia-cli"] {
+            let r = tool_connect(&shared, &json!({"plugin_id": id, "host_agent": "h"})).await.unwrap();
+            sessions.insert(id, r["sessionId"].as_str().unwrap().to_string());
+        }
+        shared.lock().await.gate_wired_verified =
+            vec!["claude-code".into(), "codex".into(), "kimi-code".into()];
+
+        let claimed = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "codex", "session_id": sessions["codex"], "tool_name": "Edit",
+            "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
+        })).await.unwrap();
+        let mut invited: Vec<String> = claimed["invited_peers"].as_array().unwrap().iter()
+            .map(|v| v.as_str().unwrap().to_string()).collect();
+        invited.sort();
+        assert_eq!(invited, vec!["claude-code", "kimi-code"], "{claimed}");
+
+        let opened = {
+            let s = shared.lock().await;
+            s.chain_store.read_recent(60).unwrap().into_iter()
+                .find(|e| e.event_type == "gate_escalation_opened").expect("witnessed").event_data
+        };
+        let left_out: std::collections::BTreeMap<String, String> = opened["invitation_ineligible"]
+            .as_array().unwrap().iter()
+            .map(|e| (e["peer"].as_str().unwrap().to_string(), e["reason"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(left_out.get("totally-not-an-attacker").map(String::as_str), Some("not_a_known_harness"));
+        assert_eq!(left_out.get("hestia-cli").map(String::as_str), Some("not_a_known_harness"));
+    }
+
+    #[tokio::test]
+    async fn with_no_known_harness_the_escalation_still_opens_for_the_operator() {
+        // Before the first gate_watch pass, or when the gate set cannot be established, nobody
+        // is known. The ask must still open (an invitation is not a gate), just with no peer.
+        let (_dir, shared) = make_shared_state();
+        shared.lock().await.gate_wired_verified.clear();
+        let codex = tool_connect(&shared, &json!({"plugin_id": "codex", "host_agent": "h"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        tool_connect(&shared, &json!({"plugin_id": "kimi-code", "host_agent": "h"})).await.unwrap();
+        let claimed = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "codex", "session_id": codex, "tool_name": "Edit",
+            "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
+        })).await.unwrap();
+        assert!(claimed["escalation_id"].as_str().is_some(), "{claimed}");
+        assert_eq!(claimed["invited_peers"].as_array().map(Vec::len), Some(0), "{claimed}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_id_with_a_live_session_cannot_rule_but_a_known_peer_can() {
+        // A ruling does not need an invitation, and hestia_connect authenticates nobody. The
+        // arbiter's lineage clause already refuses a name with no vendor prefix
+        // (`totally-not-an-attacker`), but it is a PREFIX match: `claude-probe` is "recognised".
+        // The known-harness check is what refuses that one: it has no wired, verified gate.
+        let (_dir, shared) = make_shared_state();
+        let mut sessions = std::collections::HashMap::new();
+        for id in ["codex", "kimi-code", "totally-not-an-attacker", "claude-probe"] {
+            let r = tool_connect(&shared, &json!({"plugin_id": id, "host_agent": "h"})).await.unwrap();
+            sessions.insert(id, r["sessionId"].as_str().unwrap().to_string());
+        }
+        shared.lock().await.gate_wired_verified = vec!["codex".into(), "kimi-code".into()];
+        let claimed = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "codex", "session_id": sessions["codex"], "tool_name": "Edit",
+            "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
+        })).await.unwrap();
+        let esc_id = claimed["escalation_id"].as_str().unwrap().to_string();
+
+        // The lineage clause refuses the unprefixed fixture id first (unchanged behaviour).
+        let err = tool_gate_arbitrate_escalation(&shared, &json!({
+            "escalation_id": esc_id, "approve": true,
+            "session_id": sessions["totally-not-an-attacker"], "reason": "looks fine to me",
+        })).await.unwrap_err();
+        assert!(format!("{err:#}").contains("not a recognised reasoning harness"), "{err:#}");
+        // A prefix-matching id with no wired gate passes lineage and is refused here, both ways.
+        for approve in [true, false] {
+            let err = tool_gate_arbitrate_escalation(&shared, &json!({
+                "escalation_id": esc_id, "approve": approve,
+                "session_id": sessions["claude-probe"], "reason": "looks fine to me",
+            })).await.unwrap_err();
+            assert!(format!("{err:#}").contains("not a known harness"), "approve={approve}: {err:#}");
+        }
+        {
+            let s = shared.lock().await;
+            let refused = s.chain_store.read_recent(80).unwrap().into_iter()
+                .filter(|e| e.event_type == "gate_escalation_arbiter_refused"
+                    && e.event_data["why"] == "not_a_known_harness")
+                .count();
+            assert_eq!(refused, 2, "both attempts are witnessed");
+        }
+        // Decisions are single-shot, so this approval landing is also the proof that the two
+        // refused attempts decided nothing.
+        let decided = tool_gate_arbitrate_escalation(&shared, &json!({
+            "escalation_id": esc_id, "approve": true,
+            "session_id": sessions["kimi-code"], "reason": "known peer reviewed the change",
+        })).await.unwrap();
+        assert_eq!(decided["status"], "approved", "{decided}");
+    }
+
+    #[tokio::test]
     async fn an_invitation_skips_a_member_that_declared_no_review_door() {
         let (_dir, shared) = make_shared_state();
+        // #1808: this test is about another mechanic, so its stand-in seat (cbp-being) is a known harness here.
+        shared.lock().await.gate_wired_verified.extend(["cbp-being".to_string()]);
         // A seat that says it holds the door, a being that says it does not, and a seat that
         // says nothing at all.
         //
@@ -20111,15 +20228,18 @@ mod tests {
     /// to ids with no mailbox reader, and `kimi-code` was passed over on two escalations by
     /// names like `attest-probe` and `egress-drain` that sort ahead of it.
     ///
-    /// The fix is a tie-break, NOT a filter, and this test pins both halves: the real peer is
-    /// invited, and the residue is still invited when slots remain. dp's rule for evidence of
-    /// this kind — *"it reorders routing, it never excludes"* — is what makes the second half
-    /// a requirement rather than an accident.
+    /// The tie-break (#990) settled who survives the cap among peers alike to `actor_liveness`.
+    /// dp's rule for that kind of evidence, *"it reorders routing, it never excludes"*, still
+    /// holds for liveness and mailbox rows. What changed (#1808, dp 2026-12-03: "we should never
+    /// invite an entity to perform a role they are not authorized to fill") is that residue is
+    /// not a candidate at all: it has no wired, verified gate, so it is not a known harness, and
+    /// it is left out and RECORDED, not ranked. Among known harnesses the doorbell fact is still
+    /// carried per peer, and a readerless invitee is still held out of `absent`.
     #[tokio::test]
     async fn probe_residue_no_longer_evicts_a_live_peer_from_the_invitation_cap() {
         let (_dir, shared) = make_shared_state();
-        // Nine residue ids, all sorting alphabetically ahead of `kimi-code`, so under the old
-        // key they fill all eight slots and the real peer lands in `passed_over`.
+        // Nine residue ids, all sorting alphabetically ahead of `kimi-code`. Under #990's key
+        // they filled all eight slots; under #1808 none of them is a candidate.
         let residue = [
             "a-completely-different-impostor",
             "agent-inventory",
@@ -20132,15 +20252,14 @@ mod tests {
             "kimi-a-probe",
         ];
         let mut session_of = std::collections::HashMap::new();
-        for id in residue.iter().copied().chain(["kimi-code", "codex"]) {
+        for id in residue.iter().copied().chain(["kimi-code", "codex", "gemini", "antigravity"]) {
             let r = tool_connect(&shared, &json!({ "plugin_id": id, "host_agent": "h" }))
                 .await
                 .unwrap();
             session_of.insert(id.to_string(), r["sessionId"].as_str().unwrap().to_string());
         }
-        // The ONLY difference between `kimi-code` and the residue: something has read its
-        // mailbox. Neither has acted, so `actor_liveness` calls both `Unknown` — which is
-        // exactly the tier the old alphabetical tie-break decided by name length and luck.
+        // Only `kimi-code`'s mailbox has been read; `gemini` and `antigravity` are known
+        // harnesses whose watchers have not started yet.
         shared.lock().await.inbox_store.drain_member("kimi-code").unwrap();
 
         let claimed = gate_claim_and_escalate(
@@ -20162,22 +20281,19 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
-        assert_eq!(
-            invited.len(),
-            MAX_INVITED_PEERS,
-            "the cap is still spent in full: {invited:?}"
-        );
         assert!(
             invited.contains(&"kimi-code".to_string()),
-            "the seat with a mailbox reader must survive the cap, whatever it is called: \
-             {invited:?}"
+            "the known seat with a mailbox reader is invited: {invited:?}"
         );
-        // NOT A FILTER. Residue still fills the slots the real peers leave, because absence of
-        // a reader is weak evidence about a route and permanent about nothing — a member whose
-        // watcher starts tomorrow reads the notice queued today.
         assert!(
-            invited.iter().any(|p| residue.contains(&p.as_str())),
-            "reordering, not exclusion: readerless candidates still take free slots: {invited:?}"
+            !invited.iter().any(|p| residue.contains(&p.as_str())),
+            "no residue id is invited: not a known harness (#1808): {invited:?}"
+        );
+        // Readerless KNOWN harnesses are still invited: absence of a reader reorders, it never
+        // excludes, because a watcher that starts tomorrow reads the notice queued today.
+        assert!(
+            invited.contains(&"gemini".to_string()) && invited.contains(&"antigravity".to_string()),
+            "readerless known harnesses still take slots: {invited:?}"
         );
 
         // And the fact is RECORDED per peer ON THE CHAIN, at invite time, so a reader of the
@@ -20237,6 +20353,8 @@ mod tests {
     #[tokio::test]
     async fn a_retired_member_holds_no_invitation_slot_until_reinstated() {
         let (_dir, shared) = make_shared_state();
+        // #1808: this test is about another mechanic, so its stand-in seat (attest-probe) is a known harness here.
+        shared.lock().await.gate_wired_verified.extend(["attest-probe".to_string()]);
         let mut session_of = std::collections::HashMap::new();
         for id in ["claude-code", "kimi-code", "attest-probe", "codex"] {
             let r = tool_connect(&shared, &json!({ "plugin_id": id, "host_agent": "h" }))
@@ -20740,6 +20858,9 @@ mod tests {
     #[tokio::test]
     async fn a_never_drained_seat_stamps_false_on_both_readings() {
         let (_dir, shared) = make_shared_state();
+        // #1808: this test is about another mechanic, so its stand-in seats (egress-drain and the
+        // fresh-drain control) are known harnesses here.
+        shared.lock().await.gate_wired_verified.extend(["egress-drain".to_string(), "fresh-drain".to_string()]);
         let mut session_of = std::collections::HashMap::new();
         // `egress-drain` is named for the fleet condition being reproduced: a member the
         // mesh has NEVER SEEN read a mailbox — no inbox row exists, on any timescale.
@@ -29704,12 +29825,41 @@ fn resolve_invitation(
             .filter(|id| {
                 !s.same_entity(&esc.plugin_id, id)
             })
-            .filter(|id| match review_capability(s, id) {
-                Ok(basis) => {
+            // KNOWN FIRST (#1808, dp 2026-12-03): "we should never invite an entity to perform
+            // a role they are not authorized to fill." An invitation asks its recipient to act as
+            // reviewer, and on a `single_approver` bar a not-SAME peer's ruling decides. So only
+            // a known harness may be asked: one whose wired gate files all verified on the last
+            // `gate_watch` pass, the list the agents screen draws its chips from (#1782: "if it's
+            // wired, it's known"). Test fixtures, probe residue, plugins and the CLI's default id
+            // have no wired gate and are not asked (#1747).
+            //
+            // This is a fact about the entity, not evidence about its activity, so it does not
+            // cross dp's standing call that evidence may ORDER the pool but never SHRINK it: a
+            // new member with a wired, verified gate is known before it has a single row.
+            //
+            // Fails toward the operator: until the first pass, or while the gate set cannot be
+            // established, nobody is known and the escalation goes to the operator alone. No bar
+            // becomes unmeetable: `sovereign_plus_peer` reads the sovereign conjunct alone
+            // (dp, 2026-08-06). Recorded, never silent: each id left out is listed with its reason.
+            //
+            // One closure with the review-door check below, because both record into
+            // `ineligible`; the known check runs first.
+            .filter(|id| match (s.gate_wired_verified.iter().any(|k| k == id), review_capability(s, id)) {
+                (false, _) => {
+                    ineligible.push(json!({
+                        "peer": id,
+                        "reason": "not_a_known_harness",
+                        "how_to_become_eligible": "wire this member's gate and let it verify; it \
+                                                   then appears on the agents screen and can be \
+                                                   invited",
+                    }));
+                    false
+                }
+                (true, Ok(basis)) => {
                     basis_of.insert(id.clone(), basis);
                     true
                 }
-                Err(reason) => {
+                (true, Err(reason)) => {
                     ineligible.push(json!({
                         "peer": id,
                         "reason": reason,
@@ -34916,6 +35066,33 @@ async fn tool_gate_arbitrate_escalation(state: &SharedState, args: &Value) -> To
             "internal: a self-directed APPROVAL was admitted as a withdrawal — refusing. A \
              member granting itself a governance write is the one thing this path exists to \
              prevent"
+        ));
+    }
+    // A PEER RULING IS THE REVIEWER ROLE, and only a known harness may fill it (#1808, dp
+    // 2026-12-03: "we should never invite an entity to perform a role they are not
+    // authorized to fill"). Filtering the invitations alone would not hold this: a ruling does
+    // not require an invitation, and `hestia_connect` authenticates nobody (#63, #128), so any
+    // process that connects under a fixture id with no gate (`totally-not-an-attacker`, #1747)
+    // would hold a live session and could decide a `single_approver` escalation. Both verdicts
+    // are rulings, so both are refused. The asker withdrawing its own ask is not a ruling and
+    // is untouched. Pre-mutation and witnessed: nothing is decided, and the ask stays pending
+    // for the operator or a known peer.
+    if !withdrawn && !s.gate_wired_verified.iter().any(|k| k == &arb.plugin_id) {
+        let _ = s.append_chain(
+            "gate_escalation_arbiter_refused",
+            json!({
+                "escalation_id": esc.id,
+                "asked_by": esc.plugin_id,
+                "would_be_arbiter": arb.plugin_id,
+                "why": "not_a_known_harness",
+            }),
+        );
+        return Err(anyhow::anyhow!(
+            "you may not rule this: '{}' is not a known harness. Only a member whose wired gate \
+             verified on the last check (the agents screen's list) may act as reviewer (#1808). \
+             Nothing has been decided: the escalation is still pending for the operator or a \
+             known peer",
+            arb.plugin_id
         ));
     }
 
