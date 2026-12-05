@@ -1054,6 +1054,7 @@ mod tests {
         assert_eq!(coverage.detail["unreadable_rows"], 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_vault_backed_gate_named_through_a_symlink_is_not_duplicated() {
         let d = tempfile::tempdir().unwrap();
