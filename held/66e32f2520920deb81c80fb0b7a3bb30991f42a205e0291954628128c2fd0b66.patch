@@ -455,8 +455,8 @@ diff --git a/hooks-gt/_shared/hestia_single_gate.py b/hooks-gt/_shared/hestia_si
 --- a/hooks-gt/_shared/hestia_single_gate.py
 +++ b/hooks-gt/_shared/hestia_single_gate.py
 @@ -1,4 +1,4 @@
--# hestia-gt-sha256: c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c  (published ground truth; manifest: hooks-gt)
-+# hestia-gt-sha256: ea0118e866b54d1a37079ee788ae595ca21b030e297a2696db2cc77661d7a407  (published ground truth; manifest: hooks-gt)
+-# hestia-gt-sha256: fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102  (published ground truth; manifest: hooks-gt)
  """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
  One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -492,8 +492,8 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
      },
      {
        "path": "hestia_single_gate.py",
--      "sha256": "c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c",
-+      "sha256": "ea0118e866b54d1a37079ee788ae595ca21b030e297a2696db2cc77661d7a407",
+-      "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118",
++      "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102",
        "source": "plugins/_shared/hestia_single_gate.py"
      },
      {
@@ -501,8 +501,8 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
    ],
    "engine": null,
    "requires": [],
--  "gt_version": "d1fdbbdcde2ef43d102a2a0c7165cd66e37c39b14bde92bf32426c1909d1282a"
-+  "gt_version": "3dbdba703f3c9c42e7637b30861c2ffd82dfd6363c0bfe8a2e470f786c37d3d5"
+-  "gt_version": "8b15c9c6a91110907228303c90db97905b8f5093abf24a1605a6818ac8c4721b"
++  "gt_version": "5d07f1a5456fae66239c575c5b266ece6ca5b111e68552098aea6cbba6f64c68"
  }
 diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
 --- a/hooks-gt/antigravity/manifest.json
@@ -511,8 +511,8 @@ diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d1fdbbdcde2ef43d102a2a0c7165cd66e37c39b14bde92bf32426c1909d1282a",
-+    "gt_version": "3dbdba703f3c9c42e7637b30861c2ffd82dfd6363c0bfe8a2e470f786c37d3d5",
+-    "gt_version": "8b15c9c6a91110907228303c90db97905b8f5093abf24a1605a6818ac8c4721b",
++    "gt_version": "5d07f1a5456fae66239c575c5b266ece6ca5b111e68552098aea6cbba6f64c68",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -534,8 +534,8 @@ diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c"
-+        "sha256": "ea0118e866b54d1a37079ee788ae595ca21b030e297a2696db2cc77661d7a407"
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
        },
        {
          "path": "hestia_witness_core.py",
@@ -543,8 +543,8 @@ diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.
      ]
    },
    "requires": [],
--  "gt_version": "1af805d7814c5cc180fc6c95d336fed8a746294d1e84d5ec485c3cc12d1f4cbe"
-+  "gt_version": "f8c8a7b32707762c15fc2b7731b3857cc921c5dfb21b4cfba14bb92483d2bc73"
+-  "gt_version": "c2362e295d837bf1d1ddd1fe936825cb84ce1e59883245934a6bbee4f1600955"
++  "gt_version": "ff53dc3a0776814829966dcb58f280bad5f7e9a08f9cbb3ae6e9b0c8266d79f1"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -553,8 +553,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d1fdbbdcde2ef43d102a2a0c7165cd66e37c39b14bde92bf32426c1909d1282a",
-+    "gt_version": "3dbdba703f3c9c42e7637b30861c2ffd82dfd6363c0bfe8a2e470f786c37d3d5",
+-    "gt_version": "8b15c9c6a91110907228303c90db97905b8f5093abf24a1605a6818ac8c4721b",
++    "gt_version": "5d07f1a5456fae66239c575c5b266ece6ca5b111e68552098aea6cbba6f64c68",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -576,8 +576,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c"
-+        "sha256": "ea0118e866b54d1a37079ee788ae595ca21b030e297a2696db2cc77661d7a407"
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
        },
        {
          "path": "hestia_witness_core.py",
@@ -585,8 +585,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "ca945a8d02787ece0c32eafaffbf74c4fbc0ab252b2329876c3a998c57b150eb"
-+  "gt_version": "389ba43fb4de3720d7b492ade0321560c141ddd953722a500e24399f760172b5"
+-  "gt_version": "464122754e12029c6a65f2d1b7093b5c4bca0cd28f4b682676935e4986004c3a"
++  "gt_version": "4b3f1bb40fe43354ffde2ea49b9e3a5a09d1414268a629e6fd7b5b2db53f50bc"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
@@ -595,8 +595,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d1fdbbdcde2ef43d102a2a0c7165cd66e37c39b14bde92bf32426c1909d1282a",
-+    "gt_version": "3dbdba703f3c9c42e7637b30861c2ffd82dfd6363c0bfe8a2e470f786c37d3d5",
+-    "gt_version": "8b15c9c6a91110907228303c90db97905b8f5093abf24a1605a6818ac8c4721b",
++    "gt_version": "5d07f1a5456fae66239c575c5b266ece6ca5b111e68552098aea6cbba6f64c68",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -618,8 +618,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c"
-+        "sha256": "ea0118e866b54d1a37079ee788ae595ca21b030e297a2696db2cc77661d7a407"
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
        },
        {
          "path": "hestia_witness_core.py",
@@ -627,8 +627,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "50f1e0db57d2a17e97fa53e6cb5011f6e5333b0edac4164c3ce69be2c7833503"
-+  "gt_version": "f8be482fcb70c2a4f50685c7ba69067d7548f7e158c13d4e9dc9e4d702cbea85"
+-  "gt_version": "255597ce50c2cca11ae87df95d21d21749916be80d9bd43ec30dcf7b2ade668e"
++  "gt_version": "4dba0074413c261f070ae801a28958ea1db0a37112ff17c97a4a681575cd5b61"
  }
 diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
 --- a/hooks-gt/gemini/manifest.json
@@ -637,8 +637,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d1fdbbdcde2ef43d102a2a0c7165cd66e37c39b14bde92bf32426c1909d1282a",
-+    "gt_version": "3dbdba703f3c9c42e7637b30861c2ffd82dfd6363c0bfe8a2e470f786c37d3d5",
+-    "gt_version": "8b15c9c6a91110907228303c90db97905b8f5093abf24a1605a6818ac8c4721b",
++    "gt_version": "5d07f1a5456fae66239c575c5b266ece6ca5b111e68552098aea6cbba6f64c68",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -660,8 +660,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c"
-+        "sha256": "ea0118e866b54d1a37079ee788ae595ca21b030e297a2696db2cc77661d7a407"
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
        },
        {
          "path": "hestia_witness_core.py",
@@ -669,8 +669,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
      ]
    },
    "requires": [],
--  "gt_version": "2644d35bea068ee55f810121a3126e3d636904ea936369026eb0d1bd1cf3e07f"
-+  "gt_version": "99f814fe6c4376bebba051476639f11816b5d9a3992d6f2be94194107ee0328f"
+-  "gt_version": "dd28524e5434c22956ba78f1af3de548b0f2eb44c76ed2274b98f70d7a15d707"
++  "gt_version": "7f65a3270d32da2bca1768fed4ae1bf0575e442072feca8672c8862c794c37b7"
  }
 diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 --- a/hooks-gt/kimi/manifest.json
@@ -679,8 +679,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d1fdbbdcde2ef43d102a2a0c7165cd66e37c39b14bde92bf32426c1909d1282a",
-+    "gt_version": "3dbdba703f3c9c42e7637b30861c2ffd82dfd6363c0bfe8a2e470f786c37d3d5",
+-    "gt_version": "8b15c9c6a91110907228303c90db97905b8f5093abf24a1605a6818ac8c4721b",
++    "gt_version": "5d07f1a5456fae66239c575c5b266ece6ca5b111e68552098aea6cbba6f64c68",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -702,8 +702,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c"
-+        "sha256": "ea0118e866b54d1a37079ee788ae595ca21b030e297a2696db2cc77661d7a407"
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
        },
        {
          "path": "hestia_witness_core.py",
@@ -711,8 +711,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "cef756a9ec678e97efc22550ad8c1301707a9e46fc4c87edda96ab0d64505915"
-+  "gt_version": "2d32b7673af950efd2f809ec51428d05509a0664003ac94e6c12d21a1ef5a8ff"
+-  "gt_version": "cba8a4b1ec974f938e0a3780b0ae293699d0176e6a31a123afdcc645354a7ceb"
++  "gt_version": "d62b5bdf37e8c9d73e0c5f60a22460d042786e4b842ecd31265ee946d4158c6c"
  }
 diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_gate_boundary_test.py
 --- a/plugins/_shared/seat_gate_boundary_test.py
@@ -738,7 +738,7 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
              check(f"{seat}-claim-carries-resolved-target",
                    claims and claims[0].get("resolved_targets") == [gate_file(fx, seat)], claims)
              check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
-@@ -553,8 +558,18 @@
+@@ -554,8 +559,18 @@
              forms = [
                  ("relative-write", "Write", {"file_path": base, "content": "x"}, dest),
                  ("cd-then-touch", "Bash", {"command": f"cd {dest} && touch {base}"}, None),
@@ -757,7 +757,7 @@ diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_g
              for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
                  mark = len(stub.calls)
                  ev = native(seat, tool, ti, n=n, cwd=(cwd or fx.repo) if seat == "antigravity" else cwd)
-@@ -564,6 +579,24 @@
+@@ -565,6 +580,24 @@
                  check(f"{seat}-{label}-claim-carries-resolved-location",
                        claims and want in (claims[0].get("resolved_targets") or []),
                        (want, claims and claims[0].get("resolved_targets")))
