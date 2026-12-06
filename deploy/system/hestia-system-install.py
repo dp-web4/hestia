@@ -12,12 +12,14 @@ BUNDLE is a directory made by hestia-system-stage.py as the operator. This helpe
    be owned by root or by the operator who invoked sudo. Paths are limited to bin/hestia,
    shared.builds/<engine>/<file> and hooks/<member>/<file>.
 2. INSTALLS each piece beside the live one, then flips it with a rename: the binary
-   (/usr/local/bin/hestia), the engine (/opt/hestia/shared -> shared.builds/<engine>) and the gate
-   entry files (/opt/hestia/hooks -> hooks.builds/<build>). Every installed file is root's and not
-   writable by anyone else.
+   (/usr/local/bin/hestia), the engine (/opt/hestia/shared -> shared.builds/<engine>.<stamp>) and
+   the gate entry files (/opt/hestia/hooks -> hooks.builds/<build>.<stamp>). Both trees are new on
+   every release; an existing directory is never reused. Every installed file is root's and not
+   writable by anyone else, and the engine store and every directory above it must be too.
 3. RESTARTS hestia.service and waits for the daemon to answer as the bundle's build.
-4. CHECKS that every gate entry file under /opt/hestia/hooks is root's, and that neither it nor any
-   directory above it is writable by anyone but root (guarantee 1 on #1763).
+4. CHECKS that every gate entry file under /opt/hestia/hooks and every engine file under
+   /opt/hestia/shared is root's, and that no directory above either is writable by anyone but root
+   (guarantee 1 on #1763).
 5. On any failure after the first change, ROLLS BACK by the same path: the previous binary and
    both previous links are put back and the service is restarted on them (guarantee 5).
 
@@ -305,34 +307,68 @@ def install_tree(bundle, prefix, listed, dest, destdir):
     os.replace(staging, dest)
 
 
-def engine_in_place(p, engine, listed, bundle, destdir):
-    dest = os.path.join(p.shared_builds, engine)
+def chain_problems(start, stop, destdir):
+    """Every directory from `start` up to `stop` (or "/") that someone other than root could change:
+    one not owned by root (outside --destdir), or group- or world-writable without being a root-owned
+    sticky directory. `start` is a real path, so the walk is over the directories actually used."""
+    problems = []
+    d = start
+    while True:
+        st = os.stat(d)
+        wrong_owner = (not destdir) and st.st_uid != 0
+        sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
+        writable = bool(st.st_mode & 0o022) and not sticky_root
+        if wrong_owner or writable:
+            problems.append(d)
+        if d == stop or d == "/":
+            break
+        d = os.path.dirname(d)
+    return problems
+
+
+def engine_store_protected(p, destdir):
+    """The engine store must be the configured client tree's own `shared.builds`, a real directory
+    (not a link to elsewhere), with neither it nor any directory above it writable by anyone but
+    root. Otherwise a new engine tree could be renamed away or replaced after it is checked
+    (Nova's re-review of #1788, the writable-parent and redirected-directory cases)."""
+    st = os.lstat(p.shared_builds)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise Failed(f"{p.shared_builds} is not a real directory; refusing to install an engine through it")
+    real = os.path.realpath(p.shared_builds)
+    if real != os.path.join(os.path.realpath(p.client), "shared.builds"):
+        raise Failed(f"{p.shared_builds} resolves to {real}, outside the configured client tree")
+    stop = os.path.dirname(os.path.realpath(p.client)) if destdir else "/"
+    problems = chain_problems(real, stop, destdir)
+    if problems:
+        raise Failed(f"the engine store or a directory above it is writable by others: {problems[:5]}")
+
+
+def fresh_name(base, stem):
+    """`stem`, or `stem.N` for the first N not already taken under `base`: two releases in one
+    second from one process (the tests do this) must not collide with, or touch, an earlier tree."""
+    name, n = stem, 1
+    while os.path.lexists(os.path.join(base, name)):
+        name, n = f"{stem}.{n}", n + 1
+    return name
+
+
+def engine_in_place(p, engine, listed, bundle, destdir, stamp):
+    """Install the engine into a NEW tree, `shared.builds/<engine>.<stamp>`, and return its name.
+
+    AN EXISTING ENGINE DIRECTORY IS NEVER REUSED (Nova's re-review of #1788 at 1832226f). Proving a
+    reused directory safe needs its owner, mode and ancestry and also that no one opened one of its
+    files for writing while it was writable: a descriptor opened then still writes after a chmod.
+    The stock layout copies the operator's engine with `cp -a`, so the first release would inherit
+    exactly that history. A fresh tree is written by this helper alone, root's from its first byte
+    (`put_file` creates 0600 with O_EXCL), so the only thing left to prove is the store above it.
+    The engine digest stays in the name for the reader; the daemon accepts any real directory under
+    `<client>/shared.builds` (core/src/server/gate_watch.rs, client_engine_root)."""
     os.makedirs(p.shared_builds, mode=0o755, exist_ok=True)
-    if os.path.isdir(dest):
-        # Reused only if it holds exactly this engine: every listed file, by hash, and nothing
-        # else, all root's and writable by no one else (review of #1788: a stray module in a
-        # reused engine directory would otherwise be imported by every gate).
-        want = {rel.split("/", 2)[2]: digest for rel, (digest, _) in listed.items()
-                if rel.startswith(f"shared.builds/{engine}/")}
-        owner = os.getuid() if destdir else 0
-        present = set()
-        for name in os.listdir(dest):
-            f = os.path.join(dest, name)
-            st = os.lstat(f)
-            present.add(name)
-            if (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)
-                    or st.st_uid != owner or st.st_mode & 0o022):
-                raise Failed(f"{f} in the existing engine is not a root-owned file writable by no one "
-                             "else; refusing to reuse it")
-        if present != set(want):
-            raise Failed(f"{dest} exists and holds other files than this engine "
-                         f"(extra {sorted(present - set(want))}, missing {sorted(set(want) - present)})")
-        for name, digest in want.items():
-            if sha256(os.path.join(dest, name)) != digest:
-                raise Failed(f"{dest} exists and does not hold this engine ({name}); refusing to reuse it")
-        return dest
+    engine_store_protected(p, destdir)
+    name = fresh_name(p.shared_builds, f"{engine}.{stamp}")
+    dest = os.path.join(p.shared_builds, name)
     install_tree(bundle, f"shared.builds/{engine}", listed, dest, destdir)
-    return dest
+    return name
 
 
 def restart(cmd):
@@ -378,32 +414,25 @@ def wait_for(endpoint_file, build, ready_secs):
 
 
 def gates_protected(p, destdir):
-    """Guarantee 1: every gate entry file is root's and nothing above it is writable by others."""
+    """Guarantee 1: every gate entry file, and every engine file a gate imports, is root's, and
+    nothing above either is writable by others. The engine is checked as well as the entry files
+    (Nova's re-review of #1788): a gate that loads a replaceable engine is not protected."""
     owner = os.getuid() if destdir else 0
-    stop = os.path.dirname(p.client) if destdir else "/"
-    if not os.path.lexists(p.hooks):
-        raise Failed(f"{p.hooks} is missing after the install")
-    real = os.path.realpath(p.hooks)
+    stop = os.path.dirname(os.path.realpath(p.client)) if destdir else "/"
     problems = []
-    for dirpath, dirnames, filenames in os.walk(real):
-        for name in dirnames + filenames:
-            full = os.path.join(dirpath, name)
-            st = os.lstat(full)
-            if stat.S_ISLNK(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
-                problems.append(full)
-    d = real
-    while True:
-        st = os.stat(d)
-        wrong_owner = (not destdir) and st.st_uid != 0
-        sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
-        writable = bool(st.st_mode & 0o022) and not sticky_root
-        if wrong_owner or writable:
-            problems.append(d)
-        if d == stop or d == "/":
-            break
-        d = os.path.dirname(d)
+    for link in (p.hooks, p.shared):
+        if not os.path.lexists(link):
+            raise Failed(f"{link} is missing after the install")
+        real = os.path.realpath(link)
+        for dirpath, dirnames, filenames in os.walk(real):
+            for name in dirnames + filenames:
+                full = os.path.join(dirpath, name)
+                st = os.lstat(full)
+                if stat.S_ISLNK(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+                    problems.append(full)
+        problems += chain_problems(real, stop, destdir)
     if problems:
-        raise Failed(f"gate entry files or their directories are not protected: {problems[:5]}")
+        raise Failed(f"gate entry files, the engine, or their directories are not protected: {problems[:5]}")
 
 
 def deploy_record(p, m, listed):
@@ -487,17 +516,20 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
     prev["installed"] = open(record, encoding="utf-8").read() if os.path.isfile(record) else None
 
     changed = False
+    made = []  # trees THIS run wrote; the only ones an early failure removes
+    stamp = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.{os.getpid()}"
     try:
-        engine_in_place(p, engine, listed, bundle, destdir)
-        # BUILD TREES ARE IMMUTABLE (Nova's review of #1788). Each install stages a NEW directory,
-        # so reinstalling the build that is live never touches the tree the live link points at,
-        # and every live or rollback target survives until the transaction commits.
-        hooks_name = f"{build}.{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.{os.getpid()}"
-        hooks_dest = os.path.join(p.hooks_builds, hooks_name)
+        # BUILD TREES ARE IMMUTABLE (Nova's reviews of #1788). Each install stages a NEW directory
+        # for the engine and for the gate entry files, so reinstalling the build that is live never
+        # touches a tree a live link points at, nothing installed is a directory this helper did
+        # not write, and every live or rollback target survives until the transaction commits.
+        engine_name = engine_in_place(p, engine, listed, bundle, destdir, stamp)
+        made.append(os.path.join(p.shared_builds, engine_name))
         os.makedirs(p.hooks_builds, mode=0o755, exist_ok=True)
-        if os.path.lexists(hooks_dest):
-            raise Failed(f"{hooks_dest} already exists; refusing to touch it")
+        hooks_name = fresh_name(p.hooks_builds, f"{build}.{stamp}")
+        hooks_dest = os.path.join(p.hooks_builds, hooks_name)
         install_tree(bundle, "hooks", listed, hooks_dest, destdir)
+        made.append(hooks_dest)
         # The binary is staged and verified here too, before anything live changes, so a swap
         # of bin/hestia after verification is a refusal, not a rollback.
         os.makedirs(os.path.dirname(p.bin), exist_ok=True)
@@ -505,7 +537,7 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
                  expect_sha256=listed["bin/hestia"][0])
         changed = True
         os.replace(p.bin + ".staged", p.bin)
-        flip_link(p.shared, f"shared.builds/{engine}")
+        flip_link(p.shared, f"shared.builds/{engine_name}")
         flip_link(p.hooks, f"hooks.builds/{hooks_name}")
         write_json(p.current_build, deploy_record(p, m, listed), destdir)
         log(f"installed {build}: binary, engine {engine}, gate entry files for {', '.join(m.get('members') or [])}")
@@ -514,7 +546,7 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
         gates_protected(p, destdir)
         # The release record is part of the transaction (Nova's review): a failure writing it
         # rolls everything back, and the rollback restores the previous record too.
-        entry = {"build": build, "engine_digest": engine, "hooks_tree": hooks_name,
+        entry = {"build": build, "engine_digest": engine, "engine_tree": engine_name, "hooks_tree": hooks_name,
                  "manifest_sha256": m["_verified_manifest_sha256"],
                  "installed_at": int(time.time()), "previous": prev["build"],
                  "operator_uid": os.environ.get("SUDO_UID") or os.getuid()}
@@ -523,9 +555,12 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
         if not changed:
             if os.path.lexists(p.bin + ".staged"):
                 os.unlink(p.bin + ".staged")
-            staged_tree = locals().get("hooks_dest")
-            if staged_tree and os.path.isdir(staged_tree) and staged_tree != os.path.realpath(p.hooks):
-                shutil.rmtree(staged_tree, ignore_errors=True)
+            # Only trees this run wrote are removed (not one that already stood at a name this
+            # run chose), and never one a live link resolves to.
+            live = {os.path.realpath(p.hooks), os.path.realpath(p.shared)}
+            for staged_tree in made:
+                if os.path.isdir(staged_tree) and not os.path.islink(staged_tree) and staged_tree not in live:
+                    shutil.rmtree(staged_tree, ignore_errors=True)
             raise Failed(f"{e} (nothing live was changed)")
         log(f"FAILED: {e}; rolling back")
         rollback(p, prev, restart_cmd, ready_secs, destdir)
@@ -541,7 +576,7 @@ def apply(p, bundle, m, listed, restart_cmd, ready_secs, destdir):
         housekeeping.append(f"history.jsonl not appended: {e}")
     try:
         prune(p, keep_hooks={hooks_name, (prev["hooks"] or "").split("/")[-1]},
-              keep_engines={engine, (prev["shared"] or "").split("/")[-1]})
+              keep_engines={engine_name, (prev["shared"] or "").split("/")[-1]})
     except OSError as e:
         housekeeping.append(f"old builds not pruned: {e}")
     for h in housekeeping:
@@ -609,8 +644,8 @@ def main(argv=None):
     print(f"bundle {bundle}\n  build {m['build']}, engine {m['engine_digest']}, {len(listed)} files, "
           f"members {', '.join(m.get('members') or [])}")
     print(f"plan:\n  {p.bin}  <- bin/hestia (previous kept as {p.prev_bin})"
-          f"\n  {p.shared} -> shared.builds/{m['engine_digest']}"
-          f"\n  {p.hooks} -> hooks.builds/{m['build']}"
+          f"\n  {p.shared} -> shared.builds/{m['engine_digest']}.<stamp> (a new tree; none is reused)"
+          f"\n  {p.hooks} -> hooks.builds/{m['build']}.<stamp>"
           f"\n  restart: {' '.join(restart_cmd)}; wait for the daemon to answer as {m['build']}"
           f"\n  check: every gate entry file root's and not writable by others; roll back on any failure")
     if not a.apply:

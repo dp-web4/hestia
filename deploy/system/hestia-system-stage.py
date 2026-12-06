@@ -140,6 +140,11 @@ def main(argv=None):
         "members": sorted(members),
         "files": rows,
     }
+    # makedirs' mode is masked by the umask, so under the common 0002 every subdirectory came out
+    # 0775 and the root step refused the whole bundle as group-writable. Set them explicitly.
+    for dirpath, dirnames, _ in os.walk(root):
+        for d in dirnames:
+            os.chmod(os.path.join(dirpath, d), 0o755)
     mpath = os.path.join(root, "MANIFEST.json")
     with open(mpath, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)

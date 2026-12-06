@@ -154,8 +154,8 @@ def main():
           os.readlink(hooks).startswith("hooks.builds/v0.4.0-rc.1-1-gaaaaaaa.")
           and os.path.isfile(os.path.join(hooks, "claude-code", "pre_tool_use.py")))
     first_tree = os.readlink(hooks)
-    check("install: /opt/hestia/shared is a link to the engine build",
-          os.readlink(os.path.join(dest, "opt/hestia/shared")) == f"shared.builds/{m1['engine_digest']}")
+    check("install: /opt/hestia/shared is a link to a NEW tree of the engine build",
+          os.readlink(os.path.join(dest, "opt/hestia/shared")).startswith(f"shared.builds/{m1['engine_digest']}."))
     gate = os.path.join(hooks, "antigravity", "pre_tool_use.py")
     check("install: gate files are not writable by group or others", (os.stat(gate).st_mode & 0o022) == 0)
     cb = json.load(open(os.path.join(dest, "var/lib/hestia/current-build.json")))
@@ -243,19 +243,133 @@ def main():
               "nothing live was changed" in out and os.readlink(hooks) == live_hooks
               and open(bin_path, "rb").read() == live_bin and not os.path.lexists(bin_path + ".staged"), out)
 
-    # A reused engine directory must hold exactly the engine: a stray module is refused.
-    engine_dir = os.path.join(dest, "opt/hestia/shared.builds",
-                              os.readlink(os.path.join(dest, "opt/hestia/shared")).split("/")[-1])
+    # A stray module in the LIVE engine tree is never carried into a release: the engine is installed
+    # into a new tree, so the next release's gates cannot import it.
+    engine_dir = os.path.realpath(os.path.join(dest, "opt/hestia/shared"))
     stray = os.path.join(engine_dir, "stray_module.py")
     with open(stray, "w") as fh:
         fh.write("print('imported by every gate')\n")
     os.chmod(stray, 0o644)
     b7, d7, _ = stage(tmp, "v0.4.0-rc.7-1-g1111111")
     r = install(b7, d7, "--apply")
-    check("engine reuse: a stray file in the existing engine directory is refused",
-          r.returncode == 1 and "other files than this engine" in r.stderr and os.readlink(hooks) == live_hooks,
-          r.stdout + r.stderr)
+    new_engine = os.path.realpath(os.path.join(dest, "opt/hestia/shared"))
+    check("engine: a stray file in the live engine tree is not in the next release's engine",
+          r.returncode == 0 and new_engine != engine_dir
+          and not os.path.exists(os.path.join(new_engine, "stray_module.py")), r.stdout + r.stderr)
     os.unlink(stray)
+    live_hooks = os.readlink(hooks)
+
+    # ---- Nova's re-review of #1788 at 1832226f: an existing engine directory was reused without
+    # proving it and its ancestry write-protected. Each of the four probes, and the control.
+    builds = os.path.join(dest, "opt/hestia/shared.builds")
+    shared_link = os.path.join(dest, "opt/hestia/shared")
+
+    def engine_files_protected(tree):
+        return all((os.lstat(os.path.join(tree, f)).st_mode & 0o022) == 0 for f in os.listdir(tree)) \
+            and (os.lstat(tree).st_mode & 0o022) == 0
+
+    # (control) a normal 0755 engine directory under a 0755 store: the release installs.
+    bc, dc, _ = stage(tmp, "v0.4.0-rc.13-1-g6666666")
+    r = install(bc, dc, "--apply")
+    check("Nova P2 control: a normal store and engine install",
+          r.returncode == 0 and engine_files_protected(os.path.realpath(shared_link)), r.stdout + r.stderr)
+
+    # (1) a 0777 directory at the engine's own name, holding exactly the engine's files 0644: it is
+    # NOT reused; the release installs a fresh 0755 tree and the link never resolves to the 0777 one.
+    bw, dw, _ = stage(tmp, "v0.4.0-rc.14-1-g7777777")
+    mw = json.load(open(os.path.join(bw, "MANIFEST.json")))
+    planted = os.path.join(builds, mw["engine_digest"])
+    shutil.rmtree(planted, ignore_errors=True)
+    shutil.copytree(os.path.join(bw, "shared.builds", mw["engine_digest"]), planted)
+    for f in os.listdir(planted):
+        os.chmod(os.path.join(planted, f), 0o644)
+    os.chmod(planted, 0o777)
+    r = install(bw, dw, "--apply")
+    active = os.path.realpath(shared_link)
+    check("Nova P2 (1): a writable engine directory with matching files is not reused",
+          r.returncode == 0 and active != os.path.realpath(planted) and engine_files_protected(active),
+          (r.stdout + r.stderr, active))
+    shutil.rmtree(planted)
+    live_hooks, live_shared = os.readlink(hooks), os.readlink(shared_link)
+    live_bin = open(bin_path, "rb").read()
+
+    def refused_nothing_changed(r):
+        return (r.returncode == 1 and "nothing live was changed" in r.stderr
+                and os.readlink(hooks) == live_hooks and os.readlink(shared_link) == live_shared
+                and open(bin_path, "rb").read() == live_bin)
+
+    # (2) a 0777 engine store (shared.builds): refused before anything live changes, and the
+    # tree this run would have written is not left behind.
+    bp, dp_, _ = stage(tmp, "v0.4.0-rc.15-1-g8888888")
+    before = set(os.listdir(builds))
+    os.chmod(builds, 0o777)
+    r = install(bp, dp_, "--apply")
+    os.chmod(builds, 0o755)
+    check("Nova P2 (2): a writable engine store is refused, nothing live changed",
+          refused_nothing_changed(r) and "writable by others" in r.stderr
+          and set(os.listdir(builds)) == before, r.stdout + r.stderr)
+
+    # (2b) a 0777 directory ABOVE the store, with the store itself 0755: refused the same way.
+    os.chmod(os.path.join(dest, "opt/hestia"), 0o777)
+    r = install(bp, dp_, "--apply")
+    os.chmod(os.path.join(dest, "opt/hestia"), 0o755)
+    check("Nova P2 (2b): a writable directory above the engine store is refused",
+          refused_nothing_changed(r) and "writable by others" in r.stderr, r.stdout + r.stderr)
+
+    # (3) the store redirected outside the configured client tree by a symlink: refused.
+    outside = os.path.join(tmp, "outside-builds")
+    os.rename(builds, outside)
+    os.symlink(outside, builds)
+    live_shared_real = os.path.realpath(shared_link)
+    r = install(bp, dp_, "--apply")
+    os.unlink(builds)
+    os.rename(outside, builds)
+    check("Nova P2 (3): an engine store redirected by a link is refused",
+          r.returncode == 1 and "nothing live was changed" in r.stderr and "not a real directory" in r.stderr
+          and os.readlink(hooks) == live_hooks, (r.stdout + r.stderr, live_shared_real))
+
+    # (4) the stock layout-to-helper path: the operator's engine directory is 0777 at the engine's
+    # own name, the layout copies it with `cp -a` (mode kept), and the FIRST release must not use it.
+    import importlib.util as _ilu
+    lspec = _ilu.spec_from_file_location("slt", os.path.join(HERE, "system_layout_test.py"))
+    slt = _ilu.module_from_spec(lspec)
+    lspec.loader.exec_module(slt)
+    from pathlib import Path
+    ltmp = os.path.join(tmp, "layout")
+    os.makedirs(ltmp, mode=0o755)
+    ldest = os.path.join(ltmp, "dest")
+    lhome = Path(ltmp) / "op" / ".hestia"
+    slt.make_old_home(lhome, Path(ldest) / "opt/hestia")
+    b16, d16, _ = stage(tmp, "v0.4.0-rc.16-1-g9999999")
+    m16 = json.load(open(os.path.join(b16, "MANIFEST.json")))
+    op_engine = lhome / "shared.builds" / m16["engine_digest"]
+    shutil.copytree(os.path.join(b16, "shared.builds", m16["engine_digest"]), op_engine)
+    os.chmod(op_engine, 0o777)
+    os.unlink(lhome / "shared")
+    os.symlink(f"shared.builds/{m16['engine_digest']}", lhome / "shared")
+    lay = subprocess.run(["bash", os.path.join(HERE, "hestia-system-layout.sh"), "--from", str(lhome),
+                          "--operator", "op", "--destdir", ldest, "--apply"], capture_output=True, text=True)
+    copied = os.path.join(ldest, "opt/hestia/shared.builds", m16["engine_digest"])
+    lstore = os.path.join(ldest, "opt/hestia/shared.builds")
+    check("Nova P2 (4) layout: the copied store and engine are not group- or world-writable (cp -a kept 0777)",
+          lay.returncode == 0 and (os.stat(lstore).st_mode & 0o777) == 0o755
+          and (os.stat(copied).st_mode & 0o022) == 0,
+          lay.stdout[-800:] + lay.stderr[-800:])
+    # The helper must not depend on that: loosen the copied engine again (an older layout, or a
+    # change after it), and the first release must still not use it.
+    os.chmod(copied, 0o777)
+    with open(os.path.join(ldest, "opt/hestia/endpoint"), "w") as f:
+        f.write(f"http://127.0.0.1:{srv.server_address[1]}/mcp\n")
+    os.makedirs(os.path.join(ldest, "usr/local/bin"), mode=0o755, exist_ok=True)
+    lbin = os.path.join(ldest, "usr/local/bin/hestia")
+    lrestart = f"{lbin} --version | sed -e 's/.*(//' -e 's/).*//' > {state}"
+    r = run(INSTALL, b16, "--expect", d16, "--destdir", ldest, "--restart-cmd", lrestart,
+            "--ready-secs", "4", "--apply")
+    lactive = os.path.realpath(os.path.join(ldest, "opt/hestia/shared"))
+    check("Nova P2 (4): the first release after the stock layout installs a fresh engine, not the copied 0777 one",
+          r.returncode == 0 and lactive != os.path.realpath(copied) and engine_files_protected(lactive),
+          (r.stdout[-800:] + r.stderr[-800:], lactive))
+    subprocess.run(["sh", "-c", restart_ok])
 
     # ---- Nova's review of #1788 at da1e3f6c: five findings, each reproduced here --------------------
     live_tree = os.readlink(hooks)
