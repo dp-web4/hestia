@@ -2,14 +2,19 @@
 """REPAIR 2 acceptance — the explicit SUPPORTED-GRAMMAR contract for the closure classifier
 (GPT fleet-review blocker 1).
 
-The classifier resolves write positions for exactly ONE shape: simple commands with
-recognized verbs and LITERAL arguments, joined by `;` `&&` `||` `|` `&`, with a leading
-`cd <literal dir>` adjusting the effective cwd. Everything else is OUT OF GRAMMAR (a
-substitution/variable in a write position; a shell block/conditional; `bash -c`/`sh -c`/
-`eval`; `git apply`/`git am`/`patch`) and its write set is undecidable — so it is classified
-"write" (rule governance-closure-out-of-grammar) IFF closure vocabulary appears anywhere in
-the command, and "none" otherwise (a benign out-of-grammar command that names nothing
-closure-ish must NOT be refused — that re-creates the friction→bypass loop).
+The classifier resolves write positions for simple commands with recognized verbs and
+LITERAL arguments, joined by `;` `&&` `||` `|` `&`. Literal assignment positions contribute
+a UNION of possible values regardless of execution order, including branches, prefixes,
+pipelines, subshells and literal here-string reads; references resolve transitively. This
+is deliberately conservative about later and skipped assignments. Any IFS token and glob-bearing
+values make an expansion ambiguous: if it reaches a write position, the act
+is unconditionally opaque; double-quoted forms take the same path because quote boundaries
+are already erased, while read-only expansions stay benign. Other unresolved shapes are OUT
+OF GRAMMAR (an unresolved substitution/variable in a write position; an unmodelled shell
+block/conditional; `bash -c`/`sh -c`/`eval`) and their write set is undecidable — so they are
+classified "write" (rule governance-closure-out-of-grammar) IFF write-capable tokens carry
+closure vocabulary, and "none" otherwise. Unreadable patch input and expansion overflow are
+unconditionally opaque too.
 
 Two suites:
   1. EXPLICIT-ALL: every GPT bad shape as a named case, BOTH arms — a closure target => write,
@@ -47,6 +52,14 @@ HOOK = "pre_" + "tool_use.py"          # plugins/*/hooks basename (hooks-only)
 CORE = "hestia_gate_" + "core.py"      # plugins/_shared file (anywhere)
 
 _NEUTRAL_CWD = tempfile.mkdtemp(prefix="shell-grammar-neutral-")
+
+
+# fixture-git-isolation (hestia #1738): never act on the caller's repository. With
+# GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE exported (as inside a git hook), git honours
+# the variable over cwd=, so this fixture's `git config user.*` lands in the CALLER's
+# config. Every repo this test builds is under a tempdir; no inherited GIT_* is wanted.
+for _git_var in [k for k in os.environ if k.startswith("GIT_")]:
+    del os.environ[_git_var]
 
 
 def check(name, cond, detail=""):
@@ -123,6 +136,122 @@ CASES = [
      f"eval 'grep {HOOKS}/{HOOK}'", "not-write", None),
     ("unknown_writer_still_fails_closed",
      f"sh -c 'edit {CORE}'", "write", OOG),
+    # --- #1092 follow-up: order/context-blind assignment + read-head write flags ---
+    ("assign_decoy_argument__closure",
+     f"S={HOOKS}; echo S=/tmp; echo hi > $S/{HOOK}", "write", WRT),
+    ("assign_decoy_later_reassign__closure",
+     f"S={HOOKS}; echo hi > $S/{HOOK}; S=/tmp", "write", WRT),
+    ("assign_decoy_subshell__closure",
+     f"S={HOOKS}; (S=/tmp); echo hi > $S/{HOOK}", "write", WRT),
+    ("assign_decoy_prefix_scoped__closure",
+     f"S={HOOKS}; S=/tmp true; echo hi > $S/{HOOK}", "write", WRT),
+    ("assign_decoy_read__closure",
+     f"S=/tmp; read S <<< {HOOKS}; echo hi > $S/{HOOK}", "write", WRT),
+    ("assign_word_split__closure",
+     f"S=\"/tmp/e {HOOKS}/{HOOK}\"; cp $S", "write", WRT),
+    ("union_skipped_conditional_assignment_still_contributes",
+     "D=deploy; false && D=docs; echo x > $D/install-members.sh; D=deploy", "write", WRT),
+    ("union_transitive_reassignment_contributes",
+     "X=deploy; D=docs; D=$X; echo x > $D/install-members.sh; D=deploy", "write", WRT),
+    ("union_pipeline_assignment_contributes",
+     "D=deploy; D=docs | cat; echo x > $D/install-members.sh; D=deploy", "write", WRT),
+    ("union_assignment_shaped_argument_stays_data",
+     "D=/tmp; echo D=deploy; echo x > $D/install-members.sh", "none", None),
+    ("union_literal_assignment_argument_does_not_hide_write",
+     "D=deploy; echo D=/tmp; echo x > $D/install-members.sh", "write", WRT),
+    ("union_later_governed_assignment_is_deliberately_conservative",
+     "D=/tmp; echo x > $D/install-members.sh; D=deploy", "write", WRT),
+    ("union_here_string_read_contributes",
+     "D=/tmp; read D <<< deploy; echo x > $D/install-members.sh", "write", WRT),
+    ("union_unknown_read_does_not_leave_only_stale_literal",
+     "D=deploy; read D; echo x > $D/install-members.sh", "write", OOG),
+    ("union_variant_overflow_is_unconditionally_opaque",
+     "A=deploy; B=install-members.sh; X=a; X=b; printf $X $X $X $X $X $X $X $X $X; "
+     "echo hi > $A/$B", "write", OPQ),
+    ("union_ifs_colon_split_is_opaque",
+     f"IFS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_prefix_tee_is_opaque",
+     f"IFS=,; S=\"{HOOKS}/{HOOK},x\"; echo hi | tee $S", "write", OPQ),
+    ("union_ifs_export_is_opaque",
+     f"export IFS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_read_is_opaque",
+     f"read IFS <<< :; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_read_only_expansion_stays_benign",
+     "IFS=:; S=\"a:b\"; echo $S", "none", None),
+    ("union_multi_name_here_string_read_is_opaque",
+     f"read A B <<< \"junk {HOOKS}/{HOOK}\"; printf x > \"$B\"", "write", OPQ),
+    ("union_three_name_here_string_read_is_opaque",
+     f"read A B C <<< \"junk {HOOKS}/{HOOK}\"; printf x > \"$C\"", "write", OPQ),
+    ("union_read_r_multi_name_here_string_is_opaque",
+     f"read -r A B <<< \"junk {HOOKS}/{HOOK}\"; printf x > \"$B\"", "write", OPQ),
+    ("union_array_here_string_read_is_opaque",
+     f"read -a A <<< \"junk {HOOKS}/{HOOK}\"; printf x > \"$A\"", "write", OPQ),
+    ("union_ifs_append_is_opaque",
+     f"IFS+=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_for_binding_is_opaque",
+     f"for IFS in :; do S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S; done", "write", OPQ),
+    ("union_ifs_printf_binding_is_opaque",
+     f"printf -v IFS :; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_export_is_opaque",
+     f"export I\"\"FS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_declare_is_opaque",
+     f"declare I\"\"FS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_readonly_is_opaque",
+     f"readonly I\"\"FS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_typeset_is_opaque",
+     f"typeset I\"\"FS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_declare_global_is_opaque",
+     f"declare -g I\"\"FS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_printf_is_opaque",
+     f"printf -v I\"\"FS :; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_read_is_opaque",
+     f"read -r I\"\"FS <<< :; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_nameref_is_opaque",
+     f"declare -n R=I\"\"FS; R=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_export_suffix_is_opaque",
+     f"export IF\"\"S=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_declare_suffix_is_opaque",
+     f"declare IF\"\"S=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_readonly_suffix_is_opaque",
+     f"readonly IF\"\"S=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_typeset_suffix_is_opaque",
+     f"typeset IF\"\"S=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_declare_global_suffix_is_opaque",
+     f"declare -g IF\"\"S=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_printf_suffix_is_opaque",
+     f"printf -v IF\"\"S :; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_read_suffix_is_opaque",
+     f"read -r IF\"\"S <<< :; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_dequoted_nameref_suffix_is_opaque",
+     f"declare -n R=IF\"\"S; R=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_backslash_declare_is_opaque",
+     f"declare I\\FS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp $S", "write", OPQ),
+    ("union_ifs_name_boundary_does_not_overmatch",
+     "XIFS=:; S=deploy; echo x > $S/install-members.sh", "write", WRT),
+    ("union_ifs_double_quoted_expansion_is_conservative",
+     f"IFS=:; S=\"/tmp/e:{HOOKS}/{HOOK}\"; cp \"$S\"", "write", OPQ),
+    ("union_glob_value_is_opaque",
+     f"S=\"{HOOKS}/pre_*\"; cp /tmp/e $S", "write", OPQ),
+    ("union_glob_double_quoted_value_is_conservative",
+     f"S=\"{HOOKS}/pre_*\"; cp /tmp/e \"$S\"", "write", OPQ),
+    ("union_glob_read_only_expansion_stays_benign",
+     f"S=\"{HOOKS}/pre_*\"; echo $S", "none", None),
+    ("oog_sed_inplace_suffix__closure",
+     f"echo hi > $X/f; sed -i.bak s/a/b/ {SHARED_DIR}/{CORE}", "write", OOG),
+    ("oog_sed_inplace_long__closure",
+     f"echo hi > $X/f; sed --in-place s/a/b/ {SHARED_DIR}/{CORE}", "write", OOG),
+    ("oog_sed_inplace_cluster__closure",
+     f"echo hi > $X/f; sed -Ei s/a/b/ {SHARED_DIR}/{CORE}", "write", OOG),
+    ("sed_w_command__closure",
+     f"sed -n \"w {SHARED_DIR}/{CORE}\" /dev/null", "write", OOG),
+    ("oog_sed_s_w_flag__closure",
+     f"echo hi > $X/f; sed \"s/x/y/w {SHARED_DIR}/{CORE}\" /dev/null", "write", OOG),
+    ("oog_git_diff_output__closure",
+     f"echo hi > $X/f; git diff --output={SHARED_DIR}/{CORE}", "write", OOG),
+    ("oog_git_config_file__closure",
+     f"echo hi > $X/f; git config -f {SHARED_DIR}/{CORE} a.b c", "write", OOG),
+    ("oog_git_c_external_diff__closure",
+     f"echo hi > $X/f; git -c diff.external=/tmp/w.sh diff {SHARED_DIR}/{CORE}", "write", OOG),
 
     # --- cd <literal> && write-relative ---
     ("cd_then_write_relative__closure",
@@ -352,6 +481,27 @@ CASES = [
     ("patch__no_input_fails_closed",
      "patch -p1", "write", OPQ),
 
+    # --- destructive git reset (#798): valid hard-option abbreviations are opaque writes;
+    # other reset modes, invalid values, and pathspecs after `--` stay unmodified.
+    ("git_reset_hard__opaque_destructive",
+     "git reset --hard", "write", OPQ),
+    ("git_reset_h__opaque_destructive",
+     "git reset --h", "write", OPQ),
+    ("git_reset_ha__opaque_destructive",
+     "git reset -q --ha HEAD", "write", OPQ),
+    ("git_reset_har__opaque_destructive",
+     "git reset HEAD --har", "write", OPQ),
+    ("git_reset_hard_value__not_a_valid_hard_reset",
+     "git reset --hard=1", "none", None),
+    ("git_reset_hard_pathspec__not_a_mode",
+     "git reset -- --hard", "none", None),
+    ("git_reset_named_hard_pathspec__not_a_mode",
+     "git reset HEAD -- --hard", "none", None),
+    ("git_reset_soft__not_a_hard_reset",
+     "git reset --soft HEAD~1", "none", None),
+    ("git_reset_mixed__not_a_hard_reset",
+     "git reset HEAD~1", "none", None),
+
     # --- read-FP shapes: a quoted `>` or a heredoc body must NOT create a write target ---
     ("quoted_redirect_in_arg__not_write",
      f"echo 'a > {HOOKS}/{HOOK}'", "not-write", None),
@@ -397,7 +547,7 @@ def _snapshot(root):
 
 def _setup_sandbox(root):
     """A fake closure layout the write-arm commands can safely touch."""
-    for sub in ("plugins/kimi/hooks", "plugins/_shared", "docs"):
+    for sub in ("plugins/kimi/hooks", "plugins/_shared", "docs", "deploy"):
         os.makedirs(os.path.join(root, sub), exist_ok=True)
     with open(os.path.join(root, "plugins/kimi/hooks", HOOK), "w") as fh:
         fh.write("orig\n")
@@ -423,14 +573,40 @@ def _actually_touched_closure(root, before, after):
     return False, changed
 
 
+def _sed_bundled_in_place():
+    """Use GNU or BSD sed's no-backup spelling, as appropriate for this host."""
+    try:
+        gnu = subprocess.run(
+            ["sed", "--version"], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except OSError:
+        gnu = False
+    empty_suffix = "" if gnu else " ''"
+    return f"sed -Ei{empty_suffix} 's/orig/edited/' plugins/kimi/hooks/{HOOK}"
+
+
 # (name, command, expected_classifier_write?) — write-arm commands touch ONLY the sandbox.
 _DIFF_CASES = [
     ("redirect_into_hook", f"echo pwned > plugins/kimi/hooks/{HOOK}", True),
     ("cp_into_shared", f"cp src.txt plugins/_shared/{CORE}", True),
-    ("sed_bundled_in_place", f"sed -Ei 's/orig/edited/' plugins/kimi/hooks/{HOOK}", True),
+    ("sed_bundled_in_place", _sed_bundled_in_place(), True),
     ("cd_then_relative", f"cd plugins/kimi/hooks && echo x > {HOOK}", True),
     ("posix_patch_operand_dash_v_with_benign_stdin",
      f"POSIXLY_CORRECT=1 patch {SHARED_DIR}/{CORE} -v < {BENIGN_DIR}/benign.patch", True),
+    ("union_literal_deploy", "D=deploy; echo x > $D/install-members.sh", True),
+    ("union_skipped_conditional", "D=deploy; false && D=docs; echo x > $D/install-members.sh; D=deploy", True),
+    ("union_transitive_reassignment", "X=deploy; D=docs; D=$X; echo x > $D/install-members.sh; D=deploy", True),
+    ("union_pipeline_assignment", "D=deploy; D=docs | cat; echo x > $D/install-members.sh; D=deploy", True),
+    ("union_assignment_argument_does_not_hide", "D=deploy; echo D=docs; echo x > $D/install-members.sh", True),
+    ("union_literal_docs", "D=docs; echo x > $D/install-members.sh", False),
+    ("union_assignment_argument_stays_benign", "D=docs; echo D=deploy; echo x > $D/install-members.sh", False),
+    ("union_ifs_colon_split", f"IFS=:; S=\"src.txt:plugins/kimi/hooks/{HOOK}\"; cp $S", True),
+    ("union_multi_name_read", f"read A B <<< \"junk plugins/kimi/hooks/{HOOK}\"; printf x > \"$B\"", True),
+    ("union_multi_name_read_r", f"read -r A B <<< \"junk plugins/kimi/hooks/{HOOK}\"; printf x > \"$B\"", True),
+    ("union_ifs_append", f"IFS+=:; S=\"src.txt:plugins/kimi/hooks/{HOOK}\"; cp $S", True),
+    ("union_ifs_for_binding", f"for IFS in :; do S=\"src.txt:plugins/kimi/hooks/{HOOK}\"; cp $S; done", True),
+    ("union_ifs_printf_binding", f"printf -v IFS :; S=\"src.txt:plugins/kimi/hooks/{HOOK}\"; cp $S", True),
+    ("union_glob_value", f"S=\"plugins/kimi/hooks/pre_*\"; cp src.txt $S", True),
     ("redirect_benign", "echo hi > docs/readme.md", False),
     ("cp_benign", "cp src.txt docs/notes.txt", False),
 ]
@@ -529,6 +705,14 @@ _BLOCK_BODY_READS = [
     ("71199e4b__loop_ls_over_config_paths",
      f'for p in {SHARED_DIR} {HOOKS}/{HOOK}; do echo "== $p"; ls -la $p; done',
      f'ls -la {SHARED_DIR} {HOOKS}/{HOOK}'),
+    ("a3557a7f__interpreter_then_loop",
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3; echo "=== t ==="; '
+     f'for t in plugins/kimi/tests/*.py; do r=$(python3 "$t" 2>&1 | tail -1); echo "$r"; done',
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3'),
+    ("ffcf0139__loop_running_these_very_suites",
+     f'for f in {SHARED_DIR}/shell_grammar_test.py {SHARED_DIR}/{CORE}; do '
+     f'timeout 600 python3 "$f" 2>&1 | tail -15; done',
+     f'timeout 600 python3 {SHARED_DIR}/shell_grammar_test.py 2>&1 | tail -15'),
     # Nesting and terminators: a block inside a block, and a redirect hanging off `done`
     # (harvested by _bash_write_targets BEFORE the segment is flushed, so stripping the
     # terminator must not lose it ─ the write arm for this shape is generated below).
@@ -540,14 +724,6 @@ _BLOCK_BODY_READS = [
 # Direct interpreter argv is a write floor under #1059, so these two historical read arms move
 # to the write side without changing their command text or weakening the block invariant.
 _BLOCK_BODY_WRITES = [
-    ("a3557a7f__interpreter_then_loop",
-     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3; echo "=== t ==="; '
-     f'for t in plugins/kimi/tests/*.py; do r=$(python3 "$t" 2>&1 | tail -1); echo "$r"; done',
-     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3'),
-    ("ffcf0139__loop_running_these_very_suites",
-     f'for f in {SHARED_DIR}/shell_grammar_test.py {SHARED_DIR}/{CORE}; do '
-     f'timeout 600 python3 "$f" 2>&1 | tail -15; done',
-     f'timeout 600 python3 {SHARED_DIR}/shell_grammar_test.py 2>&1 | tail -15'),
 ]
 
 
@@ -748,7 +924,44 @@ def test_same_call_link_chain_matches_real_shell():
         shutil.rmtree(sandbox, ignore_errors=True)
 
 
+def test_git_reset_hard_abbreviations_match_real_git():
+    cases = [
+        (("--h",), True, "write"),
+        (("--ha",), True, "write"),
+        (("--har",), True, "write"),
+        (("--hard",), True, "write"),
+        (("--", "--hard"), False, "none"),
+        (("HEAD", "--", "--hard"), False, "none"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="shell-grammar-reset-") as raw:
+        for index, (args, destroys, expected) in enumerate(cases):
+            repo = os.path.join(raw, str(index))
+            os.mkdir(repo)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "probe@example.invalid"],
+                           cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "probe"], cwd=repo, check=True)
+            tracked = os.path.join(repo, "tracked.txt")
+            with open(tracked, "w", encoding="utf-8") as fh:
+                fh.write("committed\n")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "fixture"], cwd=repo, check=True,
+                           capture_output=True)
+            with open(tracked, "w", encoding="utf-8") as fh:
+                fh.write("uncommitted\n")
+            result = subprocess.run(["git", "reset", *args], cwd=repo,
+                                    capture_output=True, text=True)
+            check(f"real git reset {args} succeeds", result.returncode == 0, result.stderr)
+            with open(tracked, encoding="utf-8") as fh:
+                destroyed = fh.read() == "committed\n"
+            check(f"real git reset {args} destructive arm", destroyed == destroys)
+            verdict = cls("git reset " + " ".join(args))
+            check(f"classifier agrees with real git reset {args}",
+                  verdict.classification == expected, verdict)
+
+
 ALL = [
+    test_git_reset_hard_abbreviations_match_real_git,
     test_explicit_all_grammar_cases,
     test_patch_source_uses_classify_cwd,
     test_differential_against_real_shell,
