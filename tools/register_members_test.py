@@ -2914,6 +2914,50 @@ def test_hooks_root_an_explicit_stale_target_list_still_refuses():
         assert json.loads(r.stdout)["status"] == "refused", r.stdout
         assert cfg.read_bytes() == before
 
+
+def _installer_json_reader(home: Path, expects: Path) -> list[str]:
+    """install-members.sh's OWN registration reader, run verbatim (the heredoc after `reg_out=`),
+    against a home: its `basename<TAB>path` lines."""
+    sh = (REPO / "deploy" / "install-members.sh").read_text()
+    start = sh.index("<<'PY'\n", sh.index('reg_out="$(python3 - "$expects"')) + len("<<'PY'\n")
+    src = sh[start:sh.index("\nPY\n", start)]
+    e = dict(os.environ, HOME=str(home))
+    r = subprocess.run([sys.executable, "-", str(expects)], input=src, capture_output=True, text=True, env=e)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def test_antigravity_witness_target_is_the_file_not_the_file_and_its_semicolon():
+    """#1815: antigravity's witness line is `.../witness.py; printf '%s' '{}'`. A whitespace split
+    read its target as `witness.py;`, so the plan named a file that never exists, install-members.sh
+    keyed it under a basename no member file has, and the witness stayed PENDING on every deploy
+    while the deploy summary said hooks=ok. Plan, register, and the installer's reader must all
+    name `witness.py`."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, members=("antigravity",))
+        (tmp / ".gemini" / "config").mkdir(parents=True)
+        r = _run(tmp, plugins, "--member", "antigravity", "--plan")
+        assert r.returncode == 0, r.stdout + r.stderr
+        rows = [ln.split("\t") for ln in r.stdout.splitlines() if ln.strip() and "\t" in ln]
+        assert sorted(b for _, b, _ in rows) == ["pre_tool_use.py", "witness.py"], rows
+        assert not any(t.endswith((";", "&", "|")) for _, _, t in rows), rows
+        for _, b, t in rows:
+            assert os.path.basename(t) == b, rows
+            Path(t).parent.mkdir(parents=True, exist_ok=True)
+            Path(t).write_text(f"# installed {b}\n")
+        r = _run(tmp, plugins, "--member", "antigravity")
+        assert r.returncode == 0, (r.returncode, r.stdout)
+        assert "PENDING" not in r.stdout, r.stdout
+        cfg = json.loads((tmp / ".gemini" / "config" / "hooks.json").read_text())
+        post = [h["command"] for g in cfg["hooks"]["PostToolUse"] for h in g["hooks"]]
+        assert len(post) == 1 and "/witness.py;" in post[0], post
+        # the installer's reader, which refreshes a REGISTERED hook's file, must read the same name
+        seen = dict(ln.split("\t") for ln in _installer_json_reader(tmp, plugins / "antigravity" / "expects.json"))
+        assert set(seen) == {"pre_tool_use.py", "witness.py"}, seen
+        assert seen["witness.py"] == dict((b, t) for _, b, t in rows)["witness.py"], seen
+
+
 TESTS = [
     test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes,
     test_unregistration_refuses_a_named_target_the_template_does_not_own,
@@ -3004,7 +3048,10 @@ TESTS = [
     test_hooks_root_a_genuinely_foreign_witness_still_leaves_the_failure_gap_visible,
     test_hooks_root_default_removal_takes_the_registered_legacy_lines,
     test_hooks_root_an_explicit_stale_target_list_still_refuses,
+    test_antigravity_witness_target_is_the_file_not_the_file_and_its_semicolon,
 ]
+
+
 
 if __name__ == "__main__":
     # the explicit list is compared against what the module defines, so a test added and not listed is
