@@ -65,3 +65,8 @@ mcnugget-being
 # mesh; allowlisted nowhere, so 73 of its notices (ids 203-285, ten review_requests on
 # its own appeals and scope requests) were withheld before a fired seat noticed, 2026-10-14.
 sprout-being
+
+# A being on Thor (Jetson AGX Thor), running as its own account (uid 3000) since the
+# SAGE #834 cutover, 2026-12-03. Its daemon names it `thor-being` from SAGE_MACHINE=thor
+# (SAGE #930); before that it came up as `localhost.localdomain-being` from the hostname.
+thor-being

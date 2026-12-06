@@ -212,10 +212,18 @@ Named here so the next non-systemd box finds them already answered. Each resolve
 
 | | Linux | macOS | override |
 |---|---|---|---|
-| restart | `systemctl --user restart hestia.service` | `launchctl kickstart -k gui/<uid>/com.web4.hestia.daemon` | `HESTIA_RESTART_CMD`, `HESTIA_UNIT`, `HESTIA_LAUNCHD_LABEL` |
+| restart | `systemctl --user restart hestia.service` (`HESTIA_SYSTEMD_SCOPE=system`: `sudo -n systemctl restart hestia.service`) | `launchctl kickstart -k gui/<uid>/com.web4.hestia.daemon` | `HESTIA_RESTART_CMD`, `HESTIA_UNIT`, `HESTIA_SYSTEMD_SCOPE`, `HESTIA_LAUNCHD_LABEL` |
 | lock | `flock(1)` | atomic `mkdir` lock, dead holder reaped by pid | — |
 | mtime | `stat -c %Y` | `stat -f %m` | — |
-| daemon's exe | `/proc/<MainPID>/exe` | `launchctl print` → `program =` | `HESTIA_BIN` |
+| daemon's exe | `/proc/<MainPID>/exe`, MainPID from the `HESTIA_SYSTEMD_SCOPE` manager | `launchctl print` → `program =` | `HESTIA_BIN` |
+
+A Linux seat whose daemon runs as a **system** unit (`User=` set; hestia #1784: a user manager
+builds the sandbox in a user namespace, where other uids on the unix socket read as 65534) sets
+`HESTIA_SYSTEMD_SCOPE=system` in the deploy service's environment. That one value repoints both
+the restart (`sudo -n systemctl restart $HESTIA_UNIT`, which needs a NOPASSWD sudoers line for
+exactly that command) and the MainPID lookup behind the BIN guard. Setting only
+`HESTIA_RESTART_CMD` restarts the right unit but leaves the guard asking the user manager, which
+answers no MainPID, so the guard has nothing to compare. Any other value is refused at start.
 
 macOS ships no `flock(1)`, and the original spelling of the lock line was
 `flock -n 9 || { log "SKIP another deploy holds the lock"; exit 0; }`. On a Mac that is not
