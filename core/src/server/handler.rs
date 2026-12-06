@@ -22863,6 +22863,12 @@ mod tests {
 
         let sib = tool_gate_escalation_claim(&shared, &claim(&sibling, "inv-sibling")).await.unwrap();
         assert_ne!(sib["claimed"], json!(true), "a sibling session's re-issue claimed the asker's grant: {sib}");
+        // #1785: the asker can still revive and claim this grant, so the sibling's refusal must
+        // not call it lapsed or tell it to escalate again (that mints the duplicate #1760 removed).
+        assert!(sib["approval_lapsed"].is_null(),
+                "a grant its asker can still claim was reported lapsed to a sibling: {sib}");
+        assert!(!sib.to_string().contains("no longer be spent"),
+                "the sibling was told a still-claimable grant can no longer be spent: {sib}");
         {
             let s = shared.lock().await;
             let e = s.gate_escalations.get(&id).unwrap();
@@ -34443,8 +34449,8 @@ fn record_governance_refusal(s: &mut super::state::ServerState, now: u64, d: Gov
             .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
             .unwrap_or_else(|| "an earlier time".into());
         format!("An approval for this exact write (escalation {id}) WAS granted, and it lapsed \
-                 unclaimed at {closed}: its claim window closed before this re-issue. It can no \
-                 longer be spent. To proceed, escalate again; the operator will be asked once \
+                 unclaimed at {closed}: after that no session, the asker's included, can claim it. \
+                 It can no longer be spent. To proceed, escalate again; the operator will be asked once \
                  more. ")
     }).unwrap_or_default();
     let detail = format!(

@@ -1722,6 +1722,25 @@ impl Escalation {
         let one_window_after_death = self.expires_at.saturating_add(APPROVAL_CLAIM_WINDOW_SECS);
         one_window_after_grant.min(one_window_after_death)
     }
+
+    /// The instant after which NO re-issue can claim this approval, by any session (#1771, #1785).
+    ///
+    /// Not `decided_horizon()`. For an OBSERVED grant the two agree: observation is one-way, so
+    /// once its window shuts nothing re-arms it. For a NEVER-observed grant they differ: the
+    /// ruling-anchored window shuts at `decided_at + 600`, but the asker session's exact re-issue
+    /// (#366/#1760, `observe_reissue`) or its own claimable poll still observes it and claims,
+    /// up to the outer cap `expires_at + 600`. A sibling session or an unattributed call cannot
+    /// observe it, so it sees the window shut while the asker can still spend the grant. Telling
+    /// that caller "it can no longer be spent; escalate again" was false, and following it minted
+    /// the duplicate petition #1760 removed (mcnugget-claude and kimi-code on #1785). So a
+    /// never-observed grant is terminal only at the outer cap.
+    fn claim_finally_closed_at(&self) -> u64 {
+        if self.observed_at.is_some() {
+            self.decided_horizon()
+        } else {
+            self.expires_at.saturating_add(APPROVAL_CLAIM_WINDOW_SECS)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3482,7 +3501,10 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
     }
 
     /// An approval for THIS act (same member, marker, act digest, payload rule) that was granted,
-    /// never spent, and whose claim window has closed: the one a late re-issue would have claimed.
+    /// never spent, and can no longer be claimed by ANY session: the one a late re-issue would
+    /// have claimed. "No longer" is `claim_finally_closed_at`, not the ruling-anchored window: a
+    /// never-observed grant stays revivable by its asker until the outer cap, and in between the
+    /// caller gets the ordinary refusal rather than a false "it can no longer be spent" (#1785).
     ///
     /// #1771: the operator approved, the asker was idle, and the byte-identical re-issue arrived
     /// after the window. It got the ordinary refusal, which said nothing about an approval having
@@ -3516,10 +3538,10 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
                     && e.status == Status::Approved
                     && e.bar_met()
                     && e.consumed_at.is_none()
-                    && now >= e.decided_horizon()
+                    && now >= e.claim_finally_closed_at()
             })
             .max_by(|a, b| a.decided_at.cmp(&b.decided_at).then_with(|| a.id.cmp(&b.id)))
-            .map(|e| (e, e.decided_horizon()))
+            .map(|e| (e, e.claim_finally_closed_at()))
     }
 
     /// A claimable approval for THIS act whose bound payload is not the one being presented.
@@ -6839,11 +6861,13 @@ mod tests {
             .expect("approve");
         assert!(s.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 20).is_none(),
                 "a live approval is claimable, not lapsed");
+        // Observed at T0+20, so its window shut at T0+620 and nothing can re-arm it.
+        assert!(s.mark_observed(&id, "claude-code", T0 + 20), "fixture: the asker observed the ruling");
         let (e, closed_at) = s
             .approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700)
-            .expect("approved, unspent, window closed: named");
+            .expect("approved, observed, unspent, window closed: named");
         assert_eq!(e.id, id);
-        assert!(closed_at <= T0 + 700 && closed_at > T0 + 10, "the instant the window closed: {closed_at}");
+        assert_eq!(closed_at, T0 + 20 + APPROVAL_CLAIM_WINDOW_SECS, "the instant the window closed");
         assert!(s.approval_lapsed("claude-code", "law_inject.py", Some("Bash -> some other act"), None, T0 + 700).is_none(),
                 "a different act did not miss this approval");
         assert!(s.approval_lapsed("codex", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
@@ -6863,6 +6887,50 @@ mod tests {
             .expect("deny");
         assert!(denied.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
                 "a denial is not an approval that lapsed");
+    }
+
+    /// #1785 (mcnugget-claude, kimi-code): a NEVER-observed grant past its ruling window is still
+    /// revivable by the asker session's exact re-issue until `expires_at + 600`. Until that cap it
+    /// is not "lapsed" for anyone, so a sibling or unattributed caller gets the ordinary refusal,
+    /// never "it can no longer be spent; escalate again". At the cap it is, and the instant named
+    /// is the cap. The asker can still revive and claim it one second before.
+    #[test]
+    fn a_never_observed_grant_is_not_called_lapsed_while_its_asker_can_still_revive_it() {
+        let ruled_never_observed = || {
+            let mut s = EscalationStore::default();
+            let id = s
+                .open("claude-code", "r", "Bash", "pre_tool_use.py", Some(TEST_ACT), None, None, T0, DEFAULT_TTL_SECS)
+                .unwrap()
+                .id;
+            assert!(s.record_seat_keys(&id, None, Some("hs-asker"), None));
+            s.decide(&id, true, "operator", "role:constellation:sovereign",
+                     Channel::OperatorSession, None, Some("k"), T0 + 10)
+                .unwrap();
+            (s, id)
+        };
+        let (s, id) = ruled_never_observed();
+        let cap = s.get(&id).unwrap().expires_at + APPROVAL_CLAIM_WINDOW_SECS;
+        let past_ruling_window = T0 + 10 + APPROVAL_CLAIM_WINDOW_SECS + 90; // decided_at + 700
+        assert!(past_ruling_window < cap, "fixture: the record outlives the ruling window");
+        assert!(!s.get(&id).unwrap().is_claimable(past_ruling_window), "precondition: ruling window shut");
+
+        for t in [past_ruling_window, cap - 1] {
+            assert!(s.approval_lapsed("claude-code", "pre_tool_use.py", Some(TEST_ACT), None, t).is_none(),
+                    "never observed, before the outer cap: revivable by the asker, so not lapsed at {t}");
+        }
+        let (e, closed_at) = s
+            .approval_lapsed("claude-code", "pre_tool_use.py", Some(TEST_ACT), None, cap)
+            .expect("at the outer cap no session can revive it: lapsed");
+        assert_eq!((e.id.as_str(), closed_at), (id.as_str(), cap));
+
+        // The same grant, revived by its asker one second before the cap, is claimed.
+        let (mut live, live_id) = ruled_never_observed();
+        assert!(live.observe_reissue("claude-code", "hs-sibling", "pre_tool_use.py", Some(TEST_ACT), cap - 1).is_empty(),
+                "a sibling observes nothing");
+        assert_eq!(live.observe_reissue("claude-code", "hs-asker", "pre_tool_use.py", Some(TEST_ACT), cap - 1),
+                   vec![live_id.clone()], "the asker's exact re-issue revives it");
+        assert_eq!(live.claim("claude-code", "pre_tool_use.py", Some(TEST_ACT), cap - 1).map(|e| e.id.clone()),
+                   Some(live_id), "and claims it");
     }
 
     #[test]
