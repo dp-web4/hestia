@@ -1,0 +1,56 @@
+{
+  "unit": "antigravity",
+  "member": "antigravity",
+  "digest_rule": "sha256 over the file bytes with the 64-hex value on its `hestia-gt-sha256:` header line replaced by 64 zeros; files without a header (JSON) are plain sha256",
+  "registration": "hooks/hooks.json",
+  "registration_note": null,
+  "files": [
+    {
+      "path": "hooks/hooks.json",
+      "sha256": "93fa61ef9fab85665e7d6f17418d7a3fa00a0b583355d3175e7794d8f2831d25",
+      "source": "plugins/antigravity/hooks/hooks.json"
+    },
+    {
+      "path": "hooks/pre_tool_use.py",
+      "sha256": "f0b0768037b5b22febb6d0e11c4d8bc36922646e52fd207db0229fd38c3d6d74",
+      "source": "plugins/antigravity/hooks/pre_tool_use.py"
+    },
+    {
+      "path": "hooks/witness.py",
+      "sha256": "e677f12a08d9b237786881c7fb3e228c1142df658e6d2bcbaff07356e4ffce91",
+      "source": "plugins/antigravity/hooks/witness.py"
+    }
+  ],
+  "engine": {
+    "unit": "_shared",
+    "gt_version": "abef6637631fe830d0ca4f6fc4bae014e1d4068e90a49287291416797188b87b",
+    "files": [
+      {
+        "path": "hestia_gate_core.py",
+        "sha256": "3542d0180a40fbc5c21acf2407989f8ba480e30f1796ce1d9b9a8ccd3f5d2395"
+      },
+      {
+        "path": "hestia_gate_mechanism.py",
+        "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402"
+      },
+      {
+        "path": "hestia_governance_closure.py",
+        "sha256": "25b5e85efbc8232a2abaf0b4e68494a26eea3e237d6092ebe4afee812cae3c20"
+      },
+      {
+        "path": "hestia_shell_classifier.py",
+        "sha256": "b3f508899069c0b894c792838d9d43925121ec4605cc7e30df22c7d7b425bce2"
+      },
+      {
+        "path": "hestia_single_gate.py",
+        "sha256": "c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c"
+      },
+      {
+        "path": "hestia_witness_core.py",
+        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
+      }
+    ]
+  },
+  "requires": [],
+  "gt_version": "99e6cb40e4b6476c93f92ebb7eb1bebeacc9fa4b0c5552444f4efae59951ca23"
+}
