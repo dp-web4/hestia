@@ -5341,16 +5341,25 @@ fn open_witnessed_chain(
     Ok(chain)
 }
 
+fn chain_verify_snapshot_dir() -> AnyResult<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("hestia-chain-verify-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().context("creating private snapshot dir")
+}
+
 fn chain_snapshot(home: &std::path::Path) -> AnyResult<(Vault, tempfile::TempDir, hestia::storage::SqliteChainStore)> {
     let (vault, passphrase) = open_vault_with_passphrase(home)?;
     let key = hestia::storage::storage_key(home, &passphrase)
         .map_err(|e| anyhow::anyhow!("deriving storage key: {e}"))?;
     // An exclusively created, owner-only directory (Codex review of #1322): never adopt a
     // predictable pre-existing path, which a planted symlink could point at the live chain.
-    let tmp = tempfile::Builder::new()
-        .prefix("hestia-chain-verify-")
-        .tempdir()
-        .context("creating private snapshot dir")?;
+    // Dropping `tmp` removes only the directory this call created.
+    let tmp = chain_verify_snapshot_dir()?;
     let copy = tmp.path().join("witness.db");
     hestia::storage::SqliteChainStore::backup_encrypted(home.join("witness.db"), &copy, key)
         .context("snapshotting the witness chain")?;
@@ -5444,6 +5453,26 @@ fn cmd_chain_verify(
         v.signatures_authentic()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod chain_verify_snapshot_tests {
+    #[test]
+    fn snapshot_directory_is_private_exclusive_and_cleaned_up() {
+        let first = super::chain_verify_snapshot_dir().unwrap();
+        let second = super::chain_verify_snapshot_dir().unwrap();
+        assert_ne!(first.path(), second.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(first.path()).unwrap().permissions().mode() & 0o077, 0);
+        }
+        let owned = first.path().to_path_buf();
+        std::fs::write(owned.join("synthetic-sidecar"), b"test").unwrap();
+        drop(first);
+        assert!(!owned.exists());
+        assert!(second.path().exists());
+    }
 }
 
 fn cmd_receiver_drain(home: &std::path::Path, parent: Option<&str>) -> AnyResult<()> {
