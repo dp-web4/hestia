@@ -132,14 +132,14 @@ fn gate_appeal_reaches_the_witnessed_appeal_channel() {
     let endpoint = format!("http://127.0.0.1:{port}");
     let daemon = serve(&home, port, &dir.path().join("daemon.log"));
 
-    let (ok, _, err) = run(appeal(&home, &endpoint, &deny_hash, "no"));
+    let (ok, _, err) = run(&mut appeal(&home, &endpoint, &deny_hash, "no"));
     assert!(
         !ok && err.contains("an appeal needs a stated reason"),
         "{err}"
     );
 
     let reason = "this refusal was wrong because it was only a test fixture";
-    let (ok, out, err) = run(appeal(&home, &endpoint, &deny_hash, reason));
+    let (ok, out, err) = run(&mut appeal(&home, &endpoint, &deny_hash, reason));
     assert!(ok, "gate appeal failed: {err}");
     assert!(err.contains("identity ASSERTED as 'kimi-code'"), "{err}");
     let answer: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
@@ -150,7 +150,7 @@ fn gate_appeal_reaches_the_witnessed_appeal_channel() {
     );
     assert!(answer["witnessEntryHash"].as_str().is_some(), "{answer}");
 
-    let (ok, _, err) = run(appeal(&home, &endpoint, &deny_hash, reason));
+    let (ok, _, err) = run(&mut appeal(&home, &endpoint, &deny_hash, reason));
     assert!(!ok && err.contains("already under appeal"), "{err}");
 
     drop(daemon);
