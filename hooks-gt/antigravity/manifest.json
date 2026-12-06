@@ -12,7 +12,7 @@
     },
     {
       "path": "hooks/pre_tool_use.py",
-      "sha256": "c934125831210be4fded6e453aeb90afd4783341fc39ac7bc141390ac4096c92",
+      "sha256": "f0b0768037b5b22febb6d0e11c4d8bc36922646e52fd207db0229fd38c3d6d74",
       "source": "plugins/antigravity/hooks/pre_tool_use.py"
     },
     {
@@ -23,11 +23,11 @@
   ],
   "engine": {
     "unit": "_shared",
-    "gt_version": "2c69c5f5055ea648faa5c8c2cda11b6d7a83fd3aa64edd6ad3c9708c9bbe3b47",
+    "gt_version": "8b15c9c6a91110907228303c90db97905b8f5093abf24a1605a6818ac8c4721b",
     "files": [
       {
         "path": "hestia_gate_core.py",
-        "sha256": "a1efede5310d9dbe7442a85b5c3ba6a34b5bdd596990329eba11f9dfa7dc9292"
+        "sha256": "3542d0180a40fbc5c21acf2407989f8ba480e30f1796ce1d9b9a8ccd3f5d2395"
       },
       {
         "path": "hestia_gate_mechanism.py",
@@ -43,7 +43,7 @@
       },
       {
         "path": "hestia_single_gate.py",
-        "sha256": "6ceee6a862bebc4d158d8c2b4a9e879293953b0987c0ae39e35a6b460aa765fa"
+        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
       },
       {
         "path": "hestia_witness_core.py",
@@ -52,5 +52,5 @@
     ]
   },
   "requires": [],
-  "gt_version": "2b1c38b4a4759a79d39a022b19f2946218108a998f0adf6a0dcb8e9581eaba9d"
+  "gt_version": "c2362e295d837bf1d1ddd1fe936825cb84ce1e59883245934a6bbee4f1600955"
 }

@@ -29,6 +29,9 @@ RuntimeDirectory=hestia
 RuntimeDirectoryMode=0711
 Environment=HESTIA_HOME=/var/lib/hestia
 Environment=HESTIA_CURRENT_BUILD_FILE=/var/lib/hestia/current-build.json
+# The client tree, named explicitly: the gate-integrity check trusts the engine under its
+# shared.builds/, never wherever a link points (review of #1788).
+Environment=HESTIA_CLIENT_ROOT=/opt/hestia
 Environment=RUST_LOG=warn
 # Arena cap (#354): see the user unit for the measurement. Daemon memory is a
 # governance-availability parameter.
