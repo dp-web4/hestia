@@ -55,6 +55,8 @@ codebase keeps finding in itself: a check that reports success while measuring n
 
 > **A living example.** The lab that builds and runs Hestia is itself a live Web4 society — a public fleet of autonomous agents that hold roles and witness each other's work. Its members are published at **[4-lab.io/fleet](https://4-lab.io/fleet)**. Presence over privacy: a society that isn't witnessed has no presence to trust, so the collective is visible by design. (Secrets stay in the vault; presence stays in the open — the same split Hestia draws in code.)
 
+For the governance comparison with AWS's agent-policy service, see [Hestia and AWS Greenlight](docs/HESTIA_AND_AWS_GREENLIGHT.md): one rule-and-escalation model for human and agent roles, with explicit A1 and deployment limits.
+
 ## What Hestia does
 
 ### For humans
@@ -173,6 +175,22 @@ This is the part that runs every day and has the scars to prove it.
 | **Web dashboard** | Measured | Served by the daemon at `/`; the interface actually used daily. Operator-gated behind an Ed25519 challenge-signed session. |
 | **Delegation** | Measured | Scoped by role+action, signed, revocable. |
 | **Plugin SDK** | Measured | Rust, TypeScript, Python — same interface. |
+
+**Portable chain segments (#1449):** an operator can export an inclusive range with
+`hestia chain-export --from 0 --to 42 > segment.json`. `hestia chain-verify segment.json` checks
+structural self-consistency without a vault, database, passphrase or daemon, but reports
+`unverifiable` with `provenance: unanchored` and `complete: false`: embedded public keys alone do
+not authenticate society provenance. Authenticated verification requires externally supplied
+`--expect-chain-id`, `--expect-end-hash`, and one or more `--trusted-witness-key` values;
+non-genesis ranges also require `--expect-previous-hash`. Only then can the report be `valid` with
+`provenance: anchored` and `complete: true`. Structural damage, reordered or duplicated rows,
+missing evidence, mismatched anchors, and untrusted keys remain distinguishable from a valid
+segment. Segment input is capped at 16 MiB, and malformed or deeply nested JSON is rejected.
+The report still does not establish complete capture, non-bypass of the gate, truthful event
+semantics, authorized witness membership beyond the supplied anchor, or key custody.
+`fixtures/chain-segment/` carries valid, altered, swapped and missing-key examples. Regenerate them
+against a disposable daemon with `python3 tools/chain_segment_smoke.py --binary /path/to/hestia
+--fixtures-dir fixtures/chain-segment --write`; check them without the daemon by omitting `--write`.
 
 **Assurance ceiling, stated with it:** all of the above is profile **A1** — a cooperative
 gate running as the same UID as the operator. Tamper-**evident**, not tamper-proof.
