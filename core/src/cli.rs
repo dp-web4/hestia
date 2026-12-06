@@ -294,12 +294,13 @@ enum GateCmd {
         reason: String,
     },
 
-    /// Dispute ONE recorded policy deny through the witnessed appeal channel. Requires --as:
-    /// only the member the gate denied may appeal its refusal. This is not a scope request.
+    /// Dispute ONE recorded policy deny through the witnessed appeal channel. The appeal is
+    /// filed as --as; the daemon refuses unless the deny was that member's. Identity is asserted
+    /// (see #63/#128). This is not a scope request.
     Appeal {
         /// The deny's chain hash, or an unambiguous hash prefix (not an escalation id)
         deny_hash: String,
-        /// Why this refusal was wrong, at least 12 non-whitespace characters
+        /// Why this refusal was wrong (at least 12 bytes after trimming outer whitespace)
         #[arg(long)]
         reason: String,
     },
@@ -1412,7 +1413,7 @@ pub fn run() -> AnyResult<()> {
                 GateCmd::Appeal { deny_hash, reason } => match asserted_id {
                     Some(who) => gate_cli::gate_appeal(&endpoint, &who, &role, &deny_hash, &reason),
                     None => anyhow::bail!(
-                        "hestia gate appeal needs --as <member>: only the member the gate denied may appeal its refusal"
+                        "hestia gate appeal needs --as <member>: the appeal is filed as that member, and the daemon checks that the deny matches it"
                     ),
                 },
                 GateCmd::Appeals { json } => {
