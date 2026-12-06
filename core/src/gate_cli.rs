@@ -479,6 +479,16 @@ pub fn scope_withdraw(endpoint: &str, as_member: &str, request_id: &str, reason:
     Ok(())
 }
 
+/// `hestia gate appeal` — dispute one recorded deny through the existing witnessed channel.
+pub fn gate_appeal(endpoint: &str, as_member: &str, role: &str, deny_hash: &str, reason: &str) -> Result<()> {
+    let mut m = Mcp::connect(endpoint)?;
+    let (sid, who) = open_session(&mut m, as_member, role)?;
+    banner(&who);
+    let r = m.tool("hestia_appeal", json!({"session_id": sid, "deny_hash": deny_hash, "reason": reason}))?;
+    println!("{}", serde_json::to_string_pretty(&r).context("encoding the appeal")?);
+    Ok(())
+}
+
 /// `hestia gate escalate` — the member's deliberate escalation of one governance-write refusal.
 pub fn gate_escalate(endpoint: &str, as_member: &str, role: &str, refusal_id: &str, reason: &str) -> Result<()> {
     let mut m = Mcp::connect(endpoint)?;
