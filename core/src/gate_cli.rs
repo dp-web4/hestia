@@ -295,7 +295,7 @@ pub fn pending(
         None => println!("pending scope requests: (this daemon does not report them)"),
         Some(0) => println!("no pending scope requests"),
         Some(n) => {
-            println!("{n} pending scope request(s) — a daemon restart would drop them:");
+            println!("{n} pending scope request(s) — replayed from the chain while their windows stay open:");
             print_scope_requests(&r);
         }
     }
@@ -463,6 +463,19 @@ pub fn scope_escalate(endpoint: &str, as_member: &str, refusal_id: &str, reason:
     let r = m.tool("hestia_scope_escalate", json!({"session_id": sid, "plugin_id": as_member,
                                                    "refusal_id": refusal_id, "reason": reason}))?;
     println!("{}", serde_json::to_string_pretty(&r).context("encoding the escalation")?);
+    Ok(())
+}
+
+/// `hestia scope withdraw <request_id> --as <member> --reason '...'` — abandon this member's
+/// own still-pending request (#1297). The daemon checks the live session and writes the terminal
+/// withdrawal; it never grants reach.
+pub fn scope_withdraw(endpoint: &str, as_member: &str, request_id: &str, reason: &str) -> Result<()> {
+    let mut m = Mcp::connect(endpoint)?;
+    let (sid, who) = open_session(&mut m, as_member, "role:constellation:member")?;
+    banner(&who);
+    let r = m.tool("hestia_scope_withdraw", json!({"session_id": sid, "request_id": request_id,
+                                                   "reason": reason}))?;
+    println!("{}", serde_json::to_string_pretty(&r).context("encoding the withdrawal")?);
     Ok(())
 }
 
@@ -975,7 +988,7 @@ mod tests {
             }],
             "count": 1,
             "you": {"plugin_id": "member-b", "role": "role:constellation:member"},
-            "scope": {"window_saturated": false, "caveat": "the whole chain fits"},
+            "scope": {"query": "SQL anti-join over the whole chain", "caveat": "one row per deny_hash"},
         });
         let rendered = appeals_json(&daemon).expect("appeal response serializes");
         let reparsed: Value = serde_json::from_str(&rendered).expect("JSON output reparses");
