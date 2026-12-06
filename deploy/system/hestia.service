@@ -1,0 +1,64 @@
+[Unit]
+Description=Hestia local-first Web4 trust daemon (system service, its own account)
+Documentation=https://github.com/dp-web4/hestia
+# SYSTEM unit, not the user unit in deploy/templates/hestia.service. It exists so that agents can
+# run under their own OS accounts (#1763, entity accounts SAGE #834): a daemon in one user's
+# session can serve only that user, and one that shares a uid with its callers cannot tell them
+# apart (#1751, #1773 gap 4).
+#
+# Start limit: same reasoning and same numbers as the user unit. The window must be WIDER than
+# burst x RestartSec (5 x 5s = 25s) or the limit can never fire and the unit retries forever
+# without entering `failed`. These are [Unit] keys.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+After=network.target
+
+[Service]
+Type=simple
+User=hestia
+Group=hestia
+# /var/lib/hestia, created 0700 and owned by User= before start. This is the daemon's
+# HESTIA_HOME: the vault, the chain, the stores and caller-uids.json. #1751 requires it and the
+# uid map to be owned by the daemon and not group- or other-writable; 0700 satisfies that.
+StateDirectory=hestia
+StateDirectoryMode=0700
+# /run/hestia, 0711: any account may reach the socket by name and none may list the directory.
+# The socket is 0666 by design. The CALLER is told apart by its kernel uid (SO_PEERCRED), not
+# by a file mode.
+RuntimeDirectory=hestia
+RuntimeDirectoryMode=0711
+Environment=HESTIA_HOME=/var/lib/hestia
+Environment=HESTIA_CURRENT_BUILD_FILE=/var/lib/hestia/current-build.json
+# The client tree, named explicitly: the gate-integrity check trusts the engine under its
+# shared.builds/, never wherever a link points (review of #1788).
+Environment=HESTIA_CLIENT_ROOT=/opt/hestia
+Environment=RUST_LOG=warn
+# Arena cap (#354): see the user unit for the measurement. Daemon memory is a
+# governance-availability parameter.
+Environment=MALLOC_ARENA_MAX=2
+# Optional workspace handed to agent-inventory. Unset or empty means the inventory reports
+# unknown rather than guessing. NOTE: under this account the inventory can read only what the
+# harness homes expose to it.
+Environment=HESTIA_WORKSPACE=
+# The passphrase is read from /var/lib/hestia/.passphrase (0600, owned by hestia) by `serve`
+# itself. It is no longer a file in the operator's home.
+ExecStart=/usr/local/bin/hestia serve --bind 127.0.0.1:7711 --unix /run/hestia/hestia.sock
+
+# Sandboxing. The daemon writes its state directory and its runtime directory, and through the
+# links in its state directory into the client tree's seats/ (projections it renders). Nothing
+# else. ProtectHome=yes: it has no business in any user's home, which is also why the
+# dashboard's unwire cannot edit a harness config from here (see deploy/system/README.md).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=true
+ReadWritePaths=/opt/hestia/seats
+ReadOnlyPaths=-/opt/hestia/shared.builds -/opt/hestia/telemetry
+
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -416,6 +416,70 @@ def test_member_states():
     check("worst of two rows for one member", both.get("m"), "miswired")
 
 
+def test_windows_host_harness_is_its_own_state():
+    """hestia#1495 (TL-Dell, 2026-11-04): Codex installed on Windows reached this WSL seat as
+    `codex.exe` under a drive mount. `real_executable` looks for `codex`, so the report said
+    "not installed here" and Discover offered nothing. It must be its own state: not absent
+    (it is here), and not installed (this seat cannot gate it)."""
+    orig = inventory.WSL_DRIVE_ROOT
+    orig_registry = inventory.REGISTRY
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            mnt = Path(d) / "mnt"
+            win_bin = mnt / "c" / "Users" / "TL" / "Codex" / "bin"
+            win_bin.mkdir(parents=True)
+            (win_bin / "codex.exe").write_bytes(b"MZ")
+            linux_bin = Path(d) / "linux-bin"
+            linux_bin.mkdir()
+            (linux_bin / "codex.exe").write_bytes(b"MZ")   # same name, NOT under the drive root
+            inventory.WSL_DRIVE_ROOT = str(mnt) + "/"
+            got = inventory.windows_host_executable(["codex"], [str(linux_bin), str(win_bin)])
+            check("found through the drive mount", got, str(win_bin / "codex.exe"))
+            check("a .exe outside the drive root is not a Windows host install",
+                  inventory.windows_host_executable(["codex"], [str(linux_bin)]), None)
+            check("no Windows copy -> None",
+                  inventory.windows_host_executable(["gemini"], [str(win_bin)]), None)
+            (linux_bin / "codex").write_bytes(b"#!/bin/sh\n")
+            (linux_bin / "codex").chmod(0o755)
+            class Registry:
+                def has(self, _plugin):
+                    return True
+                def expects(self, _plugin):
+                    return {}
+            inventory.REGISTRY = Registry()
+            dual = inventory.inspect("codex", [str(linux_bin), str(win_bin)])
+            check("dual install keeps Linux installed", dual["installed"], True)
+            check("dual install preserves Windows-host evidence",
+                  dual["windows_host_executable"], str(win_bin / "codex.exe"))
+    finally:
+        inventory.WSL_DRIVE_ROOT = orig
+        inventory.REGISTRY = orig_registry
+
+    def rec(**kw):
+        base = {"agent": "codex", "member": "codex", "installed": False, "plugin_available": True,
+                "governed": False, "wired": False, "partial": False, "miswired": False,
+                "miswired_3p": False, "unknown": [], "windows_host_executable": "/x/codex.exe"}
+        return {**base, **kw}
+    gaps = inventory.classify([rec()])
+    check("filed under windows_host", gaps["windows_host"], ["codex"])
+    check("NOT filed as dormant ('not installed here')", gaps["dormant_plugin"], [])
+    check("an ungoverned agent is present", inventory.status_of(gaps, []), "UNGOVERNED_PRESENT")
+    check("member state", inventory.member_states([rec()]).get("codex"), "windows_host")
+    # A Linux install wins: the Windows copy is then just a second copy, not the state.
+    both = rec(installed=True, windows_host_executable=None)
+    check("a Linux install is classified as before",
+          inventory.classify([both])["windows_host"], [])
+    dual = rec(installed=True, governed=True)
+    check("dual install keeps the Windows gap",
+          inventory.classify([dual])["windows_host"], ["codex"])
+    check("dual install is present, not OK", inventory.status_of(inventory.classify([dual]), []),
+          "UNGOVERNED_PRESENT")
+    check("dual member state remains windows_host",
+          inventory.member_states([dual]).get("codex"), "windows_host")
+    check("no Windows copy -> still dormant",
+          inventory.classify([rec(windows_host_executable=None)])["dormant_plugin"], ["codex"])
+
+
 def test_ownership_is_provenance_never_text():
     """dp and GPT, 2026-09-28 (#1144): three text rules each claimed a stranger's hook -- a mention
     of hestia in the file (snarc's comment), "hestia" in the path or command (a foreign hook under a
@@ -1470,6 +1534,32 @@ def _being_cases(d, U, being):
 
     r = being(U("sd", "pl"))
     check("being: two ids on one seat -> no id is picked", (r["plugin"], r["governed"], len(r["members"])), (None, False, 2))
+    rows = r["member_rows"]
+    check("being: two ids produce two independent member rows", len(rows), 2)
+    check("being: each row keeps its own member id and one launcher",
+          [(row["member"], row["plugin"], len(row["launchers"])) for row in rows],
+          [("legion-being", "legion-being", 1), ("mcnugget-being", "mcnugget-being", 1)])
+    check("being: two correct launchers both report governed", [row["governed"] for row in rows], [True, True])
+    check("being: law defects stay with the affected member",
+          [inventory.has_tag(row["findings"], "LAW-SOURCE") for row in rows], [False, True])
+    check("being: expansion is the inventory aggregation shape", inventory.expand_being_record(r), rows)
+    mixed = [dict(rows[0]), dict(rows[1])]
+    mixed[1]["governed"] = False
+    mixed[1]["unknown"] = ["one member has an unassessed fact"]
+    check("being: summary ids follow the member, not the shared atlas name",
+          inventory.classify(mixed)["unknown"], ["mcnugget-being"])
+    live = "/Users/x/Library/LaunchAgents/com.web4.sage.mcnugget.plist"
+    check("being: a finding names its unit as a whole path, not a prefix of a retired copy",
+          (inventory.names_unit(f"launcher {live} is not enabled", live),
+           inventory.names_unit(f"LAW-SOURCE: '{live}' sets no HESTIA_HOME", live),
+           inventory.names_unit(f"launcher {live}.retired-2026-09-18 is not enabled", live),
+           inventory.names_unit(f"launcher {live}-next is not enabled", live)),
+          (True, True, False, False))
+    multi = d / "multi-member.service"
+    multi.write_text("ExecStart=python3 -m sage.gateway.heartbeat --member first-being --member second-being\n")
+    ambiguous = being([multi])
+    check("being: one unit with two members stays unknown, with no invented row",
+          (ambiguous["plugin"], ambiguous["governed"], "member_rows" in ambiguous), (None, False, False))
 
     r = being(U("other"))
     check("being: no launcher, no executable -> not installed, and silent",
@@ -1625,6 +1715,150 @@ def test_generation_stamp_brackets_the_install():
           drop in code and code.index(drop) < first_write, True)
 
 
+# --- integration: two harnesses in one config tree (#1746) ---------------------------
+# Gemini CLI and Antigravity both live in `~/.gemini`: gemini reads `settings.json` (hooks under
+# `hooks.<Event>`), antigravity reads `config/hooks.json` (hooks under `<group>.<Event>`). A gate
+# in one file must never be credited to the other harness, and a governed one must never hide an
+# ungoverned one beside it. Real config_scopes, real walk, a temporary HOME; only the executable
+# lookup and the registry are stubbed.
+class _TwoHarnessRegistry:
+    source, ref, degraded = "origin/main", "test", None
+    DECLARED = {
+        "gemini": {"gate": ["BeforeTool"], "observe": ["AfterTool"],
+                   "targets": {"observe": ["witness.py"]}},
+        "antigravity": {"gate": ["PreToolUse"], "observe": ["PostToolUse"],
+                        "targets": {"observe": ["witness.py"]}},
+    }
+
+    def has(self, plugin_dir):
+        return plugin_dir in self.DECLARED
+
+    def harnesses(self):
+        return sorted(self.DECLARED)
+
+    def expects(self, plugin_dir):
+        return dict(self.DECLARED.get(plugin_dir, {}))
+
+    def member(self, plugin_dir):
+        return plugin_dir if plugin_dir in self.DECLARED else None
+
+
+def _hook(command):
+    return {"type": "command", "command": command}
+
+
+def _two_harness(tmp: Path, *, gemini: bool, agy: bool, agy_group: str = "hooks",
+                 agy_enabled: bool = True, project_agy: bool = False) -> dict:
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    home, ws = tmp / "home", tmp / "ws"
+    (home / ".gemini" / "config").mkdir(parents=True)
+    (ws / "repo").mkdir(parents=True)
+    gem_gate, gem_wit = tmp / "gem" / "before_tool.py", tmp / "gem" / "witness.py"
+    agy_gate, agy_wit = tmp / "agy" / "pre_tool_use.py", tmp / "agy" / "witness.py"
+    for f in (gem_gate, gem_wit, agy_gate, agy_wit):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("# fixture hook\n")
+    settings = {"hooksConfig": {"enabled": True}}
+    if gemini:
+        settings["hooks"] = {
+            "BeforeTool": [{"matcher": ".*", "hooks": [_hook(f"python3 {gem_gate}")]}],
+            "AfterTool": [{"matcher": ".*", "hooks": [_hook(f"python3 {gem_wit}")]}],
+        }
+    (home / ".gemini" / "settings.json").write_text(json.dumps(settings))
+    # A foreign group always sits in the file, as on a real machine: it names no hestia target.
+    groups = {"my-linter": {"PreToolUse": [{"matcher": "run_command",
+                                            "hooks": [_hook("./scripts/lint.sh")]}]}}
+    agy_groups = {}
+    if agy:
+        deny = "printf '%s' '{\"decision\":\"deny\",\"reason\":\"gate failed\"}'"
+        agy_groups[agy_group] = {
+            "PreToolUse": [{"matcher": "*", "hooks": [_hook(f"python3 {agy_gate} || {deny}")]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [_hook(f"python3 {agy_wit}")]}],
+        }
+        if not agy_enabled:
+            agy_groups[agy_group]["enabled"] = False
+    if project_agy:
+        (ws / "repo" / ".agents").mkdir()
+        (ws / "repo" / ".agents" / "hooks.json").write_text(json.dumps(agy_groups))
+    else:
+        groups.update(agy_groups)
+    (home / ".gemini" / "config" / "hooks.json").write_text(json.dumps(groups))
+
+    hhome = tmp / "hestia-home"
+    (hhome / "seats").mkdir(parents=True)
+    for m in ("gemini", "antigravity"):
+        (hhome / "seats" / (m + inventory.PROJECTION_SUFFIX)).write_text("# fixture\n")
+    saved = (inventory.HOME, inventory.WORKSPACE, inventory._SCAN, inventory.real_executable,
+             inventory.REGISTRY, os.environ.get("HESTIA_HOME"))
+    inventory.HOME, inventory.WORKSPACE, inventory._SCAN = home, ws, None
+    inventory.real_executable = lambda exes, roots: f"/usr/bin/{exes[0]}"
+    inventory.REGISTRY = _TwoHarnessRegistry()
+    own(gem_gate, gem_wit, agy_gate, agy_wit)
+    os.environ["HESTIA_HOME"] = str(hhome)
+    try:
+        return {a: inventory.inspect(a, []) for a in ("gemini", "antigravity")}
+    finally:
+        inventory._PROVENANCE = None
+        (inventory.HOME, inventory.WORKSPACE, inventory._SCAN, inventory.real_executable,
+         inventory.REGISTRY, old) = saved
+        if old is None:
+            os.environ.pop("HESTIA_HOME", None)
+        else:
+            os.environ["HESTIA_HOME"] = old
+
+
+def test_gemini_and_antigravity_are_told_apart_by_file():
+    with tempfile.TemporaryDirectory() as d:
+        _two_harness_cases(Path(d) / "t")
+
+
+def _two_harness_cases(t: Path):
+    names = inventory.names_for("antigravity")
+    check("agy: the executable is agy", names[0][0], "agy")
+    check("agy: its config dir is the ~/.gemini SUBDIR", names[1], [".gemini/config"])
+
+    r = _two_harness(t, gemini=True, agy=False)
+    check("gemini-only: gemini governed", r["gemini"]["governed"], True)
+    check("gemini-only: antigravity NOT governed", r["antigravity"]["governed"], False)
+    check("gemini-only: antigravity installed", r["antigravity"]["installed"], True)
+    check("gemini-only: the agy gap is a MISWIRED gate",
+          any(f.startswith("MISWIRED: no live hestia hook on gate") for f in
+              r["antigravity"]["findings"]), True)
+    read = {c["path"] for c in r["antigravity"]["configs_read"]}
+    check("gemini-only: antigravity read config/hooks.json and nothing of gemini's",
+          sorted(Path(x).name for x in read), ["hooks.json"])
+    check("gemini-only: gemini never read config/hooks.json",
+          any(c["path"].endswith("config/hooks.json") for c in r["gemini"]["configs_read"]), False)
+    check("classify: antigravity is a gap beside a governed gemini",
+          "antigravity" in str(inventory.classify(list(r.values()))), True)
+
+    r = _two_harness(t, gemini=False, agy=True)
+    check("agy-only: antigravity governed", r["antigravity"]["governed"], True)
+    check("agy-only: gemini NOT governed", r["gemini"]["governed"], False)
+    check("agy-only: the agy gate is not credited to gemini",
+          r["gemini"]["roles_wired"].get("gate"), [])
+
+    r = _two_harness(t, gemini=True, agy=True)
+    check("both: gemini governed", r["gemini"]["governed"], True)
+    check("both: antigravity governed", r["antigravity"]["governed"], True)
+
+    # The group name is antigravity's to ignore: hestia's is `hooks`, but any group counts.
+    r = _two_harness(t, gemini=False, agy=True, agy_group="hestia-gate")
+    check("any group name: antigravity governed", r["antigravity"]["governed"], True)
+
+    r = _two_harness(t, gemini=False, agy=True, agy_enabled=False)
+    check("disabled group: antigravity NOT governed", r["antigravity"]["governed"], False)
+
+    r = _two_harness(t, gemini=False, agy=True, project_agy=True)
+    check("project .agents/hooks.json: antigravity governed", r["antigravity"]["governed"], True)
+    check("project .agents/hooks.json: read as project scope",
+          [c["scope"] for c in r["antigravity"]["configs_read"]
+           if c["path"].endswith(".agents/hooks.json")], ["project"])
+    check("project .agents/hooks.json: never read for gemini",
+          any(c["path"].endswith(".agents/hooks.json") for c in r["gemini"]["configs_read"]), False)
+
+
 def teardown_module(module):
     """Deliver this file's accumulated failures to a harness that reads exceptions.
 
@@ -1646,6 +1880,7 @@ if __name__ == "__main__":
     test_hook_providers_load_from_the_atlas()
     test_known_provider_with_unknown_capability_stays_unknown()
     test_member_states()
+    test_windows_host_harness_is_its_own_state()
     test_has_tag()
     test_role_target()
     test_fallback_enumeration()
@@ -1660,6 +1895,7 @@ if __name__ == "__main__":
     test_generation_stamp_brackets_the_install()
     test_an_atlas_does_not_veto_hestias_own_agent_ids()
     test_a_being_is_found_by_its_launcher_not_by_a_hook()
+    test_gemini_and_antigravity_are_told_apart_by_file()
     test_unit_verdict()
     with tempfile.TemporaryDirectory() as d:
         test_verdict(Path(d))

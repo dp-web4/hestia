@@ -118,18 +118,50 @@ pub fn evaluate_folded(
     role: &str,
     pa: &crate::policy::PolicyAction,
 ) -> crate::policy::PolicyEvaluation {
-    let mut evaluation = society.evaluate(pa);
+    evaluate_folded_inner(society, roles, instances, grants, law_gate, plugin_id, role, pa, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_folded_read_only(
+    society: &EngineView,
+    roles: &HashMap<String, EngineView>,
+    instances: &HashMap<(String, String), EngineView>,
+    grants: &HashMap<(String, String), InstanceGrant>,
+    law_gate: Option<&crate::policy::LawGate>,
+    plugin_id: &str,
+    role: &str,
+    pa: &crate::policy::PolicyAction,
+) -> crate::policy::PolicyEvaluation {
+    evaluate_folded_inner(society, roles, instances, grants, law_gate, plugin_id, role, pa, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_folded_inner(
+    society: &EngineView,
+    roles: &HashMap<String, EngineView>,
+    instances: &HashMap<(String, String), EngineView>,
+    grants: &HashMap<(String, String), InstanceGrant>,
+    law_gate: Option<&crate::policy::LawGate>,
+    plugin_id: &str,
+    role: &str,
+    pa: &crate::policy::PolicyAction,
+    read_only: bool,
+) -> crate::policy::PolicyEvaluation {
+    let eval = |engine: &EngineView| {
+        if read_only { engine.evaluate_read_only(pa) } else { engine.evaluate(pa) }
+    };
+    let mut evaluation = eval(society);
     if let Some(e) = roles.get(role) {
-        evaluation = crate::policy::fold_strictest(evaluation, e.evaluate(pa));
+        evaluation = crate::policy::fold_strictest(evaluation, eval(e));
     }
     if let Some(e) = instances.get(&(plugin_id.to_string(), role.to_string())) {
-        evaluation = crate::policy::fold_strictest(evaluation, e.evaluate(pa));
+        evaluation = crate::policy::fold_strictest(evaluation, eval(e));
     }
     let now = crate::server::gate_escalation::now_secs();
     if let Some(p) = instance_grant_in(grants, plugin_id, role, now)
         .and_then(|g| crate::policy::get_preset(&g.preset))
     {
-        evaluation = crate::policy::PolicyEngine::new(p.config).evaluate(pa);
+        evaluation = eval(&crate::policy::PolicyEngine::new(p.config));
     }
     if let Some(gate) = law_gate {
         evaluation = crate::policy::fold_strictest(evaluation, gate.evaluate(pa, role));
@@ -230,6 +262,17 @@ impl PolicyPublication {
                         self.law_gate.as_deref(), plugin_id, role, pa)
     }
 
+    /// Evaluate the same publication with no rate-limit mutation or any other decision write.
+    pub fn evaluate_read_only(
+        &self,
+        plugin_id: &str,
+        role: &str,
+        pa: &crate::policy::PolicyAction,
+    ) -> crate::policy::PolicyEvaluation {
+        evaluate_folded_read_only(&self.society, &self.roles, &self.instances, &self.instance_grants,
+                                  self.law_gate.as_deref(), plugin_id, role, pa)
+    }
+
     /// Resolve a caller-supplied session id. FAIL-CLOSED like `resolve_attributed_caller`.
     pub fn resolve(&self, session_id: Option<&str>) -> Option<CallerIdent> {
         let uuid = Uuid::parse_str(session_id?).ok()?;
@@ -243,15 +286,25 @@ impl PolicyPublication {
 
     /// The policy GENERATION a chain-witness signature binds (#339, decision 0014 §6.1):
     /// `policy:sha256:<hex>` over [`Self::canonical`], with hub law identified by its file
-    /// digest rather than a `Debug` rendering.
+    /// digest rather than a `Debug` rendering. Only the projection audit's `verified_at` is
+    /// excluded: the first audit result moves the generation, but later timestamp-only
+    /// rechecks do not. The audit's verdict, generations, digests and divergence still bind.
+    /// Freshness remains readable through `verified_at`, not implicit in the generation.
+    ///
+    /// Scope requests bind as complete records, including pending and refused entries,
+    /// timestamps and decision reasons; this is not a live-grants-only identity.
     ///
     /// Content-addressed rather than `version`, because `version` restarts at 0 with every
     /// daemon boot: "generation 3" today and yesterday name different law, which is exactly
-    /// the cross-epoch replay the binding exists to prevent. Two epochs with byte-identical
-    /// law share a generation, and replaying between them changes nothing a reader relies on.
+    /// the cross-epoch replay the binding exists to prevent. Two epochs whose canonical
+    /// content is identical after that single exclusion share a generation, and replaying
+    /// between them changes nothing a reader relies on.
     pub fn policy_generation(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut c = self.canonical();
+        if let Some(audit) = c["standing_projection_audit"].as_object_mut() {
+            audit.remove("verified_at");
+        }
         c["law_gate"] = match self.law_gate.as_deref() {
             None => json!(null),
             Some(g) => json!(g.law_sha256().unwrap_or("invalid")),
@@ -307,7 +360,8 @@ impl PolicyPublication {
 // --------------------------------------------------------------------- session directory
 
 /// A session's identity as lock-free readers need it. Immutable after mint (Guard A: a reused
-/// session keeps the role, LCT and basis it was minted with) except `last_seen`.
+/// session keeps the role, LCT and basis it was minted with) except `last_seen` and `acquired`,
+/// which only ever falls.
 pub struct SessionIdent {
     pub session_id: Uuid,
     pub plugin_id: String,
@@ -316,6 +370,11 @@ pub struct SessionIdent {
     pub assigned_role: String,
     pub constellation_role: String,
     pub role_basis: Option<String>,
+    pub identity_basis: crate::server::state::IdentityBasis,
+    pub canonical_principal: Option<String>,
+    /// How the session id was handed out (#1773). The SAME cell as the locked map's
+    /// `Session::acquired`, so a lock-free reuse that lowers it is seen by every reader.
+    pub acquired: crate::server::peer_cred::AcquisitionCell,
     /// Unix millis of the latest connect seen for this session, including lock-free reuses.
     last_seen_ms: AtomicI64,
 }
@@ -330,6 +389,9 @@ impl SessionIdent {
             assigned_role: s.assigned_role.clone(),
             constellation_role: s.constellation_role.clone(),
             role_basis: s.role_basis.clone(),
+            identity_basis: s.identity_basis,
+            canonical_principal: s.canonical_principal.clone(),
+            acquired: s.acquired.clone(),
             last_seen_ms: AtomicI64::new(s.connected_at.timestamp_millis()),
         }
     }
@@ -354,6 +416,9 @@ struct DirInner {
 #[derive(Default)]
 pub struct SessionDirectory {
     inner: RwLock<DirInner>,
+    /// Which `session_acquired` rows this daemon run has written (#1773). Here because every
+    /// connect consults it, the lock-free reuse arm included.
+    pub acquisition_rows: crate::server::peer_cred::AcquisitionRows,
 }
 
 impl SessionDirectory {

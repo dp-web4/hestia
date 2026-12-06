@@ -254,6 +254,12 @@ ALIASES = {
     "kiro_cli":      (["kiro"],              [".kiro"],                None),
     "mistral_vibe":  (["vibe"],              [".mistral"],             None),
     "factory_ai_droid": (["droid"],          [".factory"],             None),
+    # Antigravity, Gemini CLI's successor (#1746), installs as `agy` and keeps its hooks INSIDE
+    # the `~/.gemini` tree, beside Gemini CLI's own `settings.json`. Its config dir is therefore
+    # the subdirectory, and the file it reads is named per directory (DIR_CONFIG_FILES), so the
+    # two harnesses are told apart by FILE: a gemini gate is never credited to antigravity, and a
+    # governed gemini cannot hide an ungoverned antigravity beside it.
+    "antigravity":   (["agy", "antigravity"], [".gemini/config"],      "antigravity"),
     # A being's executable is a daemon built from source, and its governance id is PER SEAT
     # (`<machine>-being`), so the third column is None and the id comes from its launcher --
     # see BEING_LAUNCHERS. No config dir: a being has no hook config to write.
@@ -428,7 +434,7 @@ def find_launchers(launcher_re: str, units: list[Path]) -> tuple[list[dict], lis
         # `ExecStart=/usr/bin/env HESTIA_HOME=/x python3 -m ...` sets it too: assignments standing
         # BEFORE the entry point are environment; after it they are the being's own arguments.
         cmd_env = set().union(*(_env_names(c[:re.search(launcher_re, c).start()]) for c in starts))
-        members = sorted({m.group(1) for c in starts for m in [MEMBER_ARG.search(c)] if m})
+        members = sorted({m.group(1) for c in starts for m in MEMBER_ARG.finditer(c)})
         found.append({"unit": str(u), "member": members[0] if len(members) == 1 else None,
                       "members_in_unit": members,
                       # Replicated on two seats (agent-atlas PR #1): a launcher that sets none of
@@ -511,10 +517,72 @@ def inspect_being(atlas_id: str, roots: list[str], atlas: dict, units: list[Path
         rec["findings"].append(
             "UNPROVISIONED: daemon executable present, and no service unit launches the being's "
             "gateway -- cognition may be running, but nothing acts as a governed member")
+    if len(rec["members"]) > 1 and all(l["member"] for l in launchers):
+        # One launcher per member is unambiguous: project each actor separately instead of
+        # collapsing all of them into an unknown aggregate. Multi-member units stay unknown.
+        rows = []
+        for member in rec["members"]:
+            own = [l for l in launchers if l["member"] == member]
+            units = {l["unit"] for l in own}
+
+            def local(items):
+                out = []
+                for text in items:
+                    if text.startswith("more than one being id launched here"):
+                        continue
+                    if text.startswith(("launcher ", "LAW-SOURCE:", "LAUNCHER-NOT-ENABLED:")):
+                        if any(names_unit(text, unit) for unit in units):
+                            out.append(text)
+                    else:
+                        out.append(text)
+                return out
+
+            row = dict(rec)
+            row.update({
+                "member": member,
+                "plugin": member,
+                "_expanded_member": True,
+                "members": [member],
+                "launchers": own,
+                "unknown": local(rec["unknown"]),
+                "findings": local(rec["findings"]),
+                "unprovisioned": False,
+            })
+            row["governed"] = bool(own) and gated and not row["unknown"]
+            rows.append(row)
+        rec["member_rows"] = rows
     return rec
+
+
+def names_unit(text: str, unit: str) -> bool:
+    """Whether a finding names this unit file as a WHOLE path, not as a prefix of another one.
+
+    Substring matching attached a finding about `com.web4.sage.mcnugget.plist.retired-2026-09-18`
+    to the live `com.web4.sage.mcnugget.plist` sitting beside it (McNugget's own LaunchAgents).
+    A path character on either side means the match is part of a longer name; a trailing full
+    stop that ends the sentence (`… .plist.`) does not.
+    """
+    return re.search(r"(?<![\w./-])" + re.escape(unit) + r"(?![\w-]|\.\w)", text) is not None
+
+
+def expand_being_record(rec: dict) -> list[dict]:
+    """Flatten per-member being projections; all other records are already singular."""
+    return rec.get("member_rows") or [rec]
+
 
 CONFIG_FILES = ("settings.json", "config.toml", "config.yaml", "config.json",
                 "settings.local.json", "config.yml")
+
+# A config dir whose harness reads ONE file of its own instead of CONFIG_FILES. Keyed by the
+# dir, not the agent, because the dir is what decides which file is read: antigravity's global
+# hooks are `~/.gemini/config/hooks.json` (#1746), and reading CONFIG_FILES there would miss them.
+DIR_CONFIG_FILES = {".gemini/config": ("hooks.json",)}
+# A harness's PROJECT config that does not live under its home config dir's name: antigravity
+# reads `<workspace>/.agents/hooks.json`, not `<workspace>/.gemini/config/...`.
+DIR_PROJECT_CONFIGS = {".gemini/config": (".agents/hooks.json",)}
+# A config whose TOP LEVEL is keyed by hook group (`{"<group>": {"PreToolUse": [...]}}`, the
+# antigravity shape) rather than by a `hooks` key. Every group is walked, whatever it is named.
+GROUPED_HOOK_FILES = ("hooks.json",)
 
 
 def names_for(atlas_id: str) -> tuple[list[str], list[str], str]:
@@ -592,6 +660,38 @@ def real_executable(names: list[str], roots: list[str]) -> str | None:
             p = Path(d) / name
             if p.is_file() and os.access(p, os.X_OK):
                 return str(p)
+    return None
+
+
+# A HARNESS INSTALLED ON THE WINDOWS HOST OF A WSL SEAT (TL-Dell, 2026-11-04, hestia#1495).
+# WSL interop puts Windows PATH entries on the Linux PATH as /mnt/<drive>/..., so the Windows
+# Codex installer's `codex.exe` sits in `search_roots()` -- but `real_executable` asks for the
+# bare name `codex` and misses it. The report then said "not installed here", Discover offered
+# no next step, and an agent that can read and write this machine's files was reported absent.
+#
+# It is NOT `installed` either: a Windows codex.exe reads %USERPROFILE%\.codex, not this seat's
+# ~/.codex, and could not run the Linux hook lines hestia renders. Registering it here would
+# mint a member nothing gates. So it gets its own state and its own remedy.
+WINDOWS_HOST_SUFFIXES = (".exe", ".cmd", ".bat")
+WSL_DRIVE_ROOT = "/mnt/"   # where WSL mounts Windows drives; a module constant so tests can move it
+
+
+def windows_host_executable(names: list[str], roots: list[str]) -> str | None:
+    """A Windows-side executable for one of `names`, reached through a WSL drive mount.
+
+    Only roots under WSL_DRIVE_ROOT are considered, so a Linux box never matches. No X_OK test: drvfs
+    exec bits depend on mount options and say nothing about whether Windows can run the file."""
+    for name in names:
+        for d in roots:
+            if not d.startswith(WSL_DRIVE_ROOT):
+                continue
+            for suffix in WINDOWS_HOST_SUFFIXES:
+                p = Path(d) / (name + suffix)
+                try:
+                    if p.is_file():
+                        return str(p)
+                except OSError:
+                    continue
     return None
 
 
@@ -676,7 +776,7 @@ def hook_targets(command: str, project_dir: Path | None) -> list[str]:
 # workspace; the list of files actually read is reported, so "we found no gates" is
 # distinguishable from "we did not look".
 PROJECT_CONFIG_GLOBS = (".claude/settings.json", ".claude/settings.local.json",
-                        ".codex/config.toml", ".gemini/settings.json")
+                        ".codex/config.toml", ".gemini/settings.json", ".agents/hooks.json")
 
 # A REPO IS NOT ALWAYS A DIRECT CHILD OF THE WORKSPACE (thor, 2026-07-26). The scan was
 # `WORKSPACE.glob("*/" + rel)` — depth 1 exactly. On Thor that missed three real project
@@ -906,14 +1006,15 @@ def config_scopes(dirnames: list[str]) -> list[tuple[Path, Path | None, str]]:
     for d in dirnames:
         home_dir = HOME / d
         if home_dir.is_dir():
-            for fname in CONFIG_FILES:
+            for fname in DIR_CONFIG_FILES.get(d, CONFIG_FILES):
                 cfg = home_dir / fname
                 if cfg.is_file():
                     found.append((cfg, None, "user"))
     if WORKSPACE.is_dir():
         scanned = scan_projects()
         for rel in PROJECT_CONFIG_GLOBS:
-            if not any(rel.startswith(d + "/") for d in dirnames):
+            if not any(rel.startswith(d + "/") or rel in DIR_PROJECT_CONFIGS.get(d, ())
+                       for d in dirnames):
                 continue
             for cfg in scanned[rel]:
                 # $CLAUDE_PROJECT_DIR is the repo root, i.e. .claude's parent.
@@ -1609,6 +1710,7 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
         return inspect_being(atlas_id, roots, atlas)
     exes, dirnames, plugin_dir = names_for(atlas_id)
     exe = real_executable(exes, roots)
+    host_exe = windows_host_executable(exes, roots)
     homes = [HOME / d for d in dirnames if (HOME / d).is_dir()]
     plugin_available = registry().has(plugin_dir)
     declared = expects(plugin_dir)
@@ -1625,6 +1727,9 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
         # #2: installation is evidenced by an executable, not by a config dir.
         "installed": exe is not None,
         "executable": exe,
+        # Set only when `installed` is false: the harness is on the Windows host (see
+        # windows_host_executable). Its own gap, never `dormant_plugin`.
+        "windows_host_executable": host_exe,
         "config_dirs": [str(h) for h in homes],
         # From the atlas descriptor, not inferred here: whether this harness can block at
         # all, on which events, and above all whether it FAILS OPEN. Empty when the atlas is
@@ -1650,8 +1755,11 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
             rec["unknown"].append(f"config not parsed ({cfg}): {why}")
             continue
         rec["configs_read"].append({"path": str(cfg), "scope": scope})
-        cfg_enabled = global_enable(data)
-        for hook in walk_hooks(data.get("hooks"), enabled=cfg_enabled):
+        # A grouped file has no `hooks` key and no harness-level kill switch: its top level IS
+        # the groups, each with its own `enabled`, which walk_hooks already honours.
+        grouped = cfg.name in GROUPED_HOOK_FILES
+        cfg_enabled = True if grouped else global_enable(data)
+        for hook in walk_hooks(data if grouped else data.get("hooks"), enabled=cfg_enabled):
             targets = hook_targets(hook["command"], project_dir)
             is_hestia = owned_by_hestia(hook["command"], targets)
             prov = match_provider(hook["command"], targets, is_hestia)
@@ -1880,7 +1988,8 @@ def status_of(gaps: dict, unknowns: list) -> str:
         return "MISWIRED"
     if gaps["partial"]:
         return "PARTIAL"
-    if gaps["ungoverned"] or gaps["ungovernable"] or gaps.get("unprovisioned_being"):
+    if (gaps["ungoverned"] or gaps["ungovernable"] or gaps.get("unprovisioned_being")
+            or gaps.get("windows_host")):
         return "UNGOVERNED_PRESENT"
     return "UNKNOWN" if unknowns else "OK"
 
@@ -1889,32 +1998,38 @@ def classify(recs: list[dict]) -> dict:
     """The gaps, each with its own remedy. This is the actionable part."""
     gaps: dict[str, list[str]] = {
         "miswired": [], "miswired_3p": [], "partial": [], "ungoverned": [],
-        "ungovernable": [], "dormant_plugin": [], "unknown": [], "unprovisioned_being": []}
+        "ungovernable": [], "dormant_plugin": [], "unknown": [], "unprovisioned_being": [],
+        "windows_host": []}
     for r in recs:
+        summary_id = r["member"] if r.get("_expanded_member") else r["agent"]
         if r["unknown"]:
-            gaps["unknown"].append(r["agent"])
+            gaps["unknown"].append(summary_id)
         if r.get("kind") == "being":
             # A being is never "ungovernable: no plugin exists" -- it needs none. Its one gap
             # is its own, with its own remedy (mint, join, admit, launch).
             if r.get("unprovisioned"):
-                gaps["unprovisioned_being"].append(r["agent"])
+                gaps["unprovisioned_being"].append(summary_id)
             continue
         # Its own bucket, and NOT in the elif chain: a stranger's dead gate is a real
         # finding with a remedy in someone else's repo, so it must not consume the slot
         # that would otherwise report an actual hestia gap on the same agent.
         if r["installed"] and r["miswired_3p"]:
-            gaps["miswired_3p"].append(r["agent"])
+            gaps["miswired_3p"].append(summary_id)
         if r["installed"] and r["miswired"]:
-            gaps["miswired"].append(r["agent"])
+            gaps["miswired"].append(summary_id)
         elif r["installed"] and r["partial"]:
             # The state worth having: observation wired, enforcement absent. It is where
             # a machine sits while it LOOKS covered.
-            gaps["partial"].append(r["agent"])
+            gaps["partial"].append(summary_id)
         elif r["installed"] and not r["governed"]:
             key = "ungoverned" if r["plugin_available"] else "ungovernable"
-            gaps[key].append(r["agent"])
+            gaps[key].append(summary_id)
+        if r.get("windows_host_executable"):
+            # An independent Windows presence remains a gap even when a Linux executable is also
+            # installed and governed: that other copy cannot be gated by this seat's Linux hooks.
+            gaps["windows_host"].append(summary_id)
         elif r["plugin_available"] and not r["installed"]:
-            gaps["dormant_plugin"].append(r["agent"])
+            gaps["dormant_plugin"].append(summary_id)
     return gaps
 
 
@@ -1922,7 +2037,7 @@ def classify(recs: list[dict]) -> dict:
 # letting LATER buckets overwrite earlier ones, so a member that was miswired AND carried any
 # `unknown` note rendered amber ("no adapter yet"), never red.
 MEMBER_STATE_ORDER = ["miswired", "partial", "ungoverned", "ungovernable", "unprovisioned_being",
-                      "unknown", "dormant_plugin", "governed"]
+                      "windows_host", "unknown", "dormant_plugin", "governed"]
 
 
 def member_states(recs: list[dict]) -> dict[str, str]:
@@ -1940,6 +2055,8 @@ def member_states(recs: list[dict]) -> dict[str, str]:
             st = "miswired"
         elif r.get("installed") and r.get("partial"):
             st = "partial"
+        elif r.get("windows_host_executable"):
+            st = "windows_host"
         elif r.get("installed") and not r.get("governed"):
             st = "ungoverned" if r.get("plugin_available") else "ungovernable"
         elif r.get("installed") and r.get("unknown"):
@@ -2169,15 +2286,15 @@ def main() -> int:
             "ungoverned agent that neither list names — so 'nothing ungoverned' is still "
             f"undistinguishable from 'could not look' (workspace from {WORKSPACE_SOURCE}; "
             "pass --workspace PATH, re-run install.sh, or clone agent-atlas)")
-    recs = [inspect(a, roots) for a in known]
+    recs = [row for a in known for row in expand_being_record(inspect(a, roots))]
     periodic_state, periodic_platform, periodic_paths = periodic_trigger()
     installed_bin = HOME / ".local" / "bin" / INSTALLED_BIN_NAME
     available = REGISTRY.harnesses()
     installed = [r for r in recs if r["installed"]]
     governed = [r for r in installed if r["governed"]]
     gaps = classify(recs)
-    fragile = sorted({r["agent"] for r in installed
-                      if any(f.startswith("FRAGILE") for f in r["findings"])})
+    fragile = sorted({(r["member"] if r.get("_expanded_member") else r["agent"])
+                      for r in installed if any(f.startswith("FRAGILE") for f in r["findings"])})
 
     # Rule 4: report the scope achieved, so every number above is falsifiable by the
     # reader instead of trusted. `plugins_available` in particular is read from the
@@ -2305,13 +2422,15 @@ def main() -> int:
         "machine": platform.node(),
         "registry_known": len(known),
         # A. installed  B. available  C. governed
-        "installed": sorted(r["agent"] for r in installed),
+        "installed": sorted((r["member"] if r.get("_expanded_member") else r["agent"])
+                            for r in installed),
         "plugins_available": available,
-        "governed": sorted(r["agent"] for r in governed),
+        "governed": sorted((r["member"] if r.get("_expanded_member") else r["agent"])
+                           for r in governed),
         "gaps": gaps,
         **hook_qualification(recs),
         # The same verdicts keyed by MEMBER id -- what the dashboard's chips and every grant use.
-        # `gaps` and `governed` stay keyed by atlas id for their existing readers.
+        # Expanded rows use that id in summaries too; legacy rows keep their atlas-id fallback.
         "members": member_states(recs),
         "fragile": fragile,
         "unknown": unknowns,

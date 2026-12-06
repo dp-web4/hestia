@@ -32,6 +32,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The identity asserted when the operator does not name one. Deliberately not a member
@@ -294,7 +295,7 @@ pub fn pending(
         None => println!("pending scope requests: (this daemon does not report them)"),
         Some(0) => println!("no pending scope requests"),
         Some(n) => {
-            println!("{n} pending scope request(s) — a daemon restart would drop them:");
+            println!("{n} pending scope request(s) — replayed from the chain while their windows stay open:");
             print_scope_requests(&r);
         }
     }
@@ -302,6 +303,71 @@ pub fn pending(
     // NOT-SAME only. Swallowing it would let a reader mistake NOT-SAME for a boundary.
     if let Some(c) = r.get("caveat").and_then(Value::as_str) {
         println!("\ncaveat: {c}");
+    }
+    Ok(())
+}
+
+fn appeals_json(r: &Value) -> Result<String> {
+    serde_json::to_string(r).context("encoding open appeals as JSON")
+}
+
+/// `hestia gate appeals` — the discovery surface for work any admissible member may rule.
+pub fn appeals(
+    endpoint: &str,
+    asserted_id: Option<String>,
+    role: &str,
+    json_output: bool,
+) -> Result<()> {
+    let asserted = asserted_id.unwrap_or_else(|| DEFAULT_ASSERTED_ID.to_string());
+    let mut m = Mcp::connect(endpoint)?;
+    let (sid, who) = open_session(&mut m, &asserted, role)?;
+    banner(&who);
+    let r = m.tool("hestia_open_appeals", json!({"session_id": sid}))?;
+
+    if json_output {
+        println!("{}", appeals_json(&r)?);
+        return Ok(());
+    }
+    let count = r.get("count").and_then(Value::as_u64).unwrap_or(0);
+    if count == 0 {
+        println!("no open appeals");
+    } else {
+        println!(
+            "{:<64} {:<16} {:<9} {:<10} {:<16}",
+            "DENY_HASH", "APPELLANT", "MAY_RULE", "AGE_SECS", "DESIGNATED"
+        );
+        if let Some(list) = r.get("open").and_then(Value::as_array) {
+            for e in list {
+                let s = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+                let may = match e.get("you_may_rule") {
+                    Some(Value::Bool(b)) => b.to_string(),
+                    _ => "null".to_string(),
+                };
+                let designated = e
+                    .pointer("/routing/routed_to")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!(
+                    "{:<64} {:<16} {:<9} {:<10} {:<16}",
+                    s("deny_hash"),
+                    s("appellant"),
+                    may,
+                    e.get("age_seconds").and_then(Value::as_u64).unwrap_or(0),
+                    designated,
+                );
+                if let Some(reason) = e.get("reason").and_then(Value::as_str) {
+                    if !reason.trim().is_empty() {
+                        println!("    why: {reason}");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(note) = r.get("note").and_then(Value::as_str) {
+        println!("\nnote: {note}");
+    }
+    if let Some(caveat) = r.pointer("/scope/caveat").and_then(Value::as_str) {
+        println!("caveat: {caveat}");
     }
     Ok(())
 }
@@ -324,7 +390,13 @@ fn print_scope_requests(r: &Value) {
         );
         if q.get("origin").and_then(Value::as_str) == Some("gate_deny") {
             let reissues = q.get("reissues").and_then(Value::as_u64).unwrap_or(0);
-            println!("      opened by the gate ({}); re-issued {reissues}x", s("rule"));
+            match q.get("member_reason").and_then(Value::as_str) {
+                Some(why) => {
+                    println!("      escalated by the member from a gate refusal ({})", s("rule"));
+                    println!("      reason: {why}");
+                }
+                None => println!("      opened by the gate ({}); re-issued {reissues}x", s("rule")),
+            }
             println!("      act: {}", s("act"));
             let peers: Vec<&str> = q.get("invited_peers").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -381,6 +453,43 @@ pub fn scope_pending(endpoint: &str, asserted_id: Option<String>, role: &str, js
 /// `hestia scope decide <id> --as <seat> --once|--session|--standing|--refuse` — a NOT-SAME
 /// peer rules a gate-opened scope request (dp, 2026-10-05). The daemon resolves the seat from
 /// this session and refuses the asker, an unproven asker's request, and an unrecognised seat.
+/// `hestia scope escalate` — turn one recorded gate refusal into a scope request, deliberately,
+/// with the member's own reason (dp, 2026-11-05). Adds no authority: the daemon checks the
+/// refusal is this member's and opens exactly what `hestia_scope_escalate` would.
+pub fn scope_escalate(endpoint: &str, as_member: &str, refusal_id: &str, reason: &str) -> Result<()> {
+    let mut m = Mcp::connect(endpoint)?;
+    let (sid, who) = open_session(&mut m, as_member, "role:constellation:member")?;
+    banner(&who);
+    let r = m.tool("hestia_scope_escalate", json!({"session_id": sid, "plugin_id": as_member,
+                                                   "refusal_id": refusal_id, "reason": reason}))?;
+    println!("{}", serde_json::to_string_pretty(&r).context("encoding the escalation")?);
+    Ok(())
+}
+
+/// `hestia scope withdraw <request_id> --as <member> --reason '...'` — abandon this member's
+/// own still-pending request (#1297). The daemon checks the live session and writes the terminal
+/// withdrawal; it never grants reach.
+pub fn scope_withdraw(endpoint: &str, as_member: &str, request_id: &str, reason: &str) -> Result<()> {
+    let mut m = Mcp::connect(endpoint)?;
+    let (sid, who) = open_session(&mut m, as_member, "role:constellation:member")?;
+    banner(&who);
+    let r = m.tool("hestia_scope_withdraw", json!({"session_id": sid, "request_id": request_id,
+                                                   "reason": reason}))?;
+    println!("{}", serde_json::to_string_pretty(&r).context("encoding the withdrawal")?);
+    Ok(())
+}
+
+/// `hestia gate escalate` — the member's deliberate escalation of one governance-write refusal.
+pub fn gate_escalate(endpoint: &str, as_member: &str, role: &str, refusal_id: &str, reason: &str) -> Result<()> {
+    let mut m = Mcp::connect(endpoint)?;
+    let (sid, who) = open_session(&mut m, as_member, role)?;
+    banner(&who);
+    let r = m.tool("hestia_gate_escalation_escalate", json!({"session_id": sid, "plugin_id": as_member,
+                                                             "refusal_id": refusal_id, "reason": reason}))?;
+    println!("{}", serde_json::to_string_pretty(&r).context("encoding the escalation")?);
+    Ok(())
+}
+
 pub fn scope_peer_decide(endpoint: &str, as_member: &str, request_id: &str, decision: &str,
                          grant_path: Option<String>, recursive: bool, modes: Option<String>,
                          reason: &str) -> Result<()> {
@@ -616,6 +725,82 @@ pub fn corroborate(
     Ok(())
 }
 
+fn ratify_body(verify: &Value, reason: &str, paths: &[String]) -> Result<Value> {
+    if reason.trim().is_empty() || reason.len() > 512 || reason.chars().any(char::is_control) {
+        bail!("ratify requires a non-empty single-line --reason of at most 512 bytes");
+    }
+    let current = verify
+        .pointer("/evidence/current")
+        .and_then(Value::as_object)
+        .filter(|current| !current.is_empty())
+        .ok_or_else(|| {
+            anyhow!("gate verification returned no discovered bytes; refusing to ratify UNKNOWN coverage")
+        })?;
+    let check_digest = |path: &String, digest: &Value| -> Result<()> {
+        let Some(hex) = digest.as_str() else {
+            bail!("refusing to ratify: {path} is unreadable");
+        };
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("refusing to ratify: {path} does not carry a 64-hex digest");
+        }
+        Ok(())
+    };
+    if paths.is_empty() {
+        for (path, digest) in current {
+            check_digest(path, digest)?;
+        }
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            if !seen.insert(path) {
+                bail!("refusing to ratify: duplicate --path {path}");
+            }
+            let digest = current
+                .get(path)
+                .ok_or_else(|| anyhow!("refusing to ratify: {path} is not in the verified gate set"))?;
+            check_digest(path, digest)?;
+        }
+    }
+    let mut body = json!({"reason": reason, "expected": current});
+    if !paths.is_empty() {
+        body["paths"] = json!(paths);
+    }
+    Ok(body)
+}
+
+/// Ratify the exact bytes the daemon just verified. Bulk covers every discovered gate and is
+/// accepted only when all match the deploy record; repeated --path selects a per-gate merge.
+pub fn ratify(
+    endpoint: &str,
+    key_path: &Path,
+    reason: &str,
+    paths: &[String],
+    json_output: bool,
+) -> Result<()> {
+    let session = crate::member_cli::OperatorSession::open(endpoint, key_path)?;
+    let verify = session.get("/api/gates/verify")?;
+    let body = ratify_body(&verify, reason, paths)?;
+    let answer = session.post("/api/gates/ratify", body)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+    } else {
+        let count = answer["ratified"].as_array().map_or(0, Vec::len);
+        println!(
+            "ratified {count} gate(s) in {} mode (operator session as {})",
+            answer["mode"].as_str().unwrap_or("unknown"),
+            session.operator,
+        );
+        for row in answer["ratified"].as_array().into_iter().flatten() {
+            println!(
+                "  {} — {}",
+                row["path"].as_str().unwrap_or("?"),
+                row["deployment"].as_str().unwrap_or("unknown"),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +977,25 @@ mod tests {
         assert!(reparsed["pending"].is_array(), "the fold requires a pending array");
     }
 
+    #[test]
+    fn appeals_json_preserves_the_daemon_response_shape() {
+        let daemon = json!({
+            "open": [{
+                "deny_hash": "abc123",
+                "appellant": "member-a",
+                "you_may_rule": true,
+                "routing": {"routed_to": "member-b"},
+            }],
+            "count": 1,
+            "you": {"plugin_id": "member-b", "role": "role:constellation:member"},
+            "scope": {"query": "SQL anti-join over the whole chain", "caveat": "one row per deny_hash"},
+        });
+        let rendered = appeals_json(&daemon).expect("appeal response serializes");
+        let reparsed: Value = serde_json::from_str(&rendered).expect("JSON output reparses");
+        assert_eq!(reparsed, daemon, "the CLI must not reinterpret the daemon response");
+        assert!(reparsed["open"].is_array(), "the queue requires an open array");
+    }
+
     /// Connect answers `sessionId`; the gate tools want `session_id`. Reading back the key
     /// you were handed yields None and a silently UNATTRIBUTED caller — the state that
     /// produced #128's `unattributed` row. Both spellings must resolve.
@@ -818,6 +1022,40 @@ mod tests {
         let err = session_from_connect(&json!({"assignedRole": "citizen"}))
             .expect_err("no session id must not silently become an unattributed caller");
         assert!(err.to_string().contains("unattributed"), "{err}");
+    }
+
+    #[test]
+    fn ratify_binds_the_verified_bytes_and_named_paths() {
+        let verify = json!({"evidence": {"current": {"/g/a.py": "a".repeat(64), "/g/b.py": "b".repeat(64)}}});
+        let body = ratify_body(&verify, "reviewed the deploy", &["/g/b.py".into()]).unwrap();
+        assert_eq!(body["expected"], verify["evidence"]["current"]);
+        assert_eq!(body["paths"], json!(["/g/b.py"]));
+        assert_eq!(body["reason"], "reviewed the deploy");
+        let bulk = ratify_body(&verify, "reviewed the deploy", &[]).unwrap();
+        assert!(bulk.get("paths").is_none(), "no --path means the daemon's bulk arm");
+    }
+
+    #[test]
+    fn ratify_per_path_ignores_unreadable_unselected_gate_and_rejects_bad_inputs() {
+        let verify = json!({"evidence": {"current": {"/g/a.py": "a".repeat(64), "/g/b.py": null}}});
+        let body = ratify_body(&verify, "reviewed", &["/g/a.py".into()]).unwrap();
+        assert_eq!(body["paths"], json!(["/g/a.py"]));
+        assert!(ratify_body(&verify, "reviewed", &[]).is_err(), "bulk still checks every gate");
+        assert!(ratify_body(&verify, "reviewed", &["/g/a.py".into(), "/g/a.py".into()]).is_err());
+        let malformed = json!({"evidence": {"current": {"/g/a.py": "aaa"}}});
+        assert!(ratify_body(&malformed, "reviewed", &["/g/a.py".into()]).is_err());
+    }
+
+    #[test]
+    fn ratify_refuses_unknown_unreadable_and_unreviewed_coverage() {
+        assert!(ratify_body(&json!({"evidence": {"current": {}}}), "reviewed", &[]).is_err());
+        let verify = json!({"evidence": {"current": {"/g/a.py": "a".repeat(64), "/g/b.py": null}}});
+        assert!(ratify_body(&verify, "reviewed", &[]).is_err(), "an unreadable gate is not ratifiable");
+        let verify = json!({"evidence": {"current": {"/g/a.py": "a".repeat(64)}}});
+        assert!(ratify_body(&verify, "reviewed", &["/g/other.py".into()]).is_err());
+        assert!(ratify_body(&verify, "", &[]).is_err());
+        assert!(ratify_body(&verify, &"x".repeat(513), &[]).is_err());
+        assert!(ratify_body(&verify, "bad\u{7}bell", &[]).is_err());
     }
 
     /// Approving needs a stated reason; refusing does not. Same asymmetry the daemon
