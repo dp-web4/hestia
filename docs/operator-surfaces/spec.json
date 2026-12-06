@@ -190,6 +190,57 @@
       }
     },
     {
+      "id": "chain-signing-status",
+      "title": "Chain signing state, and what an activation would do (dry run)",
+      "place": "activity",
+      "kind": "read",
+      "risk": "low",
+      "routes": [
+        "GET /api/chain/signing"
+      ],
+      "rules": [
+        "signed-in-only",
+        "unknown-not-fine"
+      ],
+      "surfaces": {
+        "dashboard": {
+          "status": "planned",
+          "why": "only the CLI (`hestia chain-signing status`) reads it today; a legacy chain's unsigned prefix is worth showing beside the chain view"
+        },
+        "app": {
+          "status": "planned",
+          "why": "as for the dashboard: the CLI is the reader until a chain-state view is built"
+        }
+      },
+      "notes": "Read behind the operator session gate. Changes nothing."
+    },
+    {
+      "id": "chain-signing-activate",
+      "title": "Activate chain signing on a legacy (unsigned) chain",
+      "place": "activity",
+      "kind": "write",
+      "risk": "high",
+      "routes": [
+        "POST /api/chain/signing/activate"
+      ],
+      "rules": [
+        "reason-to-permit",
+        "confirm-irreversible",
+        "unknown-not-fine"
+      ],
+      "surfaces": {
+        "dashboard": {
+          "status": "excluded",
+          "why": "irreversible, and authorized per act, not by a session: each operator in the law's irreversible quorum signs a statement naming this chain, witness key and prefix over a fresh daemon challenge, after a verified backup. A session-bearing surface cannot carry that; the operator path is `hestia chain-signing activate`"
+        },
+        "app": {
+          "status": "excluded",
+          "why": "as for the dashboard: per-act quorum signatures with the operators' keys, plus a verified backup, belong to the CLI path `hestia chain-signing activate`"
+        }
+      },
+      "notes": "Mounted outside the session gate on purpose: an unsigned or under-signed request writes nothing. A refusal says `activated: false`; any other answer (e.g. 503 hestia.not_durable) is an UNKNOWN outcome, read back with status and chain-verify."
+    },
+    {
       "id": "governance-ledger",
       "title": "Governance ledger (decisions, grants, rulings)",
       "place": "activity",
