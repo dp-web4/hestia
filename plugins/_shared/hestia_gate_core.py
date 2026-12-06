@@ -354,6 +354,11 @@ REMEDIES: dict[str, Remedy] = {
         "retry this call; the invocation that reclaimed the approval carries it.",
         (),
     ),
+    "gate.event_context_unresolved": Remedy(
+        "Supply an explicit working directory (run_command Cwd), exactly one workspace root, "
+        "or an absolute file path.",
+        (),
+    ),
     "gate.evidence_uncommitted": Remedy(
         "The gate reached a permit but could not commit its decision record before the "
         "deadline, and a consequential act may not run unwitnessed (C11). This is not a "
