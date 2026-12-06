@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Contract tests for tools/git_manager.py (M1: the surface, every mechanical check, nothing published).
+
+Each check gets a request that fails it and nothing else, through the real socket, so what is pinned is the answer
+a caller reads: the code, the predicate, what would satisfy it, and a verb that exists. The load-bearing ones:
+
+  * the caller is the KERNEL's uid, not anything in the request (`test_the_uid_decides_not_the_request`);
+  * an account shared by several agents must name one, only an assertable one, never a member with an account
+    of its own, cannot force, and is recorded as asserted (cbp and nomad, r2);
+  * commits are read one by one against each parent, so a file added and then removed is still refused (cbp, r2);
+  * the trailer AND the author/committer address must be the caller's (cbp, r2: both are caller bytes);
+  * a secret-shaped path is refused by the GATE's own list (imported, so the two cannot drift);
+  * a token-shaped added line is refused by file and line, never by its text (nomad, r2);
+  * the law's absence is `law.unavailable`, never a deny (sprout, r2);
+  * nothing is ever published in M1 (`published: false` on the green path).
+
+Run: python3 tools/git_manager_test.py   (or via pytest)
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("git_manager", os.path.join(_HERE, "git_manager.py"))
+gm = importlib.util.module_from_spec(_spec)
+sys.modules["git_manager"] = gm
+_spec.loader.exec_module(gm)
+
+ME = os.getuid()
+ADDR = "t@t"
+ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": ADDR, "GIT_COMMITTER_NAME": "t",
+       "GIT_COMMITTER_EMAIL": ADDR, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+GREEN = ["known_repo", "own_prefix", "law", "not_default_branch", "bundle", "new_commits", "fast_forward",
+         "attributed", "author_identity", "no_secret_paths", "no_workflow_changes", "no_token_content", "size"]
+
+
+def sh(cwd, *args, env=None):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True,
+                          env=env or ENV)
+
+
+class Fixture:
+    """An origin with one commit on main, a working clone, and a manager serving it on a socket."""
+
+    def __init__(self, member="tester", members=None, **mgr_kw):
+        self.td = tempfile.TemporaryDirectory()
+        root = Path(self.td.name)
+        self.member = member
+        self.origin, self.work = root / "origin.git", root / "work"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True, env=ENV)
+        sh(self.origin, "config", "uploadpack.allowFilter", "true")
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.work)], check=True, env=ENV,
+                       capture_output=True)
+        sh(self.work, "checkout", "-q", "-b", "main")
+        self.commit("README", "hello\n", f"start\n\nSeat: {member}")
+        sh(self.work, "push", "-q", "origin", "main")
+        sh(self.work, "remote", "set-head", "origin", "main")
+        members = members or gm.Members({str(ME): member}, emails={member: ADDR})
+        self.mgr = gm.Manager(root / "state", {"r": f"file://{self.origin}"}, members, **mgr_kw)
+        self.sock = str(root / "gm.sock")
+        self.srv = gm.make_server(self.sock, self.mgr)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def commit(self, path, text, message, env=None):
+        p = self.work / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        sh(self.work, "add", "-A")
+        sh(self.work, "commit", "-q", "-m", message, env=env)
+        return sh(self.work, "rev-parse", "HEAD").stdout.strip()
+
+    def push(self, branch, base="origin/main", ref="HEAD", force=False, as_member=None):
+        cwd = os.getcwd()
+        os.chdir(self.work)
+        try:
+            args = ["push", "--socket", self.sock, "--repo", "r", "--branch", branch, "--base", base, "--ref", ref]
+            if force:
+                args.append("--force")
+            if as_member:
+                args += ["--as", as_member]
+            return gm.client_push(_parse(args))
+        finally:
+            os.chdir(cwd)
+
+    def journal(self):
+        return [json.loads(ln) for ln in self.mgr.journal.read_text().splitlines()]
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.td.cleanup()
+
+
+def _parse(args):
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd")
+    ap.add_argument("--socket")
+    ap.add_argument("--repo")
+    ap.add_argument("--branch")
+    ap.add_argument("--ref", default="HEAD")
+    ap.add_argument("--base")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--as", dest="as_member")
+    return ap.parse_args(args)
+
+
+def refused(answer, code):
+    assert answer["ok"] is False, answer
+    assert answer["code"] == code, answer
+    assert answer["reason"] and answer["next"], answer  # a refusal always says why, and what to call next
+    return answer
+
+
+def asserting_members():
+    """The operator's account (this test's uid) may speak for legion-claude; legion-being has its own account."""
+    return gm.Members({str(ME + 1): "legion-being"}, [ME], ["legion-claude"],
+                      emails={"legion-claude": ADDR, "legion-being": ADDR})
+
+
+# ── who is asking ───────────────────────────────────────────────────────────────────────────────────────────
+def test_the_uid_decides_not_the_request():
+    f = Fixture(member="tester")
+    try:
+        a = gm.request(f.sock, {"verb": "status", "asserted_member": "someone-else"})
+        assert a["ok"] and a["member"] == "tester" and a["proof"] == "uid", a
+        assert a["publishes"] is False and a["prefix"] == "tester/" and a["law"] == "ready"
+    finally:
+        f.close()
+
+
+def test_an_unknown_account_is_refused():
+    f = Fixture()
+    f.mgr.members = gm.Members({str(ME + 1): "other"})
+    try:
+        refused(gm.request(f.sock, {"verb": "status"}), "unknown_caller")
+    finally:
+        f.close()
+
+
+def test_a_shared_account_must_name_its_agent_and_is_recorded_as_asserted():
+    f = Fixture(member="legion-claude", members=asserting_members())
+    try:
+        refused(gm.request(f.sock, {"verb": "status"}), "member_not_named")
+        a = gm.request(f.sock, {"verb": "status", "asserted_member": "legion-claude"})
+        assert a["ok"] and a["proof"] == "asserted" and a["member"] == "legion-claude", a
+        f.commit("a.txt", "a\n", "work\n\nSeat: legion-claude")
+        a = f.push("legion-claude/x", as_member="legion-claude")
+        assert a["ok"], a
+        assert [e["proof"] for e in f.journal() if e.get("verb") == "push"] == ["asserted"]
+    finally:
+        f.close()
+
+
+def test_a_member_with_its_own_account_can_never_be_asserted():
+    f = Fixture(member="legion-claude", members=asserting_members())
+    try:
+        a = refused(gm.request(f.sock, {"verb": "status", "asserted_member": "legion-being"}), "not_assertable")
+        assert "own" in a["reason"]
+        refused(gm.request(f.sock, {"verb": "status", "asserted_member": "sprout-claude"}), "not_assertable")
+    finally:
+        f.close()
+
+
+def test_a_members_file_cannot_make_an_account_holder_assertable():
+    try:
+        gm.Members({"3000": "legion-being"}, [1000], ["legion-being"])
+    except ValueError as e:
+        assert "own account" in str(e)
+    else:
+        raise AssertionError("a member with an account was accepted as assertable")
+
+
+def test_an_asserted_caller_cannot_force():
+    f = Fixture(member="legion-claude", members=asserting_members())
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: legion-claude")
+        refused(f.push("legion-claude/x", force=True, as_member="legion-claude"), "force_asserted")
+    finally:
+        f.close()
+
+
+# ── the checks, one refusal each ────────────────────────────────────────────────────────────────────────────
+def test_the_green_path_publishes_nothing_and_says_what_it_would():
+    f = Fixture()
+    try:
+        head = f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        a = f.push("tester/feature")
+        assert a["ok"] and a["published"] is False, a
+        assert a["would"] == {"repo": "r", "branch": "tester/feature", "head": head, "commits": 1, "force": False}
+        e = [e for e in f.journal() if e.get("verb") == "push"][-1]
+        assert [c["predicate"] for c in e["checks"]] == GREEN, e["checks"]
+        assert e["checks"][2] == {"predicate": "law", "ok": True, "detail": "not consulted (M1)"}
+        assert "tester/feature" not in sh(f.origin, "branch", "--list").stdout   # nothing reached the origin
+    finally:
+        f.close()
+
+
+def test_a_partial_copy_runs_the_same_checks():
+    """cbp, r2: test the smaller mirror rather than design for it. A blob-less copy still sees every new blob,
+    because the new blobs arrive in the bundle."""
+    f = Fixture(mirror_filter="blob:none", blob_max=50)
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        assert f.push("tester/ok")["ok"]
+        f.commit("big.bin", "z" * 200, "big\n\nSeat: tester")
+        refused(f.push("tester/big"), "file_too_large")
+        assert sh(f.mgr.state / "mirrors" / "r.git", "config", "remote.origin.partialclonefilter").stdout.strip() \
+            == "blob:none"
+    finally:
+        f.close()
+
+
+def test_main_is_never_published():
+    f = Fixture()
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        a = refused(f.push("main"), "default_branch")
+        assert a["predicate"] == "not_default_branch" and "tester/" in a["to_satisfy"]
+    finally:
+        f.close()
+
+
+def test_another_members_prefix_is_refused():
+    f = Fixture()
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        a = refused(f.push("legion-being/x"), "not_your_prefix")
+        assert a["next"] == "push --branch tester/x", a
+    finally:
+        f.close()
+
+
+def test_an_unknown_repo_and_an_unknown_verb_name_what_exists():
+    f = Fixture()
+    try:
+        a = refused(gm.request(f.sock, {"verb": "push", "repo": "nope", "branch": "tester/x"}), "unknown_repo")
+        assert a["to_satisfy"] == "one of: r"
+        a = refused(gm.request(f.sock, {"verb": "land"}), "unknown_verb")
+        assert a["next"] == "status" and "push" in a["to_satisfy"]
+    finally:
+        f.close()
+
+
+def test_a_push_without_a_bundle_is_refused():
+    f = Fixture()
+    try:
+        refused(gm.request(f.sock, {"verb": "push", "repo": "r", "branch": "tester/x"}), "bundle_missing")
+    finally:
+        f.close()
+
+
+def test_a_bundle_over_the_cap_is_refused_unread_and_says_split():
+    f = Fixture(bundle_max=10)
+    try:
+        # Larger than a socket buffer, so the manager's early answer meets a client still sending: the client must
+        # still read the refusal, not die on a broken pipe.
+        f.commit("a.txt", os.urandom(4 << 20).hex(), "work\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "bundle_too_large")
+        assert a["predicate"] == "size" and a["to_satisfy"].startswith("split")
+        assert not list((f.mgr.state / "incoming").iterdir()), "an over-cap bundle is never written"
+    finally:
+        f.close()
+
+
+def test_the_default_cap_is_under_githubs_push_cutoff():
+    assert gm.BUNDLE_MAX == 20 * 1024 * 1024
+
+
+def test_a_bundle_on_commits_the_repository_lacks_is_refused_after_a_refresh():
+    f = Fixture()
+    try:
+        gm.request(f.sock, {"verb": "status"})
+        f.commit("a.txt", "a\n", "local only\n\nSeat: tester")
+        base = sh(f.work, "rev-parse", "HEAD").stdout.strip()
+        f.commit("b.txt", "b\n", "on top\n\nSeat: tester")
+        a = refused(f.push("tester/x", base=base), "bundle_prerequisites_missing")
+        assert "rebase" in a["to_satisfy"]
+        # ...but once that base IS published (by anyone), the manager's refresh finds it before verifying.
+        sh(f.work, "push", "-q", "origin", f"{base}:refs/heads/tester/base")
+        assert f.push("tester/x", base=base)["ok"]
+    finally:
+        f.close()
+
+
+def test_an_unattributed_commit_is_refused_and_named():
+    f = Fixture()
+    try:
+        sha = f.commit("a.txt", "a\n", "no trailer here")
+        a = refused(f.push("tester/x"), "unattributed")
+        assert a["detail"] == [sha[:12]], a
+        sh(f.work, "commit", "-q", "--amend", "-m", "now attributed\n\nBeing: tester")
+        assert f.push("tester/x")["ok"]
+    finally:
+        f.close()
+
+
+def test_a_trailer_naming_someone_else_is_not_attribution():
+    f = Fixture()
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: legion-claude")
+        refused(f.push("tester/x"), "unattributed")
+    finally:
+        f.close()
+
+
+def test_a_commit_under_someone_elses_address_is_refused():
+    """cbp, r2: the address is caller bytes too. A seat committing under the operator's address is refused."""
+    f = Fixture()
+    try:
+        spoof = {**ENV, "GIT_AUTHOR_EMAIL": "operator@example.org"}
+        sha = f.commit("a.txt", "a\n", "work\n\nSeat: tester", env=spoof)
+        a = refused(f.push("tester/x"), "author_identity")
+        assert a["detail"] == [sha[:12]] and ADDR in a["to_satisfy"], a
+        sh(f.work, "reset", "-q", "--hard", "origin/main")
+        f.commit("b.txt", "b\n", "work\n\nSeat: tester", env={**ENV, "GIT_COMMITTER_EMAIL": "x@y"})
+        refused(f.push("tester/y"), "author_identity")
+    finally:
+        f.close()
+
+
+def test_a_member_with_no_configured_address_is_refused():
+    f = Fixture(members=gm.Members({str(ME): "tester"}))
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        refused(f.push("tester/x"), "identity_unconfigured")
+    finally:
+        f.close()
+
+
+def _secret_path():
+    core = gm.gate_core()
+    # Built from the gate's list, not spelled here: this file names no token the gate guards.
+    return next(p for p in (f"cfg/{t.strip('/')}" for t in core.FORBIDDEN_DEFAULT) if gm.secret_shaped(p))
+
+
+def test_a_secret_shaped_path_is_refused_by_the_gates_own_list():
+    path = _secret_path()
+    f = Fixture()
+    try:
+        f.commit(path, "x\n", "work\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "secret_shaped_path")
+        assert a["detail"] == [path], a
+    finally:
+        f.close()
+
+
+def test_a_secret_added_then_removed_is_still_refused():
+    """cbp, r2: the net diff is empty, but the first commit published the file."""
+    path = _secret_path()
+    f = Fixture()
+    try:
+        f.commit(path, "x\n", "add\n\nSeat: tester")
+        (f.work / path).unlink()
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "remove\n\nSeat: tester")
+        assert sh(f.work, "diff", "--name-only", "origin/main", "HEAD").stdout.strip() == ""
+        a = refused(f.push("tester/x"), "secret_shaped_path")
+        assert a["detail"] == [path], a
+    finally:
+        f.close()
+
+
+def test_a_workflow_change_is_the_supervisors():
+    """cbp, r2: adding, changing or deleting a workflow is refused; CI runs what a branch's workflow says."""
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/ci.yml", "on: push\n", "ci\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "workflow_change")
+        assert a["detail"] == [".github/workflows/ci.yml"], a
+    finally:
+        f.close()
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/ci.yml", "on: push\n", "ci\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:main")               # the supervisor added it
+        (f.work / ".github/workflows/ci.yml").unlink()
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "drop ci\n\nSeat: tester")
+        refused(f.push("tester/y"), "workflow_change")              # deleting one is a change too
+    finally:
+        f.close()
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/ci.yml", "on: push\n", "ci\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:main")
+        (f.work / "docs").mkdir()
+        sh(f.work, "mv", ".github/workflows/ci.yml", "docs/ci.yml")   # moved out of the folder (mcnugget, #1812)
+        sh(f.work, "commit", "-q", "-m", "move ci\n\nSeat: tester")
+        refused(f.push("tester/z"), "workflow_change")
+    finally:
+        f.close()
+
+
+def test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text():
+    token = "gh" + "p_" + "A1b2C3d4" * 5      # assembled here so this file holds no token-shaped literal
+    f = Fixture()
+    try:
+        f.commit("notes.md", f"line one\nsee {token} here\n", "notes\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "token_shaped_content")
+        assert a["detail"] == ["notes.md:2 (github-token)"], a
+        assert token not in json.dumps(a) and token not in f.mgr.journal.read_text()
+    finally:
+        f.close()
+
+
+def test_a_name_git_would_quote_is_checked_as_the_name_it_is():
+    """Nova, HOLD on #1812: git C-quotes a non-ASCII or tab-holding name in its display output, and a check reading
+    the quoted text missed a workflow named café.yml and a key block in café.txt. Names are read raw now (-z), and
+    patch headers are decoded."""
+    block = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    for name in ("café.txt", "tab\there.txt"):
+        f = Fixture()
+        try:
+            f.commit(name, f"{block}\n", "notes\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "token_shaped_content")
+            assert a["detail"] == [f"{name}:1 (private-key-block)"], a
+        finally:
+            f.close()
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/café.yml", "on: push\n", "ci\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "workflow_change")
+        assert a["detail"] == [".github/workflows/café.yml"], a
+    finally:
+        f.close()
+    assert gm.git_unquote('"b/caf\\303\\251.txt"') == "b/café.txt"
+    assert gm.git_unquote('"b/tab\\there.txt"') == "b/tab\there.txt"
+    assert gm.git_unquote("b/plain.txt") == "b/plain.txt"
+
+
+def test_an_added_line_that_looks_like_a_patch_header_is_still_content():
+    """Nova, HOLD on #1812: an added line reading `++ /dev/null` prints as `+++ /dev/null` inside the hunk, was taken
+    for a file header, and switched the scan off: the key block on the next line was accepted."""
+    block = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    for first in ("harmless", "++ /dev/null", "++ b/other.txt", "-- a/plain.txt", "@@ -1 +1 @@"):
+        f = Fixture()
+        try:
+            f.commit("plain.txt", f"{first}\n{block}\n", "notes\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "token_shaped_content")
+            assert a["detail"] == ["plain.txt:2 (private-key-block)"], (first, a)
+        finally:
+            f.close()
+
+
+def test_a_carriage_return_inside_a_line_does_not_split_it():
+    """Nova, HOLD on #1812: text-mode capture turned an embedded CR into a line break, so `harmless\\r+continuation`
+    counted as two added lines, the hunk ran out early, and the key block on the real second line went unscanned."""
+    block = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    for first in (b"harmless\r+continuation", b"harmless\r continuation", b"plain\r"):
+        f = Fixture()
+        try:
+            (f.work / "plain.txt").write_bytes(first + b"\n" + block.encode() + b"\n")
+            sh(f.work, "add", "-A")
+            sh(f.work, "commit", "-q", "-m", "notes\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "token_shaped_content")
+            assert a["detail"] == ["plain.txt:2 (private-key-block)"], (first, a)
+        finally:
+            f.close()
+
+
+def test_a_path_that_begins_with_a_newline_keeps_its_name():
+    """Nova, P3 on #1812: stripping record separators renamed `\\n.github/workflows/x.yml` to a real workflow path."""
+    f = Fixture()
+    try:
+        f.commit("\n.github/workflows/plain.yml", "x\n", "odd name\n\nSeat: tester")
+        assert f.push("tester/x")["ok"], "a file whose name starts with a newline is not under .github/workflows/"
+        names = gm.changed_paths(f.work, "AM", "HEAD~1..HEAD")
+        assert names == ["\n.github/workflows/plain.yml"], names
+    finally:
+        f.close()
+
+
+def test_content_that_only_a_merge_commit_adds_is_seen():
+    """An evil merge: the key block is in neither parent, only in the merge. `git log` shows merges with no diff at
+    all unless asked per parent (-m), so without it this line is published unread."""
+    block = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    f = Fixture()
+    try:
+        sh(f.work, "checkout", "-q", "-b", "side")
+        f.commit("side.txt", "s\n", "side\n\nSeat: tester")
+        sh(f.work, "checkout", "-q", "main")
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        sh(f.work, "merge", "-q", "--no-ff", "--no-commit", "side")
+        (f.work / "merged.txt").write_text(f"{block}\n")
+        sh(f.work, "add", "merged.txt")
+        sh(f.work, "commit", "-q", "-m", "merge\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "token_shaped_content")
+        assert any(d.startswith("merged.txt:1") for d in a["detail"]), a
+    finally:
+        f.close()
+
+
+def test_new_means_unreachable_from_any_ref_the_copy_holds():
+    """nomad, r2: a branch that merged main publishes its own commits and the merge, not main's."""
+    f = Fixture()
+    try:
+        f.commit("a.txt", "a\n", "mine\n\nSeat: tester")
+        mine = sh(f.work, "rev-parse", "HEAD").stdout.strip()
+        sh(f.work, "checkout", "-q", "-b", "upstream", "origin/main")
+        f.commit("u.txt", "u\n", "someone else's, already on main\n\nSeat: other")
+        sh(f.work, "push", "-q", "origin", "upstream:main")
+        sh(f.work, "fetch", "-q", "origin")
+        sh(f.work, "checkout", "-q", mine)
+        sh(f.work, "merge", "-q", "--no-ff", "origin/main", "-m", "merge main\n\nSeat: tester")
+        a = f.push("tester/x", base=mine + "~1")
+        assert a["ok"] and a["would"]["commits"] == 2, a      # mine + the merge; main's commit is published
+    finally:
+        f.close()
+
+
+def test_a_large_file_is_refused():
+    f = Fixture(blob_max=50)
+    try:
+        f.commit("big.bin", "z" * 200, "work\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "file_too_large")
+        assert a["detail"] == ["big.bin (200 bytes)"], a
+    finally:
+        f.close()
+
+
+def test_a_large_file_with_an_awkward_name_is_measured_and_named():
+    """The size check reads object ids only; names come from NUL-framed --raw records, so a CR or newline in a
+    name neither breaks the measurement nor garbles the answer."""
+    for name in ("big\rname.bin", "big\nname.bin", "café big.bin"):
+        f = Fixture(blob_max=50)
+        try:
+            f.commit(name, "z" * 200, "work\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "file_too_large")
+            assert a["detail"] == [f"{name} (200 bytes)"], (name, a)
+        finally:
+            f.close()
+
+
+def test_a_non_fast_forward_needs_force_on_your_own_prefix():
+    f = Fixture()
+    try:
+        f.commit("a.txt", "a\n", "one\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:refs/heads/tester/x")   # as if published earlier
+        sh(f.work, "reset", "-q", "--hard", "origin/main")
+        f.commit("b.txt", "b\n", "rewritten\n\nSeat: tester")
+        refused(f.push("tester/x"), "non_fast_forward")
+        a = f.push("tester/x", force=True)
+        assert a["ok"] and a["would"]["force"] is True, a
+    finally:
+        f.close()
+
+
+def test_nothing_new_is_refused():
+    f = Fixture()
+    try:
+        f.commit("a.txt", "a\n", "one\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:refs/heads/tester/x")
+        refused(f.push("tester/x"), "nothing_to_publish")
+    finally:
+        f.close()
+
+
+# ── the law interface ───────────────────────────────────────────────────────────────────────────────────────
+class _Law:
+    def __init__(self, ready=True, raises=None, decision=None):
+        self._ready, self._raises, self._decision = ready, raises, decision
+
+    def ready(self):
+        return self._ready
+
+    def decide(self, member, verb, target):
+        if self._raises:
+            raise gm.LawUnavailable(self._raises)
+        return self._decision
+
+
+def test_an_unavailable_law_is_law_unavailable_never_a_deny():
+    for law in (_Law(ready=False), _Law(raises="gate degraded")):
+        f = Fixture(law=law)
+        try:
+            f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "law.unavailable")
+            assert a["predicate"] == "law" and "retry" in a["to_satisfy"], a
+        finally:
+            f.close()
+
+
+def test_a_law_deny_names_its_rule_and_an_allow_is_recorded():
+    f = Fixture(law=_Law(decision=(False, "rule-7")))
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "law_denied")
+        assert a["detail"] == {"rule": "rule-7"}
+        f.mgr.law = _Law(decision=(True, "rule-8"))
+        assert f.push("tester/x")["ok"]
+        e = [e for e in f.journal() if e.get("verb") == "push"][-1]
+        assert {"predicate": "law", "ok": True, "detail": "rule-8"} in e["checks"]
+    finally:
+        f.close()
+
+
+# ── the record ──────────────────────────────────────────────────────────────────────────────────────────────
+def test_every_answer_is_journaled_refusals_included_and_status_shows_them():
+    f = Fixture()
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        f.push("main")
+        f.push("tester/x")
+        rows = [e for e in f.journal() if e.get("verb") == "push"]
+        assert [r["answer"]["ok"] for r in rows] == [False, True]
+        assert rows[0]["checks"][-1] == {"predicate": "not_default_branch", "ok": False, "code": "default_branch"}
+        assert all(r["uid"] == ME and r["proof"] == "uid" for r in rows)
+        recent = gm.request(f.sock, {"verb": "status"})["recent"]
+        assert [(r["verb"], r["ok"], r["code"]) for r in recent if r["verb"] == "push"] == \
+            [("push", False, "default_branch"), ("push", True, None)], recent
+    finally:
+        f.close()
+
+
+def test_an_unreachable_manager_says_so_and_nothing_else_happens():
+    a = gm.request("/nonexistent/git-manager.sock", {"verb": "status"})
+    assert a["ok"] is False and a["code"] == "manager_unreachable", a
+    assert "nothing was published" in a["next"]
+
+
+def test_a_malformed_header_is_a_refusal_not_a_dropped_connection():
+    import socket
+    f = Fixture()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(f.sock)
+            s.sendall(b"not json\n")
+            s.shutdown(socket.SHUT_WR)
+            a = json.loads(s.makefile().readline())
+        refused(a, "bad_request")
+    finally:
+        f.close()
+
+
+TESTS = [
+    test_the_uid_decides_not_the_request,
+    test_an_unknown_account_is_refused,
+    test_a_shared_account_must_name_its_agent_and_is_recorded_as_asserted,
+    test_a_member_with_its_own_account_can_never_be_asserted,
+    test_a_members_file_cannot_make_an_account_holder_assertable,
+    test_an_asserted_caller_cannot_force,
+    test_the_green_path_publishes_nothing_and_says_what_it_would,
+    test_a_partial_copy_runs_the_same_checks,
+    test_main_is_never_published,
+    test_another_members_prefix_is_refused,
+    test_an_unknown_repo_and_an_unknown_verb_name_what_exists,
+    test_a_push_without_a_bundle_is_refused,
+    test_a_bundle_over_the_cap_is_refused_unread_and_says_split,
+    test_the_default_cap_is_under_githubs_push_cutoff,
+    test_a_bundle_on_commits_the_repository_lacks_is_refused_after_a_refresh,
+    test_an_unattributed_commit_is_refused_and_named,
+    test_a_trailer_naming_someone_else_is_not_attribution,
+    test_a_commit_under_someone_elses_address_is_refused,
+    test_a_member_with_no_configured_address_is_refused,
+    test_a_secret_shaped_path_is_refused_by_the_gates_own_list,
+    test_a_secret_added_then_removed_is_still_refused,
+    test_a_workflow_change_is_the_supervisors,
+    test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text,
+    test_a_name_git_would_quote_is_checked_as_the_name_it_is,
+    test_an_added_line_that_looks_like_a_patch_header_is_still_content,
+    test_a_carriage_return_inside_a_line_does_not_split_it,
+    test_a_path_that_begins_with_a_newline_keeps_its_name,
+    test_content_that_only_a_merge_commit_adds_is_seen,
+    test_new_means_unreachable_from_any_ref_the_copy_holds,
+    test_a_large_file_is_refused,
+    test_a_large_file_with_an_awkward_name_is_measured_and_named,
+    test_a_non_fast_forward_needs_force_on_your_own_prefix,
+    test_nothing_new_is_refused,
+    test_an_unavailable_law_is_law_unavailable_never_a_deny,
+    test_a_law_deny_names_its_rule_and_an_allow_is_recorded,
+    test_every_answer_is_journaled_refusals_included_and_status_shows_them,
+    test_an_unreachable_manager_says_so_and_nothing_else_happens,
+    test_a_malformed_header_is_a_refusal_not_a_dropped_connection,
+]
+
+
+def main():
+    defined = {k for k in globals() if k.startswith("test_")}
+    listed = {t.__name__ for t in TESTS}
+    if defined != listed:
+        # An explicit list can go stale; staleness is RED, not a silently smaller run (tools/claimable_test.py).
+        print(f"FAIL TESTS is stale: defined-not-listed={sorted(defined - listed)} "
+              f"listed-not-defined={sorted(listed - defined)}")
+        return 1
+    failed = []
+    for t in TESTS:
+        try:
+            t()
+            print(f"PASS {t.__name__}")
+        except Exception as e:  # noqa: BLE001
+            failed.append(t.__name__)
+            print(f"FAIL {t.__name__}: {type(e).__name__}: {e}")
+    print(f"\n{len(TESTS) - len(failed)}/{len(TESTS)} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

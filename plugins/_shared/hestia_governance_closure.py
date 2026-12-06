@@ -372,6 +372,8 @@ LITERAL_FLOOR = Closure(
         (".kimi-code", "config.toml"),
         (".kimi", "config.toml"),
         (".gemini", "settings.json"),
+        # Antigravity's global hook registration (#1746): beside gemini's, in the same tree.
+        (".gemini", "config", "hooks.json"),
     ),
     source="floor",
 )
@@ -451,6 +453,9 @@ def _closure_from_declaration(decl: Optional[dict]) -> Optional[Closure]:
 # manifests beside it). Generated from plugins/*/expects.json by _install_declaration and
 # pinned equal to them by member_install_surface_test.py — edit the manifest, then this.
 MEMBER_INSTALL_DECLARATIONS = {
+    "antigravity": {"member": "antigravity", "dest": "~/.gemini/hestia-plugins/antigravity/hooks",
+                    "entry": "hooks/pre_tool_use.py",
+                    "registration": [".gemini", "config", "hooks.json"]},
     "claude-code": {"member": "claude-code", "dest": "~/.claude/hooks/hestia",
                     "entry": "hooks/pre_tool_use.py", "registration": [".claude", "settings.json"]},
     "codex": {"member": "codex", "dest": "~/.codex/hooks", "entry": "hooks/pre_tool_use.py",
@@ -1732,11 +1737,12 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     if name == "touch":
         return _positionals(args, opts_with_value=("-d", "-t", "-r", "--date", "--reference"))
     if name in ("python", "python3", "perl", "node", "ruby"):
-        # Direct script invocation is a WRITE floor: a governed path in argv may be opened for
-        # writing by the script. Flags/-c/stdin and heredoc bodies are separate grammar (#1146).
+        # Direct script ARGV is a WRITE floor: governed paths handed TO the script may be written.
+        # Flags/-c/stdin and heredoc bodies are separate grammar (#1146). args[0] is the SCRIPT,
+        # not data handed to it; execution is not proven read-only (self-writers are separate work).
         if not args or args[0].startswith("-"):
             return []
-        return _positionals(args)
+        return _positionals(args[1:])
     verb_out = _output_verb_write_targets(name, args, path_pinned)
     if verb_out is not None:
         return verb_out
@@ -1827,6 +1833,15 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
                 # `not pfiles` case above, and the same reason.
                 raise _OpaqueWriter()
             return out
+        if sub == "reset":
+            # #798: a hard reset can erase every uncommitted approved write in a shared
+            # worktree without naming any targets. Git accepts unambiguous long-option
+            # abbreviations, but only before the `--` that starts pathspec operands.
+            options_end = rest.index("--") if "--" in rest else len(rest)
+            for arg in rest[:options_end]:
+                if arg.startswith("--") and len(arg) > 2 and "hard".startswith(arg[2:]):
+                    raise _OpaqueWriter("git reset --hard")
+            return []
         if sub == "checkout":
             # Only explicit pathspec overwrite (`checkout [-|tree-ish] -- paths`); a branch
             # switch is not a targeted closure write.
