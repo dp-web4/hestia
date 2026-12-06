@@ -548,14 +548,62 @@ def test_a_malformed_header_is_a_refusal_not_a_dropped_connection():
         f.close()
 
 
-if __name__ == "__main__":
-    failures = 0
-    for name, fn in sorted((n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)):
+TESTS = [
+    test_the_uid_decides_not_the_request,
+    test_an_unknown_account_is_refused,
+    test_a_shared_account_must_name_its_agent_and_is_recorded_as_asserted,
+    test_a_member_with_its_own_account_can_never_be_asserted,
+    test_a_members_file_cannot_make_an_account_holder_assertable,
+    test_an_asserted_caller_cannot_force,
+    test_the_green_path_publishes_nothing_and_says_what_it_would,
+    test_a_partial_copy_runs_the_same_checks,
+    test_main_is_never_published,
+    test_another_members_prefix_is_refused,
+    test_an_unknown_repo_and_an_unknown_verb_name_what_exists,
+    test_a_push_without_a_bundle_is_refused,
+    test_a_bundle_over_the_cap_is_refused_unread_and_says_split,
+    test_the_default_cap_is_under_githubs_push_cutoff,
+    test_a_bundle_on_commits_the_repository_lacks_is_refused_after_a_refresh,
+    test_an_unattributed_commit_is_refused_and_named,
+    test_a_trailer_naming_someone_else_is_not_attribution,
+    test_a_commit_under_someone_elses_address_is_refused,
+    test_a_member_with_no_configured_address_is_refused,
+    test_a_secret_shaped_path_is_refused_by_the_gates_own_list,
+    test_a_secret_added_then_removed_is_still_refused,
+    test_a_workflow_change_is_the_supervisors,
+    test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text,
+    test_content_that_only_a_merge_commit_adds_is_seen,
+    test_new_means_unreachable_from_any_ref_the_copy_holds,
+    test_a_large_file_is_refused,
+    test_a_non_fast_forward_needs_force_on_your_own_prefix,
+    test_nothing_new_is_refused,
+    test_an_unavailable_law_is_law_unavailable_never_a_deny,
+    test_a_law_deny_names_its_rule_and_an_allow_is_recorded,
+    test_every_answer_is_journaled_refusals_included_and_status_shows_them,
+    test_an_unreachable_manager_says_so_and_nothing_else_happens,
+    test_a_malformed_header_is_a_refusal_not_a_dropped_connection,
+]
+
+
+def main():
+    defined = {k for k in globals() if k.startswith("test_")}
+    listed = {t.__name__ for t in TESTS}
+    if defined != listed:
+        # An explicit list can go stale; staleness is RED, not a silently smaller run (tools/claimable_test.py).
+        print(f"FAIL TESTS is stale: defined-not-listed={sorted(defined - listed)} "
+              f"listed-not-defined={sorted(listed - defined)}")
+        return 1
+    failed = []
+    for t in TESTS:
         try:
-            fn()
-            print(f"PASS {name}")
+            t()
+            print(f"PASS {t.__name__}")
         except Exception as e:  # noqa: BLE001
-            failures += 1
-            print(f"FAIL {name}: {type(e).__name__}: {e}")
-    print(f"{failures} failed")
-    sys.exit(1 if failures else 0)
+            failed.append(t.__name__)
+            print(f"FAIL {t.__name__}: {type(e).__name__}: {e}")
+    print(f"\n{len(TESTS) - len(failed)}/{len(TESTS)} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
