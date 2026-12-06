@@ -65,6 +65,7 @@ for _n in ("hestia_witness_core", "hestia_gate_core", "hestia_governance_closure
         _s.loader.exec_module(_m)
 import hestia_single_gate as g  # noqa: E402
 import hestia_witness_core as wcore  # noqa: E402
+import seat_gate_boundary_test as boundary  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("antigravity_shim_contract", GATE)
 shim = importlib.util.module_from_spec(_spec)
@@ -280,10 +281,10 @@ run("CLI write_file into an out-of-scope repo is refused",
 run("CLI read_file in scope is allowed (the fix does not over-block)",
     cli("read_file", {"Path": C + "/hello.txt"}), "allow")
 
-print("--- A0b. no Cwd: a root is used only when there is exactly one (Nova + HUB on #1754) ---")
-# Zero or several workspace roots and an input that needs a directory: the reach cannot be read,
-# so the act is refused (a ValueError here reaches the spine's emergency deny, which the
-# registration backstop prints as a deny; part C). Never the first root, never no directory.
+print("--- A0b. no Cwd: an unresolved directory is a fact for the common gate (#1756) ---")
+# Zero or several workspace roots and an input that needs a directory: the adapter preserves
+# that fact, then the common gate decides and witnesses the refusal. It is not a gate outage.
+os.environ["HESTIA_ENDPOINT"] = f"http://127.0.0.1:{srv.server_port}/mcp"
 for roots, args, tool, why in (
         ([C, P], {"TargetFile": "n.py", "CodeContent": "x"}, "write_to_file", "relative write, two roots"),
         ([], {"TargetFile": "n.py", "CodeContent": "x"}, "write_to_file", "relative write, no roots"),
@@ -295,13 +296,18 @@ for roots, args, tool, why in (
         ([], {"CommandLine": f"cd {C} && touch n.py"}, "run_command",
          "run_command without Cwd, no roots, even a self-locating line (the shim parses no shell)"),
         ([C, P], {"DirectoryPath": "sub"}, "list_dir", "relative list_dir, two roots")):
+    raw = ev(tool, args, workspacePaths=roots)
     try:
-        shim.to_event(g, ev(tool, args, workspacePaths=roots))
-        check(f"refused: {why}", "accepted", "ValueError")
+        t = shim.to_event(g, raw)
     except ValueError as exc:
-        check(f"refused: {why}", "ValueError", "ValueError")
-        check(f"refusal names its way forward: {why}",
-              "absolute path, or run_command's Cwd" in str(exc), True)
+        check(f"{why}: translation returns a fact, not an emergency", str(exc), "GateEvent")
+        continue
+    check(f"{why}: unresolved cwd is explicit", getattr(t, "cwd_unresolved", False), True)
+    check(f"{why}: no root is guessed", t.cwd, None)
+    check(f"{why}: raw event retained for the witness", t.raw, raw)
+    d = g.decide(t, PROFILE, rollout="enforce", deadline=time.monotonic() + 10.0)
+    check(f"{why}: a normal, innate denial", (d.decision, d.rule, d.verdict_available, d.innate),
+          ("deny", "gate.event_context_unresolved", True, True))
 # What is NOT refused: an explicit directory, or nothing relative to resolve.
 t = shim.to_event(g, ev("run_command", {"CommandLine": "ls", "Cwd": P}, workspacePaths=[C, P]))
 check("two roots, explicit Cwd: judged in the Cwd", (t.tool_input.get("command"), t.cwd),
@@ -386,10 +392,12 @@ check("the gate line carries the backstop", " || printf " in gate_cmds[0], True)
 empty_home = tempfile.mkdtemp(prefix="agy-nohome-", dir=V)
 
 
-def registered_line(cmd, python="python3"):
+def registered_line(cmd, python="python3", *, home=None, workspace=None):
     return (cmd.replace("@HESTIA_PLUGIN_ROOT@/antigravity/hooks/pre_tool_use.py", GATE)
-               .replace("@HESTIA_HOME@", empty_home).replace("@HESTIA_DEFAULT_ROLE@", "role:x")
-               .replace("@HESTIA_WORKSPACE@", V).replace("python3 ", python + " ", 1))
+               .replace("@HESTIA_HOME@", home or empty_home)
+               .replace("@HESTIA_DEFAULT_ROLE@", "role:constellation:member")
+               .replace("@HESTIA_WORKSPACE@", workspace or V)
+               .replace("python3 ", python + " ", 1))
 
 
 for label, line in (("no seat projection (the gate exits 2)", registered_line(gate_cmds[0])),
@@ -417,6 +425,113 @@ check("a gate that exits 0 is the only object on stdout (the backstop does not r
 wit = [h["command"] for grp in tpl["hooks"]["PostToolUse"] for h in grp["hooks"]]
 check("the witness line prints antigravity's documented PostToolUse reply",
       wit and wit[0].endswith("printf '%s' '{}'"), True)
+
+print("--- C1. a healthy registered gate reports unresolved context truthfully (#1756) ---")
+# Execute the actual registered shell line, not boundary.run(): that helper reads a nonzero
+# shim's stderr, whereas agy sees the fixed backstop JSON on stdout. The distinction is #1756.
+fx, stub = boundary.Fixture(), boundary.Stub()
+try:
+    for mode in ("enforce", "warn"):
+        for label, tool, args, roots in (
+                ("relative write, two roots", "write_to_file",
+                 {"TargetFile": "n.py", "CodeContent": "x"}, [fx.repo, P]),
+                ("shell, no roots", "run_command", {"CommandLine": "ls"}, [])):
+            home = fx.home("antigravity", stub.url, rollout=mode)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HESTIA_")}
+            env.update(HOME=home, HESTIA_HOME=home, HESTIA_HOOK_TIMEOUT_S="20",
+                       PYTHONDONTWRITEBYTECODE="1")
+            env.pop("PYTHONPATH", None)
+            raw = ev(tool, args, workspacePaths=roots)
+            first_call = len(stub.calls)
+            p = subprocess.run(["sh", "-c", registered_line(
+                gate_cmds[0], home=home, workspace=fx.ws)], input=json.dumps(raw),
+                capture_output=True, text=True, timeout=60, cwd=fx.repo, env=env)
+            label = f"{mode}, {label}"
+            try:
+                obj = json.loads(p.stdout)
+            except ValueError:
+                obj = None
+            check(f"{label}: registered command exits 0", p.returncode, 0)
+            check(f"{label}: stdout holds exactly one deny object",
+                  isinstance(obj, dict) and obj.get("decision") == "deny", True)
+            reason = str((obj or {}).get("reason", ""))
+            check(f"{label}: stdout names the actual refusal",
+                  "[gate.event_context_unresolved]" in reason, True)
+            check(f"{label}: working-directory and absolute-path remedies reach agy",
+                  all(word in reason.lower() for word in
+                      ("working directory", "cwd", "one workspace root", "absolute file path")), True)
+            check(f"{label}: stdout does not call this a gate outage",
+                  "gate.unavailable" in reason, False)
+            telemetry = os.path.join(home, "telemetry", "gate-unavailable.jsonl")
+            rows = []
+            if os.path.exists(telemetry):
+                with open(telemetry, encoding="utf-8") as fh:
+                    rows = [json.loads(line) for line in fh if line.strip()]
+            check(f"{label}: no gate-unavailable telemetry row", rows, [])
+            calls = stub.calls[first_call:]
+            witnessed = [args for name, args in calls if name == "hestia_witness_decision"]
+            check(f"{label}: exactly one final decision is witnessed", len(witnessed), 1)
+            check(f"{label}: the witness has the real rule, verdict and raw-event key",
+                  [(a.get("decision"), a.get("rule_id"), a.get("verdict_available"),
+                    a.get("correlation_key")) for a in witnessed],
+                  [("deny", "gate.event_context_unresolved", True, wcore.correlation_key(raw))])
+            check(f"{label}: no action was begun for an unresolved act",
+                  [name for name, _ in calls if name == "hestia_begin_action"], [])
+
+    # These controls use the same healthy installation and actual command line. Neither an
+    # absolute target nor a single-root relative target should be turned into this refusal.
+    for label, args, roots in (
+            ("absolute target, two roots", {"TargetFile": fx.repo + "/n.py", "CodeContent": "x"},
+             [fx.repo, P]),
+            ("relative target, one root", {"TargetFile": "n.py", "CodeContent": "x"}, [fx.repo])):
+        home = fx.home("antigravity", stub.url)
+        env.update(HOME=home, HESTIA_HOME=home)
+        p = subprocess.run(["sh", "-c", registered_line(gate_cmds[0], home=home, workspace=fx.ws)],
+                           input=json.dumps(ev("write_to_file", args, workspacePaths=roots)),
+                           capture_output=True, text=True, timeout=60, cwd=fx.repo, env=env)
+        try:
+            obj = json.loads(p.stdout)
+        except ValueError:
+            obj = None
+        check(f"{label}: registered command still permits ordinary work",
+              (p.returncode, (obj or {}).get("decision")), (0, "allow"))
+
+    # A malformed witness reply cannot turn an intentional denial into a permit or outage.
+    # The failed receipt stays an explicitly uncommitted local decision, never false evidence.
+    respond = stub.respond
+    stub.respond = lambda name, args: ({"ok": True} if name == "hestia_witness_decision"
+                                      else respond(name, args))
+    home = fx.home("antigravity", stub.url, rollout="warn")
+    env.update(HOME=home, HESTIA_HOME=home)
+    raw = ev("write_to_file", {"TargetFile": "n.py", "CodeContent": "x"}, workspacePaths=[])
+    first_call = len(stub.calls)
+    p = subprocess.run(["sh", "-c", registered_line(gate_cmds[0], home=home, workspace=fx.ws)],
+                       input=json.dumps(raw), capture_output=True, text=True, timeout=60,
+                       cwd=fx.repo, env=env)
+    try:
+        obj = json.loads(p.stdout)
+    except ValueError:
+        obj = None
+    check("uncommitted refusal: one exit-0 deny with the original rule",
+          (p.returncode, (obj or {}).get("decision"),
+           "[gate.event_context_unresolved]" in str((obj or {}).get("reason", ""))),
+          (0, "deny", True))
+    fallback = os.path.join(home, "telemetry", "gate-decisions-antigravity.jsonl")
+    records = []
+    if os.path.exists(fallback):
+        with open(fallback, encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+    check("uncommitted refusal: exactly one honest fallback record",
+          [(r.get("decision"), r.get("rule"), r.get("verdict_available"),
+            r.get("correlation_key"), r.get("witness_status")) for r in records],
+          [("deny", "gate.event_context_unresolved", True, wcore.correlation_key(raw), "ambiguous")])
+    check("uncommitted refusal: not a bootstrap outage",
+          os.path.exists(os.path.join(home, "telemetry", "gate-unavailable.jsonl")), False)
+    check("uncommitted refusal: no action begun",
+          [name for name, _ in stub.calls[first_call:] if name == "hestia_begin_action"], [])
+finally:
+    stub.close()
+    fx.close()
 
 print("--- D. the witness seam: one key from the raw Pre and Post events ---")
 args = {"TargetFile": C + "/n.py", "CodeContent": "x"}
