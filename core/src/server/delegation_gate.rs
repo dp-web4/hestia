@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use web4_core::crypto::PublicKey;
 use web4_core::delegation::DelegatedAuthority;
 
 use crate::delegation::{agent_key_for_lct, DelegationStore};
@@ -78,7 +77,12 @@ pub fn act_covers(action: &str, tool_name: &str, category: &str, target: Option<
 pub struct Snapshot {
     pub store: Option<DelegationStore>,
     pub store_error: Option<String>,
-    pub operator_key: Option<PublicKey>,
+    /// The operator public keys a delegation verifies against (#1763 slice 4): the law's
+    /// `operator_access` keys plus the signing key when the daemon's state still holds one,
+    /// each bound to the delegator id it derives to. Empty means none could be loaded;
+    /// `operator_key_error` says why. It is also set when keys DID load but a source that
+    /// exists could not be read (a corrupt `operator.key`, a law key that does not decode).
+    pub operator_keys: Vec<crate::delegation::VerifyingKey>,
     pub operator_key_error: Option<String>,
     pub member_lcts: HashMap<String, String>,
     pub role_lcts: HashMap<String, String>,
@@ -96,8 +100,13 @@ impl Snapshot {
             Ok(store) => snap.store = Some(store),
             Err(e) => snap.store_error = Some(format!("{e:#}")),
         }
-        match crate::delegation::operator_delegator(vault, home) {
-            Ok((_, kp)) => snap.operator_key = Some(kp.verifying_key()),
+        match crate::delegation::operator_verifying_keys(vault, home) {
+            Ok(vk) => {
+                snap.operator_keys = vk.keys;
+                if !vk.notes.is_empty() {
+                    snap.operator_key_error = Some(vk.notes.join("; "));
+                }
+            }
             Err(e) => snap.operator_key_error = Some(format!("{e:#}")),
         }
         for (id, lct) in members.iter_sorted() {
@@ -267,11 +276,10 @@ pub fn assess(snap: &Snapshot, act: &Act, now: DateTime<Utc>) -> Finding {
             revoked.push(*d);
         } else if is_expired(d) {
             expired.push(*d);
+        } else if crate::delegation::verify_against(&snap.operator_keys, d) {
+            matches.push((*d, action.clone()));
         } else {
-            match snap.operator_key.as_ref() {
-                Some(pk) if d.verify(pk).is_ok() => matches.push((*d, action.clone())),
-                _ => invalid.push(*d),
-            }
+            invalid.push(*d);
         }
     }
     matches.sort_by_key(|(d, _)| match via(d) {
@@ -302,7 +310,7 @@ pub fn assess(snap: &Snapshot, act: &Act, now: DateTime<Utc>) -> Finding {
         return finding;
     }
     let (status, closest) = if !invalid.is_empty() {
-        if snap.operator_key.is_none() {
+        if snap.operator_keys.is_empty() {
             finding.detail = Some(format!(
                 "no operator key to verify against: {}",
                 snap.operator_key_error.clone().unwrap_or_default()
@@ -335,11 +343,17 @@ mod tests {
         let op = KeyPair::generate();
         let mut snap = Snapshot::default();
         snap.store = Some(DelegationStore::default());
-        snap.operator_key = Some(op.verifying_key());
+        snap.operator_keys = vec![crate::delegation::VerifyingKey::new(op.verifying_key())];
         snap.member_lcts.insert("codex".into(), "lct:web4:mb32:codex".into());
         snap.role_lcts.insert("role:worker".into(), "lct:web4:mb32:role-worker".into());
         let key = agent_key_for_lct("lct:web4:mb32:codex");
         Fx { snap, op, key }
+    }
+
+    /// The delegator id a key signs as: what `operator_delegator` stamps, and what
+    /// `verify_against` looks a key up by.
+    fn op_id(kp: &KeyPair) -> Uuid {
+        crate::delegation::VerifyingKey::new(kp.verifying_key()).id
     }
 
     fn grant(fx: &mut Fx, actions: &[&str], hours: Option<u64>, signer: Option<&KeyPair>) -> String {
@@ -347,7 +361,7 @@ mod tests {
         let signer = signer.unwrap_or(&fx.op);
         store
             .create_delegation(
-                Uuid::new_v4(),
+                op_id(signer),
                 fx.key,
                 vec![],
                 actions.iter().map(|s| s.to_string()).collect(),
@@ -431,7 +445,7 @@ mod tests {
         let mut f = fx();
         let role_key = agent_key_for_lct("lct:web4:mb32:role-worker");
         f.snap.store.as_mut().unwrap().create_delegation(
-            Uuid::new_v4(), role_key, vec![], vec!["act".into()], None, &f.op,
+            op_id(&f.op), role_key, vec![], vec!["act".into()], None, &f.op,
         );
         let r = assess(&f.snap, &act("Read", "file_read", Some("/x")), Utc::now());
         assert_eq!((r.status, r.matched_via), (Status::Match, Some("role")));
@@ -442,7 +456,7 @@ mod tests {
         let mut f = fx();
         let role_key = agent_key_for_lct("lct:web4:mb32:role-worker");
         f.snap.store.as_mut().unwrap().create_delegation(
-            Uuid::new_v4(), role_key, vec![], vec![], None, &f.op,
+            op_id(&f.op), role_key, vec![], vec![], None, &f.op,
         );
         let r = assess(&f.snap, &act("Read", "file_read", Some("/x")), Utc::now());
         assert_eq!(r.status, Status::Uncovered);
@@ -454,7 +468,7 @@ mod tests {
         let mut f = fx();
         let role_key = agent_key_for_lct("lct:web4:mb32:role-worker");
         let role_id = f.snap.store.as_mut().unwrap().create_delegation(
-            Uuid::new_v4(), role_key, vec![], vec!["act".into()], None, &f.op,
+            op_id(&f.op), role_key, vec![], vec!["act".into()], None, &f.op,
         ).id.to_string();
         let member_id = grant(&mut f, &["act"], None, None);
         let r = assess(&f.snap, &act("Read", "file_read", Some("/x")), Utc::now());
@@ -509,6 +523,26 @@ mod tests {
         let good = grant(&mut f, &["act"], None, None);
         let r = assess(&f.snap, &act("Bash", "command", Some("ls")), Utc::now());
         assert_eq!((r.status, r.delegation_ids), (Status::Match, vec![good]));
+    }
+
+    #[test]
+    fn a_delegation_verifies_only_as_the_delegator_its_key_derives_to() {
+        // #1813 review (cbp P2): two authorized operators. A delegation A signed but that
+        // claims B as its delegator would otherwise verify against A's key and be recorded as
+        // B's. It is invalid; A's own claim matches.
+        let mut f = fx();
+        let b = KeyPair::generate();
+        f.snap.operator_keys.push(crate::delegation::VerifyingKey::new(b.verifying_key()));
+        let (op, key) = (f.op.clone(), f.key);
+        f.snap.store.as_mut().unwrap().create_delegation(
+            op_id(&b), key, vec![], vec!["act".into()], None, &op,
+        );
+        let r = assess(&f.snap, &act("Bash", "command", Some("ls")), Utc::now());
+        assert_eq!(r.status, Status::InvalidSignature);
+        let good = grant(&mut f, &["act"], None, Some(&b));
+        let r = assess(&f.snap, &act("Bash", "command", Some("ls")), Utc::now());
+        assert_eq!((r.status, r.delegation_ids), (Status::Match, vec![good]));
+        assert_eq!(r.delegator_lct, Some(op_id(&b).to_string()));
     }
 
     #[test]
