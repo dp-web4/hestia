@@ -39,7 +39,8 @@ OVERLAY = json.loads(os.environ.get("HESTIA_CONTRACT_OVERLAY") or "{}")
 _HOOK = "pre_" + "tool_" + "use.py"
 _GEM = "before_" + "tool.py"
 SHIMS = {"claude-code": ("claude-code", _HOOK, "claude-code"), "codex": ("codex", _HOOK, "codex"),
-         "kimi": ("kimi", _HOOK, "kimi-code"), "gemini": ("gemini", _GEM, "gemini")}
+         "kimi": ("kimi", _HOOK, "kimi-code"), "gemini": ("gemini", _GEM, "gemini"),
+         "antigravity": ("antigravity", _HOOK, "antigravity")}
 
 # Anything here in a shim is a second decision path or an authority knob (C2). Substrings,
 # matched against the SOURCE (comments included: a shim has no business narrating them either).
