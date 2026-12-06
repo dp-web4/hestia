@@ -166,6 +166,10 @@ class GateEvent:
     #: nothing is judged exactly as before. Harness tools are still found by name in
     #: `egress_surfaces`; this field is for acts no harness tool name describes.
     egress: list = field(default_factory=list)
+    #: A translation fact: this event needs a cwd, but the harness supplied no unambiguous
+    #: directory. The adapter reports the fact; the common gate owns its refusal and record.
+    #: Default false preserves other harnesses' existing event interpretation (#1756).
+    cwd_unresolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -1421,6 +1425,15 @@ def _sequence(inv: _Invocation, permitted_roles: str) -> GateDecision:
 
     d = _launch_role(inv, permitted_roles)
     if d is not None:
+        return _finalize(inv, d, consequential=False)
+
+    if inv.event.cwd_unresolved:
+        # This is a decided input refusal, not an unavailable gate. Keep the ordinary renderer,
+        # recorder and deadline; no scope/society work or action begins for an unresolved act.
+        d = GateDecision(
+            "deny", "gate.event_context_unresolved",
+            "the event needs a working directory, but the harness did not identify one unambiguously",
+            _remedy("gate.event_context_unresolved"), innate=True)
         return _finalize(inv, d, consequential=False)
 
     d = _governance_closure(inv)

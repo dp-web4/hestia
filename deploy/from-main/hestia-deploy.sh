@@ -88,6 +88,16 @@ KEEP_BACKUPS="${HESTIA_DEPLOY_KEEP_BACKUPS:-5}"
 READY_SECS="${HESTIA_DEPLOY_READY_SECS:-120}"
 PROBE_TIMEOUT_S=12   # one preflight gate probe's bound; gate-preflight.py's PROBE_TIMEOUT_S
 MODE="${1:-full}"
+# SYSTEM MODE (#1763 slice 2): hestia runs as a system service. This account builds, stages and
+# verifies; the root step (hestia-system-install) installs. Gate entry files live under the
+# root-owned hooks root, so registrations point there.
+SYSTEM_MODE=0
+if [ "${HESTIA_DEPLOY_TARGET:-user}" = "system" ]; then
+  SYSTEM_MODE=1
+  export HESTIA_HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-/opt/hestia/hooks}"
+  # The gates' home is the client tree; this script's own logs and locks stay in HESTIA_HOME.
+  export HESTIA_CLIENT_HOME="${HESTIA_CLIENT_HOME:-/opt/hestia}"
+fi
 case "$MODE" in
   full|--check|--build-only|--hooks-only|--preflight) ;;
   *) echo "usage: hestia-deploy [--check|--build-only|--hooks-only|--preflight]" >&2; exit 2 ;;
@@ -143,6 +153,9 @@ UPDATE_REQUEST_ID=""
 UPDATE_TARGET=""
 LOCKD_OWNED=0
 DEPLOY_COMPLETED=0
+# A system-mode cycle that only STAGED a release (#1763): the dashboard request is `staged`, never
+# `succeeded`, because nothing is installed until the operator runs the root step (Nova, #1788).
+STAGED_ONLY=0
 
 write_update_status() {
   [ -n "$UPDATE_REQUEST_ID" ] || return 0
@@ -156,7 +169,8 @@ write_update_status() {
 finish_update_status() {
   local rc="${1:-$?}"
   if [ -n "$UPDATE_REQUEST_ID" ]; then
-    if [ "$rc" -eq 0 ]; then write_update_status succeeded
+    if [ "$rc" -eq 0 ] && [ "${STAGED_ONLY:-0}" = 1 ]; then write_update_status staged
+    elif [ "$rc" -eq 0 ]; then write_update_status succeeded
     else write_update_status failed
     fi
   fi
@@ -912,6 +926,11 @@ sync_atlas() {
 # the checkout moves on; `cmp` against the checkout is the only thing that says it did not.
 inventory=""
 install_inventory() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    inventory="skipped(system mode: the inventory still installs as a user unit; #1763)"
+    log "inventory: $inventory"
+    return 0
+  fi
   inventory="skipped"
   [ "${HESTIA_DEPLOY_INVENTORY:-1}" = "1" ] || { inventory="skipped(HESTIA_DEPLOY_INVENTORY=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -979,6 +998,11 @@ install_inventory() {
 # weeks, and no line anywhere said so; `mesh=` on every DEPLOYED/CURRENT line is that line.
 mesh=""
 install_mesh() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    mesh="skipped(system mode: mesh watchers are user units ordered after a user daemon; #1763)"
+    log "mesh: $mesh"
+    return 0
+  fi
   mesh="skipped"
   [ "${HESTIA_DEPLOY_MESH:-1}" = "1" ] || { mesh="skipped(HESTIA_DEPLOY_MESH=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -1040,6 +1064,11 @@ _post_deploy_operator_only() {
 }
 
 run_post_deploy() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    post_deploy="skipped(system mode)"
+    log "post-deploy: $post_deploy"
+    return 0
+  fi
   post_deploy="none"
   [ "${HESTIA_DEPLOY_POST:-1}" = "1" ] || { post_deploy="skipped(HESTIA_DEPLOY_POST=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -1384,6 +1413,32 @@ newv="$("$new" --version | describe_of)"
 same_build "$newv" "$target" || die "built binary describes itself as '$newv', checkout is '$target'"
 log "built $newv in $(( $(date +%s) - T0 ))s"
 [ "$MODE" = "--build-only" ] && { log "BUILD-ONLY done"; exit 0; }
+
+# ---- system mode: stage for the root install step, install nothing (#1763 slice 2) -------------
+# On a host where hestia runs as a system service, this account cannot install the binary, the
+# engine or the gate entry files, and must not restart a unit it does not own. The cycle stops at a
+# verified bundle and names the one reviewed root step that installs it. The root helper
+# (deploy/system/hestia-system-install.py) is installed once by the operator, root-owned; no bundle
+# can change it.
+if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+  stage_out="$HESTIA_HOME/system-release"
+  if [ -d "$stage_out/$newv" ]; then
+    log "system: $newv already staged at $stage_out/$newv"
+  else
+    stage_log="$(python3 "$DEPLOY_ROOT/hestia/deploy/system/hestia-system-stage.py" \
+      --repo "$DEPLOY_ROOT/hestia" --binary "$new" --out "$stage_out" --build "$newv" 2>&1)" \
+      || die "system stage: $stage_log"
+    printf '%s\n' "$stage_log" >> "$LOG"
+  fi
+  digest="$(sha256sum "$stage_out/$newv/MANIFEST.json" | cut -d' ' -f1)"
+  log "STAGED $newv for the root step (manifest sha256 $digest). Nothing was installed or restarted."
+  log "  review, then: sudo hestia-system-install $stage_out/$newv --expect $digest --apply"
+  log "  then, as this account: HESTIA_DEPLOY_TARGET=system hestia-deploy --hooks-only (verifies the installed gates and registers members under $HESTIA_HOOKS_ROOT)"
+  # Staged, not deployed: no completion latch, so no follow-up cycle re-enters, and the dashboard
+  # request reads `staged` until the root step installs it.
+  STAGED_ONLY=1
+  exit 0
+fi
 
 # ---- install + restart, with rollback ---------------------------------------------------------
 prev="$HESTIA_HOME/hestia.prev-$(date +%Y%m%d-%H%M%S)"
