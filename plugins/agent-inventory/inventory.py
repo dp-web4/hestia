@@ -742,6 +742,13 @@ def hook_targets(command: str, project_dir: Path | None) -> list[str]:
     for tok in toks:
         if tok in SHELL_BREAK or ENV_ASSIGN.match(tok):
             continue
+        # A separator written flush against a word is not part of it (#1815): shlex.split
+        # keeps `witness.py;` whole, so antigravity's witness line (`.../witness.py; printf
+        # '%s' '{}'`) was stat'ed as `witness.py;`, which never exists, and the member read
+        # MISWIRED with the file installed. Same set the registrar strips (#1816).
+        tok = tok.rstrip(";&|")
+        if not tok:
+            continue
         if tok in INTERPRETERS or tok.startswith("-"):
             continue
         tok = expand(tok, project_dir)
