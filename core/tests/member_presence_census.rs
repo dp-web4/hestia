@@ -254,8 +254,9 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
     // name: the unanswered budget (`would_deny`) counts the channel's rows whose member is the
     // sender or `same_entity` with it. Keying the count on one LCT would have given each alias of
     // a member its own budget, failing OPEN; `same_entity` (with the operator's alias records)
-    // is the repair the appeal pools use. Predicate, with the comparison pinned below.
-    ("server/handler.rs::tool_channel_send", &[
+    // is the repair the appeal pools use. Predicate, with the comparison pinned below. #1719 moved
+    // the body into `tool_channel_send_with_clock`; the wrapper now only supplies the clock.
+    ("server/handler.rs::tool_channel_send_with_clock", &[
         ".filter(|r| r.member == who.plugin_id || s.same_entity(&r.member, &who.plugin_id))",
         "let Some(member_lct) = s.member_lct(&who.plugin_id) else {",
     ], SiteClass::Predicate),
@@ -859,7 +860,7 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
 /// comparison — or a pinned comparison at a Naming site — is red on arrival.
 const MEMBER_LCT_PREDICATE_CENSUS: &[(&str, &[&str])] = &[
     // #1344: the channel-send budget counts the sender's rows AND its aliases'.
-    ("server/handler.rs::tool_channel_send", &[
+    ("server/handler.rs::tool_channel_send_with_clock", &[
         ".filter(|r| r.member == who.plugin_id || s.same_entity(&r.member, &who.plugin_id))",
     ]),
     // #1232 (2026-10-11): the scope-request peer pool (excludes the asker's aliases) and the
@@ -1410,7 +1411,12 @@ const REGISTRY_CENSUS: &[(&str, &[&str])] = &[
     ("server/handler.rs::tool_witness_decision", &[
         "&s.member_registry,",
     ]),
-    ("server/handler.rs::tool_connect", &[
+    // RENAMED 2026-12-01 (legion-claude, #1773 gaps 1 and 2): the same producer, the same call.
+    // `tool_connect`'s body moved into `tool_connect_handed`, which also takes how the caller
+    // was admitted (its listener and kernel uid) so the session can remember it; `tool_connect`
+    // is now the in-process wrapper. The mint is unchanged and reads nothing new: the
+    // acquisition basis is not consulted to decide whether a member is minted.
+    ("server/handler.rs::tool_connect_handed", &[
         "crate::member_registry::ensure_member(",
     ]),
     // Startup preloading is a producer, not an authorization decision. It mints only the
