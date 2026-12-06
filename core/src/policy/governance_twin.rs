@@ -516,6 +516,7 @@ mod tests {
             default_policy: PolicyDecision::Allow,
             enforce: true,
             rules: vec![],
+            resources: Vec::new(),
         }, context(), &deploy_action(), None).unwrap()
     }
 
@@ -526,6 +527,7 @@ mod tests {
             default_policy: PolicyDecision::Allow,
             enforce: true,
             rules: vec![],
+            resources: Vec::new(),
         };
         let decision = observation(&candidate);
         assert_eq!(decision.candidate.decision, PolicyDecision::Deny);
@@ -754,6 +756,7 @@ mod tests {
             default_policy: PolicyDecision::Allow,
             enforce: true,
             rules: vec![],
+            resources: Vec::new(),
         }, context(), &deploy_action(), "role:constellation:member", None).unwrap();
         assert_eq!(decision.candidate.decision, PolicyDecision::Deny);
         assert!(decision.candidate.constraints.contains(&"escalate_to:sovereign".into()));
