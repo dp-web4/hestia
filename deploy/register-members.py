@@ -18,6 +18,18 @@ REGISTRATION LINES. A line hestia installed is rewritten to the rendered templat
 a line it did not install is never touched; per-seat customisation goes through the vault's seat
 projection, never through a hand edit to a hook line.
 
+HESTIA_HOOKS_ROOT (#1763, slice 3): GATE ENTRY FILES OUT OF THE MEMBER'S REACH. A member's declared
+`install.dest` is in its own home, where the account that runs the agent can replace the file. When
+the deploying environment sets HESTIA_HOOKS_ROOT (in the system layout, /opt/hestia/hooks, owned by
+root), every templated hook renders under `<root>/<member>/` instead. A line already registered at
+the declared dest is STILL HESTIA'S and is rewritten to the new target, so a move never leaves two
+gates registered. Unset, nothing changes. This script does not put the files there (the root-run
+install does), and it never registers a target that is not on disk: a line at the declared dest
+STAYS, working, until the file under the root exists. It refuses a root that the account owning
+the harness config can modify, and it never creates a directory under the root. It does NOT stop
+the account editing its own registration FILE and removing the hook: that needs a settings path
+the harness reads and the account cannot write, so this alone does not make a gate unremovable.
+
 For each `plugins/<member>/expects.json` that declares `install.registration` and ships a
 `hooks/hooks.json` template:
 
@@ -84,8 +96,9 @@ candidate gate under `reconciled_commands()` — the registration this install W
 one currently on disk (which the install is about to rewrite).
 
 `--remove --member MEMBER [--owned-target ABSOLUTE_PATH ...]` is the inverse act. It drops only
-the named, exactly matching targets (or the template's current targets when none are named), using
-the same structural edit and TOML proof. A stale target set refuses before any write. Register and
+the named, exactly matching targets, or, when none are named, every line this member owns that is
+registered now (its rendered targets and any legacy target a HESTIA_HOOKS_ROOT move left), using
+the same structural edit and TOML proof. A named target set that is stale refuses before any write. Register and
 remove writers share one advisory lock per config; before committing, the writer re-reads the source
 bytes under that lock and refuses rather than overwrite an intervening edit. That guarantee covers
 cooperating writers only: an external editor can still write after the re-read, so an uncertain
@@ -165,6 +178,64 @@ def hestia_home_value(env=None) -> str:
     return path
 
 
+def hooks_root_value(env=None):
+    """HESTIA_HOOKS_ROOT, when the deploying environment sets it: a directory the member's account
+    cannot write (in the system layout, /opt/hestia/hooks; #1763 slice 3). A member's hooks then
+    render under `<root>/<member>` and not under its declared `install.dest`, which sits in the
+    account's own home where the account can replace the file. Unset: None, and nothing changes.
+    Same grammar as HESTIA_HOME, because it lands on the same shell line."""
+    env = ENV if env is None else env
+    raw = env.get("HESTIA_HOOKS_ROOT")
+    if not raw:
+        return None
+    if not os.path.isabs(raw):
+        raise Unrendered(f"HESTIA_HOOKS_ROOT is {raw!r}; it must be an absolute path")
+    # NOT realpath (#1763 slice 2): in the system layout the root is a link the root install step
+    # flips per release (/opt/hestia/hooks -> hooks.builds/<build>). Resolving it here would pin
+    # every registration to one build's directory, and the next release would leave them pointing
+    # at a pruned one. The stable name is what a registration carries; what it resolves to is
+    # still checked, in `hooks_root_unprotected`.
+    path = os.path.normpath(raw)
+    if not _SAFE_PATH.match(path):
+        raise Unrendered(f"HESTIA_HOOKS_ROOT resolves to {path!r}, which carries characters this "
+                         "registrar will not write onto a shell command line (allowed: letters, "
+                         "digits and / . _ + @ , : -)")
+    return path
+
+
+def _account_can_modify(path: str, account_uid: int) -> bool:
+    """Can the member's account change `path`? By ownership and mode bits: it owns it, or the path
+    is group- or other-writable, or (when this process IS that account) the kernel says it may
+    write. ACLs granted to OTHER accounts are not read here; the root-run install owns that."""
+    # A link the account owns is one it can repoint (#1763 slice 2: the root may be a link).
+    if os.path.islink(path) and os.lstat(path).st_uid == account_uid:
+        return True
+    st = os.stat(path)
+    if st.st_uid == account_uid or st.st_mode & 0o022:
+        return True
+    return account_uid == os.geteuid() and os.access(path, os.W_OK)
+
+
+def hooks_root_unprotected(root: str, dest: str, targets, account_uid: int) -> list[str]:
+    """Every existing path, from the root's parent down to the gate files, that the member's
+    account can modify. Empty means the root does what it is for. A directory the account can
+    write is one it can rename a gate out of, so each ancestor counts, not only the file.
+    When a path does not exist yet, its nearest existing ancestor answers for it: whoever can
+    write there can create it."""
+    real = os.path.realpath(root)
+    # The root may be a link (slice 2 flips it per release): the link, the directory it holds and
+    # the directory THAT sits in all count, since writing any of them redirects every gate.
+    want = [os.path.dirname(root), root, os.path.dirname(real), real, dest, *[t for t in targets if t]]
+    probe = []
+    for p in want:
+        q = p
+        while q and not os.path.lexists(q) and os.path.dirname(q) != q:
+            q = os.path.dirname(q)
+        if q and q not in probe:
+            probe.append(q)
+    return [p for p in probe if _account_can_modify(p, account_uid)]
+
+
 #: A member's declared default launch role (install.default_role): it lands inside a double-quoted
 #: `${HESTIA_ROLE:-...}` on a shell line, so it is held to the role grammar.
 _ROLE = re.compile(r"^role:[A-Za-z0-9._:-]+$")
@@ -214,19 +285,26 @@ def render_command(cmd: str, member: str, dest: str, env=None, *, default_role=N
     return cmd
 
 
+#: Shell separators that can be written flush against a path: `witness.py; printf '{}'`.
+#: A whitespace split leaves them ON the token (#1815): antigravity's witness line made the
+#: target `witness.py;`, a file that never exists, so the witness was planned under one name,
+#: installed under none, and PENDING on every deploy. install-members.sh's reader strips the
+#: same set; the two must agree or a registered hook's file is never refreshed.
+_SHELL_TAIL = ";&|"
+
+
 def target_basename(cmd: str) -> str | None:
     """The installer's rule: the target is the token that is an absolute path."""
-    for tok in cmd.split():
-        if tok.startswith("/"):
-            return os.path.basename(tok)
-    return None
+    p = target_path(cmd)
+    return os.path.basename(p) if p else None
 
 
 def target_path(cmd: str) -> str | None:
-    """The installer's rule, the whole path: the first token that is an absolute path."""
+    """The installer's rule, the whole path: the first token that is an absolute path, with any
+    shell separator written flush against it (`/x/witness.py;`) dropped."""
     for tok in cmd.split():
         if tok.startswith("/"):
-            return tok
+            return tok.rstrip(_SHELL_TAIL)
     return None
 
 
@@ -261,6 +339,10 @@ class Desired:
     `hook` the rendered template hook."""
     def __init__(self, event: str, base: str, target, group: dict, hook: dict):
         self.event, self.base, self.target, self.group, self.hook = event, base, target, group, hook
+        #: Where this hook sat under the member's declared dest, when HESTIA_HOOKS_ROOT moved it.
+        #: A line registered THERE is still hestia's: it is rewritten to the new target, so a move
+        #: never leaves a second gate registered beside the first.
+        self.legacy_target = None
 
     @property
     def matcher(self):
@@ -572,6 +654,15 @@ class Plan:
         self.pending = False
 
 
+def owned_paths(d) -> set:
+    """THE ONE OWNERSHIP RULE for a desired hook (review of #1779, Nova): its rendered target and,
+    while a HESTIA_HOOKS_ROOT move is pending, the legacy target under its declared dest. Every
+    question "is this registered line ours?" (the planner, the witness classification, removal)
+    asks this, so a legacy line is never ours in one place and foreign in another."""
+    norm = lambda q: os.path.normpath(q) if q else q  # noqa: E731
+    return {norm(t) for t in (d.target, d.legacy_target) if t}
+
+
 def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, *,
                    installed, dry: bool, plan_mode: bool) -> Plan:
     """Decide every op. `layout` in json/toml/flat. `installed(target)` says whether a target file is
@@ -586,7 +677,8 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
     sets: list[tuple] = []
     for d in desired:
         same = [r for r in regs if r.event == d.event and r.base == d.base and r.base]
-        owned = [r for r in same if d.target and norm(r.target) == norm(d.target)]
+        mine = owned_paths(d) if d.target else set()
+        owned = [r for r in same if norm(r.target) in mine]
         foreign = [r for r in same if r not in owned]
         key = f"{d.event}/{d.base}"
         if owned:
@@ -595,6 +687,9 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
                 keep = next((r for r in owned if r.hook.get("matcher") == want["matcher"]), owned[0])
             else:
                 keep = next((r for r in owned if r.matcher == d.matcher), owned[0])
+            if d.legacy_target and not installed(norm(keep.target)):
+                # Never keep the line whose file is missing and drop the one that works.
+                keep = next((r for r in owned if installed(norm(r.target))), keep)
             for r in owned:
                 if r is not keep:
                     dropped.add(id(r))
@@ -602,6 +697,20 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
                     P.ops.append(("drop", r))
                     P.changes.append(("remove", f"{key}: duplicate owned entry {_show(r.hook.get('command'))}"
                                                 f" (kept one; {len(owned)} were registered)"))
+            # A MOVE WAITS FOR ITS TARGET (#1779 review, Nova + mcnugget-claude). The kept line is
+            # at the legacy dest and the file under HESTIA_HOOKS_ROOT is not installed: rewriting
+            # now would repoint the one working gate at a missing file, and a harness that treats
+            # a hook that cannot start as non-blocking then runs the act ungoverned. The legacy
+            # line stays exactly as it is, and the move happens on the run after the root install.
+            if (d.legacy_target and norm(keep.target) == norm(d.legacy_target)
+                    and not installed(d.target)):
+                if plan_mode:
+                    P.planned.append((d.base, d.target))
+                else:
+                    P.pending = True
+                    P.notes.append(f"PENDING {key} stays at {keep.target} (a working gate); the move to "
+                                   f"{d.target} waits for the root-run install to put the file there")
+                continue
             diff = {f: v for f, v in want.items() if keep.hook.get(f) != v}
             if diff:
                 sets.append((keep, d, diff))
@@ -1163,7 +1272,8 @@ class Loaded:
         self.data, self.hooks, self.desired, self.reg = data, hooks, desired, reg
 
 
-def _load(member: str, spec: dict, template: dict, home: str, env=None, source=None):
+def _load(member: str, spec: dict, template: dict, home: str, env=None, source=None, *,
+          for_removal: bool = False):
     """-> Loaded, or (verdict, lines) when the member stops here."""
     reg = spec.get("registration") or {}
     segs, reader = reg.get("path") or [], reg.get("reader", "")
@@ -1175,10 +1285,34 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
     if not os.path.isdir(cfg_dir):
         return "skip", [f"{cfg_dir} absent — harness not on this host"]
     dest = os.path.join(home, dest[2:]) if dest.startswith("~/") else os.path.expanduser(dest)
+    legacy_dest = None
     try:
+        root = hooks_root_value(env)
+        if root:
+            legacy_dest, dest = dest, os.path.join(root, member)
         groups = rendered_groups(template, member, dest, env, default_role=spec.get("default_role"),
                                  source=source)
         desired = desired_hooks(groups)
+        if legacy_dest:
+            for d in desired:
+                if d.base:
+                    d.legacy_target = os.path.join(legacy_dest, d.base)
+            # THE ROOT MUST ACTUALLY BE OUT OF REACH (#1779 review). The account is whoever owns
+            # this harness's config directory. If that account can modify the root, the member's
+            # directory, a gate file or the root's parent, moving the gate there protects nothing
+            # and would be reported as protection. Refused, with the paths named. (uid 0 is not
+            # checked: nothing on the filesystem is out of root's reach.)
+            account_uid = os.stat(cfg_dir).st_uid
+            # Not for a removal: taking a line OUT is safe wherever it points, and a host whose
+            # root is misconfigured must still be able to unregister.
+            if account_uid != 0 and not for_removal:
+                bad = hooks_root_unprotected(root, dest, [d.target for d in desired], account_uid)
+                if bad:
+                    return "refused", [
+                        f"HESTIA_HOOKS_ROOT={root} is not out of this account's reach (uid {account_uid} "
+                        f"can modify: {', '.join(bad)}); moving the gate there would protect nothing, so "
+                        "nothing was changed. The root, its parent, each member directory and each file "
+                        "must be owned by root and not group- or other-writable"]
     except Unrendered as e:
         return "refused", [f"template cannot be rendered: {e}"]
     if not groups:
@@ -1206,7 +1340,9 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
             return "refused", [f"{cfg}: this config cannot be verified ({e}); nothing registered, "
                                f"nothing certified -- fix the file, or, on a host without tomllib, "
                                f"run with Python >= 3.11 or register by hand"]
-    return Loaded(cfg, dest, reader, layout, raw, raw_bytes, data, hooks, desired, reg)
+    L = Loaded(cfg, dest, reader, layout, raw, raw_bytes, data, hooks, desired, reg)
+    L.under_hooks_root = bool(legacy_dest)
+    return L
 
 
 class Prepared:
@@ -1231,8 +1367,11 @@ def prepare_member(member: str, spec: dict, template: dict, home: str, *, dry: b
     L = got
     flat = L.layout == "flat"
     regs = index_hooks(L.hooks, flat)
-    post_targets = {os.path.normpath(d.target) for d in L.desired
-                    if d.event == "PostToolUse" and d.base == "witness.py" and d.target}
+    # Current AND legacy (owned_paths): on the first HESTIA_HOOKS_ROOT migration the success witness
+    # is still registered at its legacy path. Counting only the new root target read it as FOREIGN,
+    # dropped the failure witness and reported UNCOVERED until a second run (review of #1779, Nova).
+    post_targets = set().union(*[owned_paths(d) for d in L.desired
+                                 if d.event == "PostToolUse" and d.base == "witness.py" and d.target])
     foreign_post = any(r.event == "PostToolUse" and r.base == "witness.py"
                        and os.path.normpath(r.target) not in post_targets for r in regs)
     owned_post = any(r.event == "PostToolUse" and r.base == "witness.py"
@@ -1335,6 +1474,11 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
         # What this script registers points INTO `dest`; install-members.sh refuses a registration
         # whose directory is absent. For a registration THIS script wrote, the directory is ours to
         # make (HUB 2026-09-28, #1153). Made on the `ok` arm too, so a host left that way repairs.
+        if getattr(L, "under_hooks_root", False):
+            # NEVER created here (#1779 review). Under HESTIA_HOOKS_ROOT this directory must be one
+            # the account cannot write; a registrar that could make it would be the proof that it
+            # can. The root-run install creates it.
+            return verdict, out
         if not dry and verdict in ("ok", "registered") and not os.path.isdir(L.dest):
             os.makedirs(L.dest, exist_ok=True)
             log(f"  made  {member}: {L.dest} — the directory its registration points into")
@@ -1382,15 +1526,22 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
 
 def prepare_unregistration(member: str, spec: dict, template: dict, home: str, *,
                            owned_targets=None, env=None, source=None):
-    got = _load(member, spec, template, home, env, source=source)
+    got = _load(member, spec, template, home, env, source=source, for_removal=True)
     if not isinstance(got, Loaded):
         return got
     L = got
     flat = L.layout == "flat"
     norm = lambda p: os.path.normpath(p) if p else p  # noqa: E731
-    owned = {norm(d.target) for d in L.desired if d.target}
-    targets = {norm(t) for t in (owned_targets if owned_targets is not None
-                                else [d.target for d in L.desired]) if t}
+    owned = set().union(*[owned_paths(d) for d in L.desired if d.target]) if L.desired else set()
+    regs = index_hooks(L.hooks, flat)
+    if owned_targets is None:
+        # NO LIST NAMED: every line this member owns that is registered now, current or legacy
+        # (review of #1779, Nova). The template's targets alone missed a legacy-only registration
+        # under HESTIA_HOOKS_ROOT and refused it as stale. An EXPLICIT list keeps the strict
+        # stale-inventory check below.
+        targets = {norm(r.target) for r in regs if r.target and norm(r.target) in owned}
+    else:
+        targets = {norm(t) for t in owned_targets if t}
     # OWNERSHIP IS THIS FILE'S RULE, NOT THE CALLER'S WORD. A named target is removable only if it
     # is one this member's template renders under its declared dest (the reconciler's definition
     # of an owned line, point 3 of the header). Without this, `--owned-target` removed whatever
@@ -1401,7 +1552,6 @@ def prepare_unregistration(member: str, spec: dict, template: dict, home: str, *
         return "refused", [f"{L.cfg}: not a target this member's template owns under its declared "
                            f"dest ({', '.join(not_owned)}); a FOREIGN line is never removed here, "
                            "so nothing was removed"]
-    regs = index_hooks(L.hooks, flat)
     found = {norm(r.target) for r in regs if r.target}
     missing = sorted(targets - found)
     if missing:
@@ -1517,8 +1667,9 @@ def unregister_member(member: str, spec: dict, template: dict, home: str, dry: b
         verdict, lines = got
         return {"status": verdict, "hooks_removed": 0, "error": "; ".join(lines)}
     # The same removal, from a shell that can write the home (#1761): what to tell an operator whose
-    # sandboxed daemon could not. Without --owned-target it removes every line this member owns,
-    # which is what the inventory's owned targets are (prepare_unregistration refuses any other).
+    # sandboxed daemon could not. Without --owned-target it removes every line this member owns that
+    # is registered now, current or legacy (owned_paths); with it, exactly the named lines, and a
+    # stale name refuses (prepare_unregistration refuses anything not owned).
     hh = (env or ENV).get("HESTIA_HOME")
     shell = " ".join(([f"HESTIA_HOME={shlex.quote(hh)}"] if hh else []) +
                      ["python3", shlex.quote(os.path.abspath(__file__)), "--remove", "--member",

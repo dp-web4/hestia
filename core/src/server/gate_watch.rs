@@ -94,12 +94,49 @@ pub fn with_deployed_engine(
     discovered: Result<Vec<(String, String)>, String>,
 ) -> Result<Vec<(String, String)>, String> {
     let path = std::env::var_os("HESTIA_CURRENT_BUILD_FILE").map(PathBuf::from);
-    with_deployed_engine_at(discovered, path.as_deref())
+    // A system host (#1763) keeps its state in /var/lib/hestia and the engine gates import in the
+    // client tree, /opt/hestia. The unit names that tree explicitly; it is never inferred from a
+    // link, so a repointed link cannot carry the trust boundary with it.
+    let client_root = std::env::var_os("HESTIA_CLIENT_ROOT").map(PathBuf::from);
+    with_deployed_engine_in(discovered, path.as_deref(), client_root.as_deref())
 }
 
 fn with_deployed_engine_at(
     discovered: Result<Vec<(String, String)>, String>,
     current_build: Option<&Path>,
+) -> Result<Vec<(String, String)>, String> {
+    with_deployed_engine_in(discovered, current_build, None)
+}
+
+/// The trusted build store under a configured client root: `<root>/shared.builds`, accepted only
+/// if the root is an absolute, real directory (not a link, and no link on its path), so that the
+/// bound is the configured tree itself and not wherever a link points today.
+fn client_engine_root(client_root: &Path) -> Result<PathBuf, String> {
+    if !client_root.is_absolute() {
+        return Err(format!("HESTIA_CLIENT_ROOT is not absolute: {}", client_root.display()));
+    }
+    let meta = std::fs::symlink_metadata(client_root)
+        .map_err(|e| format!("HESTIA_CLIENT_ROOT is unreadable: {}: {e}", client_root.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("HESTIA_CLIENT_ROOT is not a real directory: {}", client_root.display()));
+    }
+    let real = std::fs::canonicalize(client_root)
+        .map_err(|e| format!("HESTIA_CLIENT_ROOT is unreadable: {}: {e}", client_root.display()))?;
+    if real != client_root {
+        return Err(format!("HESTIA_CLIENT_ROOT has a link on its path: {} resolves to {}",
+                           client_root.display(), real.display()));
+    }
+    let builds = real.join("shared.builds");
+    match std::fs::symlink_metadata(&builds) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(builds),
+        _ => Err(format!("{} is not a real directory", builds.display())),
+    }
+}
+
+fn with_deployed_engine_in(
+    discovered: Result<Vec<(String, String)>, String>,
+    current_build: Option<&Path>,
+    client_root: Option<&Path>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut discovered = discovered?;
     if discovered.is_empty() {
@@ -116,7 +153,10 @@ fn with_deployed_engine_at(
     // the link points, so a repointed link cannot carry the bound with it.
     let home = std::fs::canonicalize(path.parent().unwrap_or_else(|| Path::new("")))
         .map_err(|e| format!("shared engine root is unreadable: {e}"))?;
-    let shared_roots = [home.join("shared"), home.join("shared.builds")];
+    let mut shared_roots = vec![home.join("shared"), home.join("shared.builds")];
+    if let Some(root) = client_root {
+        shared_roots.push(client_engine_root(root)?);
+    }
     let engine = document
         .get("shared_engine")
         .and_then(Value::as_array)
@@ -238,6 +278,35 @@ fn coverage(reason: String) -> Observation {
         plugin_id: None,
         detail: json!({"reason": reason}),
     }
+}
+
+/// Members whose wired gate is verified: every gate file discovered for the member hashed to
+/// its ratified expectation on this pass (#1782). The shared engine is not a member, but every
+/// member's gate decides through it, so its verdict is part of every member's: if any engine
+/// file failed this pass, NO member is listed (Nova's HOLD on #1783, finding 1; the engine
+/// mutation is what `shared_engine_mutation_flips_production_readiness` treats as changing the
+/// effective gate). A member with one modified, missing, unratified or unreadable file is left
+/// out: the agents screen must not present a harness as known-and-gated on the strength of a
+/// gate that failed.
+pub fn wired_verified_members(discovered: &[(String, String)], seen: &[Observation]) -> Vec<String> {
+    let verified: std::collections::HashSet<&str> =
+        seen.iter().filter(|o| o.status == "verified").map(|o| o.key.as_str()).collect();
+    let engine_ok = discovered
+        .iter()
+        .filter(|(plugin, _)| plugin == ENGINE_PLUGIN_ID)
+        .all(|(_, path)| verified.contains(path.as_str()));
+    if !engine_ok {
+        return Vec::new();
+    }
+    let mut all_ok: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
+    for (plugin, path) in discovered {
+        if plugin == ENGINE_PLUGIN_ID {
+            continue;
+        }
+        let ok = verified.contains(path.as_str());
+        all_ok.entry(plugin.as_str()).and_modify(|v| *v = *v && ok).or_insert(ok);
+    }
+    all_ok.into_iter().filter(|(_, ok)| *ok).map(|(id, _)| id.to_string()).collect()
 }
 
 /// A chain row this pass owes.
@@ -420,8 +489,11 @@ pub fn rehydrate(chain: &crate::storage::chain::SqliteChainStore) -> HashMap<Str
 pub fn check(s: &mut super::state::ServerState, discovered: Result<Vec<(String, String)>, String>) -> Value {
     let now = super::gate_escalation::now_secs();
     let exp = s.vault.gate_expectations();
+    let pairs = discovered.as_ref().ok().cloned().unwrap_or_default();
     let discovered = discovered.map(|d| d.into_iter().map(|(_, p)| p).collect::<Vec<_>>());
     let seen = observe(&exp, discovered);
+    // The agents screen's known-harness list, from the pass that just judged the bytes (#1782).
+    s.gate_wired_verified = wired_verified_members(&pairs, &seen);
     let mut failures = 0usize;
     for t in transitions(&s.gate_findings_open, &seen, now) {
         match t {
@@ -466,6 +538,46 @@ pub fn check(s: &mut super::state::ServerState, discovered: Result<Vec<(String, 
 mod tests {
     use super::*;
     use crate::vault::gate_integrity::GateExpectation;
+
+    fn seen(key: &str, status: &str) -> Observation {
+        Observation { key: key.into(), status: status.into(), found_sha256: None, plugin_id: None, detail: json!({}) }
+    }
+
+    #[test]
+    fn wired_and_verified_is_the_known_harness_list() {
+        let discovered = vec![
+            ("antigravity".to_string(), "/g/agy.py".to_string()),
+            ("claude-code".to_string(), "/g/cc_gate.py".to_string()),
+            ("claude-code".to_string(), "/g/cc_deliver.py".to_string()),
+            ("codex".to_string(), "/g/codex.py".to_string()),
+            ("kimi-code".to_string(), "/g/kimi.py".to_string()),
+            (ENGINE_PLUGIN_ID.to_string(), "/g/core.py".to_string()),
+        ];
+        let pass = vec![
+            seen("/g/agy.py", "verified"),
+            seen("/g/cc_gate.py", "verified"),
+            seen("/g/cc_deliver.py", "verified"),
+            seen("/g/codex.py", "modified"),
+            seen("/g/kimi.py", "unratified"),
+            seen("/g/core.py", "verified"),
+        ];
+        // A member that never acted is listed; the engine and the two failed gates are not.
+        assert_eq!(wired_verified_members(&discovered, &pass), vec!["antigravity", "claude-code"]);
+        // One bad file out of two takes the member off the list.
+        let mut one_bad = pass.clone();
+        one_bad[2] = seen("/g/cc_deliver.py", "missing");
+        assert_eq!(wired_verified_members(&discovered, &one_bad), vec!["antigravity"]);
+        // No established gate set: nobody is known from gates.
+        assert!(wired_verified_members(&[], &[seen(COVERAGE_KEY, "unknown")]).is_empty());
+        // Nova, #1783 finding 1: every shim verified but the SHARED ENGINE modified. The engine
+        // decides for every member, so no member's gate is verified, and nobody is listed.
+        let mut engine_bad = pass.clone();
+        engine_bad[5] = seen("/g/core.py", "modified");
+        assert!(wired_verified_members(&discovered, &engine_bad).is_empty(),
+                "a modified engine must not leave quiet 'verified' chips");
+        engine_bad[5] = seen("/g/core.py", "missing");
+        assert!(wired_verified_members(&discovered, &engine_bad).is_empty());
+    }
 
     fn gate(dir: impl AsRef<Path>, name: &str, body: &str) -> String {
         let p = dir.as_ref().join(name);
@@ -641,6 +753,55 @@ mod tests {
         let err = with_deployed_engine_at(
             Ok(vec![("claude-code".into(), shim.clone())]), Some(&manifest)).unwrap_err();
         assert!(err.contains("escapes the shared root"), "{err}");
+    }
+
+    /// #1763 split layout (Nova's review of #1788): the record lives in the daemon's state
+    /// directory and names the engine by its stable client-tree path. Without the configured client
+    /// root that path "escapes" (the regression); with it, it verifies; a client root that is itself
+    /// a link, or an engine link repointed outside the client build store, is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn split_layout_engine_verifies_under_the_configured_client_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let state = base.join("var/lib/hestia");
+        let client = base.join("opt/hestia");
+        let build = client.join("shared.builds/abc123");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("engine.py"), "engine").unwrap();
+        std::os::unix::fs::symlink("shared.builds/abc123", client.join("shared")).unwrap();
+        std::os::unix::fs::symlink(client.join("shared"), state.join("shared")).unwrap();
+        std::os::unix::fs::symlink(client.join("shared.builds"), state.join("shared.builds")).unwrap();
+        let shim = base.join("shim.py");
+        std::fs::write(&shim, "shim").unwrap();
+        let shim = shim.to_string_lossy().into_owned();
+        let stable = client.join("shared/engine.py").to_string_lossy().into_owned();
+        let manifest = state.join("current-build.json");
+        std::fs::write(&manifest, serde_json::json!({
+            "shared_engine": [{"file": "engine.py", "path": stable.clone(), "sha256": "0".repeat(64)}]
+        }).to_string()).unwrap();
+        let disc = || Ok(vec![("claude-code".to_string(), shim.clone())]);
+
+        let err = with_deployed_engine_in(disc(), Some(&manifest), None).unwrap_err();
+        assert!(err.contains("escapes the shared root"), "without the client root: {err}");
+
+        let ok = with_deployed_engine_in(disc(), Some(&manifest), Some(&client)).unwrap();
+        assert_eq!(ok.len(), 2, "{ok:?}");
+        assert_eq!(ok[1], (ENGINE_PLUGIN_ID.to_string(), stable.clone()));
+
+        let alias = base.join("client-alias");
+        std::os::unix::fs::symlink(&client, &alias).unwrap();
+        let err = with_deployed_engine_in(disc(), Some(&manifest), Some(&alias)).unwrap_err();
+        assert!(err.contains("not a real directory"), "a linked client root: {err}");
+
+        let evil = base.join("evil");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(evil.join("engine.py"), "engine").unwrap();
+        std::fs::remove_file(client.join("shared")).unwrap();
+        std::os::unix::fs::symlink(&evil, client.join("shared")).unwrap();
+        let err = with_deployed_engine_in(disc(), Some(&manifest), Some(&client)).unwrap_err();
+        assert!(err.contains("escapes the shared root"), "a repointed engine link: {err}");
     }
 
     #[test]
