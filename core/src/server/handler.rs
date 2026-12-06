@@ -39658,8 +39658,11 @@ async fn tool_scope_arbitrate(state: &SharedState, args: &Value) -> ToolResult {
     // Verified against the SAME fresh vault the store was read from: on a box whose operator
     // key is the vault's `ai_identity_secret` fallback rather than `<home>/operator.key`, the
     // startup snapshot and the disk are two sources, and the ruling should have one.
-    match crate::delegation::operator_delegator(&fresh_vault, &s.home) {
-        Ok((_, kp)) if deleg.verify(&kp.verifying_key()).is_ok() => {}
+    // #1763 slice 4: verified against the operator's PUBLIC keys -- the law's `operator_access`
+    // set, plus the signing key while the daemon's state still holds one -- so a daemon with no
+    // `operator.key` in its state still recognizes its operator's grants.
+    match crate::delegation::operator_verifying_keys(&fresh_vault, &s.home) {
+        Ok(keys) if keys.iter().any(|pk| deleg.verify(pk).is_ok()) => {}
         Ok(_) => {
             return Ok(hestia_error_envelope(
                 "hestia.scope_arbitrate_delegation_unverified",

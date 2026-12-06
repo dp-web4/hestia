@@ -78,7 +78,10 @@ pub fn act_covers(action: &str, tool_name: &str, category: &str, target: Option<
 pub struct Snapshot {
     pub store: Option<DelegationStore>,
     pub store_error: Option<String>,
-    pub operator_key: Option<PublicKey>,
+    /// The operator public keys a delegation verifies against (#1763 slice 4): the law's
+    /// `operator_access` keys plus the signing key when the daemon's state still holds one.
+    /// Empty means none could be loaded; `operator_key_error` says why.
+    pub operator_keys: Vec<PublicKey>,
     pub operator_key_error: Option<String>,
     pub member_lcts: HashMap<String, String>,
     pub role_lcts: HashMap<String, String>,
@@ -96,8 +99,8 @@ impl Snapshot {
             Ok(store) => snap.store = Some(store),
             Err(e) => snap.store_error = Some(format!("{e:#}")),
         }
-        match crate::delegation::operator_delegator(vault, home) {
-            Ok((_, kp)) => snap.operator_key = Some(kp.verifying_key()),
+        match crate::delegation::operator_verifying_keys(vault, home) {
+            Ok(keys) => snap.operator_keys = keys,
             Err(e) => snap.operator_key_error = Some(format!("{e:#}")),
         }
         for (id, lct) in members.iter_sorted() {
@@ -267,11 +270,10 @@ pub fn assess(snap: &Snapshot, act: &Act, now: DateTime<Utc>) -> Finding {
             revoked.push(*d);
         } else if is_expired(d) {
             expired.push(*d);
+        } else if snap.operator_keys.iter().any(|pk| d.verify(pk).is_ok()) {
+            matches.push((*d, action.clone()));
         } else {
-            match snap.operator_key.as_ref() {
-                Some(pk) if d.verify(pk).is_ok() => matches.push((*d, action.clone())),
-                _ => invalid.push(*d),
-            }
+            invalid.push(*d);
         }
     }
     matches.sort_by_key(|(d, _)| match via(d) {
@@ -302,7 +304,7 @@ pub fn assess(snap: &Snapshot, act: &Act, now: DateTime<Utc>) -> Finding {
         return finding;
     }
     let (status, closest) = if !invalid.is_empty() {
-        if snap.operator_key.is_none() {
+        if snap.operator_keys.is_empty() {
             finding.detail = Some(format!(
                 "no operator key to verify against: {}",
                 snap.operator_key_error.clone().unwrap_or_default()
@@ -335,7 +337,7 @@ mod tests {
         let op = KeyPair::generate();
         let mut snap = Snapshot::default();
         snap.store = Some(DelegationStore::default());
-        snap.operator_key = Some(op.verifying_key());
+        snap.operator_keys = vec![op.verifying_key()];
         snap.member_lcts.insert("codex".into(), "lct:web4:mb32:codex".into());
         snap.role_lcts.insert("role:worker".into(), "lct:web4:mb32:role-worker".into());
         let key = agent_key_for_lct("lct:web4:mb32:codex");

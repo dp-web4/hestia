@@ -450,9 +450,146 @@ pub fn operator_delegator(vault: &crate::vault::Vault, home: &std::path::Path) -
     Ok((agent_key_for_lct(&lct_id), kp))
 }
 
+/// The keys a delegation may be VERIFIED against: the operator's public keys, never a secret.
+///
+/// hestia #1763 slice 4 (the daemon holds the operator's public key only). Verifying a
+/// delegation needs only a public key, and the law already carries one for every operator it
+/// authorizes (`operator_access[].public_key_hex`, the same set the dashboard sign-in checks).
+/// So those come first, read from the law alone. A daemon whose state holds no `operator.key`
+/// still verifies every delegation an authorized operator signed.
+///
+/// The key `operator_delegator` signs with is ADDED when it can be read, so no box verifies
+/// less than it did before: a box whose `operator.key` (or the vault's `ai_identity_secret`
+/// fallback) is not listed in the law keeps verifying what it signed. That read is the only
+/// place this touches a secret, and only when the file is there; removing `operator.key` from
+/// the daemon's state removes it. Verification widens in one way: a delegation signed by ANY
+/// operator the law lists now verifies, not only the one whose seed sits in the daemon's home.
+/// That matches the law: adding an operator is a law amendment, and an authorized operator's
+/// signature is an operator's signature.
+///
+/// Errors only when there is no key at all, with both reasons, so a refusal can name them.
+pub fn operator_verifying_keys(
+    vault: &crate::vault::Vault,
+    home: &std::path::Path,
+) -> Result<Vec<web4_core::crypto::PublicKey>> {
+    let mut keys: Vec<web4_core::crypto::PublicKey> = Vec::new();
+    let mut unusable: Vec<String> = Vec::new();
+    for op in &vault.policy().operator_access {
+        match hex::decode(op.public_key_hex.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            .and_then(|arr| web4_core::crypto::PublicKey::from_bytes(&arr).ok())
+        {
+            Some(pk) => {
+                if !keys.contains(&pk) {
+                    keys.push(pk);
+                }
+            }
+            None => unusable.push(op.lct_id.clone()),
+        }
+    }
+    let legacy = operator_delegator(vault, home).map(|(_, kp)| kp.verifying_key());
+    match legacy {
+        Ok(pk) => {
+            if !keys.contains(&pk) {
+                keys.push(pk);
+            }
+        }
+        Err(e) if keys.is_empty() => {
+            let law = if unusable.is_empty() {
+                "the law lists no operator".to_string()
+            } else {
+                format!("the law's operator keys do not decode ({})", unusable.join(", "))
+            };
+            anyhow::bail!("{law}, and {e:#}");
+        }
+        Err(_) => {}
+    }
+    Ok(keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- #1763 slice 4: verification needs the operator's PUBLIC key only ----
+
+    fn law_vault(dir: &std::path::Path, operators: &[&KeyPair]) -> crate::vault::Vault {
+        let mut v = crate::vault::Vault::init(dir.join("vault.enc"), "p".into()).unwrap();
+        let mut policy = v.policy().clone();
+        for (i, kp) in operators.iter().enumerate() {
+            policy.operator_access.push(crate::vault::OperatorIdentity {
+                lct_id: format!("lct:test:op{i}"),
+                public_key_hex: hex::encode(kp.public_key_bytes()),
+                label: String::new(),
+            });
+        }
+        v.set_policy(policy).unwrap();
+        v
+    }
+
+    #[test]
+    fn a_daemon_with_no_operator_key_on_disk_verifies_against_the_law() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&op]);
+        assert!(!dir.path().join("operator.key").exists());
+        let keys = operator_verifying_keys(&vault, dir.path()).unwrap();
+        assert_eq!(keys, vec![op.verifying_key()]);
+        // and signing still refuses: the daemon cannot sign as an operator whose seed it lacks
+        assert!(operator_delegator(&vault, dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_on_disk_signing_key_still_verifies_when_the_law_does_not_list_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = KeyPair::generate();
+        let unlisted = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&listed]);
+        std::fs::write(
+            dir.path().join("operator.key"),
+            serde_json::json!({ "secret_key_hex": hex::encode(unlisted.secret_key_bytes()) }).to_string(),
+        )
+        .unwrap();
+        let keys = operator_verifying_keys(&vault, dir.path()).unwrap();
+        assert_eq!(keys, vec![listed.verifying_key(), unlisted.verifying_key()]);
+    }
+
+    #[test]
+    fn the_same_key_in_the_law_and_on_disk_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&op, &op]);
+        std::fs::write(
+            dir.path().join("operator.key"),
+            serde_json::json!({ "secret_key_hex": hex::encode(op.secret_key_bytes()) }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(operator_verifying_keys(&vault, dir.path()).unwrap(), vec![op.verifying_key()]);
+    }
+
+    #[test]
+    fn no_key_anywhere_is_an_error_naming_both_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = law_vault(dir.path(), &[]);
+        let e = format!("{:#}", operator_verifying_keys(&vault, dir.path()).unwrap_err());
+        assert!(e.contains("the law lists no operator") && e.contains("no operator key on this box"), "{e}");
+    }
+
+    #[test]
+    fn a_law_key_that_does_not_decode_is_named_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = law_vault(dir.path(), &[]);
+        let mut policy = vault.policy().clone();
+        policy.operator_access.push(crate::vault::OperatorIdentity {
+            lct_id: "lct:test:broken".into(),
+            public_key_hex: "zz".into(),
+            label: String::new(),
+        });
+        vault.set_policy(policy).unwrap();
+        let e = format!("{:#}", operator_verifying_keys(&vault, dir.path()).unwrap_err());
+        assert!(e.contains("lct:test:broken"), "{e}");
+    }
 
     // ---- #952: the first enforcement point, and the cases that would bite ----
 
