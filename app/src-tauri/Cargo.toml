@@ -1,6 +1,6 @@
 [package]
 name = "hestia-app"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.80"
 # The app is a Tauri application (tested by ci.yml, bundled by release.yml), not a library for
