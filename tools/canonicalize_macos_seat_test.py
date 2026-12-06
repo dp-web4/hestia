@@ -32,12 +32,17 @@ def mode(p):
     return stat.S_IMODE(os.stat(p).st_mode)
 
 
-def seat(tmp, *, inline=True, passfile=None, argv_tail=("serve",), sub="hestia"):
+NEW = "hestia 0.3.0 (v0.3.0-307-g6ad87573)"      # the first build with the in-process reader
+OLD = "hestia 0.3.0 (v0.3.0)"                     # the published release that predates it
+
+
+def seat(tmp, *, inline=True, passfile=None, argv_tail=("serve",), sub="hestia", version=NEW):
     home = Path(tmp) / sub; home.mkdir(); os.chmod(home, 0o755)
     agents = Path(tmp) / "agents"; agents.mkdir()
     # The fake daemon RECORDS what it is handed: its env's passphrase and its argv, one per line.
     binp = Path(tmp) / "bin hestia"
-    binp.write_text('#!/bin/sh\nprintf "%s\\n" "$HESTIA_PASSPHRASE" "$@" > "$(dirname "$0")/daemon.out"\n')
+    binp.write_text('#!/bin/sh\n[ "$1" = --version ] && { echo "%s"; exit 0; }\n'
+                    'printf "%%s\\n" "$HESTIA_PASSPHRASE" "$@" > "$(dirname "$0")/daemon.out"\n' % version)
     os.chmod(binp, 0o755)
     env = {"HESTIA_HOME": str(home), "HESTIA_WORKSPACE": "/w", "HESTIA_CURRENT_BUILD_FILE": str(home / "current-build.json")}
     if inline:
@@ -83,7 +88,7 @@ def main():
         check("the passphrase is GONE from the agent", "HESTIA_PASSPHRASE" in pl["EnvironmentVariables"], False)
         check("every other env key survives", sorted(pl["EnvironmentVariables"]),
               ["HESTIA_CURRENT_BUILD_FILE", "HESTIA_HOME", "HESTIA_WORKSPACE"])
-        check("ProgramArguments is the installer's /bin/sh -c shape", pl["ProgramArguments"][:2], ["/bin/sh", "-c"])
+        check("ProgramArguments preserves direct argv", pl["ProgramArguments"], [str(binp), "serve"])
         check("KeepAlive restarts on a crash only", pl["KeepAlive"], {"SuccessfulExit": False})
         check("unrelated keys survive", (pl["Label"], pl["RunAtLoad"], pl["StandardOutPath"]),
               ("com.web4.hestia.daemon", True, "/tmp/x.log"))
@@ -95,14 +100,11 @@ def main():
 
         r = run(home, agents)
         check("a second run is a no-op", ("already canonical" in r.stdout, r.returncode), (True, 0))
-        # EXECUTE the rewritten line, as launchd will: the fake daemon records the passphrase it
-        # inherited and the argv it got. What runs, not a string about it.
-        ex = subprocess.run(["/bin/sh", "-c", plistlib.loads(p.read_bytes())["ProgramArguments"][2]],
-                            capture_output=True, text=True)
-        check("executed: the rewritten command line runs at all", (ex.returncode, ex.stderr[-160:]), (0, ""))
+        ex = subprocess.run(pl["ProgramArguments"], capture_output=True, text=True)
+        check("executed: direct argv runs at all", (ex.returncode, ex.stderr[-160:]), (0, ""))
         out = binp.parent / "daemon.out"
-        check("executed: the daemon gets the passphrase and exactly its original argv",
-              out.read_text().splitlines() if out.exists() else None, [FAKE, "serve"])
+        check("executed: no passphrase reaches the environment and argv is unchanged",
+              out.read_text().splitlines() if out.exists() else None, ["", "serve"])
 
     with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
         home, agents, p, _ = seat(tmp, passfile="a-different-one")
@@ -122,13 +124,17 @@ def main():
                                      argv_tail=("serve", "--bind", "127.0.0.1:7799", "--verbose"))
         r = run(home, agents, "--apply")
         check("spaces + a non-default bind: applies", (r.returncode, r.stderr[-200:]), (0, ""))
-        ex = subprocess.run(["/bin/sh", "-c", plistlib.loads(p.read_bytes())["ProgramArguments"][2]],
-                            capture_output=True, text=True)
-        check("spaces: the rewritten command line runs at all", (ex.returncode, ex.stderr[-160:]), (0, ""))
+        # Reload: `pl` above is the FIRST fixture's agent, whose directory and binary are gone
+        # (NOVA, review of #1721). Run the argv the canonicalizer just wrote for THIS seat.
+        pl = plistlib.loads(p.read_bytes())
+        check("spaces: the rewritten argv is this seat's", pl["ProgramArguments"],
+              [str(binp), "serve", "--bind", "127.0.0.1:7799", "--verbose"])
+        ex = subprocess.run(pl["ProgramArguments"], capture_output=True, text=True)
+        check("spaces: direct argv runs at all", (ex.returncode, ex.stderr[-160:]), (0, ""))
         out = binp.parent / "daemon.out"
-        check("spaces: both paths work and the argv is kept verbatim",
+        check("spaces: both paths work, no environment secret, and the argv is kept verbatim",
               out.read_text().splitlines() if out.exists() else None,
-              [FAKE, "serve", "--bind", "127.0.0.1:7799", "--verbose"])
+              ["", "serve", "--bind", "127.0.0.1:7799", "--verbose"])
         check("...and it is recognised as canonical on the next run", "already canonical" in run(home, agents).stdout)
 
     with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
@@ -136,6 +142,31 @@ def main():
         r = run(home, agents)
         check("an agent that does not run `hestia serve` is refused, not rewritten",
               (r.returncode != 0, "does not run" in r.stderr), (True, True))
+
+    # mcnugget-claude, review of #1721: the script edits an EXISTING seat around whatever binary is
+    # there. One that predates the in-process reader must not be put behind a direct-exec agent.
+    with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
+        home, agents, p, _ = seat(tmp, version=OLD)
+        before = p.read_bytes()
+        r = run(home, agents, "--apply")
+        check("a binary without the reader: refused, naming the reader",
+              (r.returncode != 0, "predates the in-process passphrase reader" in r.stderr), (True, True))
+        check("...the agent is untouched, byte for byte", p.read_bytes() == before, True)
+        check("...and the passphrase is never printed", FAKE in r.stdout + r.stderr, False)
+        r = run(home, agents)
+        check("...the dry run refuses too, rather than planning it", r.returncode != 0, True)
+        r = run(home, agents, "--apply", CANON_ASSUME_READER="1")
+        check("...CANON_ASSUME_READER=1 is the operator's override", (r.returncode, r.stderr[-200:]), (0, ""))
+
+    with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
+        home, agents, p, _ = seat(tmp, version="hestia 0.3.1 (v0.3.1)")
+        r = run(home, agents, "--apply")
+        check("a release after v0.3.0 passes the floor", (r.returncode, r.stderr[-200:]), (0, ""))
+
+    with tempfile.TemporaryDirectory(dir=str(Path.home())) as tmp:
+        home, agents, p, _ = seat(tmp, version="something else")
+        r = run(home, agents, "--apply")
+        check("an unreadable --version is refused, not assumed", r.returncode != 0, True)
 
     # THE ROLLBACK, both ways the restart can fail. A mock launchctl records every call and can
     # refuse the FIRST bootstrap (the rewritten agent) while accepting the rollback's.
