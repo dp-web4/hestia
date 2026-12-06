@@ -183,9 +183,30 @@ def changed_paths(mirror: Path, diff_filter: str, *rev: str) -> list:
     return paths
 
 
+def blob_paths(mirror: Path, *rev: str) -> dict:
+    """{blob id: a path it was written at} for the new commits, from NUL-framed `--raw` records
+    (`:<mode> <mode> <old> <new> <status>` NUL `<path>` NUL), so no name is quoted or split."""
+    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=%x01", "--raw", "--no-abbrev", *rev,
+              check=True).stdout
+    where, meta = {}, None
+    for tok in out.split("\0"):
+        if meta is not None:                       # the token after a record's metadata is its path, byte for byte
+            if len(meta) >= 4:
+                where.setdefault(meta[3], tok)
+            meta = None
+        elif tok.startswith(":") or tok.startswith("\n:"):
+            meta = tok[1:].split(" ") if tok.startswith("\n") else tok.split(" ")   # one separator after a header
+    return where
+
+
 def git(repo: Path, *args: str, timeout: float = 120, check: bool = False) -> subprocess.CompletedProcess:
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout,
+    """git's output as git framed it. Captured as BYTES and decoded explicitly: `text=True` applies Python's
+    universal newlines, which turn a carriage return inside a line into a line break, so a hunk counted from its
+    header ran out early and skipped real added lines (Nova, HOLD on #1812)."""
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=timeout,
                        env={**os.environ, **GIT_ENV})
+    r.stdout = r.stdout.decode("utf-8", "surrogateescape")
+    r.stderr = r.stderr.decode("utf-8", "surrogateescape")
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r
@@ -514,16 +535,24 @@ class Manager:
                            next_="rewrite the commits, then push", detail=found[:20]))
         passed("no_token_content")
 
-        objs = git(mirror, "rev-list", "--objects", quarantine, *UNPUBLISHED, check=True).stdout
+        # Object ids only, never names: `rev-list --objects` prints a path raw after its id, so a name holding a
+        # newline or CR broke the batch's line framing (a manager fault). Paths for the answer come from NUL-framed
+        # --raw records.
+        oids = git(mirror, "rev-list", "--objects", "--no-object-names", quarantine, *UNPUBLISHED,
+                   check=True).stdout
         batch = subprocess.run(["git", "-C", str(mirror), "cat-file",
-                                "--batch-check=%(objecttype) %(objectsize) %(rest)"],
-                               input=objs, capture_output=True, text=True, env={**os.environ, **GIT_ENV},
-                               check=True).stdout
+                                "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+                               input=oids.encode(), capture_output=True, env={**os.environ, **GIT_ENV},
+                               check=True).stdout.decode("utf-8", "surrogateescape")
+        sizes = {}
+        for ln in batch.split("\n"):
+            parts = ln.split(" ")
+            if len(parts) == 3 and parts[1] == "blob" and int(parts[2]) > self.blob_max:
+                sizes[parts[0]] = int(parts[2])
         big = []
-        for ln in batch.splitlines():
-            kind, size, *rest = ln.split(" ", 2)
-            if kind == "blob" and int(size) > self.blob_max:
-                big.append(f"{rest[0] if rest else '?'} ({int(size)} bytes)")
+        if sizes:
+            where = blob_paths(mirror, quarantine, *UNPUBLISHED)
+            big = [f"{where.get(oid, oid[:12])} ({size} bytes)" for oid, size in sorted(sizes.items())]
         if big:
             failed(Refusal("file_too_large", f"{len(big)} file(s) exceed {self.blob_max} bytes.",
                            predicate="size", to_satisfy="keep large files out of the repository",

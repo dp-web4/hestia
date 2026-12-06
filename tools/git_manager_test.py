@@ -448,6 +448,22 @@ def test_an_added_line_that_looks_like_a_patch_header_is_still_content():
             f.close()
 
 
+def test_a_carriage_return_inside_a_line_does_not_split_it():
+    """Nova, HOLD on #1812: text-mode capture turned an embedded CR into a line break, so `harmless\\r+continuation`
+    counted as two added lines, the hunk ran out early, and the key block on the real second line went unscanned."""
+    block = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    for first in (b"harmless\r+continuation", b"harmless\r continuation", b"plain\r"):
+        f = Fixture()
+        try:
+            (f.work / "plain.txt").write_bytes(first + b"\n" + block.encode() + b"\n")
+            sh(f.work, "add", "-A")
+            sh(f.work, "commit", "-q", "-m", "notes\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "token_shaped_content")
+            assert a["detail"] == ["plain.txt:2 (private-key-block)"], (first, a)
+        finally:
+            f.close()
+
+
 def test_a_path_that_begins_with_a_newline_keeps_its_name():
     """Nova, P3 on #1812: stripping record separators renamed `\\n.github/workflows/x.yml` to a real workflow path."""
     f = Fixture()
@@ -503,9 +519,22 @@ def test_a_large_file_is_refused():
     try:
         f.commit("big.bin", "z" * 200, "work\n\nSeat: tester")
         a = refused(f.push("tester/x"), "file_too_large")
-        assert "big.bin" in a["detail"][0], a
+        assert a["detail"] == ["big.bin (200 bytes)"], a
     finally:
         f.close()
+
+
+def test_a_large_file_with_an_awkward_name_is_measured_and_named():
+    """The size check reads object ids only; names come from NUL-framed --raw records, so a CR or newline in a
+    name neither breaks the measurement nor garbles the answer."""
+    for name in ("big\rname.bin", "big\nname.bin", "café big.bin"):
+        f = Fixture(blob_max=50)
+        try:
+            f.commit(name, "z" * 200, "work\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "file_too_large")
+            assert a["detail"] == [f"{name} (200 bytes)"], (name, a)
+        finally:
+            f.close()
 
 
 def test_a_non_fast_forward_needs_force_on_your_own_prefix():
@@ -635,10 +664,12 @@ TESTS = [
     test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text,
     test_a_name_git_would_quote_is_checked_as_the_name_it_is,
     test_an_added_line_that_looks_like_a_patch_header_is_still_content,
+    test_a_carriage_return_inside_a_line_does_not_split_it,
     test_a_path_that_begins_with_a_newline_keeps_its_name,
     test_content_that_only_a_merge_commit_adds_is_seen,
     test_new_means_unreachable_from_any_ref_the_copy_holds,
     test_a_large_file_is_refused,
+    test_a_large_file_with_an_awkward_name_is_measured_and_named,
     test_a_non_fast_forward_needs_force_on_your_own_prefix,
     test_nothing_new_is_refused,
     test_an_unavailable_law_is_law_unavailable_never_a_deny,
