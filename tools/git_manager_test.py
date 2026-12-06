@@ -434,6 +434,32 @@ def test_a_name_git_would_quote_is_checked_as_the_name_it_is():
     assert gm.git_unquote("b/plain.txt") == "b/plain.txt"
 
 
+def test_an_added_line_that_looks_like_a_patch_header_is_still_content():
+    """Nova, HOLD on #1812: an added line reading `++ /dev/null` prints as `+++ /dev/null` inside the hunk, was taken
+    for a file header, and switched the scan off: the key block on the next line was accepted."""
+    block = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    for first in ("harmless", "++ /dev/null", "++ b/other.txt", "-- a/plain.txt", "@@ -1 +1 @@"):
+        f = Fixture()
+        try:
+            f.commit("plain.txt", f"{first}\n{block}\n", "notes\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "token_shaped_content")
+            assert a["detail"] == ["plain.txt:2 (private-key-block)"], (first, a)
+        finally:
+            f.close()
+
+
+def test_a_path_that_begins_with_a_newline_keeps_its_name():
+    """Nova, P3 on #1812: stripping record separators renamed `\\n.github/workflows/x.yml` to a real workflow path."""
+    f = Fixture()
+    try:
+        f.commit("\n.github/workflows/plain.yml", "x\n", "odd name\n\nSeat: tester")
+        assert f.push("tester/x")["ok"], "a file whose name starts with a newline is not under .github/workflows/"
+        names = gm.changed_paths(f.work, "AM", "HEAD~1..HEAD")
+        assert names == ["\n.github/workflows/plain.yml"], names
+    finally:
+        f.close()
+
+
 def test_content_that_only_a_merge_commit_adds_is_seen():
     """An evil merge: the key block is in neither parent, only in the merge. `git log` shows merges with no diff at
     all unless asked per parent (-m), so without it this line is published unread."""
@@ -608,6 +634,8 @@ TESTS = [
     test_a_workflow_change_is_the_supervisors,
     test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text,
     test_a_name_git_would_quote_is_checked_as_the_name_it_is,
+    test_an_added_line_that_looks_like_a_patch_header_is_still_content,
+    test_a_path_that_begins_with_a_newline_keeps_its_name,
     test_content_that_only_a_merge_commit_adds_is_seen,
     test_new_means_unreachable_from_any_ref_the_copy_holds,
     test_a_large_file_is_refused,

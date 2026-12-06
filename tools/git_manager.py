@@ -86,7 +86,7 @@ TOKEN_SHAPES = (
     ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
 )
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 class Refusal(Exception):
@@ -166,9 +166,21 @@ def git_unquote(s: str) -> str:
 def changed_paths(mirror: Path, diff_filter: str, *rev: str) -> list:
     """Every path a new commit changes against each of its parents, as git stores it: NUL-separated (`-z`), so no
     name is ever quoted, and `--no-renames`, so a rename is a delete plus an add."""
-    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=", "--name-only", f"--diff-filter={diff_filter}",
-              *rev, check=True).stdout
-    return [p.lstrip("\n") for p in out.split("\0") if p.strip("\n")]
+    # Each commit's record is a lone \x01 header, then exactly ONE \n before its first path. Strip that one byte and
+    # nothing else: a path may itself begin with a newline (Nova, #1812 P3), and lstrip would rename it.
+    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=%x01", "--name-only",
+              f"--diff-filter={diff_filter}", *rev, check=True).stdout
+    paths, after_header = [], False
+    for tok in out.split("\0"):
+        if tok == "\x01":
+            after_header = True
+            continue
+        if after_header and tok.startswith("\n"):
+            tok = tok[1:]
+        after_header = False
+        if tok:
+            paths.append(tok)
+    return paths
 
 
 def git(repo: Path, *args: str, timeout: float = 120, check: bool = False) -> subprocess.CompletedProcess:
@@ -528,20 +540,38 @@ class Manager:
         """`path:line (shape)` for each added line that matches a token shape. Never the text itself."""
         diff = git(mirror, "log", "-m", "-p", "--unified=0", "--no-color", "--format=", quarantine, *UNPUBLISHED,
                    check=True).stdout
-        found, path, line = [], None, 0
-        for ln in diff.splitlines():
-            if ln.startswith("+++ "):
+        # A hunk header says how many old and new lines follow; until they are used up, EVERY line is content. An
+        # added line reading `++ /dev/null` prints as `+++ /dev/null` and was taken for a file header, which switched
+        # the scan off for the rest of the file (Nova, #1812). Headers are only read between hunks.
+        found, path, line, old_left, new_left = [], None, 0, 0, 0
+        for ln in diff.split("\n"):
+            if old_left > 0 or new_left > 0:
+                if ln.startswith("+"):
+                    if path:
+                        for shape, rx in TOKEN_SHAPES:
+                            if rx.search(ln):
+                                found.append(f"{path}:{line} ({shape})")
+                                break
+                    line += 1
+                    new_left -= 1
+                elif ln.startswith("-"):
+                    old_left -= 1
+                elif ln.startswith(" "):
+                    line += 1
+                    old_left -= 1
+                    new_left -= 1
+                continue                            # (`\ No newline at end of file` counts as neither)
+            if ln.startswith("diff --git "):
+                path = None
+            elif ln.startswith("+++ "):
                 target = git_unquote(ln[4:])       # `+++ "b/caf\303\251.txt"` is b/café.txt (Nova, #1812)
                 path = target[2:] if target.startswith("b/") else None
             elif ln.startswith("@@"):
                 m = HUNK_RE.match(ln)
-                line = int(m.group(1)) if m else 0
-            elif ln.startswith("+") and path:
-                for shape, rx in TOKEN_SHAPES:
-                    if rx.search(ln):
-                        found.append(f"{path}:{line} ({shape})")
-                        break
-                line += 1
+                if m:
+                    old_left = int(m.group(1)) if m.group(1) is not None else 1
+                    line = int(m.group(2))
+                    new_left = int(m.group(3)) if m.group(3) is not None else 1
         return sorted(set(found))
 
 
