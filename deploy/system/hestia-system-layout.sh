@@ -243,7 +243,8 @@ NOT DONE by this script. The cutover, in order, is the operator's:
 The way back: stop the system unit, --untombstone, restore the vault's HESTIA_HOME, start the user unit.
 TWO SECRETS WERE COPIED and are now in two places until step h:
   .passphrase   the vault's unlock. Step h tombstones the old home's copy.
-  operator.key  the daemon verifies delegations against it; the operator's tools and the dashboard
+  operator.key  the daemon signs dashboard delegation grants with it (verifying needs only the
+                law's public keys since #1763 slice 4a); the operator's tools and the dashboard
                 sign-in read it from $FROM. It stays in both places after step h. No weaker than one
-                uid holding both, and not the end state (#1763, slice 4).
+                uid holding both, and not the end state (#1763, slice 4b).
 EOF
