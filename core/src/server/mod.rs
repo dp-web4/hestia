@@ -6,6 +6,7 @@
 mod agents;
 pub mod adjudicator;
 pub mod api_version;
+pub mod chain_activation;
 mod dashboard;
 pub mod decision_witness;
 pub mod delegation_gate;
