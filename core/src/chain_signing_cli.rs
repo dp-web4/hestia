@@ -168,21 +168,104 @@ pub fn activate(args: &ActivateArgs<'_>) -> Result<serde_json::Value> {
         .send()
         .context("POST /api/chain/signing/activate")?;
     let http = resp.status();
-    let answer: serde_json::Value = resp.json().unwrap_or(json!(null));
-    if answer["activated"].as_bool() == Some(true) {
-        return Ok(answer);
+    let bytes = resp.bytes().ok();
+    let answer = bytes.as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+    activation_outcome(http, answer)
+}
+
+/// What one activation answer establishes. Only the activation handler's own refusal says
+/// `"activated": false`, and every such refusal is decided before the transaction, so it alone
+/// proves nothing was written. Anything else (the durability middleware's 503 `hestia.not_durable`,
+/// which replaces the handler's answer AFTER it ran, an unreadable body, a proxy's error page)
+/// cannot say whether the chain was activated: that is reported as unknown, never as a refusal.
+fn activation_outcome(
+    http: reqwest::StatusCode,
+    answer: Option<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let answer = answer.unwrap_or(serde_json::Value::Null);
+    match answer["activated"].as_bool() {
+        Some(true) if http.is_success() => Ok(answer),
+        Some(false) => match answer["need"].as_u64() {
+            Some(need) => bail!(
+                "NOT activated ({http}): the law requires {need} distinct operator signatures and \
+                 {} verified; nothing was written",
+                answer["have"]
+            ),
+            None => bail!(
+                "NOT activated ({http}): {}; nothing was written",
+                answer["error"].as_str().unwrap_or("(no error text)")
+            ),
+        },
+        _ => {
+            let why = match (answer["code"].as_str(), answer["error"].as_str()) {
+                (Some(code), Some(e)) => format!("{code}: {e}"),
+                (Some(code), None) => code.to_string(),
+                (None, Some(e)) => e.to_string(),
+                (None, None) => "the answer did not say".to_string(),
+            };
+            bail!(
+                "activation outcome UNKNOWN ({http}: {why}). The daemon may have activated chain \
+                 signing, and an activation that did happen may not yet be durable. Do NOT retry: \
+                 once the daemon is healthy, read `hestia chain-signing status` (signed from, \
+                 daemon is signing) and run `hestia chain-verify`"
+            )
+        }
     }
-    if let Some(need) = answer["need"].as_u64() {
-        bail!(
-            "NOT activated ({http}): the law requires {need} distinct operator signatures and \
-             {} verified; nothing was written",
-            answer["have"]
-        );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    fn err(http: StatusCode, answer: Option<serde_json::Value>) -> String {
+        format!("{:#}", activation_outcome(http, answer).unwrap_err())
     }
-    bail!(
-        "NOT activated ({http}): {}; nothing was written",
-        answer["error"].as_str().unwrap_or("(no error text)")
-    )
+
+    #[test]
+    fn a_handler_refusal_is_reported_as_nothing_written() {
+        for (http, body) in [
+            (StatusCode::UNAUTHORIZED, json!({"activated": false, "error": "stale challenge"})),
+            (StatusCode::CONFLICT, json!({"activated": false, "error": "already signed"})),
+            (StatusCode::INTERNAL_SERVER_ERROR, json!({"activated": false, "error": "rolled back"})),
+        ] {
+            let e = err(http, Some(body));
+            assert!(e.starts_with("NOT activated") && e.contains("nothing was written"), "{e}");
+        }
+        let e = err(StatusCode::ACCEPTED, Some(json!({"activated": false, "have": 1, "need": 2})));
+        assert!(e.contains("requires 2 distinct") && e.contains("nothing was written"), "{e}");
+    }
+
+    /// Nova's P2 on #1794: the middleware's 503 replaces a handler answer that may have committed.
+    #[test]
+    fn a_durability_failure_is_unknown_never_a_refusal() {
+        let body = json!({"error": "fsync failed", "code": "hestia.not_durable"});
+        let e = err(StatusCode::SERVICE_UNAVAILABLE, Some(body));
+        assert!(e.contains("outcome UNKNOWN") && e.contains("hestia.not_durable"), "{e}");
+        assert!(!e.contains("nothing was written") && !e.contains("NOT activated"), "{e}");
+        assert!(e.contains("chain-signing status") && e.contains("chain-verify"), "{e}");
+    }
+
+    #[test]
+    fn an_unreadable_or_foreign_answer_is_unknown() {
+        for (http, answer) in [
+            (StatusCode::OK, None),
+            (StatusCode::BAD_GATEWAY, None),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some(json!("upstream error page"))),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some(json!({"error": "panic"}))),
+            // a success body under a failure status is not a success
+            (StatusCode::SERVICE_UNAVAILABLE, Some(json!({"activated": true}))),
+        ] {
+            let e = err(http, answer);
+            assert!(e.contains("outcome UNKNOWN") && !e.contains("nothing was written"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_activation_is_returned() {
+        let body = json!({"activated": true, "position": 9});
+        assert_eq!(activation_outcome(StatusCode::OK, Some(body.clone())).unwrap(), body);
+    }
 }
 
 /// Print a completed activation.
