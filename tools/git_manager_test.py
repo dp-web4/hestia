@@ -385,6 +385,16 @@ def test_a_workflow_change_is_the_supervisors():
         refused(f.push("tester/y"), "workflow_change")              # deleting one is a change too
     finally:
         f.close()
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/ci.yml", "on: push\n", "ci\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:main")
+        (f.work / "docs").mkdir()
+        sh(f.work, "mv", ".github/workflows/ci.yml", "docs/ci.yml")   # moved out of the folder (mcnugget, #1812)
+        sh(f.work, "commit", "-q", "-m", "move ci\n\nSeat: tester")
+        refused(f.push("tester/z"), "workflow_change")
+    finally:
+        f.close()
 
 
 def test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text():

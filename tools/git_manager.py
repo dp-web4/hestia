@@ -440,8 +440,10 @@ class Manager:
         passed("author_identity")
 
         # Paths and content: every new commit against each of its parents (-m), so add-then-remove is still seen.
-        names = git(mirror, "log", "-m", "--format=", "--name-only", "--diff-filter=AMRD", quarantine,
-                    *UNPUBLISHED, check=True).stdout.split("\n")
+        # --no-renames: a rename lists only its destination, so moving a workflow OUT of the folder would read as a
+        # plain add elsewhere (mcnugget, #1812). As a delete plus an add, the delete is seen.
+        names = git(mirror, "log", "-m", "--no-renames", "--format=", "--name-only", "--diff-filter=AMRD",
+                    quarantine, *UNPUBLISHED, check=True).stdout.split("\n")
         added = git(mirror, "log", "-m", "--format=", "--name-only", "--diff-filter=AMR", quarantine,
                     *UNPUBLISHED, check=True).stdout.split("\n")
         hits = sorted({p for p in added if p and secret_shaped(p)})
