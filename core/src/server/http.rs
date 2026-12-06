@@ -1691,6 +1691,36 @@ pub async fn serve_with_callback(
     bind: &str,
     callback_keypair: Option<web4_core::crypto::KeyPair>,
 ) -> Result<()> {
+    serve_with_options(state, bind, callback_keypair, None).await
+}
+
+/// The MCP StreamableHttp service mounted at `/mcp`, on every listener.
+pub(crate) fn mcp_service(
+    state: SharedState,
+) -> StreamableHttpService<HestiaServer, LocalSessionManager> {
+    let server = HestiaServer::new(state);
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.sse_keep_alive = Some(Duration::from_secs(15));
+    config.stateful_mode = true;
+    config.json_response = true;
+
+    StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    )
+}
+
+/// As [`serve_with_callback`], plus an optional unix-socket listener serving the SAME app, whose
+/// requests carry the caller's kernel uid (S2a.0, [`super::peer_cred`]). Each listener stamps
+/// its own [`super::peer_cred::Transport`] marker on the requests it accepts.
+pub async fn serve_with_options(
+    state: SharedState,
+    bind: &str,
+    callback_keypair: Option<web4_core::crypto::KeyPair>,
+    unix_socket: Option<std::path::PathBuf>,
+) -> Result<()> {
     super::api_version::mark_process_started();
     let addr: SocketAddr = bind
         .parse()
@@ -1706,18 +1736,7 @@ pub async fn serve_with_callback(
         tracing::warn!("operator bootstrap failed: {e}");
     }
 
-    let server_clone = HestiaServer::new(state.clone());
-
-    let mut config = StreamableHttpServerConfig::default();
-    config.sse_keep_alive = Some(Duration::from_secs(15));
-    config.stateful_mode = true;
-    config.json_response = true;
-
-    let service = StreamableHttpService::new(
-        move || Ok(server_clone.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
+    let service = mcp_service(state.clone());
 
     // One producer, any number of browser/TUI readers. Seed the default view
     // before the listener accepts traffic; callers receive an honest 503 while
@@ -2129,10 +2148,35 @@ pub async fn serve_with_callback(
         shutdown_clone.cancel();
     });
 
-    axum::serve(listener, app)
+    // Bound here, before either listener serves: a requested socket that cannot be bound or
+    // chmod-ed fails the serve call, rather than leaving TCP up with the socket silently absent.
+    #[cfg(unix)]
+    let unix_task = match unix_socket {
+        Some(path) => {
+            let unix_listener = super::peer_cred::bind_unix(&path)?;
+            Some(tokio::spawn(super::peer_cred::serve_bound_unix(
+                app.clone(),
+                unix_listener,
+                path,
+                shutdown_token.clone(),
+            )))
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    if unix_socket.is_some() {
+        anyhow::bail!("--unix is available only on unix targets");
+    }
+
+    axum::serve(listener, super::peer_cred::mark_tcp(app))
         .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
         .await
         .context("axum::serve failed")?;
+
+    #[cfg(unix)]
+    if let Some(t) = unix_task {
+        t.await.context("unix listener task")??;
+    }
 
     Ok(())
 }
@@ -2631,9 +2675,8 @@ async fn trust_derivation_json(
     let role = q
         .role
         .unwrap_or_else(|| "role:constellation:interactive-dev".to_string());
-    // One shared window for every derivation surface: split budgets, so sparse
-    // governance evidence is not crowded out by routine outcomes. See
-    // `derivation::scan_window` for why the three call sites must not diverge.
+    // One cache for every derivation surface: each member's subject window uses
+    // split budgets, so peer traffic cannot crowd out that member's evidence.
     let derived = cached_derivation(&s, &q.plugin_id, &role);
     drop(s);
     Json(serde_json::to_value(derived).unwrap_or_default())
@@ -2655,9 +2698,8 @@ async fn trust_graph_turtle(
     let role = q
         .role
         .unwrap_or_else(|| "role:constellation:interactive-dev".to_string());
-    // One shared window for every derivation surface: split budgets, so sparse
-    // governance evidence is not crowded out by routine outcomes. See
-    // `derivation::scan_window` for why the three call sites must not diverge.
+    // One cache for every derivation surface: each member's subject window uses
+    // split budgets, so peer traffic cannot crowd out that member's evidence.
     let derived = cached_derivation(&s, &q.plugin_id, &role);
     // The DURABLE member LCT, never the caller-supplied plugin_id — emitting the label here
     // would encode the attribution gap into the graph this projection exists to close.
@@ -3408,7 +3450,7 @@ async fn scope_list_requests(State(state): State<SharedState>) -> impl IntoRespo
                 // #1287 part 2: what a surface may offer, from the decide endpoint's own source.
                 "enumerable": !crate::server::state::is_unpriceable_scope_path(&r.path),
                 "allowed_decisions": crate::server::state::scope_allowed_decisions(
-                    &r.path, r.ext.gate.is_some()),
+                    &r.path, r.ext.gate.as_ref().is_some_and(|g| !g.act_digest.is_empty())),
             })
         })
         .collect();
@@ -3482,7 +3524,7 @@ pub(crate) async fn scope_decide_as(
     body: serde_json::Value,
     decider: ScopeDecider,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    use crate::server::state::SCOPE_REQUEST_TTL_SECS;
+    use crate::server::state::SCOPE_GRANT_TTL_SECS;
     let request_id = body
         .get("request_id")
         .and_then(|v| v.as_str())
@@ -3571,7 +3613,7 @@ pub(crate) async fn scope_decide_as(
         // dies on the same clock a one-time governance approval does.
         crate::server::gate_escalation::APPROVAL_CLAIM_WINDOW_SECS
     } else {
-        body.get("expires_in_secs").and_then(|v| v.as_u64()).unwrap_or(SCOPE_REQUEST_TTL_SECS)
+        body.get("expires_in_secs").and_then(|v| v.as_u64()).unwrap_or(SCOPE_GRANT_TTL_SECS)
     };
     // The STANDING expiry is different on purpose: given a window, it is bounded by it;
     // absent one, it is durable until revoked — `None`, never a silent default TTL, because
@@ -3620,9 +3662,13 @@ pub(crate) async fn scope_decide_as(
     // (#1287 part 2: dp clicked a plain grant on an unenumerated request and learnt the rule
     // from this error).
     let kind = crate::server::state::scope_decision_kind(granted, once, standing);
-    let allowed = crate::server::state::scope_allowed_decisions(&path, gate_origin.is_some());
+    let allowed = crate::server::state::scope_allowed_decisions(
+        &path, gate_origin.as_ref().is_some_and(|g| !g.act_digest.is_empty()));
     if !allowed.contains(&kind) {
-        let error = if kind == "once" {
+        let error = if kind == "once" && gate_origin.is_some() {
+            "a one-time approval needs the gate's complete-act authorization digest, which this \
+             deny record does not carry. Grant it for the session or standing instead"
+        } else if kind == "once" {
             "a one-time approval binds to the act the gate refused, and this request was filed by \
              the member — it names no act. Grant it for the session or standing instead"
         } else {
@@ -3671,11 +3717,16 @@ pub(crate) async fn scope_decide_as(
     // A glob reach (`dir/*`) is covered only by a recursive grant; an exact grant would be
     // spent without ever admitting the act, so it is refused here with the reason.
     if granted && !once && !recursive && gate_origin.as_ref().is_some_and(|g| g.subtree) {
+        let once_alternative = if gate_origin.as_ref().is_some_and(|g| !g.act_digest.is_empty()) {
+            " (or approve the act once)"
+        } else {
+            ""
+        };
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "the refused act was a glob over this directory; only a RECURSIVE grant \
-                          reaches it (or approve the act once)"
+                "error": format!("the refused act was a glob over this directory; only a \
+                                  RECURSIVE grant reaches it{once_alternative}")
             })),
         );
     }
@@ -4054,8 +4105,9 @@ pub(crate) async fn scope_decide_as(
 /// So the whole act happens here, under one lock: verify emptiness, validate and render
 /// EVERY proposed document, then commit them as a single vault write. A failure before the
 /// commit leaves the namespace byte-identical; a concurrent writer makes this refuse cleanly
-/// with what it found. One intent row and one result row, not one pair per document — the
-/// chain should say "this box was initialised", because that is the act.
+/// with what it found. One intent row, one authority result row, and one projection-readiness
+/// observation, not one pair per document — the chain should say "this box was initialised",
+/// because that is the act.
 ///
 /// It seeds DESCRIPTION. Nothing here grants: the documents are seat layout and society
 /// facts, and every authority surface (scope, standing scope, operator sets) is untouched and
@@ -4331,8 +4383,9 @@ async fn config_seed_seats(
         );
     }
 
-    // Render immediately rather than waiting for the worker's next tick: an operator who just
-    // seeded a box expects its seats to be able to act, and the verdicts are the evidence.
+    // Render immediately rather than waiting for the worker's next tick. A projection failure
+    // does not undo the valid authority commit; the response and its own witness say which half
+    // succeeded instead of treating `config_seeded` as evidence that seats can act.
     let members: Vec<String> = parsed
         .iter()
         .map(|(m, _)| m.clone())
@@ -4343,16 +4396,98 @@ async fn config_seed_seats(
         &members,
         super::handler::ConfigPass::Author,
     );
+    let readiness = seed_readiness(&members, &verdicts);
+    // A POINT-IN-TIME OBSERVATION, and it says so. This row is what the render found at the
+    // moment of the seed; it is never rewritten. What happens to a seat's projection afterwards
+    // is witnessed per seat by the render pass (`config_integrity_finding` / `config_miswire`
+    // when it is wrong, `config_integrity_resolved` when a later pass verifies it), so a seed
+    // that was not ready does not leave `ready: false` as the last word on the chain.
+    //
+    // RECORDED OR SAID NOT TO BE (NOVA's review of #1665). The seats' readiness is a fact about
+    // the disk and stands either way, but a caller must not be told a witnessed readiness exists
+    // when the append failed: `readiness_recorded` is false and there is no entry hash.
+    let recorded = s.append_chain(
+        "config_seed_readiness",
+        serde_json::json!({
+            "intent": intent.hash,
+            "authority_committed": true,
+            "ready": readiness.ready,
+            "ready_reason": readiness.reason,
+            "missing_verdicts": readiness.missing,
+            "duplicate_verdicts": readiness.duplicated,
+            "verdicts": verdicts,
+            "observation": "at_seed",
+            "later_state": "per-seat config_integrity_finding / config_miswire / config_integrity_resolved rows",
+        }),
+    );
+    let (readiness_recorded, readiness_hash) = match recorded {
+        Ok(entry) => (true, serde_json::json!(entry.hash)),
+        Err(e) => {
+            tracing::warn!(error = %e, "seed projection readiness could not be witnessed");
+            (false, serde_json::Value::Null)
+        }
+    };
 
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
+            "authority_committed": true,
+            "ready": readiness.ready,
+            "ready_reason": readiness.reason,
+            "readiness_recorded": readiness_recorded,
+            "readinessEntryHash": readiness_hash,
             "seeded": parsed.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>(),
             "verdict": verdicts,
+            "not_ready": readiness.not_verified,
+            "missing_verdicts": readiness.missing,
+            "duplicate_verdicts": readiness.duplicated,
             "intentEntryHash": intent.hash,
         })),
     )
+}
+
+/// Whether a seed's projections are ready, judged per seat rather than by counting.
+struct SeedReadiness<'a> {
+    ready: bool,
+    /// One word for why: `verified`, `no_seats`, `missing_verdict`, `duplicate_verdict`,
+    /// `not_verified`. The first that applies, in that order of severity of ignorance.
+    reason: &'static str,
+    /// Verdicts that are not `verified`.
+    not_verified: Vec<&'a super::seat_config::ConfigVerdict>,
+    /// Seeded seats the render pass returned no verdict for.
+    missing: Vec<String>,
+    /// Seats the render pass returned more than one verdict for.
+    duplicated: Vec<String>,
+}
+
+/// Ready means: at least one seat was seeded, and EVERY seeded seat has exactly one verdict and
+/// that verdict is `verified`. The first version compared `verdicts.len() == members.len()`,
+/// which two verdicts for one seat and none for another satisfy.
+fn seed_readiness<'a>(
+    members: &[String],
+    verdicts: &'a [super::seat_config::ConfigVerdict],
+) -> SeedReadiness<'a> {
+    use super::seat_config::ConfigVerdict;
+    let count = |m: &String| verdicts.iter().filter(|v| v.member() == m).count();
+    let missing: Vec<String> = members.iter().filter(|m| count(m) == 0).cloned().collect();
+    let duplicated: Vec<String> = members.iter().filter(|m| count(m) > 1).cloned().collect();
+    let not_verified: Vec<&ConfigVerdict> = verdicts
+        .iter()
+        .filter(|v| !matches!(v, ConfigVerdict::Verified { .. }))
+        .collect();
+    let reason = if members.is_empty() {
+        "no_seats"
+    } else if !missing.is_empty() {
+        "missing_verdict"
+    } else if !duplicated.is_empty() {
+        "duplicate_verdict"
+    } else if !not_verified.is_empty() {
+        "not_verified"
+    } else {
+        "verified"
+    };
+    SeedReadiness { ready: reason == "verified", reason, not_verified, missing, duplicated }
 }
 
 async fn config_put_seat(
@@ -4453,6 +4588,52 @@ async fn config_put_seat(
         }
     }
 
+    // The role the seat RUNS AS, not the one its own document states: a shared HESTIA_ROLE wins
+    // over a seat's (`sc::effective`), so the gate and the receipt compare effective authority.
+    // For the shared set itself the document IS the effective value of every seat.
+    let previous_cfg = previous.as_ref()
+        .and_then(|bytes| serde_json::from_slice::<sc::SeatConfig>(bytes).ok());
+    let inherited_role = if writing_shared { None } else {
+        match sc::load_shared(&s.vault) {
+            Some(Ok(c)) => c.env.get("HESTIA_ROLE").cloned(),
+            _ => None,
+        }
+    };
+    let previous_role = inherited_role.clone()
+        .or_else(|| previous_cfg.as_ref().and_then(|old| old.env.get("HESTIA_ROLE").cloned()));
+    let next_role = inherited_role.clone().or_else(|| cfg.env.get("HESTIA_ROLE").cloned());
+    let role_changed = previous_role != next_role;
+    // A SHARED write moves the effective role of every seat that inherits it, so its receipt
+    // names each seat whose effective role moves (NOVA, #1648 updated-head review): a seat's own
+    // HESTIA_ROLE stands only where the shared set states none (`sc::effective`).
+    let seat_role_transitions: Vec<serde_json::Value> = if !writing_shared { Vec::new() } else {
+        sc::declared_members(&s.vault).into_iter()
+            .filter(|m| !sc::is_shared(m))
+            .filter_map(|m| {
+                let own = s.vault.get_document(sc::SEAT_CONFIG_NS, &m)
+                    .and_then(|bytes| serde_json::from_slice::<sc::SeatConfig>(bytes).ok())
+                    .and_then(|c| c.env.get("HESTIA_ROLE").cloned());
+                let before = previous_role.clone().or_else(|| own.clone());
+                let after = next_role.clone().or(own);
+                (before != after).then(|| serde_json::json!({
+                    "member": m, "previous_hestia_role": before, "next_hestia_role": after,
+                }))
+            })
+            .collect()
+    };
+    // The reason is for THIS act. `note` is stored in the document and the editor opens with it,
+    // so the stored note re-sent unchanged is the last change's reason, not this one's.
+    let previous_note = previous_cfg.as_ref().map(|old| old.note.trim()).unwrap_or("");
+    if role_changed && (cfg.note.trim().is_empty() || cfg.note.trim() == previous_note) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "a new note is required to change HESTIA_ROLE — say why this capacity role \
+                          changes authority (the stored note is the previous change's reason)"
+            })),
+        );
+    }
+
     // WITNESS FIRST, the same ordering as every other authority write here: a failed vault write
     // must not leave the chain silent about an attempted change to what a seat runs with. The
     // record names the KEYS, never the values — a config document can carry a token, and the
@@ -4461,6 +4642,11 @@ async fn config_put_seat(
         "member": member,
         "shared": writing_shared,
         "keys": cfg.env.keys().cloned().collect::<Vec<_>>(),
+        "previous_hestia_role": previous_role,
+        "next_hestia_role": next_role,
+        "role_changed": role_changed,
+        "hestia_role_inherited": inherited_role.is_some(),
+        "seat_role_transitions": seat_role_transitions,
         "note": cfg.note,
         "replaces": existed,
         "decided_by": "operator",
@@ -4786,7 +4972,7 @@ fn observed_role_payload(
             let (count, last_seen_at) = observations
                 .remove(*role)
                 .unwrap_or((0, String::new()));
-            let outside = has_declaration && !declared.contains(*role);
+            let outside = count > 0 && has_declaration && !declared.contains(*role);
             serde_json::json!({
                 "role": role,
                 "registered": true,
@@ -4798,11 +4984,13 @@ fn observed_role_payload(
         })
         .collect();
     let drift = roles.iter().any(|row| row["outside_declared"] == true)
-        || observations.keys().any(|role| has_declaration && !declared.contains(role));
+        || observations.iter().any(|(role, (count, _))| {
+            *count > 0 && has_declaration && !declared.contains(role)
+        });
     let extra: Vec<serde_json::Value> = observations
         .into_iter()
         .map(|(role, (count, last_seen_at))| {
-            let outside = has_declaration && !declared.contains(&role);
+            let outside = count > 0 && has_declaration && !declared.contains(&role);
             serde_json::json!({
                 "role": role,
                 "registered": false,
@@ -5117,6 +5305,52 @@ async fn scope_grant(
         .grants
         .iter()
         .any(|g| g.member == plugin_id && g.path == path);
+    // WHAT was replaced, not only THAT something was (NOVA, #1638): the same path with other
+    // modes, reach or expiry is a replacement -- last edit wins -- and never an overlap, so
+    // without the old row's terms the reader cannot see what the new grant narrowed or
+    // widened. `live: false` says the row being replaced had already lapsed.
+    let replaced_terms = s
+        .standing_scope
+        .grants
+        .iter()
+        .find(|g| g.member == plugin_id && g.path == path)
+        .map(|g| {
+            serde_json::json!({
+                "modes": g.modes.as_letters(),
+                "recursive": g.recursive,
+                "expires_at": g.expires_at,
+                "live": g.is_live(now),
+            })
+        })
+        .unwrap_or(serde_json::Value::Null);
+    let coverage_overlaps: Vec<serde_json::Value> = s
+        .standing_scope
+        .grants
+        .iter()
+        .filter(|g| g.member == plugin_id && g.is_live(now) && g.path != path)
+        .filter_map(|g| {
+            // A PATH relation, and named as one (NOVA, #1638): containment of paths alone.
+            // Modes, reach and expiry are NOT compared, so neither grant is implied redundant;
+            // the row carries the existing grant's own modes/reach/expiry for the reader to
+            // compare. This label is recorded in the witnessed intent, so it must not overclaim.
+            let relation = if g.covers(&path) {
+                "existing_path_covers_new"
+            } else if recursive
+                && crate::server::standing_scope::covers_path(&path, true, &g.path)
+            {
+                "new_path_covers_existing"
+            } else {
+                return None;
+            };
+            Some(serde_json::json!({
+                "path": g.path,
+                "relation": relation,
+                "recursive": g.recursive,
+                "modes": g.modes.as_letters(),
+                "expires_at": g.expires_at,
+            }))
+        })
+        .collect();
 
     // ORDER: INTENT → COMMIT → SUCCESS, via the one function that owns it
     // (`witness_and_commit_standing_grant`). This used to append `scope_granted` and THEN
@@ -5146,6 +5380,8 @@ async fn scope_grant(
         "standing": true,
         "standing_expires_at": expires_at,
         "replaces_existing": replaces,
+        "replaced_terms": replaced_terms.clone(),
+        "coverage_overlaps": coverage_overlaps.clone(),
         "member_known": member_known,
         "durability": "STANDING — written to the vault's standing-scope document; survives \
                        restart; revocable via /api/scope/standing/revoke; identity.json is \
@@ -5220,6 +5456,8 @@ async fn scope_grant(
             "expires_at": expires_at,
             "generation": s.standing_scope.generation,
             "replaced_existing": replaces,
+            "replaced_terms": replaced_terms,
+            "coverage_overlaps": coverage_overlaps,
             // Surfaced so a typo is visible at the moment it is made, not at the moment the
             // grant fails to help someone.
             "member_known": member_known,
@@ -7369,18 +7607,41 @@ async fn policy_set_preset(
             Json(serde_json::json!({"error": format!("unknown preset: {preset}")})),
         );
     }
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let mut s = state.lock().await;
+    let loosening = s.is_loosening(&preset);
+    let from_preset = s.vault.policy().active_preset.clone();
+    if loosening && reason.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "reason is required to loosen the society preset — it applies to every member"
+            })),
+        );
+    }
+    let durability = "until explicitly changed — the society baseline has no expiry; per-member grants are the expiring exception path";
     match policy_edit_recorded(
         &mut s,
         |v| v.set_active_preset(&preset),
         |st, out| {
             let _ = out;
-            st.append_chain("policy_edit", stamp_gate(serde_json::json!({"change": "preset", "preset": preset}), &gate)).map(|_| ())
+            st.append_chain("policy_edit", stamp_gate(serde_json::json!({
+                "change": "preset", "from_preset": from_preset, "preset": preset,
+                "reason": reason, "durability": durability,
+            }), &gate)).map(|_| ())
         },
     ) {
         Ok(out) => {
             let _ = &out;
-            (StatusCode::OK, Json(serde_json::json!({"ok": true, "preset": preset})))
+            (StatusCode::OK, Json(serde_json::json!({
+                "ok": true, "preset": preset, "from_preset": from_preset,
+                "reason": reason, "durability": durability,
+            })))
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))),
     }
@@ -7598,7 +7859,8 @@ fn bypassed_json(home: &std::path::Path) -> serde_json::Value {
 ///
 /// dp, 2026-09-28: "useful for instances when an update locks out a member that we need to be
 /// active to fix the issues". The member acts UNGOVERNED until restored. Unlike `ungovern` (which
-/// stays unsurfaced), it requires a reason and records-or-undoes.
+/// removes authority, owned hooks and the projection), this substitutes a temporary allow-all gate
+/// and requires a reason and records-or-undoes.
 async fn agent_gate_bypass(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -7717,18 +7979,24 @@ fn register_refusal_not_here(atlas_id: &str, rec: &serde_json::Value) -> Option<
     }))
 }
 
-/// `POST /api/agents/:id/ungovern` → remove hestia's hook wiring from an agent's config.
+/// `POST /api/agents/:id/ungovern` → remove seat authority and owned hooks, and quarantine the
+/// rendered projection in one act.
 ///
-/// surface: agent_ungovern   act: remove enforcement from a governed agent
-/// S: high/reversible [construct: `ungovern` writes a verified backup before any edit]
+/// surface: agent_ungovern   act: remove enforcement and configuration from a governed agent
+/// S: high/reversible [construct: the registrar backs up the harness config; the projection and
+///    chain are preserved; a proven refusal restores authority/projection, while an unknown outcome
+///    leaves the intent recoverable instead of claiming a rollback]
 /// R: pass [construct: mounted behind `operator_gate` with the rest of /api/*]
 /// W: pass [construct: operator_gate proves an Ed25519 challenge-signed session]
-/// O: pass [construct: ungovern_ordered — reason, then the agent_ungovern_intent record, then
-///    the backup written + byte-compared, then the config rewritten]
-/// A: pass [construct: agent_ungovern_intent before the edit; agent_ungovern carries agent,
-///    reason, backup path, hooks_removed and the intent hash; a failed terminal is reported]
-/// V: present [construct: TOML configs are refused outright rather than edited
-///    approximately; the operator is told to do it by hand]
+/// O: pass [construct: ungovern_ordered — reason and an exact-member recovery read, then the
+///    agent_ungovern_intent record, authority/projection removal, and the registrar's
+///    ownership-proved config edit]
+/// A: pass [construct: agent_ungovern_intent before the edit; agent_ungovern carries the canonical
+///    member id, reason, backup path, authority removal, quarantine and the intent hash; a proven
+///    refusal writes agent_ungovern_failed, and an unknown outcome writes a nonterminal unknown row]
+/// V: present [construct: unknown or ambiguous inventory records, unestablished registrar
+///    provenance, unreadable recovery state, stale owned targets and unprovable edits are refused;
+///    authority and projection are restored only on a proven no-write/restored refusal]
 /// verdict: PASS
 ///
 /// Ungoverning is deliberately louder than governing. Governing adds a gate and a bad
@@ -8123,33 +8391,29 @@ async fn agent_delegation_revoke(
 /// on his screen -- read as LIVE members and the guard refused exactly the case it exists to
 /// permit. Caught by this function's own test before it shipped.
 ///
-/// `policy_decision` and `outcome` are the agent's own record: the gate ruling on a tool call
-/// it attempted, and the result. They are also what the trust list's `action_count` is built
-/// from, so the number in a refusal is the number on the operator's screen -- a guard that
-/// argued with the column next to it would be worse than none.
-const AGENT_ACT_EVENTS: &[&str] = &["policy_decision", "outcome"];
+/// `policy_decision`, `policy_allow` and `outcome` are the agent's own record: the gate ruling
+/// on a tool call it attempted, and the result. Since `decision_witness`, an ALLOW is its own
+/// event type (`decision_witness::ALLOW_EVENT`), so a member whose recent acts were all
+/// allowed and wrote no `outcome` row would count zero without it, and retire with no confirm.
+/// Under-counting is the unsafe direction for this guard, so allows count (mcnugget-claude,
+/// #1749). The refusal therefore reports this window's acts, which is not the trust list's
+/// lifetime `action_count`; the confirm names them as recent acts, not as that column.
+const AGENT_ACT_EVENTS: &[&str] = &["policy_decision", super::decision_witness::ALLOW_EVENT, "outcome"];
 
 /// `Err` when the chain could not be read. NOT zero: the first cut wrote `.unwrap_or(0)`, which
 /// turned a scan failure into "never acted" and let the live seat retire with no confirm (cbp,
 /// PR #1100 review, finding 4). A guard that cannot measure must say so, not pass.
+///
+/// COUNTS THIS ID, NOT THE WINDOW (#1748). This was one global page of `ROUTINE_CHAIN_MAX` rows,
+/// filtered to the id afterwards, and any overflow was an `Err` reading "this member is LIVE".
+/// On cbp the whole machine passes 1,000 acts a day, so every id, two never-acted phantoms
+/// included, was refused as live-but-unmeasurable, and no route in the UI could retire them.
+/// The count is now per member, so "unmeasurable" means only that the chain could not be read.
 fn agent_acts_since(s: &crate::server::state::ServerState, plugin_id: &str, cutoff: &str) -> Result<usize, String> {
-    let want = plugin_id.trim().to_string();
     s.chain_store
-        .scan_recent_page(Some(cutoff), Some(AGENT_ACT_EVENTS), None,
-                          crate::storage::chain::ROUTINE_CHAIN_MAX, |row| {
-            serde_json::from_str::<serde_json::Value>(row.event_data)
-                .ok()
-                .and_then(|v| v.get("plugin_id").and_then(|p| p.as_str()).map(str::to_string))
-        })
+        .count_member_acts_since(plugin_id.trim(), cutoff, AGENT_ACT_EVENTS)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
         .map_err(|e| e.to_string())
-        .and_then(|page| {
-            if page.before_position.is_some() {
-                Err(format!("more than {} recent acts; this member is LIVE but the exact count is unmeasurable",
-                            crate::storage::chain::ROUTINE_CHAIN_MAX))
-            } else {
-                Ok(page.rows.into_iter().filter(|id| *id == want).count())
-            }
-        })
 }
 
 /// PURE: what the retire guard says, given what it could measure. `Err` (unmeasurable) is a
@@ -8367,38 +8631,99 @@ async fn agent_ungovern(
     Path(id): Path<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
-    // The one route that REMOVES enforcement. It used to take no reason at all — less than
-    // approving an escalation asks — and to discard its record (#1131 class A).
     let reason = body
         .as_ref()
         .and_then(|Json(b)| b.get("reason").and_then(|v| v.as_str()))
         .unwrap_or("")
         .trim()
         .to_string();
+    if reason.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "a reason is required to remove an agent's gate"})),
+        );
+    }
+    let report = match crate::server::agents::inventory_off_thread().await {
+        Ok(report) => report,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": format!("cannot ungovern without an inventory: {e}")})),
+            )
+        }
+    };
+    let plan = match crate::server::agents::ungovern_plan_from_inventory(&id, &report) {
+        Ok(plan) => plan,
+        Err(e) => return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()}))),
+    };
     let mut s = state.lock().await;
-    let out = ungovern_ordered(
-        &id,
-        &reason,
-        |t, d| s.append_chain(t, d).map(|e| e.hash).map_err(|e| e.to_string()),
-        crate::server::agents::ungovern,
-    );
+    let out = ungovern_ordered(&mut s, &plan.governance_id, &reason, &plan, crate::server::agents::ungovern);
     match out {
         Ok(v) => (StatusCode::OK, Json(v)),
         Err((code, v)) => (code, Json(v)),
     }
 }
 
-/// REASON -> INTENT -> ACT -> RECORD. A config edit on disk cannot always be cleanly undone, so
-/// the record must PRECEDE it (the agent_retire order): no reason, no intent record, no edit. A
-/// failed edit leaves the intent unpaired and returns its hash; a terminal record that fails is
-/// REPORTED (`recorded: false`), not hidden — the hooks are gone and the intent already witnesses
-/// that it was attempted, with the backup path to restore from.
+fn restore_ungovern_projection(
+    home: &std::path::Path,
+    id: &str,
+    quarantined: &Option<std::path::PathBuf>,
+    previous_quarantine: Option<&[u8]>,
+) -> Vec<String> {
+    use super::seat_config as sc;
+    let mut errors = Vec::new();
+    let Some(quarantine) = quarantined else { return errors };
+    let projection = sc::render_path(home, id);
+    match std::fs::rename(quarantine, &projection) {
+        Ok(()) => {
+            if let Some(bytes) = previous_quarantine {
+                if let Err(e) = std::fs::write(quarantine, bytes) {
+                    errors.push(format!("restoring the prior quarantine: {e}"));
+                }
+            }
+        }
+        Err(e) => errors.push(format!("restoring the projection: {e}")),
+    }
+    errors
+}
+
+/// The newest ungovern row for `id`, when it is an intent with no terminal row after it: an
+/// attempt the daemon began and did not finish (it died, its failure record itself failed, or the
+/// registrar outcome was unknown). `agent_ungovern_outcome_unknown` is deliberately nonterminal and
+/// absent from this filter, so an unknown result leaves the original intent recoverable.
+fn dangling_ungovern_intent(s: &super::state::ServerState, id: &str) -> anyhow::Result<Option<String>> {
+    let newest = s.chain_store.read_latest_by_types_for_agent(
+        &["agent_ungovern_intent", "agent_ungovern", "agent_ungovern_failed"],
+        id,
+    )?;
+    Ok(newest.and_then(|row| {
+        (row.event_type == "agent_ungovern_intent").then_some(row.hash)
+    }))
+}
+
+/// NOT ATOMIC, and it does not claim to be: vault, projection, harness config and chain are four
+/// stores. What it guarantees instead, per stopping point:
+///   - before the intent: nothing changed, nothing recorded;
+///   - after the intent, before the hooks: the gate is still registered but its seat authority
+///     and projection are gone, so the member is REFUSED (fail closed), never silently ungoverned;
+///   - after the hooks, before the record: the member is unwired and the chain holds the intent
+///     only. The next call finds that intent (`dangling_ungovern_intent`) and its terminal row
+///     names it in `completes_intent`;
+///   - a registrar result that is unknown (timeout, lost/malformed response) may follow a committed
+///     edit. Authority stays removed and the projection quarantined; no rollback or terminal failure
+///     is claimed. The intent stays open until a fresh-inventory/config retry.
+/// A retry from any of these states is safe: each step is a no-op when its work is already done.
+///
+/// REASON -> INTENT -> AUTHORITY/PROJECTION -> HOOKS -> RECORD. Only a proven no-write or restored
+/// refusal restores the authority and projection. The intent remains as the record of the attempt.
 fn ungovern_ordered(
+    s: &mut super::state::ServerState,
     id: &str,
     reason: &str,
-    mut append: impl FnMut(&str, serde_json::Value) -> Result<String, String>,
-    ungovern: impl FnOnce(&str) -> anyhow::Result<(String, usize)>,
+    plan: &crate::server::agents::UngovernPlan,
+    ungovern: impl FnOnce(&crate::server::agents::UngovernPlan, &std::path::Path) -> Result<crate::server::agents::UngovernOutcome, crate::server::agents::UngovernError>,
 ) -> Result<serde_json::Value, (StatusCode, serde_json::Value)> {
+    use super::seat_config as sc;
     let reason = reason.trim();
     if reason.is_empty() {
         return Err((StatusCode::BAD_REQUEST, serde_json::json!({
@@ -8406,25 +8731,194 @@ fn ungovern_ordered(
                       to say why enforcement was taken away",
         })));
     }
-    let intent = append("agent_ungovern_intent", serde_json::json!({"agent": id, "reason": reason}))
+    // THE CHAIN IS THE RECOVERY LEDGER (NOVA's hold on #1666). Vault, projection, harness config
+    // and chain cannot commit together, so a daemon that died part-way leaves an
+    // `agent_ungovern_intent` with no terminal row after it. `completes` is that intent: this
+    // run is then the retry that finishes it, and its terminal row says so.
+    let completes = dangling_ungovern_intent(s, id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "error": format!("reading earlier ungovern attempts failed: {e}. Nothing was changed."),
+            }),
+        )
+    })?;
+    let projection_present = sc::render_path(&s.home, id).exists();
+    let document_present = s.vault.get_document(sc::SEAT_CONFIG_NS, id).is_some();
+    if plan.owned_targets.is_empty() && !projection_present && !document_present && completes.is_none() {
+        // Nothing hestia owns is left, and no earlier attempt is waiting to be closed. Refuse
+        // before the intent: a no-op must not put "an agent was ungoverned" on the chain.
+        return Err((StatusCode::CONFLICT, serde_json::json!({
+            "error": format!(
+                "nothing to unwire for '{id}': no hestia-owned hook is registered, and it has no \
+                 seat authority and no live projection. Nothing was changed or recorded."
+            ),
+            "hooks_left_unowned": plan.unowned_targets,
+        })));
+    }
+    let intent = s
+        .append_chain("agent_ungovern_intent", serde_json::json!({
+            "agent": id, "reason": reason, "completes_intent": completes,
+        }))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({
             "error": format!("witnessing intent: {e}. Nothing was changed."),
-        })))?;
-    let (backup, removed) = ungovern(id).map_err(|e| (StatusCode::BAD_REQUEST, serde_json::json!({
-        "error": e.to_string(), "intentEntryHash": intent,
-    })))?;
-    let entry = append("agent_ungovern", serde_json::json!({
-        "agent": id, "hooks_removed": removed, "backup": backup, "reason": reason, "intent": intent,
-    }));
+        })))?
+        .hash;
+    let projection = sc::render_path(&s.home, id);
+    let quarantine_path = projection.with_extension("env.unbacked");
+    let previous_quarantine = match std::fs::read(&quarantine_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err((StatusCode::CONFLICT, serde_json::json!({
+                "error": format!("cannot preserve the existing quarantine before ungoverning: {e}"),
+                "intentEntryHash": intent,
+            })))
+        }
+    };
+    let quarantined = match sc::quarantine(&s.home, id) {
+        Ok(path) => path,
+        Err(e) => {
+            return Err((StatusCode::CONFLICT, serde_json::json!({
+                "error": format!("cannot quarantine the seat projection: {e}"),
+                "intentEntryHash": intent,
+            })))
+        }
+    };
+    let previous_document = s.vault.get_document(sc::SEAT_CONFIG_NS, id).map(<[u8]>::to_vec);
+    let authority_removed = previous_document.is_some();
+    if previous_document.is_some() {
+        if let Err(e) = s.vault.remove_document(sc::SEAT_CONFIG_NS, id) {
+            let rollback_errors = restore_ungovern_projection(
+                &s.home,
+                id,
+                &quarantined,
+                previous_quarantine.as_deref(),
+            );
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({
+                "error": format!("removing the seat authority failed: {e}"),
+                "rollback_errors": rollback_errors,
+                "intentEntryHash": intent,
+            })));
+        }
+    }
+    let outcome = match ungovern(plan, &s.home) {
+        Ok(outcome) => outcome,
+        Err(crate::server::agents::UngovernError::Unknown(error)) => {
+            let unknown = s.append_chain(
+                "agent_ungovern_outcome_unknown",
+                serde_json::json!({
+                    "agent": id,
+                    "error": error,
+                    "intent": intent,
+                    "recoverable": true,
+                    "terminal": false,
+                }),
+            );
+            return Err((StatusCode::CONFLICT, serde_json::json!({
+                "error": error,
+                "outcome": "unknown",
+                "unknownOutcome": true,
+                "recoverable": true,
+                "rollback_attempted": false,
+                "seat_config_removed": authority_removed,
+                "projection_quarantined_to": quarantined.as_ref().map(|path| path.display().to_string()),
+                "intentEntryHash": intent,
+                "message": "The registrar outcome is unknown. Authority remains removed and the \
+                            projection quarantined; no rollback or completion was claimed. Reconcile \
+                            a fresh inventory and the harness config, then retry to complete the open intent.",
+                "unknownOutcomeRecorded": unknown.is_ok(),
+                "unknownOutcomeRecordError": unknown.as_ref().err().map(|e| e.to_string()),
+            })));
+        }
+        Err(crate::server::agents::UngovernError::Refused(error)) => {
+            let mut rollback_errors = Vec::new();
+            if let Some(bytes) = previous_document {
+                if let Err(re) = s.vault.put_document(sc::SEAT_CONFIG_NS, id, bytes) {
+                    rollback_errors.push(format!("restoring the seat authority: {re}"));
+                }
+            }
+            rollback_errors.extend(restore_ungovern_projection(
+                &s.home,
+                id,
+                &quarantined,
+                previous_quarantine.as_deref(),
+            ));
+            let failed = s.append_chain(
+                "agent_ungovern_failed",
+                serde_json::json!({
+                    "agent": id,
+                    "error": error,
+                    "rollback_errors": rollback_errors,
+                    "intent": intent,
+                }),
+            );
+            return Err((StatusCode::CONFLICT, serde_json::json!({
+                "error": error,
+                "rollback_errors": rollback_errors,
+                "intentEntryHash": intent,
+                // A refusal whose own record failed leaves the intent with no terminal row. Say
+                // so: the next attempt will find it and report itself as completing it.
+                "failureRecorded": failed.is_ok(),
+                "failureRecordError": failed.as_ref().err().map(|e| e.to_string()),
+            })));
+        }
+    };
+    let quarantined_to = quarantined.as_ref().map(|path| path.display().to_string());
+    let entry = s.append_chain(
+        "agent_ungovern",
+        serde_json::json!({
+            "agent": id,
+            "hooks_removed": outcome.hooks_removed,
+            "backup": outcome.backup,
+            "seat_config_removed": authority_removed,
+            "projection_quarantined_to": quarantined_to,
+            "hooks_left_unowned": plan.unowned_targets,
+            "completes_intent": completes,
+            "reason": reason,
+            "intent": intent,
+        }),
+    );
+    // Say what happened, not what was asked for. "0 hooks removed" beside a hook the inventory
+    // does not attribute to hestia is a member that may still be gated (and now has no authority
+    // to be gated WITH), so it is named.
+    let mut message = if outcome.hooks_removed > 0 {
+        format!("{} hestia-owned hook(s) were removed from {id}.", outcome.hooks_removed)
+    } else {
+        format!("No hestia-owned hook was registered for {id}, so no hook was removed.")
+    };
+    message.push_str(match (authority_removed, quarantined_to.is_some()) {
+        (true, true) => " Its seat authority was removed and its live projection quarantined (kept, not deleted).",
+        (true, false) => " Its seat authority was removed; it had no live projection.",
+        (false, true) => " It had no seat authority; its live projection was quarantined (kept, not deleted).",
+        (false, false) => " It had no seat authority and no live projection.",
+    });
+    if !plan.unowned_targets.is_empty() {
+        message.push_str(&format!(
+            " {} hook(s) the inventory does not attribute to hestia were LEFT IN PLACE: {}. If one \
+             of them is a hestia gate registered outside its declared location, {id} is still gated \
+             by it and must be unwired by hand.",
+            plan.unowned_targets.len(),
+            plan.unowned_targets.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+        ));
+    }
+    if completes.is_some() {
+        message.push_str(" This run completed an earlier attempt that had stopped part-way.");
+    }
+    message.push_str(&format!(" Restart {id} for this to take effect."));
     Ok(serde_json::json!({
-        "ok": true, "hooks_removed": removed, "backup": backup,
-        "message": format!(
-            "{removed} hestia hook(s) removed from {id}; backup at {backup}. \
-             Restart {id} for this to take effect."),
+        "ok": true,
+        "hooks_removed": outcome.hooks_removed,
+        "backup": outcome.backup,
+        "seat_config_removed": authority_removed,
+        "projection_quarantined_to": quarantined_to,
+        "hooks_left_unowned": plan.unowned_targets,
+        "completes_intent": completes,
+        "message": message,
         "intentEntryHash": intent,
         "recorded": entry.is_ok(),
         "witnessEntryHash": entry.as_ref().ok(),
-        "recordError": entry.err(),
+        "recordError": entry.as_ref().err().map(|e| e.to_string()),
     }))
 }
 
@@ -8456,7 +8950,7 @@ fn ungovern_ordered(
 /// no guarantee. The hashes a verdict or a ratification rests on are still taken under the lock.
 pub(crate) async fn discovered_gate_paths_off_lock() -> Result<Vec<(String, String)>, String> {
     let inv = crate::server::agents::inventory_off_thread().await.map_err(|e| e.to_string())?;
-    discovered_gate_paths_from(&inv)
+    super::gate_watch::with_deployed_engine(discovered_gate_paths_from(&inv))
 }
 
 /// The discovered gates AND the ids of installed members that declare a gate role, from ONE
@@ -8466,7 +8960,8 @@ pub(crate) async fn discovered_gate_paths_off_lock() -> Result<Vec<(String, Stri
 /// Off the lock and off the async workers, as above.
 async fn gate_inventory_off_lock() -> Result<(Vec<(String, String)>, Vec<String>), String> {
     let inv = crate::server::agents::inventory_off_thread().await.map_err(|e| e.to_string())?;
-    Ok((discovered_gate_paths_from(&inv)?, members_declaring_a_gate(&inv)))
+    let discovered = super::gate_watch::with_deployed_engine(discovered_gate_paths_from(&inv))?;
+    Ok((discovered, members_declaring_a_gate(&inv)))
 }
 
 /// Ids (member id and atlas id, since an expectation's plugin_id may be either) of every
@@ -8999,7 +9494,11 @@ fn annotate_gate_verdicts(
             obj.insert("discovered".into(), serde_json::Value::Bool(is_discovered));
             // The daemon's judgement, rendered by the UIs as-is (#1156). Only a ratified
             // expectation can be forgotten at all.
-            let plugin_id = obj.get("plugin_id").and_then(|v| v.as_str()).map(str::to_string);
+            let plugin_id = obj.get("plugin_id").and_then(|v| v.as_str()).map(str::to_string)
+                .or_else(|| discovered.iter().find(|(_, d)| d == &path).map(|(id, _)| id.clone()));
+            if let Some(id) = plugin_id.as_ref() {
+                obj.insert("plugin_id".into(), serde_json::Value::String(id.clone()));
+            }
             let held = obj.get("status").and_then(|v| v.as_str()) != Some("unratified");
             let blocked = if held {
                 forget_blocked_reason(&path, plugin_id.as_deref(), discovered, declaring)
@@ -9088,7 +9587,7 @@ async fn gates_verify(State(state): State<SharedState>) -> impl IntoResponse {
             // The denominator, stated. A reader can now tell how many gates this verdict
             // covers, which is the fact the previous version silently omitted.
             "discovered": discovered.len(),
-            "coverage_source": "agent-inventory hook_targets (full scope chain), gate-role only",
+            "coverage_source": "agent-inventory hook_targets plus current-build shared_engine",
             // What an operator needs to ratify responsibly, stated beside the verdicts:
             // the bytes installed NOW, per discovered gate, and what the deployment
             // authority recorded installing. Evidence only; nothing is refused on it.
@@ -9773,6 +10272,231 @@ mod disposition_tests {
         assert_eq!(st, StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn grants_report_replacement_and_live_coverage_without_merging() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let (st, root) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/root", "recursive": true, "reason": "root"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{root}");
+        assert!(root["coverage_overlaps"].as_array().unwrap().is_empty(), "{root}");
+
+        let (st, child) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/root/child", "reason": "child"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{child}");
+        assert_eq!(child["coverage_overlaps"].as_array().unwrap().len(), 1, "{child}");
+        assert_eq!(child["coverage_overlaps"][0]["relation"], "existing_path_covers_new");
+        assert_eq!(child["coverage_overlaps"][0]["path"], "/w/root");
+        assert_eq!(child["replaced_existing"], serde_json::json!(false));
+
+        let (st, replaced) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/root/child", "reason": "new reason"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{replaced}");
+        assert_eq!(replaced["replaced_existing"], serde_json::json!(true));
+        assert_eq!(replaced["coverage_overlaps"].as_array().unwrap().len(), 1);
+
+        let (st, wider) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w", "recursive": true, "reason": "wider"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{wider}");
+        let overlaps = wider["coverage_overlaps"].as_array().unwrap();
+        assert_eq!(overlaps.len(), 2, "{wider}");
+        assert!(overlaps.iter().all(|row| row["relation"] == "new_path_covers_existing"), "{wider}");
+        assert_eq!(state.lock().await.standing_scope.grants.len(), 3,
+                   "coverage is reported, never silently merged");
+    }
+
+    /// The overlap row is a PATH relation carrying the existing grant's own terms, so the
+    /// reader compares modes, reach and expiry instead of inferring redundancy (NOVA, #1638).
+    #[tokio::test]
+    async fn a_coverage_overlap_carries_the_existing_grants_modes_reach_and_expiry() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let (st, root) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/root", "recursive": true, "modes": "r",
+            "expires_in_secs": 3600, "reason": "read the tree for an hour"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{root}");
+        let (st, child) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/root/child", "modes": "rw", "reason": "write one"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{child}");
+        let o = &child["coverage_overlaps"][0];
+        assert_eq!(o["relation"], "existing_path_covers_new", "{child}");
+        assert_eq!(o["modes"], "r", "the EXISTING grant's modes, not the new one's: {child}");
+        assert_eq!(o["recursive"], serde_json::json!(true), "{child}");
+        assert_eq!(o["expires_at"], root["expires_at"], "{child}");
+    }
+
+    /// An EXPIRED grant reaches nothing, so it overlaps nothing: a lapsed recursive row over
+    /// the new path must not be reported as covering it (the `is_live` filter).
+    #[tokio::test]
+    async fn an_expired_grant_is_not_reported_as_a_coverage_overlap() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let now = crate::server::gate_escalation::now_secs();
+        {
+            let mut s = state.lock().await;
+            s.commit_standing_scope(|st| st.add(crate::server::standing_scope::StandingGrant {
+                member: "hub-being".into(), path: "/w/old".into(), granted_at: now - 7200,
+                granted_by: "operator".into(), reason: "lapsed".into(), expires_at: Some(now - 1),
+                request_id: None, recursive: true,
+                modes: crate::server::grant_modes::Modes::ALL,
+            })).unwrap();
+        }
+        let (st, out) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/old/child", "reason": "after it lapsed"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        assert!(out["coverage_overlaps"].as_array().unwrap().is_empty(),
+                "an expired row covers nothing: {out}");
+    }
+
+    /// The SAME path with different modes and expiry is a replacement, not an overlap: last
+    /// edit wins, one row remains, and it holds the new terms -- nothing merged.
+    #[tokio::test]
+    async fn the_same_path_with_other_modes_and_expiry_replaces_and_is_not_an_overlap() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let (st, first) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/same", "modes": "r", "expires_in_secs": 3600,
+            "reason": "read for an hour"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{first}");
+        let (st, second) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/same", "modes": "rw", "reason": "read and write"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{second}");
+        assert_eq!(second["replaced_existing"], serde_json::json!(true), "{second}");
+        assert!(second["coverage_overlaps"].as_array().unwrap().is_empty(), "{second}");
+        // The OLD row's terms are reported, so the reader sees what changed (r+1h -> rw+none).
+        assert_eq!(second["replaced_terms"], serde_json::json!({
+            "modes": "r", "recursive": false, "expires_at": first["expires_at"], "live": true,
+        }), "{second}");
+        assert_eq!(first["replaced_terms"], serde_json::Value::Null, "{first}");
+        let s = state.lock().await;
+        let rows: Vec<_> = s.standing_scope.grants.iter()
+            .filter(|g| g.member == "hub-being" && g.path == "/w/same").collect();
+        assert_eq!(rows.len(), 1, "replaced, not merged or duplicated");
+        assert_eq!(rows[0].modes.as_letters(), "rw");
+        assert_eq!(rows[0].expires_at, None, "the new grant's expiry, not the old one's");
+    }
+
+    /// Containment is at the separator at the route too: `/w/a` (recursive) and `/w/ab` share
+    /// a string prefix and no path, in either order of granting.
+    #[tokio::test]
+    async fn a_sibling_prefix_is_not_a_coverage_overlap_in_either_direction() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let (st, ab) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/ab", "reason": "sibling"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{ab}");
+        let (st, a) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/a", "recursive": true, "reason": "tree"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{a}");
+        assert!(a["coverage_overlaps"].as_array().unwrap().is_empty(),
+                "new /w/a/** does not cover existing /w/ab: {a}");
+        let (st, abc) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/abc", "reason": "another sibling"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{abc}");
+        assert!(abc["coverage_overlaps"].as_array().unwrap().is_empty(),
+                "existing /w/a/** does not cover new /w/abc: {abc}");
+    }
+
+    /// Replacing a LAPSED row says so: `replaced_existing` stays true (the row is replaced),
+    /// and `replaced_terms.live: false` keeps the reader from taking it as a narrowing of
+    /// reach that was in force.
+    #[tokio::test]
+    async fn replacing_a_lapsed_row_reports_its_terms_as_not_live() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let now = crate::server::gate_escalation::now_secs();
+        {
+            let mut s = state.lock().await;
+            s.commit_standing_scope(|st| st.add(crate::server::standing_scope::StandingGrant {
+                member: "hub-being".into(), path: "/w/old".into(), granted_at: now - 7200,
+                granted_by: "operator".into(), reason: "lapsed".into(), expires_at: Some(now - 1),
+                request_id: None, recursive: true,
+                modes: crate::server::grant_modes::Modes::ALL,
+            })).unwrap();
+        }
+        let (st, out) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/old", "modes": "r", "reason": "again, read only"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        assert_eq!(out["replaced_existing"], serde_json::json!(true), "{out}");
+        assert_eq!(out["replaced_terms"], serde_json::json!({
+            "modes": "rwed", "recursive": true, "expires_at": now - 1, "live": false,
+        }), "{out}");
+    }
+
+    /// Coverage is LEXICAL over normalised paths (NOVA's normalisation ask): every spelling
+    /// is normalised before comparing (`normalize_scope_path`), so `/w/root//x/../child/.` is
+    /// `/w/root/child` -- covered by `/w/root/**`, and a replacement of an existing
+    /// `/w/root/child` rather than a second row or an overlap with itself.
+    #[tokio::test]
+    async fn coverage_compares_normalised_spellings() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let (st, _) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/root/", "recursive": true, "reason": "tree"
+        })).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, child) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w/root//x/../child/.", "reason": "child"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{child}");
+        assert_eq!(child["path"], "/w/root/child", "{child}");
+        assert_eq!(child["coverage_overlaps"].as_array().unwrap().len(), 1, "{child}");
+        assert_eq!(child["coverage_overlaps"][0]["path"], "/w/root", "{child}");
+        let (st, again) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": "/w//root/child", "reason": "same, respelled"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{again}");
+        assert_eq!(again["replaced_existing"], serde_json::json!(true), "{again}");
+        assert_eq!(again["coverage_overlaps"].as_array().unwrap().len(), 1,
+                   "only /w/root; the respelled row is the same row, not an overlap: {again}");
+        assert_eq!(state.lock().await.standing_scope.grants.len(), 2);
+    }
+
+    /// Symlinks are NOT resolved (`normalize_scope_path` is textual by design, state.rs: the
+    /// daemon records and the plugin gate enforces, and the two may not see the same mount).
+    /// So a grant under a symlink to a granted tree is reported as NO overlap, even though on
+    /// this filesystem it reaches the same file. The report under-claims; it never infers
+    /// reach, and the "Path overlap" label says which relation it is.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn coverage_does_not_resolve_symlinks() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "hub-being").await;
+        let fs = tempfile::tempdir().unwrap();
+        let root = fs.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("child"), b"x").unwrap();
+        let link = fs.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let (st, _) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": root.to_str().unwrap(), "recursive": true,
+            "reason": "tree"
+        })).await;
+        assert_eq!(st, StatusCode::OK);
+        let via_link = link.join("child");
+        assert!(via_link.exists(), "the link really reaches the granted tree");
+        let (st, out) = grant(&state, serde_json::json!({
+            "plugin_id": "hub-being", "path": via_link.to_str().unwrap(), "reason": "via link"
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        assert_eq!(out["path"], via_link.to_str().unwrap(), "recorded as spelled, not resolved");
+        assert!(out["coverage_overlaps"].as_array().unwrap().is_empty(),
+                "lexical: a symlinked spelling is a different path: {out}");
+    }
+
     #[test]
     fn the_binding_ignores_clock_fields_and_treats_expired_as_none() {
         let row = serde_json::json!({"lifetime": "standing", "plugin_id": "m", "path": "/p",
@@ -9865,6 +10589,20 @@ mod disposition_tests {
         assert_eq!(names, vec![("/h/codex.py".into(), "differs".into()), ("/h/kimi.py".into(), "not-deployed".into())]);
         // And with no deploy record at all, bulk cannot be accepted either.
         assert!(plan_ratification(&body, "r", &discovered, &current, None, &previous, chrono::Utc::now()).is_err());
+    }
+
+    #[test]
+    fn a_deployed_shared_engine_can_be_ratified() {
+        use serde_json::json;
+        let path = "/s/core.py";
+        let discovered = vec![(crate::server::gate_watch::ENGINE_PLUGIN_ID.to_string(), path.to_string())];
+        let current = serde_json::Map::from_iter([(path.to_string(), json!("aaaa"))]);
+        let deployed = json!({"files": {"/s/core.py": "aaaa"}});
+        let plan = plan_ratification(
+            &json!({"expected": current.clone()}), "reviewed engine", &discovered, &current,
+            Some(&deployed), &Default::default(), chrono::Utc::now()).unwrap();
+        assert_eq!(plan.next[path].plugin_id, crate::server::gate_watch::ENGINE_PLUGIN_ID);
+        assert_eq!(plan.next[path].sha256, "aaaa");
     }
 
     #[test]
@@ -10033,6 +10771,7 @@ mod disposition_tests {
         assert_eq!(rows[0]["discovered"], true);
         assert_eq!(rows[0]["deployment"], "match");
         assert_eq!(rows[1]["deployment"], "differs");
+        assert_eq!(rows[1]["plugin_id"], "codex", "an unratified row names its discovered member");
         assert_eq!(rows[2]["discovered"], false, "a stale expectation must be offered for forget");
         assert_eq!(rows[0]["status"], "verified", "the verdict shape is kept");
         assert_eq!(bulk["allowed"], false);
@@ -10140,7 +10879,8 @@ mod disposition_tests {
         assert!(s.chain_store.len().unwrap() > before);
     }
 
-    /// Seeding an empty namespace is ONE act: all documents or none, one witness pair.
+    /// Seeding an empty namespace is ONE act: all documents or none, one authority witness pair
+    /// followed by a separate projection-readiness observation.
     ///
     /// The arms below are written against the failure the client-side version had (#987
     /// review): read-then-write-N leaves a half-configured namespace when anything fails
@@ -10161,6 +10901,13 @@ mod disposition_tests {
             super::config_seed_seats(axum::extract::State(state.clone()), axum::Json(seed)).await,
         );
         assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["authority_committed"], true);
+        assert_eq!(result["ready"], true, "{result}");
+        assert!(result["not_ready"].as_array().unwrap().is_empty(), "{result}");
+        assert_eq!(result["readiness_recorded"], true, "{result}");
+        assert!(result["readinessEntryHash"].as_str().is_some_and(|h| !h.is_empty()), "{result}");
 
         let s = state.lock().await;
         assert_eq!(
@@ -10183,6 +10930,14 @@ mod disposition_tests {
             .collect();
         assert_eq!(rows.iter().filter(|t| *t == "config_seed_intent").count(), 1, "{rows:?}");
         assert_eq!(rows.iter().filter(|t| *t == "config_seeded").count(), 1, "{rows:?}");
+        let readiness = s
+            .chain_store
+            .read_recent_by_types(None, &["config_seed_readiness"], 1)
+            .unwrap()
+            .pop()
+            .expect("projection readiness is a separate observation after the authority commit");
+        assert_eq!(readiness.event_data["authority_committed"], true);
+        assert_eq!(readiness.event_data["ready"], true);
         assert_eq!(
             rows.iter().filter(|t| *t == "config_seat_written").count(),
             0,
@@ -10199,6 +10954,194 @@ mod disposition_tests {
         let blob = serde_json::to_string(&intent.event_data).unwrap();
         assert!(blob.contains("HESTIA_PLUGIN_ID"), "keys are recorded: {blob}");
         assert!(!blob.contains("/w/ai"), "a VALUE reached the chain: {blob}");
+    }
+
+    #[tokio::test]
+    async fn seed_preserves_authority_when_a_projection_is_not_ready_and_can_be_repaired() {
+        use super::super::seat_config as sc;
+        let (dir, state) = test_state().await;
+        let blocked = sc::render_path(dir.path(), "claude-code");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let seed = serde_json::json!({"documents": {
+            "_shared": {"env": {"HESTIA_WORKSPACE": "/w/ai"}, "note": "society facts"},
+            "claude-code": {"env": {"HESTIA_PLUGIN_ID": "claude-code"}, "note": ""},
+            "codex": {"env": {"HESTIA_PLUGIN_ID": "codex"}, "note": ""},
+        }});
+
+        let (status, text) = seed_json(&state, seed.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["authority_committed"], true);
+        assert_eq!(result["ready"], false, "{result}");
+        let not_ready = result["not_ready"].as_array().unwrap();
+        assert_eq!(not_ready.len(), 1, "{result}");
+        assert_eq!(not_ready[0]["member"], "claude-code");
+        assert_eq!(not_ready[0]["status"], "unreadable");
+        assert!(result["verdict"].as_array().unwrap().iter().any(|v| {
+            v["member"] == "codex" && v["status"] == "verified"
+        }), "one bad projection must not hide the ready seat: {result}");
+
+        let committed = {
+            let s = state.lock().await;
+            let documents: Vec<(String, Vec<u8>)> = ["_shared", "claude-code", "codex"]
+                .iter()
+                .map(|member| {
+                    (
+                        member.to_string(),
+                        s.vault.get_document(sc::SEAT_CONFIG_NS, member).unwrap().to_vec(),
+                    )
+                })
+                .collect();
+            let readiness = s
+                .chain_store
+                .read_recent_by_types(None, &["config_seed_readiness"], 1)
+                .unwrap()
+                .pop()
+                .expect("the post-commit readiness state is witnessed");
+            assert_eq!(readiness.event_data["authority_committed"], true);
+            assert_eq!(readiness.event_data["ready"], false);
+            assert!(readiness.event_data["verdicts"].as_array().unwrap().iter().any(|v| {
+                v["member"] == "claude-code" && v["status"] == "unreadable"
+            }));
+            documents
+        };
+
+        std::fs::remove_dir_all(&blocked).unwrap();
+        let repaired = {
+            let mut s = state.lock().await;
+            super::super::handler::render_and_verify_seat_configs_as(
+                &mut s,
+                &["claude-code".to_string(), "codex".to_string()],
+                super::super::handler::ConfigPass::Author,
+            )
+        };
+        assert_eq!(repaired.len(), 2);
+        assert!(repaired.iter().all(|v| matches!(v, sc::ConfigVerdict::Verified { .. })),
+            "repair needs only a re-render, not another seed: {repaired:?}");
+
+        // The at-seed row said not ready and is never rewritten. The LATER state is on the chain
+        // as the per-seat closing edge, so `ready: false` is not the last word (NOVA's review).
+        {
+            let s = state.lock().await;
+            let resolved = s
+                .chain_store
+                .read_recent_by_types(None, &["config_integrity_resolved"], 5)
+                .unwrap();
+            assert!(
+                resolved.iter().any(|e| e.event_data["member"] == "claude-code"),
+                "the repair must be witnessed for the seat that was not ready: {resolved:?}"
+            );
+            let readiness = s
+                .chain_store
+                .read_recent_by_types(None, &["config_seed_readiness"], 5)
+                .unwrap();
+            assert_eq!(readiness.len(), 1, "a re-render does not mint a second at-seed row");
+            assert_eq!(readiness[0].event_data["observation"], "at_seed");
+            assert_eq!(readiness[0].event_data["ready_reason"], "not_verified");
+        }
+
+        let (status, _) = seed_json(&state, seed).await;
+        assert_eq!(status, StatusCode::CONFLICT, "the empty-only ratchet remains intact");
+        let s = state.lock().await;
+        for (member, bytes) in committed {
+            assert_eq!(s.vault.get_document(sc::SEAT_CONFIG_NS, &member).unwrap(), &bytes[..]);
+        }
+    }
+
+    /// Readiness is per seat. Counting verdicts is not enough: two for one seat and none for
+    /// another has the right length.
+    #[test]
+    fn seed_readiness_needs_exactly_one_verified_verdict_per_seat() {
+        use super::super::seat_config::ConfigVerdict as V;
+        let ok = |m: &str| V::Verified { member: m.into(), sha256: "h".into() };
+        let bad = |m: &str| V::Unreadable { member: m.into(), error: "e".into() };
+        let seats = vec!["a".to_string(), "b".to_string()];
+
+        let v = vec![ok("a"), ok("b")];
+        let r = super::seed_readiness(&seats, &v);
+        assert!(r.ready && r.reason == "verified");
+
+        // A shared-only seed has no seat that could act.
+        let r = super::seed_readiness(&[], &[]);
+        assert!(!r.ready && r.reason == "no_seats");
+
+        let v = vec![ok("a")];
+        let r = super::seed_readiness(&seats, &v);
+        assert!(!r.ready && r.reason == "missing_verdict" && r.missing == ["b"], "{:?}", r.missing);
+
+        // Same length as the seat list, and every verdict verified: the old check passed this.
+        let v = vec![ok("a"), ok("a")];
+        let r = super::seed_readiness(&seats, &v);
+        assert!(!r.ready && r.missing == ["b"] && r.duplicated == ["a"]);
+
+        let v = vec![ok("a"), ok("b"), ok("b")];
+        let r = super::seed_readiness(&seats, &v);
+        assert!(!r.ready && r.reason == "duplicate_verdict" && r.duplicated == ["b"]);
+
+        let v = vec![ok("a"), bad("b")];
+        let r = super::seed_readiness(&seats, &v);
+        assert!(!r.ready && r.reason == "not_verified" && r.not_verified.len() == 1);
+    }
+
+    /// A shared-only seed commits authority and is not ready: there is no seat to act.
+    #[tokio::test]
+    async fn a_shared_only_seed_commits_and_is_not_ready() {
+        let (_dir, state) = test_state().await;
+        let (status, text) = seed_json(&state, serde_json::json!({"documents": {
+            "_shared": {"env": {"HESTIA_WORKSPACE": "/w/ai"}, "note": "society facts"},
+        }})).await;
+        // Whatever the door decides about a seed with no seat, it must never say ready.
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if status == StatusCode::OK {
+            assert_eq!(result["authority_committed"], true, "{result}");
+            assert_eq!(result["ready"], false, "{result}");
+            assert_eq!(result["ready_reason"], "no_seats", "{result}");
+        } else {
+            assert!(result.get("ready").is_none(), "a refused seed reports no readiness: {result}");
+        }
+    }
+
+    /// The two witness failures, on either side of the commit.
+    /// BEFORE (the authority row `config_seeded`): the seed is undone and nothing reports ready.
+    /// AFTER (the readiness row): the commit stands, the seats are ready, and the response says
+    /// the readiness was NOT recorded instead of implying a witness that does not exist.
+    #[tokio::test]
+    async fn a_seed_whose_witness_fails_never_claims_a_record_it_does_not_have() {
+        use super::super::seat_config as sc;
+        let seed = serde_json::json!({"documents": {
+            "_shared": {"env": {"HESTIA_WORKSPACE": "/w/ai"}, "note": "society facts"},
+            "claude-code": {"env": {"HESTIA_PLUGIN_ID": "claude-code"}, "note": ""},
+        }});
+        let readiness_rows = |s: &crate::server::state::ServerState| {
+            s.chain_store.read_recent_by_types(None, &["config_seed_readiness"], 5).unwrap().len()
+        };
+
+        // BEFORE the commit is final.
+        let (_dir, state) = test_state().await;
+        state.lock().await.chain_fault_on.insert("config_seeded".into());
+        let (status, text) = seed_json(&state, seed.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(result.get("ready").is_none() && result.get("authority_committed").is_none(), "{result}");
+        {
+            let s = state.lock().await;
+            assert!(s.vault.get_document(sc::SEAT_CONFIG_NS, "claude-code").is_none(), "the seed is undone");
+            assert_eq!(readiness_rows(&s), 0);
+        }
+
+        // AFTER the commit.
+        let (_dir, state) = test_state().await;
+        state.lock().await.chain_fault_on.insert("config_seed_readiness".into());
+        let (status, text) = seed_json(&state, seed).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["authority_committed"], true, "{result}");
+        assert_eq!(result["ready"], true, "the projection did verify: {result}");
+        assert_eq!(result["readiness_recorded"], false, "{result}");
+        assert!(result["readinessEntryHash"].is_null(), "{result}");
+        let s = state.lock().await;
+        assert!(s.vault.get_document(sc::SEAT_CONFIG_NS, "claude-code").is_some(), "the commit stands");
+        assert_eq!(readiness_rows(&s), 0, "no readiness row exists, and the response said so");
     }
 
     /// A namespace that is not empty is refused, and says what occupies it.
@@ -10521,6 +11464,33 @@ mod disposition_tests {
         assert!(v["config"]["env"].get("HESTIA_PLUGIN_ID").is_none(), "{v}");
     }
 
+    #[test]
+    fn unobserved_roles_do_not_invent_declared_role_drift() {
+        use std::collections::BTreeMap;
+
+        let declared = Some("role:constellation:interactive-dev,role:constellation:member".to_string());
+        let empty = super::observed_role_payload("synthetic-seat", BTreeMap::new(), declared.clone());
+        assert_eq!(empty["drift"], false, "an empty history is not evidence of drift: {empty}");
+        assert!(empty["roles"].as_array().unwrap().iter()
+            .all(|row| row["outside_declared"] == false), "{empty}");
+
+        let declared_only = super::observed_role_payload("synthetic-seat", BTreeMap::from([
+            ("role:constellation:interactive-dev".to_string(), (2, "t2".to_string())),
+            ("role:constellation:mesh-worker".to_string(), (0, String::new())),
+            ("role:constellation:future-role".to_string(), (0, String::new())),
+        ]), declared.clone());
+        assert_eq!(declared_only["drift"], false, "only observed roles count: {declared_only}");
+        assert_eq!(declared_only["extra_observations"][0]["outside_declared"], false);
+
+        let actual_drift = super::observed_role_payload("synthetic-seat", BTreeMap::from([
+            ("role:constellation:mesh-worker".to_string(), (1, "t1".to_string())),
+        ]), declared);
+        assert_eq!(actual_drift["drift"], true, "a real out-of-set observation stays visible: {actual_drift}");
+        let row = actual_drift["roles"].as_array().unwrap().iter()
+            .find(|row| row["role"] == "role:constellation:mesh-worker").unwrap();
+        assert_eq!(row["outside_declared"], true);
+    }
+
     /// #1125: the picker derives from outcomes, preserves registry order, and names drift.
     #[tokio::test]
     async fn observed_roles_come_from_outcomes_and_flag_out_of_set_roles() {
@@ -10587,6 +11557,142 @@ mod disposition_tests {
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[tokio::test]
+    async fn role_changes_require_a_reason_and_are_witnessed() {
+        let (_dir, state) = test_state().await;
+        let put = |body: serde_json::Value| {
+            let st = state.clone();
+            async move {
+                axum::response::IntoResponse::into_response(
+                    super::config_put_seat(axum::extract::State(st), axum::Json(body)).await,
+                )
+            }
+        };
+        let refused = put(serde_json::json!({
+            "plugin_id": "claude-code",
+            "config": {"env": {"HESTIA_ROLE": "role:constellation:reviewer"}, "note": ""},
+        })).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let accepted = put(serde_json::json!({
+            "plugin_id": "claude-code",
+            "config": {"env": {"HESTIA_ROLE": "role:constellation:reviewer"},
+                       "note": "review duty is deliberate"},
+        })).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let entries = state.lock().await.recent_chain(8);
+        let intent = entries.iter().find(|entry| entry.event_type == "config_seat_write_intent")
+            .expect("the role change is witnessed");
+        assert_eq!(intent.event_data["note"], "review duty is deliberate");
+        assert_eq!(intent.event_data["previous_hestia_role"], serde_json::Value::Null);
+        assert_eq!(intent.event_data["next_hestia_role"], "role:constellation:reviewer");
+        assert_eq!(intent.event_data["role_changed"], true);
+        assert!(intent.event_data["keys"].as_array().unwrap()
+            .iter().any(|key| key == "HESTIA_ROLE"));
+    }
+
+    /// The note is STORED in the document and the editor opens with it, so re-sending it
+    /// unchanged is the previous act's reason, not this one's (#1648 sweep finding 1).
+    #[tokio::test]
+    async fn a_role_change_needs_a_new_reason_not_the_stored_note() {
+        let (_dir, state) = test_state().await;
+        let put = |body: serde_json::Value| {
+            let st = state.clone();
+            async move {
+                axum::response::IntoResponse::into_response(
+                    super::config_put_seat(axum::extract::State(st), axum::Json(body)).await,
+                ).status()
+            }
+        };
+        let seat = |role: &str, note: &str| serde_json::json!({
+            "plugin_id": "claude-code", "config": {"env": {"HESTIA_ROLE": role}, "note": note},
+        });
+        assert_eq!(put(seat("role:constellation:member", "initial setup")).await, StatusCode::OK);
+        assert_eq!(put(seat("role:constellation:reviewer", "initial setup")).await, StatusCode::BAD_REQUEST,
+                   "the stored note is not a reason for a new role change");
+        assert_eq!(put(seat("role:constellation:reviewer", " initial setup ")).await, StatusCode::BAD_REQUEST,
+                   "nor is the stored note with whitespace around it");
+        assert_eq!(put(seat("role:constellation:reviewer", "review duty is deliberate")).await, StatusCode::OK);
+        // a no-op role save may keep the stored note
+        assert_eq!(put(seat("role:constellation:reviewer", "review duty is deliberate")).await, StatusCode::OK);
+    }
+
+    /// NOVA's ask on #1648: the gate and the receipt compare the role a seat RUNS AS. A shared
+    /// HESTIA_ROLE wins over a seat's own (`seat_config::effective`), so a seat inheriting it, a
+    /// seat dropping a shadowed override, and a shared change affecting every seat are each
+    /// judged on effective authority.
+    #[tokio::test]
+    async fn the_role_gate_compares_effective_roles_under_a_shared_role() {
+        let (_dir, state) = test_state().await;
+        let put = |body: serde_json::Value| {
+            let st = state.clone();
+            async move {
+                let resp = axum::response::IntoResponse::into_response(
+                    super::config_put_seat(axum::extract::State(st), axum::Json(body)).await,
+                );
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+            }
+        };
+        let last_intent = |state: SharedState| async move {
+            state.lock().await.recent_chain(16).into_iter()   // newest first
+                .find(|entry| entry.event_type == "config_seat_write_intent")
+                .map(|entry| entry.event_data).expect("a config write is witnessed")
+        };
+        // a seat override written BEFORE the shared set owned the key: it will be shadowed
+        let (st, out) = put(serde_json::json!({"plugin_id": "claude-code",
+            "config": {"env": {"HESTIA_ROLE": "role:constellation:reviewer"}, "note": "review duty"}})).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        // a shared role change affects every seat: it needs a reason
+        let (st, out) = put(serde_json::json!({"plugin_id": "_shared",
+            "config": {"env": {"HESTIA_ROLE": "role:constellation:member"}, "note": ""}})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+        let (st, out) = put(serde_json::json!({"plugin_id": "_shared",
+            "config": {"env": {"HESTIA_ROLE": "role:constellation:member"}, "note": "society floor"}})).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        let rec = last_intent(state.clone()).await;
+        assert_eq!((rec["shared"].clone(), rec["previous_hestia_role"].clone(), rec["next_hestia_role"].clone(), rec["role_changed"].clone()),
+                   (serde_json::json!(true), serde_json::Value::Null, serde_json::json!("role:constellation:member"), serde_json::json!(true)), "{rec}");
+        // ...and the receipt names the seat whose EFFECTIVE role the shared write moved
+        assert_eq!(rec["seat_role_transitions"], serde_json::json!([{"member": "claude-code",
+            "previous_hestia_role": "role:constellation:reviewer",
+            "next_hestia_role": "role:constellation:member"}]), "{rec}");
+        // ...and a stale shared note is no reason for the next shared change
+        let (st, out) = put(serde_json::json!({"plugin_id": "_shared",
+            "config": {"env": {"HESTIA_ROLE": "role:constellation:witness"}, "note": "society floor"}})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+        // a seat inheriting the shared role cannot restate it
+        let (st, out) = put(serde_json::json!({"plugin_id": "kimi-code",
+            "config": {"env": {"HESTIA_ROLE": "role:constellation:reviewer"}, "note": "want review"}})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+        assert_eq!(out["shared_keys"], serde_json::json!(["HESTIA_ROLE"]), "{out}");
+        // a seat with no role of its own inherits: its receipt names the effective role, unchanged
+        let (st, out) = put(serde_json::json!({"plugin_id": "kimi-code",
+            "config": {"env": {"HESTIA_HARNESS_HOME": "/h/kimi"}, "note": ""}})).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        let rec = last_intent(state.clone()).await;
+        assert_eq!((rec["previous_hestia_role"].clone(), rec["next_hestia_role"].clone(), rec["role_changed"].clone(), rec["hestia_role_inherited"].clone()),
+                   (serde_json::json!("role:constellation:member"), serde_json::json!("role:constellation:member"), serde_json::json!(false), serde_json::json!(true)), "{rec}");
+        // dropping the shadowed override changes no authority (shared already won): no reason
+        // is manufactured, and the receipt says the effective role did not move
+        let (st, out) = put(serde_json::json!({"plugin_id": "claude-code",
+            "config": {"env": {"HESTIA_HARNESS_HOME": "/h/claude"}, "note": ""}})).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        let rec = last_intent(state.clone()).await;
+        assert_eq!((rec["previous_hestia_role"].clone(), rec["next_hestia_role"].clone(), rec["role_changed"].clone()),
+                   (serde_json::json!("role:constellation:member"), serde_json::json!("role:constellation:member"), serde_json::json!(false)), "{rec}");
+        // the shared set DROPPING its role moves every inheriting seat to no role: the receipt
+        // names each one, not only `_shared`'s own transition
+        let (st, out) = put(serde_json::json!({"plugin_id": "_shared",
+            "config": {"env": {}, "note": "no society floor"}})).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        let rec = last_intent(state.clone()).await;
+        assert_eq!(rec["seat_role_transitions"], serde_json::json!([
+            {"member": "claude-code", "previous_hestia_role": "role:constellation:member", "next_hestia_role": null},
+            {"member": "kimi-code", "previous_hestia_role": "role:constellation:member", "next_hestia_role": null},
+        ]), "{rec}");
+    }
+
     /// THE SHARED SET (dp, 2026-09-05). Written through the same door under the reserved id;
     /// inherited by every seat with shared winning; a seat that restates a shared key is refused
     /// at the door; a shared write re-renders every seat in the same act; the list names the
@@ -10608,7 +11714,7 @@ mod disposition_tests {
         };
         // two seats first, each carrying only its own facts
         for (m, role) in [("claude-code", "role:constellation:interactive-dev"), ("codex", "role:constellation:member")] {
-            let (st, _) = put(serde_json::json!({"plugin_id": m, "config": {"env": {"HESTIA_ROLE": role, "HESTIA_PLUGIN_ID": m}, "note": ""}})).await;
+            let (st, _) = put(serde_json::json!({"plugin_id": m, "config": {"env": {"HESTIA_ROLE": role, "HESTIA_PLUGIN_ID": m}, "note": "test role assignment"}})).await;
             assert_eq!(st, StatusCode::OK);
         }
         // the shared set: society facts, and a token-shaped value that must never reach the chain
@@ -11611,6 +12717,7 @@ mod disposition_tests {
     /// A failed vault commit leaves the chain holding the INTENT and no terminal record,
     /// and the store bit-identical — the record can never say reach changed when it did not.
     #[tokio::test]
+    #[cfg(unix)]
     async fn recursive_failed_commit_leaves_intent_only_and_store_untouched() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, state) = test_state().await;
@@ -12064,8 +13171,10 @@ mod disposition_tests {
         assert!(retire_guard(&Ok(3), true).is_none());
     }
 
+    /// #488 kept: activity beyond one routine page is not truncated. #1748: it is COUNTED, not
+    /// turned into "unmeasurable", because the count is per member rather than a filtered page.
     #[tokio::test]
-    async fn activity_beyond_the_routine_page_is_unmeasurable_not_truncated_488() {
+    async fn activity_beyond_the_routine_page_is_counted_not_truncated_488_1748() {
         let (_dir, state) = test_state().await;
         {
             let s = state.lock().await;
@@ -12077,10 +13186,79 @@ mod disposition_tests {
         }
         let cutoff = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
         let s = state.lock().await;
-        let err = agent_acts_since(&s, "kimi-code", &cutoff).unwrap_err();
-        assert!(err.contains("unmeasurable"), "{err}");
-        let refusal = retire_guard(&Err(err), false).expect("overflow must fail closed");
-        assert_eq!(refusal["unmeasurable"], serde_json::json!(true));
+        let n = agent_acts_since(&s, "kimi-code", &cutoff).expect("a busy member is measurable");
+        assert_eq!(n as u64, crate::storage::chain::ROUTINE_CHAIN_MAX + 1);
+        let refusal = retire_guard(&Ok(n), false).expect("a live member is refused");
+        assert_eq!(refusal["acts_recently"], serde_json::json!(n));
+    }
+
+    /// #1748, the case as found on cbp: a machine busy with OTHER members' acts must not make a
+    /// never-acted id unmeasurable. It counts zero and retires without `confirm_active`.
+    #[tokio::test]
+    async fn a_phantom_on_a_busy_machine_counts_zero_and_retires_1748() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "no-such-member").await;
+        {
+            let s = state.lock().await;
+            for i in 0..=crate::storage::chain::ROUTINE_CHAIN_MAX {
+                let ev = if i % 2 == 0 { "outcome" } else { "policy_decision" };
+                s.append_chain(ev, serde_json::json!({ "plugin_id": "claude-code", "success": true }))
+                    .unwrap();
+            }
+            // An operator-written row ABOUT the phantom is not an act by it.
+            s.append_chain("scope_grant", serde_json::json!({ "plugin_id": "no-such-member", "path": "/x" }))
+                .unwrap();
+        }
+        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        {
+            let s = state.lock().await;
+            assert_eq!(agent_acts_since(&s, "no-such-member", &cutoff), Ok(0));
+            assert_eq!(agent_acts_since(&s, " no-such-member ", &cutoff), Ok(0), "the id is trimmed");
+            assert_eq!(
+                agent_acts_since(&s, "claude-code", &cutoff).map(|n| n as u64),
+                Ok(crate::storage::chain::ROUTINE_CHAIN_MAX + 1),
+                "the busy member is counted in full, both event types"
+            );
+        }
+        let (st, b) = retire(&state, "no-such-member", serde_json::json!({"reason": "phantom", "ref": "#1748"})).await;
+        assert_eq!(st, StatusCode::OK, "a phantom retires without confirm_active: {b}");
+        assert!(state.lock().await.retired_members.is_retired("no-such-member"));
+    }
+
+    /// An ALLOW is its own event type since `decision_witness`. A member whose recent acts were
+    /// all allowed, with no `outcome` row, is live and must be refused without a confirm, not
+    /// counted zero and retired (mcnugget-claude's review of #1749).
+    #[tokio::test]
+    async fn a_member_whose_acts_were_all_allowed_is_live_1749() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        {
+            let s = state.lock().await;
+            s.append_chain(
+                crate::server::decision_witness::ALLOW_EVENT,
+                serde_json::json!({ "plugin_id": "kimi-code", "tool_name": "Read", "target": "/x" }),
+            )
+            .unwrap();
+        }
+        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        assert_eq!(agent_acts_since(&*state.lock().await, "kimi-code", &cutoff), Ok(1));
+        let (st, b) = retire(&state, "kimi-code", serde_json::json!({"reason": "x", "ref": "#1749"})).await;
+        assert_eq!(st, StatusCode::CONFLICT, "an allow-only member is live: {b}");
+        assert_eq!(b["acts_recently"], serde_json::json!(1));
+        assert!(!state.lock().await.retired_members.is_retired("kimi-code"));
+    }
+
+    /// Acts before the window do not count: the window's floor is the first row at or after it.
+    #[tokio::test]
+    async fn acts_before_the_window_are_not_counted_1748() {
+        let (_dir, state) = test_state().await;
+        {
+            let s = state.lock().await;
+            s.append_chain("outcome", serde_json::json!({ "plugin_id": "kimi-code" })).unwrap();
+        }
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let s = state.lock().await;
+        assert_eq!(agent_acts_since(&s, "kimi-code", &future), Ok(0));
     }
 
     /// cbp, finding 5: `retired_member_connected` was documented and did not exist.
@@ -12717,6 +13895,7 @@ mod disposition_tests {
     /// Injected failure at the COMMIT stage: the chain holds the intent and no terminal
     /// record, and the store is byte-identical — both grants where they were.
     #[tokio::test]
+    #[cfg(unix)]
     async fn reassign_failed_commit_leaves_intent_only_and_store_untouched() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, state) = test_state().await;
@@ -15169,19 +16348,50 @@ mod operator_vault_tests {
     // governed state looks like AFTER — not merely whether the call returned an error.
 
     #[tokio::test]
+    async fn society_loosening_requires_reason_and_tightening_does_not() {
+        let (_dir, state) = test_state().await;
+        state.lock().await.vault.set_active_preset("strict").unwrap();
+        let refused = policy_set_preset(State(state.clone()), None,
+            Json(serde_json::json!({"preset": "permissive"}))).await.into_response();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.lock().await.vault.policy().active_preset, "strict");
+
+        let accepted = policy_set_preset(State(state.clone()), None,
+            Json(serde_json::json!({"preset": "permissive", "reason": "incident review"})))
+            .await.into_response();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let body = body_json(accepted).await;
+        assert_eq!(body["from_preset"], "strict");
+        assert_eq!(body["reason"], "incident review");
+        assert!(body["durability"].as_str().unwrap().contains("no expiry"));
+        let entries = state.lock().await.recent_chain(8);
+        let edit = entries.iter().find(|entry| entry.event_type == "policy_edit")
+            .expect("the preset transition is witnessed");
+        assert_eq!(edit.event_data["from_preset"], "strict");
+        assert_eq!(edit.event_data["preset"], "permissive");
+        assert_eq!(edit.event_data["reason"], "incident review");
+
+        state.lock().await.vault.set_active_preset("permissive").unwrap();
+        let tightened = policy_set_preset(State(state.clone()), None,
+            Json(serde_json::json!({"preset": "strict"}))).await.into_response();
+        assert_eq!(tightened.status(), StatusCode::OK);
+        assert_eq!(state.lock().await.vault.policy().active_preset, "strict");
+    }
+
+    #[tokio::test]
     async fn a_law_edit_whose_record_fails_leaves_the_law_as_it_was() {
         let (dir, state) = test_state().await;
         let before = state.lock().await.vault.policy().active_preset.clone();
         let other = crate::policy::PRESET_NAMES.iter().find(|p| **p != before).unwrap().to_string();
         let conn = fail_appends_of(dir.path(), "policy_edit");
-        let r = policy_set_preset(State(state.clone()), None, Json(serde_json::json!({"preset": other})))
+        let r = policy_set_preset(State(state.clone()), None, Json(serde_json::json!({"preset": other, "reason": "test policy change"})))
             .await.into_response();
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body_json(r).await["error"].as_str().unwrap().contains("previous policy is restored"));
         assert_eq!(state.lock().await.vault.policy().active_preset, before, "the law changed unrecorded");
         // and the same edit, recordable, stands
         conn.execute_batch("DROP TRIGGER fail_vault_witness").unwrap();
-        let r = policy_set_preset(State(state.clone()), None, Json(serde_json::json!({"preset": other})))
+        let r = policy_set_preset(State(state.clone()), None, Json(serde_json::json!({"preset": other, "reason": "test policy change"})))
             .await.into_response();
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(state.lock().await.vault.policy().active_preset, other);
@@ -15338,24 +16548,397 @@ mod operator_vault_tests {
         assert!(!sc::render_path(dir.path(), "claude-code").exists(), "and nothing was rendered");
     }
 
-    #[test]
-    fn ungovern_needs_a_reason_and_records_before_it_edits() {
+    fn test_ungovern_plan() -> crate::server::agents::UngovernPlan {
+        crate::server::agents::UngovernPlan {
+            member: "claude-code".into(),
+            governance_id: "claude-code".into(),
+            registrar: None,
+            owned_targets: Vec::new(),
+            unowned_targets: Vec::new(),
+        }
+    }
+
+    fn test_ungovern_outcome() -> crate::server::agents::UngovernOutcome {
+        crate::server::agents::UngovernOutcome { hooks_removed: 2, backup: Some("/b.json".into()) }
+    }
+
+    #[tokio::test]
+    async fn ungovern_needs_a_reason_and_an_intent_record_before_it_edits() {
+        let (dir, state) = test_state().await;
+        let plan = test_ungovern_plan();
         let touched = std::cell::Cell::new(false);
-        let e = ungovern_ordered("claude-code", "  ", |_, _| Ok("h".into()),
-            |_| { touched.set(true); Ok(("b".into(), 1)) }).unwrap_err();
+        let e = {
+            let mut s = state.lock().await;
+            ungovern_ordered(&mut s, "claude-code", "  ", &plan, |_, _| {
+                touched.set(true);
+                Ok(test_ungovern_outcome())
+            })
+            .unwrap_err()
+        };
         assert_eq!(e.0, StatusCode::BAD_REQUEST);
-        let e = ungovern_ordered("claude-code", "locked out", |_, _| Err("chain down".into()),
-            |_| { touched.set(true); Ok(("b".into(), 1)) }).unwrap_err();
+        // Something to unwire, so the call reaches the intent (a member with nothing left is
+        // refused earlier, as a no-op, and never gets as far as the record).
+        {
+            let mut s = state.lock().await;
+            let document = serde_json::to_vec(&super::super::seat_config::SeatConfig::default()).unwrap();
+            s.vault
+                .put_document(super::super::seat_config::SEAT_CONFIG_NS, "claude-code", document)
+                .unwrap();
+        }
+        let _c = fail_appends_of(dir.path(), "agent_ungovern_intent");
+        let e = {
+            let mut s = state.lock().await;
+            ungovern_ordered(&mut s, "claude-code", "locked out", &plan, |_, _| {
+                touched.set(true);
+                Ok(test_ungovern_outcome())
+            })
+            .unwrap_err()
+        };
         assert_eq!(e.0, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!touched.get(), "a gate was removed with no reason or no record");
-        let mut log = Vec::new();
-        let v = ungovern_ordered("claude-code", "locked out",
-            |t, d| { log.push((t.to_string(), d)); Ok(format!("h{}", log.len())) },
-            |_| Ok(("/b.json".into(), 2))).unwrap();
-        assert_eq!(log.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["agent_ungovern_intent", "agent_ungovern"]);
-        assert_eq!((log[1].1["intent"].clone(), log[1].1["reason"].clone()),
-                   (serde_json::json!("h1"), serde_json::json!("locked out")));
-        assert_eq!(v["recorded"], true);
+        assert!(!touched.get(), "a gate was removed with no reason or no intent record");
+        assert!(
+            state.lock().await.vault
+                .get_document(super::super::seat_config::SEAT_CONFIG_NS, "claude-code")
+                .is_some(),
+            "the seat authority was removed although the intent could not be recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn ungovern_removes_authority_projection_and_owned_hooks_through_the_registrar() {
+        use super::super::seat_config as sc;
+        let (dir, state) = test_state().await;
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo = repo.parent().unwrap();
+        let operator_home = dir.path().join("operator-home");
+        let member = operator_home.join("plugins/claude-code");
+        std::fs::create_dir_all(member.join("hooks")).unwrap();
+        std::fs::copy(repo.join("plugins/claude-code/expects.json"), member.join("expects.json")).unwrap();
+        std::fs::copy(repo.join("plugins/claude-code/hooks/hooks.json"), member.join("hooks/hooks.json")).unwrap();
+        let registrar = operator_home.join("deploy/register-members.py");
+        std::fs::create_dir_all(registrar.parent().unwrap()).unwrap();
+        std::fs::copy(repo.join("deploy/register-members.py"), &registrar).unwrap();
+        let dest = operator_home.join(".claude/hooks/hestia");
+        let pre = dest.join("pre_tool_use.py");
+        let witness = dest.join("witness.py");
+        let config = operator_home.join(".claude/settings.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let original_config = serde_json::to_string_pretty(&serde_json::json!({
+            "unrelated": {"keep": true},
+            "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": format!("python3 {}", pre.display())},
+                {"type": "command", "command": "node /elsewhere/foreign.js"},
+                {"type": "command", "command": format!("python3 {}", witness.display())},
+            ]}]},
+        })).unwrap() + "\n";
+        std::fs::write(&config, &original_config).unwrap();
+        let plan = crate::server::agents::UngovernPlan {
+            member: "claude-code".into(),
+            governance_id: "claude-code".into(),
+            registrar: Some(registrar),
+            owned_targets: vec![pre.display().to_string(), witness.display().to_string()],
+            unowned_targets: vec!["/elsewhere/foreign.js".into()],
+        };
+        let document = serde_json::to_vec(&sc::SeatConfig {
+            env: std::collections::BTreeMap::from([("A".into(), "one".into())]),
+            note: String::new(),
+        })
+        .unwrap();
+        {
+            let mut s = state.lock().await;
+            s.vault.put_document(sc::SEAT_CONFIG_NS, "claude-code", document.clone()).unwrap();
+        }
+        let projection = sc::render_path(dir.path(), "claude-code");
+        std::fs::create_dir_all(projection.parent().unwrap()).unwrap();
+        std::fs::write(&projection, "current projection").unwrap();
+        let quarantine = projection.with_extension("env.unbacked");
+        std::fs::write(&quarantine, "older quarantine").unwrap();
+
+        let value = {
+            let mut s = state.lock().await;
+            ungovern_ordered(&mut s, "claude-code", "retire this harness", &plan, |plan, home| {
+                crate::server::agents::ungovern_at(plan, home, &operator_home)
+            })
+            .unwrap()
+        };
+        assert_eq!(value["recorded"], true);
+        assert_eq!(value["seat_config_removed"], true);
+        assert_eq!(value["hooks_removed"], 2);
+        assert_eq!(std::fs::read_to_string(value["backup"].as_str().unwrap()).unwrap(), original_config);
+        let remaining: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(remaining["unrelated"], serde_json::json!({"keep": true}));
+        let hooks = remaining["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(hooks[0]["hooks"][0]["command"], "node /elsewhere/foreign.js");
+        let s = state.lock().await;
+        assert!(s.vault.get_document(sc::SEAT_CONFIG_NS, "claude-code").is_none());
+        assert!(!projection.exists());
+        assert_eq!(std::fs::read_to_string(&quarantine).unwrap(), "current projection");
+        let rows = s
+            .chain_store
+            .read_recent_by_types(None, &["agent_ungovern_intent", "agent_ungovern"], 10)
+            .unwrap();
+        assert_eq!(rows.iter().map(|row| row.event_type.as_str()).collect::<Vec<_>>(), [
+            "agent_ungovern", "agent_ungovern_intent",
+        ]);
+        assert_eq!(rows[0].event_data["projection_quarantined_to"], quarantine.display().to_string());
+        assert_eq!(rows[0].event_data["seat_config_removed"], true);
+        // what was left in force is on the record and in the operator's message
+        assert_eq!(rows[0].event_data["hooks_left_unowned"], serde_json::json!(["/elsewhere/foreign.js"]));
+        assert!(rows[0].event_data["completes_intent"].is_null());
+        let message = value["message"].as_str().unwrap();
+        assert!(message.contains("2 hestia-owned hook(s) were removed"), "{message}");
+        assert!(message.contains("LEFT IN PLACE: /elsewhere/foreign.js"), "{message}");
+    }
+
+    /// The states a stopped run leaves, re-invoked. Nothing to do and nothing pending: refused with
+    /// no row. Stopped after the hooks and before the record: the retry closes that intent.
+    #[tokio::test]
+    async fn ungovern_from_a_partly_unwired_state_is_a_safe_retry_and_a_no_op_writes_nothing() {
+        use super::super::seat_config as sc;
+        let (dir, state) = test_state().await;
+        let plan = test_ungovern_plan();
+        let count = |s: &crate::server::state::ServerState| {
+            s.chain_store
+                .read_recent_by_types(None, &["agent_ungovern_intent", "agent_ungovern", "agent_ungovern_failed"], 50)
+                .unwrap()
+                .len()
+        };
+        let called = std::cell::Cell::new(0);
+        let run = |s: &mut crate::server::state::ServerState| {
+            ungovern_ordered(s, "claude-code", "retire this harness", &plan, |_, _| {
+                called.set(called.get() + 1);
+                Ok(crate::server::agents::UngovernOutcome { hooks_removed: 0, backup: None })
+            })
+        };
+
+        // 1. Never wired, nothing pending: a refusal, and the chain does not gain a row.
+        {
+            let mut s = state.lock().await;
+            let error = run(&mut s).unwrap_err();
+            assert_eq!(error.0, StatusCode::CONFLICT);
+            assert!(error.1["error"].as_str().unwrap().contains("nothing to unwire"), "{error:?}");
+            assert_eq!((count(&s), called.get()), (0, 0), "a no-op recorded an ungovern");
+        }
+
+        // 2. Stopped after the vault delete, before the hooks (the fail-closed window): the
+        //    projection is quarantined and no document is left. A retry is not a no-op as long as
+        //    anything of the seat remains; here the projection came back from a re-render.
+        std::fs::create_dir_all(sc::render_path(dir.path(), "claude-code").parent().unwrap()).unwrap();
+        std::fs::write(sc::render_path(dir.path(), "claude-code"), "stale projection").unwrap();
+        {
+            let mut s = state.lock().await;
+            let value = run(&mut s).unwrap();
+            assert_eq!(value["seat_config_removed"], false);
+            assert!(value["projection_quarantined_to"].is_string(), "{value}");
+            assert!(value["message"].as_str().unwrap().starts_with("No hestia-owned hook was registered"), "{value}");
+            assert!(value["completes_intent"].is_null());
+            assert_eq!(count(&s), 2);
+        }
+
+        // 3. Stopped after the hooks, before the record: an intent with nothing after it. Nothing
+        //    is left to remove, but the retry is NOT refused as a no-op: it closes that intent.
+        let dangling = {
+            let s = state.lock().await;
+            s.append_chain("agent_ungovern_intent", serde_json::json!({"agent": "claude-code", "reason": "died here"}))
+                .unwrap()
+                .hash
+        };
+        {
+            let mut s = state.lock().await;
+            let value = run(&mut s).unwrap();
+            assert_eq!(value["completes_intent"], dangling.as_str());
+            assert!(value["message"].as_str().unwrap().contains("completed an earlier attempt"), "{value}");
+            let rows = s.chain_store.read_recent_by_types(None, &["agent_ungovern"], 1).unwrap();
+            assert_eq!(rows[0].event_data["completes_intent"], dangling.as_str());
+            // closed: the next call is the plain no-op again
+            let error = run(&mut s).unwrap_err();
+            assert!(error.1["error"].as_str().unwrap().contains("nothing to unwire"), "{error:?}");
+        }
+
+        // 4. Another member's dangling intent is not this member's to complete.
+        {
+            let mut s = state.lock().await;
+            s.append_chain("agent_ungovern_intent", serde_json::json!({"agent": "kimi-code", "reason": "x"})).unwrap();
+            let error = run(&mut s).unwrap_err();
+            assert!(error.1["error"].as_str().unwrap().contains("nothing to unwire"), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ungovern_recovery_is_not_hidden_by_other_members_activity() {
+        let (_dir, state) = test_state().await;
+        let plan = test_ungovern_plan();
+        let dangling = {
+            let s = state.lock().await;
+            s.append_chain("agent_ungovern_intent", serde_json::json!({"agent": "claude-code", "reason": "died here"}))
+                .unwrap()
+                .hash
+        };
+        let mut s = state.lock().await;
+        for n in 0..205 {
+            s.append_chain("agent_ungovern_intent", serde_json::json!({"agent": format!("other-{n}"), "reason": "x"}))
+                .unwrap();
+        }
+        let value = ungovern_ordered(&mut s, "claude-code", "finish the stopped run", &plan, |_, _| {
+            Ok(crate::server::agents::UngovernOutcome { hooks_removed: 0, backup: None })
+        })
+        .unwrap();
+        assert_eq!(value["completes_intent"], dangling.as_str());
+    }
+
+    #[tokio::test]
+    async fn ungovern_with_an_unreadable_recovery_ledger_refuses_before_any_change() {
+        let (dir, state) = test_state().await;
+        let plan = test_ungovern_plan();
+        let key = crate::storage::storage_key(dir.path(), "p").unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("witness.db")).unwrap();
+        conn.pragma_update(None, "key", hex::encode(key)).unwrap();
+        conn.execute_batch("ALTER TABLE chain_entries RENAME TO unavailable_chain_entries").unwrap();
+        drop(conn);
+        let called = std::cell::Cell::new(false);
+        let mut s = state.lock().await;
+        let error = ungovern_ordered(&mut s, "claude-code", "retry", &plan, |_, _| {
+            called.set(true);
+            Ok(test_ungovern_outcome())
+        })
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(error.1["error"].as_str().unwrap().contains("reading earlier ungovern attempts failed"), "{error:?}");
+        assert!(!called.get(), "a recovery read failure must not become a fresh ungovern attempt");
+    }
+
+    #[tokio::test]
+    async fn a_refused_ungovern_restores_authority_projection_and_prior_quarantine() {
+        use super::super::seat_config as sc;
+        let (dir, state) = test_state().await;
+        let plan = test_ungovern_plan();
+        let document = serde_json::to_vec(&sc::SeatConfig::default()).unwrap();
+        {
+            let mut s = state.lock().await;
+            s.vault.put_document(sc::SEAT_CONFIG_NS, "claude-code", document.clone()).unwrap();
+        }
+        let projection = sc::render_path(dir.path(), "claude-code");
+        std::fs::create_dir_all(projection.parent().unwrap()).unwrap();
+        std::fs::write(&projection, "current projection").unwrap();
+        let quarantine = projection.with_extension("env.unbacked");
+        std::fs::write(&quarantine, "older quarantine").unwrap();
+
+        let error = {
+            let mut s = state.lock().await;
+            ungovern_ordered(&mut s, "claude-code", "try to retire", &plan, |_, _| {
+                Err(crate::server::agents::UngovernError::Refused("registrar refused".into()))
+            })
+            .unwrap_err()
+        };
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1["rollback_errors"].as_array().unwrap().is_empty(), "{error:?}");
+        let s = state.lock().await;
+        assert_eq!(s.vault.get_document(sc::SEAT_CONFIG_NS, "claude-code").unwrap(), &document[..]);
+        assert_eq!(std::fs::read_to_string(&projection).unwrap(), "current projection");
+        assert_eq!(std::fs::read_to_string(&quarantine).unwrap(), "older quarantine");
+        let failures = s
+            .chain_store
+            .read_recent_by_types(None, &["agent_ungovern_failed"], 1)
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].event_data["error"], "registrar refused");
+    }
+
+    #[tokio::test]
+    async fn ungovern_unknown_registrar_result_keeps_intent_open_until_fresh_inventory() {
+        use super::super::seat_config as sc;
+        let (dir, state) = test_state().await;
+        let operator_home = dir.path().join("unknown-home");
+        let config = operator_home.join(".claude/settings.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let target = operator_home.join(".claude/hooks/hestia/pre_tool_use.py");
+        std::fs::write(&config, serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": format!("python3 {}", target.display())},
+                {"type": "command", "command": "node /elsewhere/foreign.js"},
+            ]}]},
+        })).unwrap()).unwrap();
+        let registrar = operator_home.join("deploy/register-members.py");
+        std::fs::create_dir_all(registrar.parent().unwrap()).unwrap();
+        std::fs::write(&registrar, r#"
+import json
+import sys
+
+home = sys.argv[sys.argv.index("--home") + 1]
+path = home + "/.claude/settings.json"
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+for groups in doc.get("hooks", {}).values():
+    for group in groups:
+        group["hooks"] = [h for h in group.get("hooks", [])
+                          if "pre_tool_use.py" not in h.get("command", "")]
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+print("response lost after the config commit")
+"#).unwrap();
+        let plan = crate::server::agents::UngovernPlan {
+            member: "claude-code".into(),
+            governance_id: "claude-code".into(),
+            registrar: Some(registrar),
+            owned_targets: vec![target.display().to_string()],
+            unowned_targets: Vec::new(),
+        };
+        let document = serde_json::to_vec(&sc::SeatConfig::default()).unwrap();
+        {
+            let mut s = state.lock().await;
+            s.vault.put_document(sc::SEAT_CONFIG_NS, "claude-code", document).unwrap();
+        }
+        let projection = sc::render_path(dir.path(), "claude-code");
+        std::fs::create_dir_all(projection.parent().unwrap()).unwrap();
+        std::fs::write(&projection, "current projection").unwrap();
+        let quarantine = projection.with_extension("env.unbacked");
+
+        let error = {
+            let mut s = state.lock().await;
+            ungovern_ordered(&mut s, "claude-code", "lose the registrar response", &plan, |plan, home| {
+                crate::server::agents::ungovern_at(plan, home, &operator_home)
+            })
+            .unwrap_err()
+        };
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(error.1["outcome"], "unknown");
+        assert_eq!(error.1["recoverable"], true);
+        assert_eq!(error.1["rollback_attempted"], false);
+        assert_eq!(error.1["unknownOutcomeRecorded"], true);
+        let first_intent = error.1["intentEntryHash"].as_str().unwrap().to_string();
+        let current: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let remaining = current["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1, "the synthetic registrar really committed before losing its response");
+        assert_eq!(remaining[0]["command"], "node /elsewhere/foreign.js");
+        {
+            let s = state.lock().await;
+            assert!(s.vault.get_document(sc::SEAT_CONFIG_NS, "claude-code").is_none(),
+                    "an unknown outcome must not restore authority over an uncertain config");
+            assert_eq!(dangling_ungovern_intent(&s, "claude-code").unwrap().as_deref(), Some(first_intent.as_str()));
+            let failures = s.chain_store.read_recent_by_types(None, &["agent_ungovern_failed"], 10).unwrap();
+            assert!(failures.is_empty(), "an unknown outcome is not a proven refusal and closes no intent");
+            let unknown = s.chain_store.read_recent_by_types(None, &["agent_ungovern_outcome_unknown"], 10).unwrap();
+            assert_eq!(unknown.len(), 1);
+            assert_eq!(unknown[0].event_data["terminal"], false);
+        }
+        assert!(!projection.exists());
+        assert_eq!(std::fs::read_to_string(&quarantine).unwrap(), "current projection");
+
+        let mut reconciled = plan;
+        reconciled.owned_targets.clear();
+        let value = {
+            let mut s = state.lock().await;
+            ungovern_ordered(&mut s, "claude-code", "finish after fresh inventory", &reconciled, |plan, home| {
+                crate::server::agents::ungovern_at(plan, home, &operator_home)
+            })
+            .unwrap()
+        };
+        assert_eq!(value["completes_intent"], first_intent);
+        assert_eq!(value["hooks_removed"], 0);
+        let s = state.lock().await;
+        assert!(dangling_ungovern_intent(&s, "claude-code").unwrap().is_none());
     }
 
     #[test]

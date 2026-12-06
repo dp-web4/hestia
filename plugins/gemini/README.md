@@ -1,5 +1,7 @@
 # Hestia adapter for Google Gemini CLI
 
+> **Successor: Antigravity (#1746).** Google has deprecated Gemini CLI in favour of the Antigravity CLI (`agy`), governed by `plugins/antigravity/`. This adapter stays for machines that still run `gemini`. Both harnesses keep their hooks in `~/.gemini`, gemini in `settings.json` and antigravity in `config/hooks.json`, and the agent inventory tells them apart by file. When no machine in the fleet runs `gemini` any more, mark this adapter legacy here rather than letting it age silently.
+
 Governance scaffold that onboards the **Gemini CLI** (Google) as a foreign member of the fleet — the
 third after Kimi (#1) and Codex (#2). Modeled on `hestia/plugins/codex/`, but Gemini is an
 **independent lineage** (Google's own hook engine + a native policy engine), so the contract was read

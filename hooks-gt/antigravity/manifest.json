@@ -1,0 +1,56 @@
+{
+  "unit": "antigravity",
+  "member": "antigravity",
+  "digest_rule": "sha256 over the file bytes with the 64-hex value on its `hestia-gt-sha256:` header line replaced by 64 zeros; files without a header (JSON) are plain sha256",
+  "registration": "hooks/hooks.json",
+  "registration_note": null,
+  "files": [
+    {
+      "path": "hooks/hooks.json",
+      "sha256": "93fa61ef9fab85665e7d6f17418d7a3fa00a0b583355d3175e7794d8f2831d25",
+      "source": "plugins/antigravity/hooks/hooks.json"
+    },
+    {
+      "path": "hooks/pre_tool_use.py",
+      "sha256": "f0b0768037b5b22febb6d0e11c4d8bc36922646e52fd207db0229fd38c3d6d74",
+      "source": "plugins/antigravity/hooks/pre_tool_use.py"
+    },
+    {
+      "path": "hooks/witness.py",
+      "sha256": "e677f12a08d9b237786881c7fb3e228c1142df658e6d2bcbaff07356e4ffce91",
+      "source": "plugins/antigravity/hooks/witness.py"
+    }
+  ],
+  "engine": {
+    "unit": "_shared",
+    "gt_version": "e5bda37877fd9f78e2d16f176b5d8a5d195b0bcba7d88ea7c615a410813f9164",
+    "files": [
+      {
+        "path": "hestia_gate_core.py",
+        "sha256": "67b8e6ada5cb9194275aedfe2e58d6712b8dffd3d679fcf059006cc2c9db6860"
+      },
+      {
+        "path": "hestia_gate_mechanism.py",
+        "sha256": "57f3b71cfd36aad5ad184ad6a4ff53e12a485e36638c2fb26de0c21abea52cbb"
+      },
+      {
+        "path": "hestia_governance_closure.py",
+        "sha256": "85e34a8d22f81aac11d729b6f8fcb2b423b722f72264de9b46ec61ef08cf015e"
+      },
+      {
+        "path": "hestia_shell_classifier.py",
+        "sha256": "b3f508899069c0b894c792838d9d43925121ec4605cc7e30df22c7d7b425bce2"
+      },
+      {
+        "path": "hestia_single_gate.py",
+        "sha256": "a2d41618af550eb33293be2a79914cd0f569f8e8d2861abaad83ca5d44f9fbe7"
+      },
+      {
+        "path": "hestia_witness_core.py",
+        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
+      }
+    ]
+  },
+  "requires": [],
+  "gt_version": "5af3c1d3dfd33d61376d30254e393890d3c2c0cf83151e9bd1315b23d70b1aa1"
+}
