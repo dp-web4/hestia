@@ -409,6 +409,31 @@ def test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text():
         f.close()
 
 
+def test_a_name_git_would_quote_is_checked_as_the_name_it_is():
+    """Nova, HOLD on #1812: git C-quotes a non-ASCII or tab-holding name in its display output, and a check reading
+    the quoted text missed a workflow named café.yml and a key block in café.txt. Names are read raw now (-z), and
+    patch headers are decoded."""
+    block = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+    for name in ("café.txt", "tab\there.txt"):
+        f = Fixture()
+        try:
+            f.commit(name, f"{block}\n", "notes\n\nSeat: tester")
+            a = refused(f.push("tester/x"), "token_shaped_content")
+            assert a["detail"] == [f"{name}:1 (private-key-block)"], a
+        finally:
+            f.close()
+    f = Fixture()
+    try:
+        f.commit(".github/workflows/café.yml", "on: push\n", "ci\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "workflow_change")
+        assert a["detail"] == [".github/workflows/café.yml"], a
+    finally:
+        f.close()
+    assert gm.git_unquote('"b/caf\\303\\251.txt"') == "b/café.txt"
+    assert gm.git_unquote('"b/tab\\there.txt"') == "b/tab\there.txt"
+    assert gm.git_unquote("b/plain.txt") == "b/plain.txt"
+
+
 def test_content_that_only_a_merge_commit_adds_is_seen():
     """An evil merge: the key block is in neither parent, only in the merge. `git log` shows merges with no diff at
     all unless asked per parent (-m), so without it this line is published unread."""
@@ -582,6 +607,7 @@ TESTS = [
     test_a_secret_added_then_removed_is_still_refused,
     test_a_workflow_change_is_the_supervisors,
     test_a_token_shaped_line_is_refused_by_file_and_line_never_by_text,
+    test_a_name_git_would_quote_is_checked_as_the_name_it_is,
     test_content_that_only_a_merge_commit_adds_is_seen,
     test_new_means_unreachable_from_any_ref_the_copy_holds,
     test_a_large_file_is_refused,

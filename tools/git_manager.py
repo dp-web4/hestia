@@ -136,6 +136,41 @@ def secret_shaped(path: str) -> Optional[str]:
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}
 
 
+_C_ESCAPES = {"n": b"\n", "t": b"\t", '"': b'"', "\\": b"\\", "a": b"\a", "b": b"\b", "f": b"\f", "r": b"\r",
+              "v": b"\v"}
+
+
+def git_unquote(s: str) -> str:
+    """A path as git prints it in a patch header, decoded. Git C-quotes a path holding non-ASCII bytes, a tab, a
+    quote or a backslash (`"b/caf\\303\\251.txt"`), and a check reading the quoted text sees a different name
+    (Nova, HOLD on #1812). Unquoted input is returned as it is."""
+    if len(s) < 2 or not (s.startswith('"') and s.endswith('"')):
+        return s
+    body, out, i = s[1:-1], bytearray(), 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            n = body[i + 1]
+            if n in "01234567":
+                out.append(int(body[i + 1:i + 4], 8) & 0xFF)
+                i += 4
+                continue
+            out += _C_ESCAPES.get(n, n.encode())
+            i += 2
+            continue
+        out += c.encode()
+        i += 1
+    return out.decode("utf-8", "surrogateescape")
+
+
+def changed_paths(mirror: Path, diff_filter: str, *rev: str) -> list:
+    """Every path a new commit changes against each of its parents, as git stores it: NUL-separated (`-z`), so no
+    name is ever quoted, and `--no-renames`, so a rename is a delete plus an add."""
+    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=", "--name-only", f"--diff-filter={diff_filter}",
+              *rev, check=True).stdout
+    return [p.lstrip("\n") for p in out.split("\0") if p.strip("\n")]
+
+
 def git(repo: Path, *args: str, timeout: float = 120, check: bool = False) -> subprocess.CompletedProcess:
     r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout,
                        env={**os.environ, **GIT_ENV})
@@ -441,11 +476,10 @@ class Manager:
 
         # Paths and content: every new commit against each of its parents (-m), so add-then-remove is still seen.
         # --no-renames: a rename lists only its destination, so moving a workflow OUT of the folder would read as a
-        # plain add elsewhere (mcnugget, #1812). As a delete plus an add, the delete is seen.
-        names = git(mirror, "log", "-m", "--no-renames", "--format=", "--name-only", "--diff-filter=AMRD",
-                    quarantine, *UNPUBLISHED, check=True).stdout.split("\n")
-        added = git(mirror, "log", "-m", "--format=", "--name-only", "--diff-filter=AMR", quarantine,
-                    *UNPUBLISHED, check=True).stdout.split("\n")
+        # plain add elsewhere (mcnugget, #1812). As a delete plus an add, the delete is seen. -z: a quoted name is a
+        # different string (`"caf\303\251.yml"`), so names are read raw (Nova, #1812).
+        names = changed_paths(mirror, "AMRD", quarantine, *UNPUBLISHED)
+        added = changed_paths(mirror, "AM", quarantine, *UNPUBLISHED)
         hits = sorted({p for p in added if p and secret_shaped(p)})
         if hits:
             failed(Refusal("secret_shaped_path", f"{len(hits)} path(s) match a name the gate treats as secret.",
@@ -497,7 +531,8 @@ class Manager:
         found, path, line = [], None, 0
         for ln in diff.splitlines():
             if ln.startswith("+++ "):
-                path = ln[6:] if ln.startswith("+++ b/") else None
+                target = git_unquote(ln[4:])       # `+++ "b/caf\303\251.txt"` is b/café.txt (Nova, #1812)
+                path = target[2:] if target.startswith("b/") else None
             elif ln.startswith("@@"):
                 m = HUNK_RE.match(ln)
                 line = int(m.group(1)) if m else 0
