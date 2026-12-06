@@ -1,4 +1,4 @@
-# hestia-gt-sha256: 2fd701a53ffca696d39e305a44b810515ae4195e42300216c028afac86a6bba1  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e  (published ground truth; manifest: hooks-gt)
 """The outcome witness — ONE implementation for every harness; the shims only say who they are.
 
 WHY THIS EXISTS (findings/per-harness-witness-drift-2026-09-28.md; dp agreed all five
@@ -29,6 +29,11 @@ for the same call, from different events:
     carry — host session, the harness-native tool name, and the canonical tool input. Gemini's
     gate hands the governor a TRANSLATED event, so the pre side keys on its `source_event`
     (the untranslated gemini fields it carries for exactly this kind of reader).
+  * antigravity (#1746): no call id either, and no event name, session id or `tool_name` at all:
+    its hooks receive camelCase `toolCall: {name, args}` plus `conversationId`. `_harness_view`
+    reads that shape into the lineage field names, so the key is gemini's content key over
+    (conversation, tool name, canonical args), computed identically from the raw Pre and Post
+    events.
 
 The literal `/tmp/hestia-actions` is kept: it is the directory claude-code's deployed witnesses
 read today, and moving it in the same change that multiplies its writers would make a failed
@@ -45,8 +50,10 @@ transport for gate, mechanism and witness is the follow-up that removes the copi
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -103,6 +110,70 @@ def _debug_log(msg: str) -> None:
         pass
 
 
+#: A member that runs under its OWN uid reaches the daemon through its unix socket (#1751): there the
+#: kernel names the caller's uid and the daemon refuses a connect whose claimed member is not that uid's.
+#: The launcher names the socket here. The listener landed without this client learning the transport,
+#: so the first being cut over to its own account (Thor, 2026-12-03) had a proven path to the daemon
+#: for its witnesses and none for its gate: no endpoint under its home, every act `gate.degraded`.
+SOCKET_ENV = "HESTIA_SOCKET"
+
+
+def daemon_socket() -> str:
+    """The unix socket the daemon is reached through, or "" when the launcher names none."""
+    return (os.environ.get(SOCKET_ENV) or "").strip()
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: Any) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._unix_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.timeout is not None:
+            sock.settimeout(self.timeout)
+        sock.connect(self._unix_path)
+        self.sock = sock
+
+
+class _UnixHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self._unix_path = path
+
+    def http_open(self, req):  # type: ignore[override]
+        return self.do_open(lambda host, timeout=None, **kw: _UnixHTTPConnection(self._unix_path, timeout), req)
+
+
+def daemon_urlopen(req: urllib.request.Request, timeout: Any):
+    """Open one request to the daemon: through HESTIA_SOCKET when the launcher names one, else as before.
+
+    NO FALLBACK TO TCP. With a socket named, a socket that cannot be reached raises, exactly as an
+    unreachable TCP endpoint does, and the caller's existing degraded path takes it. Falling back would
+    turn a proven identity into a claimed one on precisely the machines that asked for proof.
+
+    The request's URL still comes from the configured endpoint (#944: never a guessed port): over the
+    socket its host and port are not used, its path is. An empty ProxyHandler keeps an `http_proxy` in
+    the environment from rewriting the request into proxy form on the way to the socket. Socket
+    requests use HTTP; other schemes, including redirect targets, are refused rather than selecting
+    another transport."""
+    path = daemon_socket()
+    if not path:
+        return urllib.request.urlopen(req, timeout=timeout)
+    if req.type != "http":
+        raise urllib.error.URLError("HESTIA_SOCKET requires an http daemon endpoint")
+    # build_opener installs HTTPS/FTP/file/data handlers implicitly. A redirect can enter
+    # those handlers without coming through daemon_urlopen again, so the socket opener
+    # contains only HTTP support and its normal error/redirect handling. Unknown schemes
+    # raise; an HTTP redirect still reaches the same selected Unix socket.
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(),
+                    _UnixHTTPHandler(path), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPRedirectHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener.open(req, timeout=timeout)
+
+
 def _discover_endpoint() -> Optional[str]:
     """Mirror the SDK's discovery order: env → file → default."""
     env = os.environ.get("HESTIA_ENDPOINT")
@@ -153,6 +224,33 @@ def _canonical_input(tool_input: Any) -> Any:
     return tool_input
 
 
+def _harness_view(event: dict) -> dict:
+    """The event in the lineage field names. Identity for every harness but antigravity.
+
+    Antigravity's hook events carry `toolCall: {name, args}`, `conversationId`, and on the post
+    side an `error` string that is empty on success. They carry no event name: the witness is
+    registered on PostToolUse only, so an antigravity event reaching it is that event, or its
+    failure when `error` is set (antigravity has no separate failure event). The gate half reads
+    only the key fields, so the event name it is given here is never consulted there.
+    """
+    if not isinstance(event, dict) or "hook_event_name" in event:
+        return event
+    call = event.get("toolCall")
+    if not isinstance(call, dict):
+        return event
+    err = event.get("error")
+    failed = isinstance(err, str) and bool(err.strip())
+    view = {
+        "hook_event_name": "PostToolUseFailure" if failed else "PostToolUse",
+        "session_id": event.get("conversationId"),
+        "tool_name": call.get("name"),
+        "tool_input": call.get("args"),
+    }
+    if failed:
+        view["error"] = err
+    return view
+
+
 def correlation_key(event: dict) -> str:
     """The key under which the gate caches the action it authorized and the witness finds it.
 
@@ -164,6 +262,7 @@ def correlation_key(event: dict) -> str:
     """
     if not isinstance(event, dict):
         return "no-id"
+    event = _harness_view(event)
     for field in ("tool_use_id", "tool_call_id"):
         v = event.get(field)
         if isinstance(v, str) and v:
@@ -280,14 +379,17 @@ def spool_drain(client: "_McpHttp", session_id: Optional[str]) -> None:
 
 def magnitude_for(tool_name: str) -> float:
     """R6 magnitude in [0..1] by tool class (harness-native names included)."""
-    if tool_name in {"Bash", "Shell", "run_shell_command", "shell", "exec_command"}:
+    if tool_name in {"Bash", "Shell", "run_shell_command", "shell", "exec_command", "run_command"}:
         return 0.8
-    if tool_name in {"Write", "Edit", "MultiEdit", "NotebookEdit", "write_file", "replace", "apply_patch"}:
+    if tool_name in {"Write", "Edit", "MultiEdit", "NotebookEdit", "write_file", "replace", "apply_patch",
+                     "write_to_file", "replace_file_content", "multi_replace_file_content"}:
         return 0.6
-    if tool_name in {"WebFetch", "WebSearch", "web_fetch", "google_web_search"}:
+    if tool_name in {"WebFetch", "WebSearch", "web_fetch", "google_web_search", "read_url_content",
+                     "search_web"}:
         return 0.4
     if tool_name in {"Read", "Glob", "Grep", "TodoWrite", "read_file", "read_many_files", "glob",
-                     "search_file_content", "list_directory"}:
+                     "search_file_content", "list_directory", "view_file", "list_dir", "find_by_name",
+                     "grep_search"}:
         return 0.2
     return 0.4
 
@@ -296,11 +398,15 @@ def extract_target(tool_input: Any) -> Optional[str]:
     tool_input = _canonical_input(tool_input)
     if not isinstance(tool_input, dict):
         return None
-    for key in ("file_path", "path", "absolute_path", "dir_path", "url", "notebook_path"):
+    # The PascalCase keys are antigravity's argument names (#1746).
+    for key in ("file_path", "path", "absolute_path", "dir_path", "url", "notebook_path",
+                "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "Url"):
         v = tool_input.get(key)
         if isinstance(v, str):
             return v
     cmd = tool_input.get("command")
+    if not (isinstance(cmd, str) and cmd.strip()):
+        cmd = tool_input.get("CommandLine")
     if isinstance(cmd, str) and cmd.strip():
         s = cmd.strip()  # forensic readability in the chain feed; the gate saw the full command
         return s if len(s) <= 240 else s[:237] + "..."
@@ -348,7 +454,7 @@ class _McpHttp:
         if self.session_id:
             headers["mcp-session-id"] = self.session_id
         req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout_s()) as resp:
+        with daemon_urlopen(req, timeout=timeout_s()) as resp:
             if not self.session_id:
                 sid = resp.headers.get("mcp-session-id")
                 if sid:
@@ -525,7 +631,11 @@ def intent_from(event: dict) -> Optional[dict]:
     Everything harness-specific the witness needs is here and in `correlation_key`; a shim that
     needs more than its identity to be witnessed is a shim that has started to fork.
     """
-    if not isinstance(event, dict) or event.get("hook_event_name") not in OUTCOME_EVENTS:
+    if not isinstance(event, dict):
+        return None
+    key = correlation_key(event)        # from the RAW event, as the gate half computed it
+    event = _harness_view(event)
+    if event.get("hook_event_name") not in OUTCOME_EVENTS:
         return None
     tool_name = event.get("tool_name") or "?"
     success, error = derive_success(event)
@@ -540,7 +650,7 @@ def intent_from(event: dict) -> Optional[dict]:
         "client_ts": time.time(),
         # The act's identity, read from the gate's cache before any network work for the same
         # reason: it rides into the spool, so a replay closes the action that was authorized.
-        "action_id": cached_action_id(correlation_key(event)),
+        "action_id": cached_action_id(key),
     }
 
 

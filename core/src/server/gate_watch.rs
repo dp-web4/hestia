@@ -240,6 +240,35 @@ fn coverage(reason: String) -> Observation {
     }
 }
 
+/// Members whose wired gate is verified: every gate file discovered for the member hashed to
+/// its ratified expectation on this pass (#1782). The shared engine is not a member, but every
+/// member's gate decides through it, so its verdict is part of every member's: if any engine
+/// file failed this pass, NO member is listed (Nova's HOLD on #1783, finding 1; the engine
+/// mutation is what `shared_engine_mutation_flips_production_readiness` treats as changing the
+/// effective gate). A member with one modified, missing, unratified or unreadable file is left
+/// out: the agents screen must not present a harness as known-and-gated on the strength of a
+/// gate that failed.
+pub fn wired_verified_members(discovered: &[(String, String)], seen: &[Observation]) -> Vec<String> {
+    let verified: std::collections::HashSet<&str> =
+        seen.iter().filter(|o| o.status == "verified").map(|o| o.key.as_str()).collect();
+    let engine_ok = discovered
+        .iter()
+        .filter(|(plugin, _)| plugin == ENGINE_PLUGIN_ID)
+        .all(|(_, path)| verified.contains(path.as_str()));
+    if !engine_ok {
+        return Vec::new();
+    }
+    let mut all_ok: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
+    for (plugin, path) in discovered {
+        if plugin == ENGINE_PLUGIN_ID {
+            continue;
+        }
+        let ok = verified.contains(path.as_str());
+        all_ok.entry(plugin.as_str()).and_modify(|v| *v = *v && ok).or_insert(ok);
+    }
+    all_ok.into_iter().filter(|(_, ok)| *ok).map(|(id, _)| id.to_string()).collect()
+}
+
 /// A chain row this pass owes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Transition {
@@ -420,8 +449,11 @@ pub fn rehydrate(chain: &crate::storage::chain::SqliteChainStore) -> HashMap<Str
 pub fn check(s: &mut super::state::ServerState, discovered: Result<Vec<(String, String)>, String>) -> Value {
     let now = super::gate_escalation::now_secs();
     let exp = s.vault.gate_expectations();
+    let pairs = discovered.as_ref().ok().cloned().unwrap_or_default();
     let discovered = discovered.map(|d| d.into_iter().map(|(_, p)| p).collect::<Vec<_>>());
     let seen = observe(&exp, discovered);
+    // The agents screen's known-harness list, from the pass that just judged the bytes (#1782).
+    s.gate_wired_verified = wired_verified_members(&pairs, &seen);
     let mut failures = 0usize;
     for t in transitions(&s.gate_findings_open, &seen, now) {
         match t {
@@ -466,6 +498,46 @@ pub fn check(s: &mut super::state::ServerState, discovered: Result<Vec<(String, 
 mod tests {
     use super::*;
     use crate::vault::gate_integrity::GateExpectation;
+
+    fn seen(key: &str, status: &str) -> Observation {
+        Observation { key: key.into(), status: status.into(), found_sha256: None, plugin_id: None, detail: json!({}) }
+    }
+
+    #[test]
+    fn wired_and_verified_is_the_known_harness_list() {
+        let discovered = vec![
+            ("antigravity".to_string(), "/g/agy.py".to_string()),
+            ("claude-code".to_string(), "/g/cc_gate.py".to_string()),
+            ("claude-code".to_string(), "/g/cc_deliver.py".to_string()),
+            ("codex".to_string(), "/g/codex.py".to_string()),
+            ("kimi-code".to_string(), "/g/kimi.py".to_string()),
+            (ENGINE_PLUGIN_ID.to_string(), "/g/core.py".to_string()),
+        ];
+        let pass = vec![
+            seen("/g/agy.py", "verified"),
+            seen("/g/cc_gate.py", "verified"),
+            seen("/g/cc_deliver.py", "verified"),
+            seen("/g/codex.py", "modified"),
+            seen("/g/kimi.py", "unratified"),
+            seen("/g/core.py", "verified"),
+        ];
+        // A member that never acted is listed; the engine and the two failed gates are not.
+        assert_eq!(wired_verified_members(&discovered, &pass), vec!["antigravity", "claude-code"]);
+        // One bad file out of two takes the member off the list.
+        let mut one_bad = pass.clone();
+        one_bad[2] = seen("/g/cc_deliver.py", "missing");
+        assert_eq!(wired_verified_members(&discovered, &one_bad), vec!["antigravity"]);
+        // No established gate set: nobody is known from gates.
+        assert!(wired_verified_members(&[], &[seen(COVERAGE_KEY, "unknown")]).is_empty());
+        // Nova, #1783 finding 1: every shim verified but the SHARED ENGINE modified. The engine
+        // decides for every member, so no member's gate is verified, and nobody is listed.
+        let mut engine_bad = pass.clone();
+        engine_bad[5] = seen("/g/core.py", "modified");
+        assert!(wired_verified_members(&discovered, &engine_bad).is_empty(),
+                "a modified engine must not leave quiet 'verified' chips");
+        engine_bad[5] = seen("/g/core.py", "missing");
+        assert!(wired_verified_members(&discovered, &engine_bad).is_empty());
+    }
 
     fn gate(dir: impl AsRef<Path>, name: &str, body: &str) -> String {
         let p = dir.as_ref().join(name);
@@ -545,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn shared_engine_paths_dedupe_realpaths_and_reject_external_targets() {
         let dir = tempfile::tempdir().unwrap();
         let shim = gate(&dir, "shim.py", "shim");
@@ -581,6 +654,7 @@ mod tests {
     /// manifest records `shared/<file>`. A redeploy or a rollback repoints the link, so the row
     /// must stay keyed on the stable path or the ratified build reads green forever.
     #[test]
+    #[cfg(unix)]
     fn a_repointed_shared_link_reads_modified_on_the_stable_path() {
         let dir = tempfile::tempdir().unwrap();
         let shim = gate(&dir, "shim.py", "shim");

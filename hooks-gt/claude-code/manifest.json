@@ -7,7 +7,7 @@
   "files": [
     {
       "path": "hooks/disposition_deliver.py",
-      "sha256": "d86f39b2399ccedab559f38e3410ecf26dc0e2e69fc9d40501691cb988a77b61",
+      "sha256": "810a6efc81314955499bf6513d21b5efa386eb0a1ca119fadaa68d6348d7cdfe",
       "source": "plugins/claude-code/hooks/disposition_deliver.py"
     },
     {
@@ -33,7 +33,7 @@
   ],
   "engine": {
     "unit": "_shared",
-    "gt_version": "f0323fdd3428615aa1847b6b857f49d8ff97694ac2150118da518807cf00ceff",
+    "gt_version": "2c69c5f5055ea648faa5c8c2cda11b6d7a83fd3aa64edd6ad3c9708c9bbe3b47",
     "files": [
       {
         "path": "hestia_gate_core.py",
@@ -41,11 +41,11 @@
       },
       {
         "path": "hestia_gate_mechanism.py",
-        "sha256": "d91f805f4850680e79774333076f1a4121a35028d30f9348770da308d6da7009"
+        "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402"
       },
       {
         "path": "hestia_governance_closure.py",
-        "sha256": "4ad54a4959cd63ebad1b4bab68592f1a7aaf806baa537486b37ed89a0e0e3178"
+        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
       },
       {
         "path": "hestia_shell_classifier.py",
@@ -53,11 +53,11 @@
       },
       {
         "path": "hestia_single_gate.py",
-        "sha256": "bd077c69b1872bd5b3d212c19d4b5a9f745186e030cf6ca98fb91a7d197b6e92"
+        "sha256": "6ceee6a862bebc4d158d8c2b4a9e879293953b0987c0ae39e35a6b460aa765fa"
       },
       {
         "path": "hestia_witness_core.py",
-        "sha256": "2fd701a53ffca696d39e305a44b810515ae4195e42300216c028afac86a6bba1"
+        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
       }
     ]
   },
@@ -78,5 +78,5 @@
       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
     }
   ],
-  "gt_version": "df0aab0117b4f314346c5a6b0186c806e9e75b952304f0d4d30ea0fa53274301"
+  "gt_version": "366853026a282dfc9343505c3e78a170dff79af31ec2ad1099d6c36b3c4c0dfb"
 }

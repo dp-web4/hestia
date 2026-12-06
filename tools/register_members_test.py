@@ -7,7 +7,8 @@ no codex act ever reached the chain. Case A reproduces that file shape and asser
 adds exactly the missing hook, that install-members.sh's own line-scan reader then SEES it, and
 that a second run changes nothing. The rest are the ways this could go wrong quietly: a harness
 that is not here must not be minted a registration (#1130), an unrendered placeholder must
-refuse, a broken result must restore, and DRY_RUN must write nothing.
+refuse, a prepared write must re-check its source before it commits, a broken result must restore,
+and DRY_RUN must write nothing.
 
 Run: python3 tools/register_members_test.py   (bare; exit 1 on failure; pytest-collectable)
 """
@@ -22,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -2188,7 +2190,696 @@ def test_shipped_member_templates_register_the_mesh_pair_pinned():
             assert (REPO / "plugins" / "member-mesh" / b).is_file(), b
 
 
+def _desired_targets(tmp: Path, plugins: Path, member: str) -> list[str]:
+    spec = json.loads((plugins / member / "expects.json").read_text())["install"]
+    template = json.loads((plugins / member / "hooks" / "hooks.json").read_text())
+    loaded = RM._load(member, spec, template, str(tmp), env={"HESTIA_HOME": _hh(tmp)},
+                      source=str(plugins / member))
+    assert isinstance(loaded, RM.Loaded), loaded
+    desired = {os.path.normpath(d.target) for d in loaded.desired if d.target}
+    return sorted({os.path.normpath(r.target)
+                   for r in RM.index_hooks(loaded.hooks, loaded.layout == "flat")
+                   if r.target and os.path.normpath(r.target) in desired})
+
+
+def _remove(tmp: Path, plugins: Path, member: str, targets: list[str],
+            env: dict | None = None) -> subprocess.CompletedProcess:
+    args = ["--remove", "--member", member, "--json"]
+    for target in targets:
+        args += ["--owned-target", target]
+    return _run(tmp, plugins, *args, env=env)
+
+
+def test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        data = json.loads(cfg.read_text())
+        foreign = {"type": "command", "command": "node /elsewhere/foreign.js", "timeout": 17}
+        data["hooks"]["PreToolUse"].append({"matcher": "Read", "hooks": [foreign]})
+        data["unrelated"] = {"keep": [1, 2, 3]}
+        cfg.write_text(json.dumps(data, indent=2) + "\n")
+        before = cfg.read_text()
+        targets = _desired_targets(tmp, plugins, "claude-code")
+        r = _remove(tmp, plugins, "claude-code", targets)
+        result = json.loads(r.stdout)
+        assert r.returncode == 0 and result["status"] == "unregistered", (r.returncode, r.stdout)
+        assert result["hooks_removed"] > len(targets), "repeated events must each lose their owned entry"
+        after = json.loads(cfg.read_text())
+        assert after["unrelated"] == {"keep": [1, 2, 3]}
+        assert foreign in after["hooks"]["PreToolUse"][-1]["hooks"]
+        remaining = {os.path.normpath(reg.target) for reg in RM.index_hooks(after["hooks"], False)
+                     if reg.target}
+        assert not remaining.intersection(map(os.path.normpath, targets)), remaining
+        assert Path(result["backup"]).read_text() == before
+
+
+def test_unregistration_refuses_a_named_target_the_template_does_not_own():
+    """`--owned-target` is a claim, and the registrar checks it against its own ownership rule. A
+    FOREIGN line named as owned (a wrong inventory, a hand-typed call) refuses the whole removal:
+    the foreign line stays, the owned lines stay, and no backup is written."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        data = json.loads(cfg.read_text())
+        # same basename as the gate, outside dest: exactly what the reconciler calls FOREIGN
+        foreign_gate = str(tmp / ".claude" / "elsewhere" / "pre_tool_use.py")
+        data["hooks"]["PreToolUse"].append({"matcher": "Read", "hooks": [
+            {"type": "command", "command": f"python3 {foreign_gate}", "timeout": 17},
+            {"type": "command", "command": "node /elsewhere/foreign.js", "timeout": 17}]})
+        cfg.write_text(json.dumps(data, indent=2) + "\n")
+        before = cfg.read_text()
+        owned = _desired_targets(tmp, plugins, "claude-code")
+        for named in ([foreign_gate], ["/elsewhere/foreign.js"], owned + [foreign_gate]):
+            r = _remove(tmp, plugins, "claude-code", named)
+            result = json.loads(r.stdout)
+            assert r.returncode == 7 and result["status"] == "refused", (named, r.returncode, r.stdout)
+            assert result["hooks_removed"] == 0 and "FOREIGN" in result["error"], result
+            assert cfg.read_text() == before, f"a refused removal wrote the config ({named})"
+        assert not list(cfg.parent.glob(".settings.json.hestia-unregister.*")), "a refusal left a backup"
+        # control: the owned targets alone are still removable, and the foreign gate line survives
+        r = _remove(tmp, plugins, "claude-code", owned)
+        assert r.returncode == 0 and json.loads(r.stdout)["status"] == "unregistered", r.stdout
+        assert foreign_gate in cfg.read_text() and "foreign.js" in cfg.read_text()
+
+
+def test_unregistration_proves_nested_and_flat_toml_and_preserves_foreign_hooks():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        for member, files in (("codex", ("pre_tool_use.py", "observe.sh", "witness.py", "hydrate.sh")),
+                              ("kimi", ("pre_tool_use.py", "observe.sh", "witness.py", "hydrate.sh"))):
+            plugins = _plugins(tmp, (member,))
+            _install(tmp, member, *files, *_MESH_FILES)
+            cfg = tmp.joinpath(*DEST[member]).parent / ("config.toml" if member != "claude-code" else "settings.json")
+            if member == "codex":
+                cfg.write_text(CODEX_TOML)
+            else:
+                cfg.write_text(KIMI_TOML.replace("/HOME", str(tmp))
+                               + '\n[[hooks]]\nevent = "PreToolUse"\ncommand = "/elsewhere/other.py"\n')
+            assert _run(tmp, plugins, "--member", member).returncode == 0, (member, cfg.read_text())
+            before = cfg.read_text()
+            targets = _desired_targets(tmp, plugins, member)
+            r = _remove(tmp, plugins, member, targets)
+            result = json.loads(r.stdout)
+            assert r.returncode == 0 and result["status"] == "unregistered", (member, r.stdout)
+            import tomllib
+            document = tomllib.loads(cfg.read_text())
+            layout = "flat" if member == "kimi" else "toml"
+            hooks = document.get("hooks", [] if layout == "flat" else {})
+            remaining = {os.path.normpath(reg.target)
+                         for reg in RM.index_hooks(hooks, layout == "flat") if reg.target}
+            assert not remaining.intersection(map(os.path.normpath, targets)), (member, remaining)
+            if member == "codex":
+                assert document["approval_policy"] == "on-request"
+                assert document["sandbox_mode"] == "workspace-write"
+                assert "state" in document["hooks"], "the non-hook TOML state must survive"
+                assert "observe.sh" in cfg.read_text(), "the foreign original observe line stays"
+            else:
+                assert "other.py" in cfg.read_text(), "the foreign flat hook stays"
+            assert Path(result["backup"]).read_text() == before
+
+
+def test_unregistration_refuses_a_stale_target_set_and_dry_run_writes_nothing():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("codex",))
+        _install(tmp, "codex", "pre_tool_use.py", "observe.sh", "witness.py", "hydrate.sh", *_MESH_FILES)
+        cfg = tmp / ".codex" / "config.toml"
+        cfg.write_text(CODEX_TOML)
+        assert _run(tmp, plugins, "--member", "codex").returncode == 0
+        before = cfg.read_text()
+        targets = _desired_targets(tmp, plugins, "codex")
+        r = _remove(tmp, plugins, "codex", targets + [str(tmp / "not-registered.py")])
+        assert r.returncode == 7 and json.loads(r.stdout)["status"] == "refused", (r.returncode, r.stdout)
+        assert cfg.read_text() == before
+        r = _remove(tmp, plugins, "codex", targets, env={"DRY_RUN": "1"})
+        result = json.loads(r.stdout)
+        assert r.returncode == 0 and result["dry_run"] is True, (r.returncode, r.stdout)
+        assert result["hooks_removed"] > 0 and result["backup"] is None
+        assert cfg.read_text() == before
+
+
+def test_unregistration_refuses_to_overwrite_an_intervening_edit_and_backup_keeps_bytes():
+    """A prepare/write interleaving must not lose an unrelated edit, and the exact-byte backup
+    includes the source's CRLF endings rather than a text-normalized copy."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        data = json.loads(cfg.read_text())
+        data["unrelated"] = {"keep": [1, 2, 3]}
+        original = (json.dumps(data, indent=2).replace("\n", "\r\n") + "\r\n").encode()
+        cfg.write_bytes(original)
+        targets = _desired_targets(tmp, plugins, "claude-code")
+        spec = json.loads((plugins / "claude-code" / "expects.json").read_text())["install"]
+        template = json.loads((plugins / "claude-code" / "hooks" / "hooks.json").read_text())
+        prepared = RM.prepare_unregistration(
+            "claude-code", spec, template, str(tmp), owned_targets=targets,
+            env={"HESTIA_HOME": _hh(tmp)}, source=str(plugins / "claude-code"))
+        assert isinstance(prepared, RM.Prepared), prepared
+
+        intervening_data = json.loads(original.decode("utf-8"))
+        intervening_data["concurrent_user_setting"] = True
+        intervening = (json.dumps(intervening_data, indent=2).replace("\n", "\r\n")
+                       + "\r\n").encode()
+        cfg.write_bytes(intervening)
+        refused = RM._commit_unregistration(prepared, False, lock_timeout=0.2)
+        assert refused["status"] == "refused", refused
+        assert refused["hooks_removed"] == 0 and "changed since the removal was prepared" in refused["error"]
+        assert refused["backup"] is None and cfg.read_bytes() == intervening
+        assert not list(cfg.parent.glob(".settings.json.hestia-unregister.*"))
+
+        r = _remove(tmp, plugins, "claude-code", targets)
+        removed = json.loads(r.stdout)
+        assert r.returncode == 0 and removed["status"] == "unregistered", (r.returncode, r.stdout)
+        after = json.loads(cfg.read_text())
+        assert after["concurrent_user_setting"] is True
+        remaining = {os.path.normpath(reg.target) for reg in RM.index_hooks(after["hooks"], False)
+                     if reg.target}
+        assert not remaining.intersection(map(os.path.normpath, targets)), remaining
+        backup = Path(removed["backup"]).read_bytes()
+        assert backup == intervening
+        assert b"\r\n" in backup
+
+
+def test_unregistration_lock_timeout_leaves_config_and_backup_untouched():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        before = cfg.read_bytes()
+        targets = _desired_targets(tmp, plugins, "claude-code")
+        spec = json.loads((plugins / "claude-code" / "expects.json").read_text())["install"]
+        template = json.loads((plugins / "claude-code" / "hooks" / "hooks.json").read_text())
+        prepared = RM.prepare_unregistration(
+            "claude-code", spec, template, str(tmp), owned_targets=targets,
+            env={"HESTIA_HOME": _hh(tmp)}, source=str(plugins / "claude-code"))
+        assert isinstance(prepared, RM.Prepared), prepared
+
+        ready = tmp / "registrar-lock-ready"
+        release = tmp / "registrar-lock-release"
+        child = """
+import pathlib
+import runpy
+import sys
+import time
+
+module = runpy.run_path(sys.argv[1])
+with module["_ConfigLock"](sys.argv[2], timeout=1.0):
+    pathlib.Path(sys.argv[3]).write_text("ready")
+    deadline = time.monotonic() + 5.0
+    while not pathlib.Path(sys.argv[4]).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child, str(SCRIPT), str(cfg), str(ready), str(release)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 2.0
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not ready.exists():
+                proc.terminate()
+                out, err = proc.communicate(timeout=2.0)
+                raise AssertionError(f"the lock holder did not start\n{out}{err}")
+            result = RM._commit_unregistration(prepared, False, lock_timeout=0.05)
+            assert result["status"] == "failed", result
+            assert "another registrar operation holds the config lock" in result["error"]
+            assert result["hooks_removed"] == 0 and result["backup"] is None
+            assert cfg.read_bytes() == before
+            assert not list(cfg.parent.glob(".settings.json.hestia-unregister.*"))
+        finally:
+            release.write_text("release")
+            try:
+                out, err = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, err = proc.communicate()
+                raise AssertionError(f"the lock holder did not exit\n{out}{err}")
+        assert proc.returncode == 0, out + err
+
+
+def _read_only(path: Path):
+    """Make `path` unwritable the way a ProtectHome=read-only sandbox makes the home (#1761), and give
+    it back. None when this process can write it anyway (root), so the caller skips rather than lies."""
+    mode = path.stat().st_mode
+    path.chmod(0o555)
+    probe = path / ".hestia-write-probe"
+    try:
+        probe.write_text("x")
+    except OSError:
+        return lambda: path.chmod(mode)
+    probe.unlink()
+    path.chmod(mode)
+    return None
+
+
+def test_an_unwritable_config_dir_is_a_refusal_with_json_and_the_shell_command_not_eof():
+    # #1761: the daemon's unwire runs this script under ProtectHome=read-only. The lock beside the
+    # config could not be created, the OSError escaped, and the daemon read EOF and reported the outcome
+    # as NOT known -- when nothing had been written.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        before = cfg.read_bytes()
+        targets = _desired_targets(tmp, plugins, "claude-code")
+        # On a read-only FILE SYSTEM (the sandbox) even an existing lock file cannot be opened for
+        # writing; in a 0555 directory an existing one still can. Remove it, so the lock is what fails.
+        lock = cfg.parent / (cfg.name + ".hestia-register.lock")
+        if lock.exists():
+            lock.unlink()
+        restore = _read_only(cfg.parent)
+        if restore is None:
+            print("      (skipped: this process can write a 0555 directory)")
+            return
+        try:
+            r = _remove(tmp, plugins, "claude-code", targets)
+        finally:
+            restore()
+        result = json.loads(r.stdout)  # an answer, never EOF
+        assert result["status"] == "refused", result
+        assert result["hooks_removed"] == 0 and result["backup"] is None, result
+        assert "cannot be written by this process" in result["error"], result["error"]
+        assert "nothing was written" in result["error"], result["error"]
+        assert "--remove --member claude-code" in result["error"], result["error"]
+        assert "Traceback" not in r.stderr, r.stderr
+        assert cfg.read_bytes() == before
+
+
+def test_an_unwritable_config_dir_refuses_a_registration_too():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        (tmp / ".claude").mkdir(exist_ok=True)
+        restore = _read_only(tmp / ".claude")
+        if restore is None:
+            print("      (skipped: this process can write a 0555 directory)")
+            return
+        try:
+            r = _run(tmp, plugins, "--member", "claude-code")
+        finally:
+            restore()
+        out = r.stdout + r.stderr
+        assert "Traceback" not in out, out
+        assert "cannot be written by this process" in out and "nothing was written" in out, out
+        assert not (tmp / ".claude" / "settings.json").exists()
+
+
+def test_an_oserror_after_the_write_says_the_file_changed():
+    # Only BEFORE the write is it "nothing was written". After it (a read-back or the unlock failing),
+    # the file did change, and the result must say so rather than reassure.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        _install(tmp, "claude-code", *_CC_FILES, *_MESH_FILES)
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        cfg = tmp / ".claude" / "settings.json"
+        before = cfg.read_bytes()
+        targets = _desired_targets(tmp, plugins, "claude-code")
+        spec = json.loads((plugins / "claude-code" / "expects.json").read_text())["install"]
+        template = json.loads((plugins / "claude-code" / "hooks" / "hooks.json").read_text())
+        prepared = RM.prepare_unregistration(
+            "claude-code", spec, template, str(tmp), owned_targets=targets,
+            env={"HESTIA_HOME": _hh(tmp)}, source=str(plugins / "claude-code"))
+        assert isinstance(prepared, RM.Prepared), prepared
+        original_exit = RM._ConfigLock.__exit__
+
+        def failing_exit(self, *exc):
+            original_exit(self, *exc)
+            raise OSError("unlock failed")
+        RM._ConfigLock.__exit__ = failing_exit
+        try:
+            result = RM._commit_unregistration(prepared, False)
+        finally:
+            RM._ConfigLock.__exit__ = original_exit
+        assert result["status"] == "failed", result
+        assert "WAS written" in result["error"], result["error"]
+        assert cfg.read_bytes() != before, "the removal did land"
+
+
+def test_an_unexpected_error_in_a_removal_still_answers_in_json():
+    import contextlib
+    import io
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, ("claude-code",))
+        original = RM.unregister_member
+
+        def boom(*a, **k):
+            raise RuntimeError("surprise")
+        RM.unregister_member = boom
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                RM.main(["--plugins", str(plugins), "--home", str(tmp), "--remove",
+                         "--member", "claude-code", "--json"])
+        finally:
+            RM.unregister_member = original
+        result = json.loads(buf.getvalue().strip().splitlines()[-1])
+        assert result["status"] == "failed" and result["member"] == "claude-code", result
+        assert "RuntimeError: surprise" in result["error"] and "NOT known" in result["error"], result
+
+
+
+# ---- HESTIA_HOOKS_ROOT: gate entry files in a directory the member's account cannot write (#1763) ----
+_ROOT_TPL = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command",
+              "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/pre_tool_use.py", "timeout": 15}]}],
+                       "PostToolUse": [{"matcher": ".*", "hooks": [{"type": "command",
+              "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/witness.py", "timeout": 10}]}]}}
+
+
+def _hooks_root_fixture(tmp: Path):
+    plugins = _plugins(tmp)
+    (plugins / "claude-code" / "hooks" / "hooks.json").write_text(json.dumps(_ROOT_TPL))
+    cfg = tmp / ".claude" / "settings.json"
+    cfg.parent.mkdir()
+    root = tmp / "opt" / "hestia" / "hooks"
+    root.mkdir(parents=True)
+    return plugins, cfg, root
+
+
+def _root_install(root: Path, member: str, *bases: str) -> Path:
+    """Stand in for the ROOT-run install: the files land under <root>/<member>."""
+    d = root / member
+    d.mkdir(parents=True, exist_ok=True)
+    for b in bases:
+        (d / b).write_text(f"# installed {b}\n")
+    return d
+
+
+def _commands(cfg: Path, event: str) -> list[str]:
+    return [h["command"] for g in json.loads(cfg.read_text()).get("hooks", {}).get(event, []) for h in g["hooks"]]
+
+
+class _Ran:
+    def __init__(self, returncode, stdout):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, ""
+
+
+def _run_rooted(tmp: Path, plugins: Path, root: Path, *args: str, protected: bool = True) -> _Ran:
+    """The registrar IN PROCESS with HESTIA_HOOKS_ROOT set. A test cannot make a root-owned
+    directory, so `protected=True` answers the one question that needs root -- can the account
+    modify this path? -- with NO. `protected=False` leaves the real check in place, and in a temp
+    directory this user owns it must refuse."""
+    import contextlib
+    import io
+    env = {k: v for k, v in os.environ.items() if k not in ("DRY_RUN", "HESTIA_WORKSPACE")}
+    env.update({"HESTIA_HOME": _hh(tmp), "HESTIA_HOOKS_ROOT": str(root)})
+    old_env, old_check = RM.ENV, RM._account_can_modify
+    RM.ENV = env
+    if protected:
+        RM._account_can_modify = lambda path, uid: False
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = RM.main(["--plugins", str(plugins), "--home", str(tmp), *args])
+    finally:
+        RM.ENV, RM._account_can_modify = old_env, old_check
+    return _Ran(rc, buf.getvalue())
+
+
+def test_hooks_root_moves_an_owned_gate_line_and_leaves_exactly_one_gate():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        r0 = _run(tmp, plugins, "--member", "claude-code")
+        assert r0.returncode == 0, r0.stdout + r0.stderr
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        # ONE gate, at the root. A move that left the old line would register two gates, and the
+        # one in the account's own home is the one the account can replace.
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")], _commands(cfg, "PreToolUse")
+        assert _commands(cfg, "PostToolUse") == ["python3 " + str(new / "witness.py")]
+        assert "REWROTE claude-code: PreToolUse/pre_tool_use.py" in r.stdout, r.stdout
+        before = cfg.read_bytes()
+        r2 = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r2.returncode == 0 and "ok    claude-code" in r2.stdout and cfg.read_bytes() == before, r2.stdout
+
+
+def test_hooks_root_keeps_a_working_legacy_gate_until_the_root_file_is_installed():
+    # #1779 review P1 (Nova, mcnugget-claude): the root is set BEFORE the root-run install. The
+    # first version rewrote the one working gate to a file that did not exist, and a harness that
+    # treats a hook that cannot start as non-blocking then runs the act ungoverned.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        before = cfg.read_bytes()
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert cfg.read_bytes() == before, "the working registration was edited before its target existed"
+        for cmd in _commands(cfg, "PreToolUse") + _commands(cfg, "PostToolUse"):
+            assert os.path.isfile(cmd.split()[-1]), f"a registered hook points at a missing file: {cmd}"
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
+        assert r.returncode != 0 and "PENDING claude-code: PreToolUse/pre_tool_use.py stays at" in r.stdout, r.stdout
+        assert "pending claude-code" in r.stdout or "PENDING" in r.stdout
+        # ...and the move happens on the run after the install.
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r2 = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r2.returncode == 0, r2.stdout
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")]
+
+
+def test_hooks_root_moves_one_hook_and_keeps_the_other_when_only_one_file_is_installed():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        new = _root_install(root, "claude-code", "pre_tool_use.py")          # witness.py not yet
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")]
+        assert _commands(cfg, "PostToolUse") == ["python3 " + str(legacy / "witness.py")], r.stdout
+        assert "PENDING claude-code: PostToolUse/witness.py stays at" in r.stdout, r.stdout
+
+
+def test_hooks_root_registers_a_fresh_account_under_the_root_only():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")]
+        assert not (tmp / ".claude" / "hooks").exists(), "the declared dest is not used under a root"
+
+
+def test_hooks_root_never_registers_a_missing_gate_and_never_creates_the_directory():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")   # only the LEGACY files exist
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert json.loads(cfg.read_text()).get("hooks", {}).get("PreToolUse", []) == [], cfg.read_text()
+        assert "REGISTERED claude-code: PreToolUse/pre_tool_use.py" not in r.stdout, r.stdout
+        assert str(root / "claude-code" / "pre_tool_use.py") in r.stdout and "PENDING" in r.stdout, r.stdout
+        # #1779 review P2: a registrar that could create <root>/<member> is the proof the account
+        # can write there. It is the root-run install's to make.
+        assert not (root / "claude-code").exists()
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r2 = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r2.returncode == 0 and _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")], r2.stdout
+
+
+def test_hooks_root_the_account_can_write_is_refused_and_nothing_changes():
+    # #1779 review P2, with the REAL check: this temp root is owned by the user running the test,
+    # who also owns the harness config. That is exactly a root that protects nothing.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        before = cfg.read_bytes()
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code", protected=False)
+        assert r.returncode != 0 and "is not out of this account's reach" in r.stdout, r.stdout
+        assert cfg.read_bytes() == before
+        # the subprocess path agrees (no in-process seam involved)
+        r2 = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": str(root)})
+        assert r2.returncode != 0 and "is not out of this account's reach" in r2.stdout + r2.stderr
+        assert cfg.read_bytes() == before
+
+
+def test_hooks_root_protection_reads_ownership_mode_and_every_ancestor():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        me, other = os.geteuid(), os.geteuid() + 12345
+        root = tmp / "opt" / "hestia" / "hooks"
+        dest = root / "claude-code"
+        dest.mkdir(parents=True)
+        gate = dest / "pre_tool_use.py"
+        gate.write_text("#\n")
+        for p in (tmp / "opt" / "hestia", root, dest):
+            os.chmod(p, 0o755)
+        os.chmod(gate, 0o644)
+        # Owned by someone else (as seen from `other`), no group/other write: out of reach.
+        assert RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], other) == []
+        # The owner can always change it.
+        assert str(gate) in RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], me)
+        # Group- or other-writable is within reach whoever owns it, at ANY level.
+        os.chmod(root, 0o775)
+        assert RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], other) == [str(root)]
+        os.chmod(root, 0o755)
+        os.chmod(tmp / "opt" / "hestia", 0o757)       # the root's PARENT: rename `hooks` away
+        assert RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], other) == [str(tmp / "opt" / "hestia")]
+        os.chmod(tmp / "opt" / "hestia", 0o755)
+        # A path that does not exist yet is answered for by its nearest existing ancestor.
+        missing = root / "codex"
+        os.chmod(root, 0o777)
+        assert RM.hooks_root_unprotected(str(root), str(missing), [str(missing / "x.py")], other) == [str(root)]
+
+
+def test_hooks_root_leaves_a_foreign_gate_line_foreign():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        foreign = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+            {"type": "command", "command": "python3 /somewhere/else/pre_tool_use.py", "timeout": 15}]}]}}
+        cfg.write_text(json.dumps(foreign))
+        _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert _commands(cfg, "PreToolUse") == ["python3 /somewhere/else/pre_tool_use.py"]
+        assert "FOREIGN claude-code: PreToolUse/pre_tool_use.py is registered at /somewhere/else/pre_tool_use.py" in r.stdout, r.stdout
+
+
+def test_hooks_root_removal_takes_out_a_legacy_line_even_under_an_unprotected_root():
+    # #1779 review: a legacy line must stay removable with the root set, and a host whose root
+    # is misconfigured must still be able to unregister (removal skips the protection check).
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        targets = [str(legacy / "pre_tool_use.py"), str(legacy / "witness.py")]
+        r = _remove(tmp, plugins, "claude-code", targets, env={"HESTIA_HOOKS_ROOT": str(root)})
+        result = json.loads(r.stdout)
+        assert r.returncode == 0 and result["status"] == "unregistered", (r.returncode, r.stdout, r.stderr)
+        assert _commands(cfg, "PreToolUse") == [] and _commands(cfg, "PostToolUse") == [], cfg.read_text()
+
+
+def test_hooks_root_must_be_absolute_and_unset_changes_nothing():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": "opt/hooks"})
+        assert r.returncode != 0 and "HESTIA_HOOKS_ROOT" in r.stdout + r.stderr, r.stdout + r.stderr
+        assert cfg.read_text() == "{}"
+        r2 = _run(tmp, plugins, "--member", "claude-code", env={"HESTIA_HOOKS_ROOT": None})
+        assert r2.returncode == 0, r2.stdout + r2.stderr
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
+
+
+_ROOT_TPL_FAIL = {"hooks": {**_ROOT_TPL["hooks"],
+                            "PostToolUseFailure": [{"matcher": ".*", "hooks": [{"type": "command",
+              "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/witness.py", "timeout": 10}]}]}}
+
+
+def test_hooks_root_first_migration_registers_every_required_witness():
+    # Review of #1779 (Nova): with a legacy PreToolUse + PostToolUse registration and a template that
+    # also wants PostToolUseFailure, the first rooted run counted only the NEW root target as ours,
+    # read its own legacy success witness as FOREIGN, printed UNCOVERED and left the failure witness
+    # out until a second run. One run must register all three, at the root.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        legacy = _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        r0 = _run(tmp, plugins, "--member", "claude-code")
+        assert r0.returncode == 0, r0.stdout + r0.stderr
+        assert _commands(cfg, "PostToolUse") == ["python3 " + str(legacy / "witness.py")]
+        assert "PostToolUseFailure" not in json.loads(cfg.read_text())["hooks"]
+        (plugins / "claude-code" / "hooks" / "hooks.json").write_text(json.dumps(_ROOT_TPL_FAIL))
+        new = _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        assert "UNCOVERED" not in r.stdout, r.stdout
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(new / "pre_tool_use.py")], cfg.read_text()
+        assert _commands(cfg, "PostToolUse") == ["python3 " + str(new / "witness.py")], cfg.read_text()
+        assert _commands(cfg, "PostToolUseFailure") == ["python3 " + str(new / "witness.py")], cfg.read_text()
+
+
+def test_hooks_root_a_genuinely_foreign_witness_still_leaves_the_failure_gap_visible():
+    # Control for the test above: a success witness outside both the root and the declared dest is
+    # foreign, and the rooted run must still say UNCOVERED rather than split the outcome lifecycle.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        (plugins / "claude-code" / "hooks" / "hooks.json").write_text(json.dumps(_ROOT_TPL_FAIL))
+        cfg.write_text(json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "python3 /opt/foreign/witness.py", "timeout": 10}]}]}}))
+        _root_install(root, "claude-code", "pre_tool_use.py", "witness.py")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        assert "UNCOVERED claude-code: PostToolUseFailure/witness.py" in r.stdout, r.stdout
+        assert "PostToolUseFailure" not in json.loads(cfg.read_text())["hooks"]
+
+
+def test_hooks_root_default_removal_takes_the_registered_legacy_lines():
+    # Review of #1779 (Nova): with a legacy-only registration and HESTIA_HOOKS_ROOT set, removal
+    # with no --owned-target selected the template's root targets (not registered) and refused
+    # (exit 7, nothing removed). With no list named it takes every owned line registered now.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        r = _run(tmp, plugins, "--remove", "--member", "claude-code", "--json",
+                 env={"HESTIA_HOOKS_ROOT": str(root)})
+        result = json.loads(r.stdout)
+        assert r.returncode == 0 and result["status"] == "unregistered", (r.returncode, r.stdout, r.stderr)
+        assert result["hooks_removed"] == 2, result
+        assert _commands(cfg, "PreToolUse") == [] and _commands(cfg, "PostToolUse") == [], cfg.read_text()
+
+
+def test_hooks_root_an_explicit_stale_target_list_still_refuses():
+    # Control: an EXPLICIT --owned-target list keeps the strict stale-inventory check. Naming the
+    # (owned but unregistered) root target refuses and writes nothing.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        cfg.write_text("{}")
+        _install(tmp, "claude-code", "pre_tool_use.py", "witness.py")
+        assert _run(tmp, plugins, "--member", "claude-code").returncode == 0
+        before = cfg.read_bytes()
+        stale = [str(root / "claude-code" / "pre_tool_use.py")]
+        r = _remove(tmp, plugins, "claude-code", stale, env={"HESTIA_HOOKS_ROOT": str(root)})
+        assert r.returncode == 7, (r.returncode, r.stdout, r.stderr)
+        assert json.loads(r.stdout)["status"] == "refused", r.stdout
+        assert cfg.read_bytes() == before
+
 TESTS = [
+    test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes,
+    test_unregistration_refuses_a_named_target_the_template_does_not_own,
+    test_unregistration_proves_nested_and_flat_toml_and_preserves_foreign_hooks,
+    test_unregistration_refuses_a_stale_target_set_and_dry_run_writes_nothing,
+    test_unregistration_refuses_to_overwrite_an_intervening_edit_and_backup_keeps_bytes,
+    test_unregistration_lock_timeout_leaves_config_and_backup_untouched,
     test_thor_case_registers_only_the_missing_witness,
     test_kimi_flat_layout_registers_the_failure_witness_and_reconciles_owned_lines,
     test_ensure_adds_the_feature_flag_when_absent,
@@ -2252,6 +2943,24 @@ TESTS = [
     test_shipped_claude_template_registers_the_disposition_reader,
     test_the_reconcile_adds_the_disposition_reader_to_a_host_that_lacks_it,
     test_shipped_member_templates_register_the_mesh_pair_pinned,
+    test_an_unwritable_config_dir_is_a_refusal_with_json_and_the_shell_command_not_eof,
+    test_an_unwritable_config_dir_refuses_a_registration_too,
+    test_an_oserror_after_the_write_says_the_file_changed,
+    test_an_unexpected_error_in_a_removal_still_answers_in_json,
+    test_hooks_root_moves_an_owned_gate_line_and_leaves_exactly_one_gate,
+    test_hooks_root_keeps_a_working_legacy_gate_until_the_root_file_is_installed,
+    test_hooks_root_moves_one_hook_and_keeps_the_other_when_only_one_file_is_installed,
+    test_hooks_root_registers_a_fresh_account_under_the_root_only,
+    test_hooks_root_never_registers_a_missing_gate_and_never_creates_the_directory,
+    test_hooks_root_the_account_can_write_is_refused_and_nothing_changes,
+    test_hooks_root_protection_reads_ownership_mode_and_every_ancestor,
+    test_hooks_root_leaves_a_foreign_gate_line_foreign,
+    test_hooks_root_removal_takes_out_a_legacy_line_even_under_an_unprotected_root,
+    test_hooks_root_must_be_absolute_and_unset_changes_nothing,
+    test_hooks_root_first_migration_registers_every_required_witness,
+    test_hooks_root_a_genuinely_foreign_witness_still_leaves_the_failure_gap_visible,
+    test_hooks_root_default_removal_takes_the_registered_legacy_lines,
+    test_hooks_root_an_explicit_stale_target_list_still_refuses,
 ]
 
 if __name__ == "__main__":
