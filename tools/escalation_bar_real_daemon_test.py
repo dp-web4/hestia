@@ -149,9 +149,10 @@ def test_every_seat_records_two_factors_for_its_own_entry_whatever_the_spelling(
                 ("summary-cut", "Bash", {"command": f"cp {long_src} {dest}/{base}"}, None),
             ]
             for n, (label, tool, ti, cwd) in enumerate(forms, start=60):
-                ev = sb.native(seat, tool, ti, n=n)
-                if cwd:
-                    ev["cwd"] = cwd
+                # The directory in each harness's OWN shape (sb.native): a top-level `cwd` for most,
+                # `workspacePaths` for antigravity, whose shim never reads a `cwd` key -- set on top
+                # of the native event, it reached antigravity as no directory at all (#1754).
+                ev = sb.native(seat, tool, ti, n=n, cwd=cwd)
                 rec = open_and_read(seat, home, ev, label)
                 check(f"{seat}-{label}-bar", rec.get("bar") == "sovereign_plus_peer", rec)
                 check(f"{seat}-{label}-resolved-target", want in (rec.get("resolved_targets") or []),

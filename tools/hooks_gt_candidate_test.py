@@ -209,6 +209,29 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "")
                 self.assertEqual(json.loads(err.getvalue())["unresolved_targets"], [command])
 
+    def test_a_literal_printf_verdict_tail_resolves_and_nothing_looser(self):
+        """#1754: antigravity's gate ends `|| printf '%s' '<deny JSON>'`, its witness `; printf '%s' '{}'`.
+        A single-quoted literal names no file; any other tail is still unknown syntax."""
+        wanted = {"beta/hooks/worker.py": "0" * 64}
+        base = "HESTIA_HOME=@HESTIA_HOME@ python3 @HESTIA_PLUGIN_ROOT@/beta/hooks/worker.py"
+        for tail in (" || printf '%s' '{\"decision\":\"deny\",\"reason\":\"x\"}'", "; printf '%s' '{}'"):
+            with self.subTest(tail=tail):
+                self.assertEqual(
+                    c.command_targets({"hooks": {"PreToolUse": [{"command": base + tail}]}}, wanted),
+                    ["beta/hooks/worker.py"])
+        for tail in (
+            # a double-quoted or unquoted argument can expand
+            ' || printf \'%s\' "$HOME"', " || printf '%s' $X",
+            # a substitution, another format, another program, a second command, a pipe
+            " || printf '%s' '$(id)' $(id)", " || printf '%b' 'x'", " || echo 'x'",
+            " || printf '%s' 'x'; rm f", " | printf '%s' 'x'", " && printf '%s' 'x'",
+        ):
+            command = base + tail
+            with self.subTest(tail=tail):
+                with self.assertRaises(c.CandidateError) as caught:
+                    c.command_targets({"hooks": {"PreToolUse": [{"command": command}]}}, wanted)
+                self.assertEqual(caught.exception.unresolved_targets, [command])
+
     def test_member_mesh_lines_resolve_only_to_a_required_runtime_file(self):
         """#1373: a mesh line names <member>/hooks/<file>; it resolves to the required member-mesh/<file> and
         nothing looser. The pin must be a literal id."""
