@@ -285,19 +285,26 @@ def render_command(cmd: str, member: str, dest: str, env=None, *, default_role=N
     return cmd
 
 
+#: Shell separators that can be written flush against a path: `witness.py; printf '{}'`.
+#: A whitespace split leaves them ON the token (#1815): antigravity's witness line made the
+#: target `witness.py;`, a file that never exists, so the witness was planned under one name,
+#: installed under none, and PENDING on every deploy. install-members.sh's reader strips the
+#: same set; the two must agree or a registered hook's file is never refreshed.
+_SHELL_TAIL = ";&|"
+
+
 def target_basename(cmd: str) -> str | None:
     """The installer's rule: the target is the token that is an absolute path."""
-    for tok in cmd.split():
-        if tok.startswith("/"):
-            return os.path.basename(tok)
-    return None
+    p = target_path(cmd)
+    return os.path.basename(p) if p else None
 
 
 def target_path(cmd: str) -> str | None:
-    """The installer's rule, the whole path: the first token that is an absolute path."""
+    """The installer's rule, the whole path: the first token that is an absolute path, with any
+    shell separator written flush against it (`/x/witness.py;`) dropped."""
     for tok in cmd.split():
         if tok.startswith("/"):
-            return tok
+            return tok.rstrip(_SHELL_TAIL)
     return None
 
 

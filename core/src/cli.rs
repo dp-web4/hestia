@@ -197,6 +197,24 @@ enum Command {
         key: PathBuf,
     },
 
+    /// Chain signing on a LEGACY (unsigned) witness chain (#339, #1322): `status` reports what
+    /// an activation would do and changes nothing; `activate` starts signing from the next
+    /// row, keeping the unsigned prefix as it is. Activation is IRREVERSIBLE and is signed per
+    /// act by the operator key(s), against the running daemon.
+    ChainSigning {
+        #[command(subcommand)]
+        cmd: ChainSigningCmd,
+
+        /// Daemon URL
+        #[arg(long, default_value = "http://127.0.0.1:7711", global = true)]
+        endpoint: String,
+
+        /// Operator credential file (JSON `{lct_id, secret_key_hex}`), as for `member`. Given
+        /// before the subcommand (`hestia chain-signing --key K status`) or via the environment.
+        #[arg(long, env = "HESTIA_OPERATOR_KEY")]
+        key: PathBuf,
+    },
+
     /// Channel sends (#1344, shadow): bind a member's channel, list the outbox, and mark a
     /// send answered. Operator-signed, like `member`.
     Channel {
@@ -361,6 +379,39 @@ enum GateCmd {
         /// evidence)
         #[arg(long)]
         argument: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ChainSigningCmd {
+    /// The dry run: the chain's signing state, the prefix length, the head hash, the witness
+    /// key, the quorum the law requires, and whether an activation would proceed. Read-only.
+    Status {
+        /// Print the daemon's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Activate chain signing: the next row appended is the activation row, the first signed
+    /// row, recording where the unsigned prefix ended. IRREVERSIBLE: there is no deactivation,
+    /// and from then on the daemon will not start without its witness key. The prefix stays
+    /// unsigned and is NOT authenticated by this act. Take a verified backup first.
+    Activate {
+        /// The chain id `status` reported (the chain you decided to activate).
+        #[arg(long)]
+        confirm_chain_id: String,
+        /// The chain length `status` reported. The chain may have grown; it must not be shorter.
+        #[arg(long)]
+        min_prefix_len: u64,
+        /// Why (recorded in the activation row).
+        #[arg(long)]
+        reason: String,
+        /// A further operator's credential file, once per co-signer, when the law's
+        /// irreversible quorum needs more than one distinct operator.
+        #[arg(long = "cosign-key", value_name = "FILE")]
+        cosign_key: Vec<PathBuf>,
+        /// You state that a backup of the hestia home exists and has been verified.
+        #[arg(long)]
+        backup_verified: bool,
     },
 }
 
@@ -1376,6 +1427,22 @@ pub fn run() -> AnyResult<()> {
                 }
             }
         }
+        Command::ChainSigning { cmd, endpoint, key } => match cmd {
+            ChainSigningCmd::Status { json } => hestia::chain_signing_cli::status(&endpoint, &key, json),
+            ChainSigningCmd::Activate { confirm_chain_id, min_prefix_len, reason, cosign_key, backup_verified } => {
+                let answer = hestia::chain_signing_cli::activate(&hestia::chain_signing_cli::ActivateArgs {
+                    endpoint: &endpoint,
+                    key_path: &key,
+                    cosign_keys: &cosign_key,
+                    reason: &reason,
+                    confirm_chain_id: &confirm_chain_id,
+                    min_prefix_len,
+                    backup_verified,
+                })?;
+                hestia::chain_signing_cli::report(&answer);
+                Ok(())
+            }
+        },
         Command::Channel { cmd, endpoint, key } => match cmd {
             ChannelCmd::Answer { outbox_id } => hestia::member_cli::channel_answer(&endpoint, &key, outbox_id),
             ChannelCmd::Bind { member, channel_id, recipient_class, address, adapter, reason } => {
@@ -5329,7 +5396,7 @@ fn open_witnessed_chain(
             {
                 eprintln!(
                     "WARNING: witness chain is legacy unsigned; signing is not activated \
-                     (pending migration decision, #1322), rows from this pass will be UNSIGNED"
+                     (see `hestia chain-signing status`), rows from this pass will be UNSIGNED"
                 );
             }
         }
