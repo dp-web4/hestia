@@ -27,7 +27,7 @@
     },
     {
       "path": "hestia_single_gate.py",
-      "sha256": "a2d41618af550eb33293be2a79914cd0f569f8e8d2861abaad83ca5d44f9fbe7",
+      "sha256": "7a5b7e7fc05cd28dba1d4066d0ea9089367f771fb25a6188b428ce1f7ceb3448",
       "source": "plugins/_shared/hestia_single_gate.py"
     },
     {
@@ -38,5 +38,5 @@
   ],
   "engine": null,
   "requires": [],
-  "gt_version": "40bc7ddc9e596e279b9f6e827f9ece1f7db86ed312f2753a2960b41b0763be93"
+  "gt_version": "bc6dfb65c77690543d338a7c79ea3fdfb66e9d15ea6f91b38cd7ed56ebcc5b42"
 }
