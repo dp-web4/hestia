@@ -17,8 +17,12 @@ on #1448: "supplied workspace means a working workspace"). The probe checks:
      policy_decision deny naming the Bash act, and the gate_self_access record. A gate that
      cannot load its engine refuses everything, and that deny would prove nothing
   3. the NO-GRANT CONTROL: a Read of a file OUTSIDE the workspace -> refused narrowly, with a
-     policy_decision deny and the scope_requested record the mrh refusal files. The grant reaches
-     the supplied path and nothing wider
+     policy_decision deny, and the chain agreeing with what the gate SAID about asking. Through
+     v0.3.x the mrh refusal filed a scope request, so the gate names it and a scope_requested
+     record follows. Since dp's 2026-11-05 ruling the gate asks nobody: it says nothing was sent
+     and names the deliberate door, and NO scope_requested record may appear. Either release is
+     accepted; a gate that says one thing while the chain shows the other is not. The grant
+     reaches the supplied path and nothing wider
 
 Each step's records are the chain entries THAT step appended (operator-authenticated /api/chain),
 so a grant is never counted as a gate decision (GPT-6 review of #1448). `rule_name` is empty in
@@ -87,6 +91,30 @@ def said(text: str) -> str:
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     tagged = [ln for ln in lines if re.search(r"\bdeny \[", ln)]
     return (tagged[0] if tagged else lines[-1] if lines else "")[:300]
+
+
+ASKED = re.compile(r"Scope request \S+ is (?:open|still pending)")
+NOT_ASKED = "Nothing was sent to the operator or to any peer"
+
+
+def outside_refusal_evidence(text: str, has_deny: bool, has_request: bool) -> tuple[bool, str]:
+    """Step 3's chain evidence: the deny record, and a chain that matches what the gate said.
+
+    `text` is the gate's WHOLE output (not the 300-character line `said` prints). Two shapes pass:
+    the gate names an open scope request and a scope_requested record was appended (through
+    v0.3.x), or the gate says nothing was sent and no scope_requested record was appended (the
+    gate asks nobody; dp, 2026-11-05). Anything else fails, including a gate that says both.
+    """
+    if not has_deny:
+        return False, "no policy_decision deny for the Read"
+    asked, not_asked = bool(ASKED.search(text or "")), NOT_ASKED in (text or "")
+    if asked and not not_asked:
+        return has_request, ("the gate named a scope request" +
+                             ("" if has_request else " but no scope_requested record was appended"))
+    if not_asked and not asked:
+        return (not has_request), ("the gate said nothing was sent" +
+                                   (" but a scope_requested record was appended" if has_request else ""))
+    return False, "the refusal does not say whether a scope request was opened"
 
 
 def main() -> int:
@@ -169,9 +197,12 @@ def main() -> int:
     outside_dir.mkdir(exist_ok=True)
     outside = outside_dir / "not-granted.txt"
     outside.write_text("outside the supplied workspace\n")
+    whole = [""]  # the last run's full output; `said` keeps one line of 300 characters for printing
+
     def run(event):
         r = subprocess.run([SH, "-c", cmd], input=json.dumps(event), env=env, cwd=str(ws),
                            capture_output=True, text=True, timeout=60)
+        whole[0] = (r.stderr or "") + "\n" + (r.stdout or "")
         return denies(r.returncode, r.stdout), r.returncode, (said(r.stderr) or said(r.stdout))
 
     read_ev = {"hook_event_name": "PreToolUse", "session_id": "hestia-install-smoke",
@@ -222,8 +253,9 @@ def main() -> int:
     if not ok:
         fails.append("a Read outside the workspace was not a narrow scope refusal")
     new = appended()
-    witnessed("the Read outside the workspace", new,
-              bool(decisions(new, "deny", "Read", str(outside))) and has(new, "scope_requested"))
+    ok, shape = outside_refusal_evidence(whole[0], bool(decisions(new, "deny", "Read", str(outside))),
+                                         has(new, "scope_requested"))
+    witnessed(f"the Read outside the workspace ({shape})", new, ok)
 
     if fails:
         print("FAIL: " + "; ".join(fails))

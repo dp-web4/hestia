@@ -1748,7 +1748,8 @@ def _hook(command):
 
 
 def _two_harness(tmp: Path, *, gemini: bool, agy: bool, agy_group: str = "hooks",
-                 agy_enabled: bool = True, project_agy: bool = False) -> dict:
+                 agy_enabled: bool = True, project_agy: bool = False,
+                 agy_witness_tail: str = "") -> dict:
     if tmp.exists():
         shutil.rmtree(tmp)
     home, ws = tmp / "home", tmp / "ws"
@@ -1774,7 +1775,7 @@ def _two_harness(tmp: Path, *, gemini: bool, agy: bool, agy_group: str = "hooks"
         deny = "printf '%s' '{\"decision\":\"deny\",\"reason\":\"gate failed\"}'"
         agy_groups[agy_group] = {
             "PreToolUse": [{"matcher": "*", "hooks": [_hook(f"python3 {agy_gate} || {deny}")]}],
-            "PostToolUse": [{"matcher": "*", "hooks": [_hook(f"python3 {agy_wit}")]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [_hook(f"python3 {agy_wit}{agy_witness_tail}")]}],
         }
         if not agy_enabled:
             agy_groups[agy_group]["enabled"] = False
@@ -1846,6 +1847,22 @@ def _two_harness_cases(t: Path):
     # The group name is antigravity's to ignore: hestia's is `hooks`, but any group counts.
     r = _two_harness(t, gemini=False, agy=True, agy_group="hestia-gate")
     check("any group name: antigravity governed", r["antigravity"]["governed"], True)
+
+    # #1815: the shipped template writes the witness as `.../witness.py; printf '%s' '{}'`.
+    # The `;` flush against the path is a separator, not part of the file name.
+    tail = "; printf '%s' '{}'"
+    r = _two_harness(t, gemini=False, agy=True, agy_witness_tail=tail)
+    check("template witness line: antigravity governed", r["antigravity"]["governed"], True)
+    check("template witness line: no DEAD_HOOK on witness.py;",
+          [f for f in r["antigravity"]["findings"] if "witness.py;" in f], [])
+    check("template witness line: target is the file, not the file and its semicolon",
+          sorted(Path(h["path"]).name for h in r["antigravity"]["hook_targets"]
+                 if h["event"] == "PostToolUse"), ["witness.py"])
+    check("hook_targets strips a flush separator",
+          inventory.hook_targets("python3 /x/witness.py; printf '%s' '{}'", None), ["/x/witness.py"])
+    check("hook_targets: a bare separator token is still skipped",
+          inventory.hook_targets("python3 /x/a.py ; /x/b.sh&& /x/c.sh|", None),
+          ["/x/a.py", "/x/b.sh", "/x/c.sh"])
 
     r = _two_harness(t, gemini=False, agy=True, agy_enabled=False)
     check("disabled group: antigravity NOT governed", r["antigravity"]["governed"], False)
