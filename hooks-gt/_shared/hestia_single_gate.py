@@ -1,4 +1,4 @@
-# hestia-gt-sha256: c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118  (published ground truth; manifest: hooks-gt)
 """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
 One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -1109,7 +1109,7 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
     try:
         claimed = _bounded(
             inv.phase_deadline, mechanism.claim_self_write,
-            marker, ev.tool, inv.attempted, plugin_id=prof.member_id, role=_role(inv),
+            marker, ev.tool, inv.attempted_full or inv.attempted, plugin_id=prof.member_id, role=_role(inv),
             client_name=_client_name(prof), host_session_id=ev.session_id,
             invocation_key=inv.key,
             # THIS module stops a superseded invocation in every rollout mode (step 5), so it

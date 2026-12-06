@@ -454,6 +454,9 @@ seen = set()
 for tok in tokens:
     # A hook command is `ENV=v python3 /abs/path/hook.py`; the target is the token that is
     # an absolute path, and its DIRECTORY is where the harness actually invokes from.
+    # A separator written flush against it (`/x/witness.py; printf '{}'`) is not part of the
+    # path (#1815): stripped exactly as register-members.py's target_path() strips it.
+    tok = tok.rstrip(";&|")
     if tok.startswith("/") and os.path.basename(tok) not in seen:
         seen.add(os.path.basename(tok))
         print(f"{os.path.basename(tok)}\t{tok}")
