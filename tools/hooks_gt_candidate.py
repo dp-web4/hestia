@@ -163,9 +163,16 @@ def command_targets(registration, wanted):
     # #1373: a member-mesh line pins its member's mesh id as a LITERAL (`HESTIA_MESH_PLUGIN=kimi-code`); only that
     # shape is accepted, never a substitution or a placeholder
     prefix = "(?:" + "|".join([re.escape(s) for s in assignments] + [r"HESTIA_MESH_PLUGIN=[a-z0-9][a-z0-9-]*"]) + ")"
+    # #1754: antigravity's lines end in a LITERAL verdict -- `|| printf '%s' '<deny JSON>'` on the gate
+    # (antigravity ignores a non-zero exit, so the registration prints the deny itself) and
+    # `; printf '%s' '{}'` on the witness. Only that shape: printf, the `'%s'` format, and ONE
+    # single-quoted argument, inside which the shell expands nothing, so the tail names no file and
+    # runs nothing. A double-quoted, unquoted or substituted tail is still unknown syntax.
+    literal_tail = r"(?:[ \t]*(?:\|\||;)[ \t]+printf[ \t]+'%s'[ \t]+'[^']*')?"
     pattern = re.compile(
         rf"(?:{prefix}[ \t]+)*(?:python3[ \t]+)?"
-        r"(?P<quote>['\"]?)@HESTIA_PLUGIN_ROOT@/(?P<path>[A-Za-z0-9_./-]+)(?P=quote)\Z")
+        r"(?P<quote>['\"]?)@HESTIA_PLUGIN_ROOT@/(?P<path>[A-Za-z0-9_./-]+)(?P=quote)"
+        rf"{literal_tail}\Z")
     targets, unresolved = set(), []
     commands = []
 

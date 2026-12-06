@@ -1,0 +1,33 @@
+{
+  "_comment": "Installation template for Antigravity CLI (agy) hooks, #1746. deploy/register-members.py renders it into ~/.gemini/config/hooks.json (antigravity's global hook file; a workspace's .agents/hooks.json is the project equivalent).",
+  "_group_note": "antigravity keys hooks.json by an arbitrary hook GROUP name, each group holding event arrays. hestia's group is named `hooks`, so the installed file reads exactly as the nested hooks.<Event>[].hooks[].command layout of every other JSON harness: the reconciler, the common gate's timeout reader and the inventory read it unchanged. Other groups in the file are the operator's and are never touched.",
+  "_paths_note": "Replace @HESTIA_HOME@ (the deploying environment's HESTIA_HOME, absolute; deploy/register-members.py refuses when it is unset), @HESTIA_DEFAULT_ROLE@ (install.default_role, inside a HESTIA_ROLE pass-through; dropped when undeclared), @HESTIA_WORKSPACE@ and @HESTIA_PLUGIN_ROOT@ before installation, then verify every command target exists.",
+  "_backstop_note": "antigravity takes its verdict ONLY from a stdout JSON object at exit 0 (`decision` required); a non-zero exit is logged and ignored, i.e. the tool runs. The certified template's emergency refusal is exit 2 with stderr text, which blocks on every other harness and on this one would fail OPEN. So the gate line ends `|| printf <deny JSON>`: whenever the gate exits non-zero (no projection, no engine, an unreadable event, a crash, python missing) the shell prints a deny instead. The gate writes nothing to stdout on those paths, so the deny is the only object there.",
+  "_timeout_contract": "One-gate stage C. The PreToolUse gate READS its timeout from this registration (SECONDS; antigravity's default for an entry without one is 30) and decides inside start + timeout - 1.5 s. What antigravity does when a hook outlives its timeout is undocumented (one third-party report says the call was denied); the gate treats it as fail-open and decides first. 20 s absorbs a cold member connect (measured 4.6-5.1 s on gemini).",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "HESTIA_HOME=@HESTIA_HOME@ HESTIA_ROLE=\"${HESTIA_ROLE:-@HESTIA_DEFAULT_ROLE@}\" HESTIA_WORKSPACE=@HESTIA_WORKSPACE@ python3 @HESTIA_PLUGIN_ROOT@/antigravity/hooks/pre_tool_use.py || printf '%s' '{\"decision\":\"deny\",\"reason\":\"hestia: deny [gate.unavailable] - the hestia gate failed before it could decide, and antigravity ignores a failing hook, so this registration denies instead (fail closed). The cause is on the gate stderr and in telemetry/gate-unavailable.jsonl under HESTIA_HOME.\"}'",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "HESTIA_HOME=@HESTIA_HOME@ HESTIA_ROLE=\"${HESTIA_ROLE:-@HESTIA_DEFAULT_ROLE@}\" python3 @HESTIA_PLUGIN_ROOT@/antigravity/hooks/witness.py; printf '%s' '{}'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
