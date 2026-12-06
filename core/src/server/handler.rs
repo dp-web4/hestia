@@ -31400,6 +31400,12 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         optional_string(args, "deny_witness"),
         asker_basis,
     );
+    // A peer may narrow a glob deny to exact, but a single-file deny is not evidence for a
+    // recursive grant. Keep that widening member-filed for the operator, never peer-decided.
+    let gate_origin = match gate_origin {
+        Some(origin) if recursive && !origin.subtree => None,
+        other => other,
+    };
     // ONE DENY BACKS ONE ASK. Without this, one witnessed deny could be presented again and
     // again, each time opening a fresh peer-decidable request and waking every invited peer; and
     // a deny a peer had already ruled on could be presented to a different peer for a second
@@ -35977,6 +35983,46 @@ mod dispatcher_origin_tests {
         .unwrap();
         assert_eq!(refused["granted"], false, "{refused}");
         assert_eq!(refused["decided_by"], "peer:codex", "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_single_file_deny_cannot_back_a_recursive_peer_request() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+
+        let widened = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "a single-file deny must not prove a whole subtree",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": true,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(widened["origin"], "member_request", "{widened}");
+        assert_eq!(widened["invited_peers"], json!([]), "{widened}");
+        let id = widened["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&id].ext.gate.is_none());
+        let refused = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "reason": "a peer cannot widen beyond the refused act",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(refused["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed", "{refused}");
+
+        let exact = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "the same deny still covers an exact request",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(exact["origin"], "dispatcher_after_deny", "{exact}");
+        assert!(exact["invited_peers"].as_array().unwrap().contains(&json!("codex")), "{exact}");
     }
 
     #[tokio::test]
