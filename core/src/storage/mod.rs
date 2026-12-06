@@ -18,7 +18,7 @@ pub use chain::{
     verify_chain_segment, verify_chain_segment_with_anchor, ChainEntry, ChainSegment,
     ChainSegmentEntry, ChainSegmentProvenance, ChainSegmentStatus, ChainSegmentTrustAnchor,
     ChainSegmentVerification, ChainSignatureRecord, ChainVerification, ChainWitnessSigner,
-    SignatureState, SqliteChainStore, WitnessInstall, CHAIN_SEGMENT_FORMAT,
+    LegacyActivationEvidence, LegacyActivationRefusal, SignatureState, SqliteChainStore, WitnessInstall, CHAIN_SEGMENT_FORMAT,
 };
 pub use inbox::{HubReceiptCustody, InboxNotice, RouterPacketState, SqliteInboxStore};
 pub use trust::TrustStore;
