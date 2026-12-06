@@ -2,9 +2,11 @@
 
 | file | sha256 |
 |---|---|
-| `8969fd7fcba6fc091587c0678748bcd7906bd3e573e02e4cc435d080a5647dc7.patch` | `8969fd7fcba6fc091587c0678748bcd7906bd3e573e02e4cc435d080a5647dc7` |
+| `f08f596c38cfdf327cd33da054c6516a0752a1a2b8305e8ec31e40d08b0cedc7.patch` | `f08f596c38cfdf327cd33da054c6516a0752a1a2b8305e8ec31e40d08b0cedc7` |
 
-Base: main `7b5638b8cf55f7fd042938fcd241fa32f49735f6`.
+Base: main `ed3952ac1dc4720b57b31958a396998ce785e727`.
+
+**Re-cut 2026-12-06 on main `ed3952ac`** (was `8969fd7f…7dc7` on `7b5638b8`). #1759 merged and changed the generated mirror's manifests, and every held patch carries manifest hunks. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 4 tests; the same file fails 2 tests on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 26 + 31x4, `claim_self_write_test` 45/45; the eight closure suites with the closure preloaded; `git apply --check`. The generated closure is byte-identical to the previous cut's, so the real-Bash differential figure (369 of 37,354, all the class #1755 covers) is unchanged and was not re-run. Statements below that name `7b5638b8` describe the previous base.
 
 **Re-cut 2026-12-03 on main `7b5638b8`** (was `a106a1b4…030b` on `aade1353`). #1787 moved the shared gate and witness core onto the unix socket, which changed two `_shared` modules and every `hooks-gt` manifest. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 4 tests; the same file fails 2 tests on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 26 + 31x4, `claim_self_write_test` 45/45; the eight closure suites with the closure preloaded; `git apply --check`. The generated closure is byte-identical to the previous cut's, so the real-Bash differential figure (369 of 37,354, all the class #1755 covers) is unchanged and was not re-run. Statements below that name `aade1353` describe the previous base.
 
