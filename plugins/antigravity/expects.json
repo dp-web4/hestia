@@ -1,0 +1,62 @@
+{
+  "gate": [
+    "PreToolUse"
+  ],
+  "install": {
+    "member": "antigravity",
+    "dest": "~/.gemini/hestia-plugins/antigravity/hooks",
+    "registration": {
+      "reader": "json-hook-commands",
+      "path": [
+        ".gemini",
+        "config",
+        "hooks.json"
+      ]
+    },
+    "files": [
+      "hooks/pre_tool_use.py",
+      "hooks/witness.py"
+    ],
+    "gate_probe": {
+      "entry": "hooks/pre_tool_use.py",
+      "environment": {},
+      "events": [
+        {
+          "label": "read recovery scratch",
+          "event": {
+            "conversationId": "hestia-deploy-preflight",
+            "stepIdx": 0,
+            "toolCall": {
+              "name": "view_file",
+              "args": {
+                "AbsolutePath": "{scratch}"
+              }
+            }
+          }
+        },
+        {
+          "label": "evaluate deploy hold",
+          "event": {
+            "conversationId": "hestia-deploy-preflight",
+            "stepIdx": 1,
+            "toolCall": {
+              "name": "run_command",
+              "args": {
+                "CommandLine": "touch {hold}"
+              }
+            }
+          },
+          "advisory": true
+        }
+      ]
+    }
+  },
+  "observe": [
+    "PostToolUse"
+  ],
+  "targets": {
+    "observe": [
+      "witness.py"
+    ]
+  }
+}

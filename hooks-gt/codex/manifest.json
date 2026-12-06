@@ -33,19 +33,19 @@
   ],
   "engine": {
     "unit": "_shared",
-    "gt_version": "1868b1d4162853fb76e6d92db1f7bf91a68f61845e6c39abd2b0797668e4fd2b",
+    "gt_version": "2185e28db4878d5cd3153e0f69b8f2c0231ae4c147785b9a9e1d8efd5de91b87",
     "files": [
       {
         "path": "hestia_gate_core.py",
-        "sha256": "8303739de9ed162f9341ab3249ab851fada80877d89604e37842e15795a6cd4b"
+        "sha256": "a1efede5310d9dbe7442a85b5c3ba6a34b5bdd596990329eba11f9dfa7dc9292"
       },
       {
         "path": "hestia_gate_mechanism.py",
-        "sha256": "75e481ecba08b28431ac314bb581eec34abb907a11604be8fccc2e74d1a700d8"
+        "sha256": "3ff5fe67a4a64407064e424498c4d95df450c9bc072ce0948945aeda201615ab"
       },
       {
         "path": "hestia_governance_closure.py",
-        "sha256": "41732bc102837da39118ab90c5fa091a0e032da35a85c74e1ca4700872d7c3e2"
+        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
       },
       {
         "path": "hestia_shell_classifier.py",
@@ -53,11 +53,11 @@
       },
       {
         "path": "hestia_single_gate.py",
-        "sha256": "33f8998e2fe3b999fb8484d6a05f3137870e99435fd699ed3a08ef4a1ac886e2"
+        "sha256": "9c875309c9c6cea47b49dea96d75174d96b3af7fcafad96723f1517e661dacf4"
       },
       {
         "path": "hestia_witness_core.py",
-        "sha256": "750c7197cd4fc8d7188b53ef7351712c73bc8c034bb039b321e55c69534eb777"
+        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
       }
     ]
   },
@@ -65,12 +65,12 @@
     {
       "unit": "member-mesh",
       "path": "hestia-mesh.py",
-      "sha256": "dfb4ff4ac958a32bec763900a933f139e25ab9fffd3d8e4ce72428ed06e1ff21"
+      "sha256": "a20a0af34b0627659e56d9753141ddc764da61afba09d0ea0fce87a7df95af09"
     },
     {
       "unit": "member-mesh",
       "path": "prompt-disposition-watch.sh",
-      "sha256": "23ad2cc1aa28db404c892a694b19ee83ee64d9394827cf6cccbabaa003ca47e0"
+      "sha256": "02463f52fa051805a2dd56b72853bc79d8c5aca2284ce05279da0942cd858c94"
     },
     {
       "unit": "member-mesh",
@@ -78,5 +78,5 @@
       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
     }
   ],
-  "gt_version": "e214769df0fa4c299fc3a85c155f7b41f4bd22318a0fcbf5e5ff5a0e0bae0b10"
+  "gt_version": "3ee4bfa68921f04ee119cdd4487653f744856a33b6973fd7efc507031cd65ee0"
 }
