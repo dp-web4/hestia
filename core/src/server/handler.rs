@@ -3575,6 +3575,9 @@ const RESERVED_EVENT_TYPES: &[&str] = &[
     "channel_send_unrecorded",
     "channel_answer",
     "channel_binding_set",
+    // Daemon-written only, and only by the operator-signed activation: a forged one in the
+    // unsigned prefix would claim signing began where it did not.
+    super::chain_activation::ACTIVATED_EVENT,
     // history_witness v1: daemon-written only. A forged witness would vouch for a log record
     // the entity never offered; a forged refusal would fake a fork.
     super::history_witness::WITNESS_EVENT,
