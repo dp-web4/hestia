@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: a20a0af34b0627659e56d9753141ddc764da61afba09d0ea0fce87a7df95af09  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 287d8284f9c8899b23b7591796ed73e17e4e8ad580d09c4adc09d5fdeb6d3f4c  (published ground truth; manifest: hooks-gt)
 """hestia-mesh — member-mesh CLI for a local hestia member (Kimi's send/receive surface).
 
 Usage:
@@ -610,7 +610,7 @@ def main():
                       f"--operation-id {op_id!r}; the daemon will recover the first result.")
         else:
             advice = ("  The request may have been COMMITTED. This send has no operation id, "
-                      "so retrying may duplicate it. Check unanswered (or peek) first.")
+                      "so retrying may duplicate it. Check unanswered first.")
         print(f"hestia-mesh: UNDETERMINED — {EP} did not answer in time: {u}\n{advice}",
               file=sys.stderr)
         sys.exit(4)
