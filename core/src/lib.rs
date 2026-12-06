@@ -11,6 +11,7 @@ pub mod sovereign_phrase;
 pub mod addressing;
 pub mod arbiter;
 pub mod callback;
+pub mod chain_signing_cli;
 pub mod constellation;
 pub mod delegation;
 pub mod derivation;

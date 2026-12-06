@@ -1919,6 +1919,9 @@ pub async fn serve_with_options(
         .route("/api/agents/:id/bypass", post(agent_gate_bypass))
         .route("/api/agents/:id/restore", post(agent_gate_restore))
         .route("/api/chain", get(chain_query))
+        // Chain-signing status / dry run (#339, #1322). The ACT is mounted on the open router
+        // below, because a session is not what admits it.
+        .route("/api/chain/signing", get(super::chain_activation::chain_signing_status))
         // The admin ledger — governance history with status facets. Operator-gated for the same
         // reason /api/chain is: it is the society's whole record of who ruled on what.
         .route("/api/governance/ledger", get(governance_ledger))
@@ -2109,6 +2112,14 @@ pub async fn serve_with_options(
         // an operator establishes a session; issuing a challenge grants nothing).
         .route("/api/operator/challenge", post(operator_challenge))
         .route("/api/operator/session", post(operator_session))
+        // Activating chain signing on a legacy chain (#339, #1322): irreversible, so it is NOT
+        // behind the session gate, whose token is evidence for reversible acts only. The
+        // handler admits nothing without fresh per-act operator signatures meeting the law's
+        // irreversible quorum; reaching it grants nothing. See server/chain_activation.rs.
+        .route(
+            "/api/chain/signing/activate",
+            post(super::chain_activation::chain_signing_activate),
+        )
         // The app/daemon handshake (web4#904): {version, build_id, api_compat, started_at}. Open for the
         // same reason as the challenge — the app must learn whether it speaks this daemon's
         // API before it can sign in — and it reveals only what `hestia --version` prints.
