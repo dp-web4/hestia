@@ -3651,6 +3651,9 @@
         : ['● checking for updates…', 'unknown', 'checking…', null, 'quiet'];
     } else if (updating) {
       view = ['● updating…', 'unknown', updateState === 'held' ? 'update held' : 'updating…', null, 'quiet'];
+    } else if (updateState === 'staged') {
+      // A system host stages the release; the operator's root step installs it (#1763).
+      view = ['● release staged: waiting for the root install step', 'unknown', null, null, 'quiet'];
     } else if (state === 'stale') {
       // The running build is not the one this box last installed: an install did not finish.
       view = ['! install incomplete', 'stale', updateFailed ? 'retry update' : 'update', 'update', updateFailed ? 'failed' : ''];

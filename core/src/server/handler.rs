@@ -12326,7 +12326,7 @@ mod delegation_gate_tests {
         let mut store = crate::delegation::DelegationStore::load(&s.vault).unwrap();
         let id = store
             .create_delegation(
-                Uuid::new_v4(),
+                crate::delegation::VerifyingKey::new(op.verifying_key()).id,
                 crate::delegation::agent_key_for_lct(&member_lct),
                 vec![],
                 actions.iter().map(|a| a.to_string()).collect(),
@@ -22863,6 +22863,12 @@ mod tests {
 
         let sib = tool_gate_escalation_claim(&shared, &claim(&sibling, "inv-sibling")).await.unwrap();
         assert_ne!(sib["claimed"], json!(true), "a sibling session's re-issue claimed the asker's grant: {sib}");
+        // #1785: the asker can still revive and claim this grant, so the sibling's refusal must
+        // not call it lapsed or tell it to escalate again (that mints the duplicate #1760 removed).
+        assert!(sib["approval_lapsed"].is_null(),
+                "a grant its asker can still claim was reported lapsed to a sibling: {sib}");
+        assert!(!sib.to_string().contains("no longer be spent"),
+                "the sibling was told a still-claimable grant can no longer be spent: {sib}");
         {
             let s = shared.lock().await;
             let e = s.gate_escalations.get(&id).unwrap();
@@ -34131,6 +34137,18 @@ than this act now prices (its resolved targets reach a stronger one). It is not 
 record is not repriced; this ask needs its own approval at the stronger bar.",
         }));
 
+    // AN APPROVAL FOR THIS ACT EXISTED AND ITS CLAIM WINDOW CLOSED UNSPENT (#1771). The refusal
+    // says so, with when, so the member does not read "never approved" and the operator is
+    // not left wondering why an approved write did not happen.
+    let approval_lapsed = s
+        .gate_escalations
+        .approval_lapsed(&plugin_id, &marker, attempted_act.as_deref(), attempted_payload.as_deref(), now)
+        .map(|(e, closed_at)| json!({
+            "escalation_id": e.id,
+            "decided_at": e.decided_at,
+            "window_closed_at": closed_at,
+        }));
+
     // Nothing to claim, so this write is REFUSED. Whether anything is ASKED is the member's
     // choice (dp, 2026-11-05). Without a deliberate escalation, the only ask this door answers
     // with is one the member already opened and is still pending (the fold below); otherwise
@@ -34155,6 +34173,7 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
             request_key: request_key.as_deref(),
             reclaim_refused,
             bar_shortfall,
+            approval_lapsed,
         }));
     }
     let (stated_reason, stated_detail) = match &escalation {
@@ -34434,6 +34453,8 @@ struct GovernanceRefusalDraft<'a> {
     request_key: Option<&'a str>,
     reclaim_refused: Option<&'static str>,
     bar_shortfall: Option<Value>,
+    /// An approval for this act that was granted and lapsed unspent (#1771), if any.
+    approval_lapsed: Option<Value>,
 }
 
 /// The id a governance refusal is escalated by: derived from member, marker, act and bytes, so
@@ -34481,8 +34502,20 @@ fn record_governance_refusal(s: &mut super::state::ServerState, now: u64, d: Gov
     });
     let cli = format!("hestia gate escalate {id} --as {} --reason '<what you are doing, and why \
                        it needs this write>'", d.plugin_id);
+    // #1771: the detail is what the gate prints, so the lapse is said there, first.
+    let lapse_note = d.approval_lapsed.as_ref().map(|a| {
+        let id = a["escalation_id"].as_str().unwrap_or("?");
+        let closed = a["window_closed_at"].as_u64()
+            .and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t as i64, 0))
+            .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
+            .unwrap_or_else(|| "an earlier time".into());
+        format!("An approval for this exact write (escalation {id}) WAS granted, and it lapsed \
+                 unclaimed at {closed}: after that no session, the asker's included, can claim it. \
+                 It can no longer be spent. To proceed, escalate again; the operator will be asked once \
+                 more. ")
+    }).unwrap_or_default();
     let detail = format!(
-        "refused; nothing was sent to the operator or to any peer. If the work does not need this \
+        "{lapse_note}refused; nothing was sent to the operator or to any peer. If the work does not need this \
          write, nothing more is owed. If it does, escalate as a deliberate act: {cli} (or \
          hestia_gate_escalation_escalate with refusal_id {id}), then re-issue the write \
          byte-for-byte once it is approved. The refusal stays escalatable for {} h; re-issuing \
@@ -34496,6 +34529,7 @@ fn record_governance_refusal(s: &mut super::state::ServerState, now: u64, d: Gov
         "request_key": d.request_key,
         "reclaim_refused": d.reclaim_refused,
         "bar_shortfall": d.bar_shortfall,
+        "approval_lapsed": d.approval_lapsed,
         "expires_at": expires_at,
         "escalate": {
             "tool": "hestia_gate_escalation_escalate",
@@ -39719,8 +39753,12 @@ async fn tool_scope_arbitrate(state: &SharedState, args: &Value) -> ToolResult {
     // Verified against the SAME fresh vault the store was read from: on a box whose operator
     // key is the vault's `ai_identity_secret` fallback rather than `<home>/operator.key`, the
     // startup snapshot and the disk are two sources, and the ruling should have one.
-    match crate::delegation::operator_delegator(&fresh_vault, &s.home) {
-        Ok((_, kp)) if deleg.verify(&kp.verifying_key()).is_ok() => {}
+    // #1763 slice 4: verified against the operator's PUBLIC keys -- the law's `operator_access`
+    // set, plus the signing key while the daemon's state still holds one -- so a daemon with no
+    // `operator.key` in its state still recognizes its operator's grants. Only the key whose
+    // derived id is the delegator the record claims may verify it (#1813 review).
+    match crate::delegation::operator_verifying_keys(&fresh_vault, &s.home) {
+        Ok(vk) if crate::delegation::verify_against(&vk.keys, &deleg) => {}
         Ok(_) => {
             return Ok(hestia_error_envelope(
                 "hestia.scope_arbitrate_delegation_unverified",
