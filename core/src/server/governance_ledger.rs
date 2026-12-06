@@ -113,6 +113,7 @@ pub const GOVERNANCE_EVENTS: &[&str] = &[
     "scope_grant_intent",
     "scope_granted",
     "scope_refused",
+    "scope_withdrawn",
     "scope_attestation",
     // Society-wide permission mutations. Intent and terminal fact remain separate rows so a
     // failed durable change is visible without being mistaken for one that landed.
@@ -254,6 +255,13 @@ pub struct LedgerRow {
     /// different fact from one that was used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<String>,
+    /// When an APPROVED escalation's claim window passed with the approval unspent
+    /// (`gate_escalation_expired`, `lapse_kind: approved_unclaimed`). The row stays `approved`:
+    /// someone ruled, and "expired" on this ledger means nobody did (#1760). The asker's
+    /// byte-identical re-issue can still claim it until `expires_at` + the claim window
+    /// (`gate_escalation::observe_reissue`); a later claim sets `claimed_at` as usual.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lapsed_unclaimed_at: Option<String>,
     /// How many further asks for this same act arrived while it was still pending and were
     /// folded into this row rather than minted (#668). Zero is omitted: it is the normal case.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -270,7 +278,7 @@ pub struct LedgerRow {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advisories: Vec<String>,
     /// A scope request's rulings the decide endpoint ACCEPTS (#1287 part 2), from
-    /// `state::scope_allowed_decisions` over the asked path and whether the gate opened it — the
+    /// `state::scope_allowed_decisions` over the asked path and its complete-act digest — the
     /// function the endpoint's refusal reads. The ledger's buttons render exactly these. Empty on
     /// every other kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -388,6 +396,7 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                     secs_remaining: None,
                     corroborations: Vec::new(),
                     claimed_at: None,
+                    lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
@@ -423,14 +432,15 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                     secs_remaining: None,
                     corroborations: Vec::new(),
                     claimed_at: None,
+                    lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
-                    // #1287 part 2: the chain row carries the asked path and the origin, the
-                    // two inputs the decide endpoint's check reads off the live request.
+                    // #1287 part 2: the chain row carries the asked path and the complete-act
+                    // digest, the two inputs the decide endpoint's check reads off the live request.
                     allowed_decisions: crate::server::state::scope_allowed_decisions(
                         s(d, "path").as_deref().unwrap_or(""),
-                        d.get("origin").and_then(|v| v.as_str()) == Some("gate_deny"),
+                        d.get("act_digest").and_then(|v| v.as_str()).is_some_and(|h| !h.is_empty()),
                     )
                     .into_iter()
                     .map(String::from)
@@ -444,7 +454,7 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                     order.push(Row::Keyed(id));
                 }
             }
-            "gate_escalation_decided" | "scope_granted" | "scope_refused" => {
+            "gate_escalation_decided" | "scope_granted" | "scope_refused" | "scope_withdrawn" => {
                 let is_scope = e.event_type != "gate_escalation_decided";
                 let Some(id) = (if is_scope {
                     s(d, "request_id").or_else(|| s(d, "id"))
@@ -463,7 +473,13 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                         _ => d.get("approve").and_then(serde_json::Value::as_bool).unwrap_or(false),
                     }
                 };
-                let status = if approved { LedgerStatus::Approved } else { LedgerStatus::Denied };
+                let status = if e.event_type == "scope_withdrawn" {
+                    LedgerStatus::Withdrawn
+                } else if approved {
+                    LedgerStatus::Approved
+                } else {
+                    LedgerStatus::Denied
+                };
 
                 if let Some(row) = keyed.get_mut(&id) {
                     row.status = status;
@@ -495,6 +511,7 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                         secs_remaining: None,
                         corroborations: Vec::new(),
                         claimed_at: None,
+                        lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
@@ -580,6 +597,23 @@ pub fn project(entries: &[ChainEntry], now: u64) -> Vec<LedgerRow> {
                 } else {
                     LedgerStatus::Withdrawn
                 };
+                // AN APPROVAL THAT LAPSED UNSPENT IS STILL AN APPROVAL (#1760). The daemon writes
+                // `gate_escalation_expired` with `lapse_kind: approved_unclaimed` when the claim
+                // window passes on an approved row, and this arm used to repaint it `expired`
+                // ("expired by operator") -- on a ledger whose own definition is that expired
+                // means NOBODY ruled. The asker's exact re-issue can still claim it, so the
+                // operator was being invited to approve again what was already approved. Kept
+                // `approved`, with the lapse recorded beside it.
+                if status == LedgerStatus::Expired
+                    && s(d, "lapse_kind").as_deref() == Some("approved_unclaimed")
+                {
+                    if let Some(row) = keyed.get_mut(&id) {
+                        if row.status == LedgerStatus::Approved {
+                            row.lapsed_unclaimed_at = Some(ts);
+                            continue;
+                        }
+                    }
+                }
                 if let Some(row) = keyed.get_mut(&id) {
                     row.status = status;
                     row.decided_at = Some(ts);
@@ -751,6 +785,7 @@ fn one_shot(
         secs_remaining: None,
         corroborations: Vec::new(),
         claimed_at: None,
+        lapsed_unclaimed_at: None,
                     coalesced: 0,
                     payload_flags: Vec::new(),
         advisories: Vec::new(),
@@ -991,6 +1026,43 @@ mod tests {
         assert!(rows[0].claimed_at.is_some(), "a spent approval is a different fact from an unspent one");
     }
 
+    /// #1760: an APPROVED escalation whose claim window lapsed unspent stays `approved`, with the
+    /// lapse beside it, and a later claim (the asker's exact re-issue revives it) reads as claimed.
+    /// The dashboard showed "EXPIRED ... expired by operator" for an approval that was then
+    /// claimed, on a ledger where expired means nobody ruled.
+    #[test]
+    fn an_approval_that_lapsed_unspent_stays_approved_and_a_later_claim_shows() {
+        let lapsed = |pos: u64, secs: u64| {
+            entry(pos, secs, "gate_escalation_expired", serde_json::json!({
+                "escalation_id": "abc", "plugin_id": "p", "lapse_kind": "approved_unclaimed",
+            }))
+        };
+        let rows = project(&[opened(1, "abc", 0), decided(2, "abc", 60, "approved"), lapsed(3, 700)],
+                           T0 + 800);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].status, LedgerStatus::Approved, "someone ruled: not `expired`");
+        assert!(rows[0].lapsed_unclaimed_at.is_some(), "the lapse is recorded beside the approval");
+        assert!(rows[0].claimed_at.is_none());
+
+        let rows = project(
+            &[opened(1, "abc", 0), decided(2, "abc", 60, "approved"), lapsed(3, 700),
+              entry(4, 900, "gate_escalation_claimed", serde_json::json!({"escalation_id": "abc"}))],
+            T0 + 1000,
+        );
+        assert_eq!(rows[0].status, LedgerStatus::Approved);
+        assert!(rows[0].claimed_at.is_some(), "the re-issue's claim reads as claimed");
+
+        // Nobody ruled: still `expired`, exactly as before.
+        let rows = project(
+            &[opened(1, "abc", 0), entry(2, 3700, "gate_escalation_expired", serde_json::json!({
+                "escalation_id": "abc", "plugin_id": "p", "lapse_kind": "undecided",
+            }))],
+            T0 + 3800,
+        );
+        assert_eq!(rows[0].status, LedgerStatus::Expired);
+        assert!(rows[0].lapsed_unclaimed_at.is_none());
+    }
+
     /// dp asked for law edits and grants in the same ledger. They are not decidable, so they are
     /// Recorded — present and reviewable, with nothing to approve.
     #[test]
@@ -1165,6 +1237,31 @@ mod tests {
         assert_eq!(rows[0].kind, LedgerKind::ScopeRequest);
         assert_eq!(rows[0].status, LedgerStatus::Approved);
         assert_eq!(rows[0].subject.as_deref(), Some("/repo/x"));
+    }
+
+    #[test]
+    fn a_scope_withdrawal_closes_the_request_as_withdrawn_not_denied() {
+        let rows = project(
+            &[
+                entry(1, 0, "scope_requested",
+                      serde_json::json!({"request_id": "r1", "plugin_id": "kimi-code",
+                                         "path": "/repo/x", "expires_at": T0 + 3600,
+                                         "reason": "an unnecessary probe"})),
+                entry(2, 60, "scope_withdrawn",
+                      serde_json::json!({"request_id": "r1", "plugin_id": "kimi-code",
+                                         "granted_by": "asker:kimi-code", "via": "asker_withdrawal",
+                                         "decision_reason": "the probe was mistaken"})),
+            ],
+            T0 + 120,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, LedgerKind::ScopeRequest);
+        assert_eq!(rows[0].status, LedgerStatus::Withdrawn);
+        assert!(rows[0].status.matches("withdrawn"));
+        assert!(!rows[0].status.matches("denied"));
+        assert_eq!(rows[0].decided_by.as_deref(), Some("asker:kimi-code"));
+        assert_eq!(rows[0].decided_via.as_deref(), Some("asker_withdrawal"));
+        assert_eq!(rows[0].decision_reason.as_deref(), Some("the probe was mistaken"));
     }
 
     /// The society floor is the widest permission surface on the box. Its attempts and

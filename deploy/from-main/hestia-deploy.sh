@@ -66,8 +66,8 @@
 #   lock     flock(1)                         |  atomic mkdir lock with pid reaping
 #   mtime    stat -c %Y                       |  stat -f %m
 #   exe      /proc/<MainPID>/exe              |  `launchctl print` -> program =
-# Overrides: HESTIA_RESTART_CMD (wins outright), HESTIA_UNIT, HESTIA_LAUNCHD_LABEL, HESTIA_BIN,
-# HESTIA_BASH. The invariant that matters: a MISSING primitive fails loudly instead of looking
+# Overrides: HESTIA_RESTART_CMD (wins outright), HESTIA_UNIT, HESTIA_SYSTEMD_SCOPE, HESTIA_LAUNCHD_LABEL,
+# HESTIA_BIN, HESTIA_BASH. The invariant that matters: a MISSING primitive fails loudly instead of looking
 # like a healthy SKIP. HESTIA_BIN is not cosmetic: mcnugget's daemon agent executes
 # /opt/homebrew/bin/hestia, and deploying to the ~/.local/bin default would have installed a
 # current binary that nothing on that box runs — a deploy that reads green and changes nothing.
@@ -96,10 +96,31 @@ esac
 # The restart is the only thing a cycle does that anyone else on the box can see, and it is
 # the one line that is not portable. Resolved ONCE, here, so the rollback arm below restarts
 # the same way the deploy did — a rollback that cannot restart is not a rollback.
+#
+# Which systemd manager runs the daemon: `user` (the default, `systemctl --user`) or `system` (a
+# system unit with User= set -- hestia #1784: an unprivileged user manager can only build the
+# mount sandbox inside a user namespace, where every other uid on the unix socket reads as 65534).
+# ONE value for both places the manager is named: the restart below and the MainPID lookup in
+# daemon_exe. Before this, a seat that moved the daemon to a system unit could repoint the restart
+# with HESTIA_RESTART_CMD, but daemon_exe still asked the user manager, got no MainPID, and the
+# BIN guard silently had nothing to compare (codex on Thor's move, 2026-12-03). A value outside the
+# two is refused here, before anything runs, never read as the default.
+SYSTEMD_SCOPE="${HESTIA_SYSTEMD_SCOPE:-user}"
+case "$SYSTEMD_SCOPE" in
+  user|system) ;;
+  *) echo "hestia-deploy: HESTIA_SYSTEMD_SCOPE must be 'user' or 'system', not '$SYSTEMD_SCOPE'" >&2; exit 2 ;;
+esac
 OS="$(uname -s)"
 case "$OS" in
   Darwin) DEFAULT_RESTART="launchctl kickstart -k gui/$(id -u)/$LAUNCHD_LABEL" ;;
-  *)      DEFAULT_RESTART="systemctl --user restart $UNIT" ;;
+  *)
+    # A system unit is restarted by root. The deploy runs as the daemon's user, so the seat grants
+    # exactly this one command through sudoers (NOPASSWD); -n makes a missing grant fail the restart
+    # (and so roll back) instead of waiting on a password prompt nobody will answer.
+    case "$SYSTEMD_SCOPE" in
+      system) DEFAULT_RESTART="sudo -n systemctl restart $UNIT" ;;
+      *)      DEFAULT_RESTART="systemctl --user restart $UNIT" ;;
+    esac ;;
 esac
 RESTART_CMD="${HESTIA_RESTART_CMD:-$DEFAULT_RESTART}"
 
@@ -121,6 +142,7 @@ UPDATE_STATUS="$HESTIA_HOME/deploy-status.tsv"
 UPDATE_REQUEST_ID=""
 UPDATE_TARGET=""
 LOCKD_OWNED=0
+DEPLOY_COMPLETED=0
 
 write_update_status() {
   [ -n "$UPDATE_REQUEST_ID" ] || return 0
@@ -183,7 +205,23 @@ cleanup_deploy() {
   if [ "$MODE" = "--check" ] && [ "$CHECK_WRITTEN" = 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
     write_check_result failed || true
   fi
-  finish_update_status "$rc"
+  local finalized=0
+  if finish_update_status "$rc"; then
+    finalized=1
+  else
+    log "WARN could not finalize the dashboard request status; leaving any follow-up to the timer"
+  fi
+  # Only a successful, fully finalized cycle re-enters for a request that arrived mid-run.
+  # Early exits (lock, hold, failure) leave the request to the timer instead of starting work.
+  if [ "$MODE" = full ] && [ "$rc" -eq 0 ] && [ "$DEPLOY_COMPLETED" = 1 ] && \
+     [ "$finalized" = 1 ] && [ "${HESTIA_DEPLOY_FOLLOWUP:-0}" != "1" ]; then
+    local claimed="$UPDATE_REQUEST_ID"
+    if read_update_request_id && [ "$UPDATE_REQUEST_ID" != "$claimed" ]; then
+      # The new request file stays queued: an exec failure or interruption cannot lose it.
+      trap - EXIT
+      HESTIA_DEPLOY_FOLLOWUP=1 exec "$SELF_INSTALL" full
+    fi
+  fi
 }
 
 # The parenthesised `git describe` string from a version line, e.g.
@@ -344,9 +382,15 @@ daemon_exe() {
       esac ;;
     *)
       command -v systemctl >/dev/null 2>&1 || return 0
-      pid="$(systemctl --user show "$UNIT" -p MainPID --value 2>/dev/null || true)"
+      local lexe
+      pid="$(systemctl "--$SYSTEMD_SCOPE" show "$UNIT" -p MainPID --value 2>/dev/null || true)"
       [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 0
-      readlink "/proc/$pid/exe" 2>/dev/null | sed 's/ (deleted)$//' || true ;;
+      lexe="$(readlink "/proc/$pid/exe" 2>/dev/null | sed 's/ (deleted)$//' || true)"
+      # A RUNNING daemon whose image this user cannot read (it runs as another uid: /proc/<pid>/exe
+      # needs the same uid or CAP_SYS_PTRACE) is not "unknown": answering nothing there would let the
+      # guard pass having compared nothing, the gap HESTIA_SYSTEMD_SCOPE closes (mcnugget on #1801;
+      # #1778's User=hestia layout). The guard refuses this answer by name.
+      if [ -n "$lexe" ]; then printf '%s\n' "$lexe"; else printf 'unreadable:%s\n' "$pid"; fi ;;
   esac
 }
 
@@ -627,7 +671,7 @@ preflight_gate() {
         : >"$t2/probe"
         ev='{"session_id":"hestia-deploy-preflight","tool_name":"Read","tool_input":{"file_path":"'"$t2/probe"'"}}'
         _probe "read a \$TMPDIR scratch file" "$ev" || \
-          log "WARN gate does not recognise \$TMPDIR ($TMPDIR) as a temp root. TEMP_ROOTS is ('/tmp','/var/tmp') and _under_temp_root normpaths but never resolves symlinks, so darwin's per-uid /var/folders/<hash>/T denies — and so does /private/tmp, the realpath of /tmp, a LISTED root refused under its own canonical name. #169 fixed how the roots are compared (prefix -> boundary, correctly); neither the domain nor the normal form was fixed. NOT fatal to this preflight, which scratches in $tmp, and NOT grounds to refuse the install; it IS live for every member on this seat. Gate defect, tracked outside #698 — mcnugget 2026-08-29, findings 1-2."
+          log "WARN gate does not recognise \$TMPDIR ($TMPDIR) as a temp root. TEMP_ROOTS covers /tmp, /var/tmp and their darwin realpaths /private/tmp, /private/var/tmp, but not a per-user \$TMPDIR such as darwin's /var/folders/<hash>/T, so a member's tempfile.mkdtemp() / mktemp -d there is judged as an ordinary outside path. NOT fatal to this preflight, which scratches in $tmp, and NOT grounds to refuse the install; it IS live for every member on this seat (#1352, #1570)."
         rm -rf "$t2"
       fi ;;
   esac
@@ -1267,6 +1311,10 @@ install_check_units() {
 # that names both paths.
 [ -f "$BIN" ] || die "no daemon binary at $BIN; set HESTIA_BIN to the file the daemon execs"
 exe="$(daemon_exe)"
+case "$exe" in
+  unreadable:*)
+    die "the daemon ($UNIT, pid ${exe#unreadable:}) is running but $(id -un) cannot read its executable (it runs as another user); this deploy cannot verify BIN=$BIN. Run the deploy as the daemon's user, or use the root release step (#1788)" ;;
+esac
 if [ -n "$exe" ] && [ "$(canon "$exe")" != "$(canon "$BIN")" ]; then
   die "BIN=$BIN but the daemon ($UNIT / $LAUNCHD_LABEL) is executing $exe; set HESTIA_BIN to that path"
 fi
@@ -1308,7 +1356,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
     run_post_deploy "$target"
     log "CURRENT $target manifest-repair hooks=$hooks inventory=$inventory mesh=$mesh seats=$seats post_deploy=$post_deploy"
     case "$hooks" in
-      ok) exit 0 ;;
+      ok) DEPLOY_COMPLETED=1; exit 0 ;;
       *)  log "HALF-DEPLOYED $target: binary current, manifest still '${manifest:-none}' (hooks=$hooks); $(hooks_repair_hint)"; exit 1 ;;
     esac
   fi
@@ -1317,6 +1365,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
   if [ "$MODE" = "full" ]; then install_inventory; install_mesh; run_post_deploy "$target"; fi
   secret_hygiene
   log "CURRENT $target${inventory:+ inventory=$inventory}${mesh:+ mesh=$mesh}${post_deploy:+ post_deploy=$post_deploy}"
+  DEPLOY_COMPLETED=1
   exit 0
 fi
 if [ "$MODE" = "--check" ]; then
@@ -1397,7 +1446,7 @@ write_check_result up-to-date "$target"
 # (HESTIA_DEPLOY_HOOKS=0 -> hooks=skipped); an absent installer or an absent bash>=4 is a
 # missing primitive, and a missing primitive does not read as a pass.
 case "$hooks" in
-  ok|skipped) exit 0 ;;
+  ok|skipped) DEPLOY_COMPLETED=1; exit 0 ;;
   *) log "HALF-DEPLOYED $newv: binary current, manifest not written (hooks=$hooks); $(hooks_repair_hint)"
      exit 1 ;;
 esac
