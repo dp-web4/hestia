@@ -1,4 +1,4 @@
-# hestia-gt-sha256: c75ebd9d423cbd7d9fc99ea51dfad4d895191b71f759487985a5f2c28067341c  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 3b721a68caae07030bdaaafa03f0a78bf8fc724cca135554cf698311a46d6eeb  (published ground truth; manifest: hooks-gt)
 """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
 One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -1095,7 +1095,10 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
                      "gate_self_read", marker, ev.tool, cv.rule, plugin_id=prof.member_id,
                      role=_role(inv), gate_path=prof.gate_path or "",
                      client_name=_client_name(prof), host_session_id=ev.session_id,
-                     deadline=inv.phase_deadline)
+                     deadline=inv.phase_deadline,
+                     target_path=(closure.resolve_location(cv.resource, ev.cwd)
+                                  if cv.resource else None),
+                     target_as_named=cv.resource)
         except Exception:  # noqa: BLE001
             pass
         return None
