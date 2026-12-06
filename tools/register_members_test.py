@@ -2794,6 +2794,47 @@ def test_hooks_root_must_be_absolute_and_unset_changes_nothing():
         assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
 
 
+def test_hooks_root_as_a_flipped_link_registers_the_stable_name_not_the_build():
+    # #1763 slice 2: the root install step makes /opt/hestia/hooks a link to hooks.builds/<build>
+    # and flips it per release. A registration that carried the resolved build directory would
+    # point at a pruned build after the next release.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        root.rmdir()
+        build = tmp / "opt" / "hestia" / "hooks.builds" / "v0.4.0-rc.1"
+        _root_install(build, "claude-code", "pre_tool_use.py", "witness.py")
+        root.symlink_to("hooks.builds/v0.4.0-rc.1")
+        cfg.write_text("{}")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(root / "claude-code" / "pre_tool_use.py")], \
+            _commands(cfg, "PreToolUse")
+        assert "hooks.builds" not in cfg.read_text()
+
+
+def test_hooks_root_link_owned_by_the_account_or_a_writable_build_parent_is_unprotected():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        me, other = os.geteuid(), os.geteuid() + 12345
+        builds = tmp / "opt" / "hestia" / "hooks.builds"
+        dest_real = builds / "b1" / "claude-code"
+        dest_real.mkdir(parents=True)
+        gate_real = dest_real / "pre_tool_use.py"
+        gate_real.write_text("#\n")
+        root = tmp / "opt" / "hestia" / "hooks"
+        root.symlink_to("hooks.builds/b1")
+        for q in (tmp / "opt" / "hestia", builds, builds / "b1", dest_real):
+            os.chmod(q, 0o755)
+        os.chmod(gate_real, 0o644)
+        dest, gate = root / "claude-code", root / "claude-code" / "pre_tool_use.py"
+        # The link is ours (the test's uid): seen from that uid, the link itself is in reach.
+        assert str(root) in RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], me)
+        # From another account, nothing is in reach...
+        assert RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], other) == []
+        # ...until the directory the builds sit in is writable: a build can be renamed away.
+        os.chmod(builds, 0o777)
+        assert RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], other) == [str(builds)]
 _ROOT_TPL_FAIL = {"hooks": {**_ROOT_TPL["hooks"],
                             "PostToolUseFailure": [{"matcher": ".*", "hooks": [{"type": "command",
               "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/witness.py", "timeout": 10}]}]}}
@@ -2957,6 +2998,8 @@ TESTS = [
     test_hooks_root_leaves_a_foreign_gate_line_foreign,
     test_hooks_root_removal_takes_out_a_legacy_line_even_under_an_unprotected_root,
     test_hooks_root_must_be_absolute_and_unset_changes_nothing,
+    test_hooks_root_as_a_flipped_link_registers_the_stable_name_not_the_build,
+    test_hooks_root_link_owned_by_the_account_or_a_writable_build_parent_is_unprotected,
     test_hooks_root_first_migration_registers_every_required_witness,
     test_hooks_root_a_genuinely_foreign_witness_still_leaves_the_failure_gap_visible,
     test_hooks_root_default_removal_takes_the_registered_legacy_lines,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 5801008b70f2e4739572f513a37cd09f390093f866a20eab1f14ba72add3b71b  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: d3a5d246384e4b3892b3f0d735b28d42f6ecd2ac2ac8e9539c22e3bcbef79d5a  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -353,6 +353,11 @@ REMEDIES: dict[str, Remedy] = {
     "invocation.superseded": Remedy(
         "This call's approval was re-delivered to another invocation of the same act. Do not "
         "retry this call; the invocation that reclaimed the approval carries it.",
+        (),
+    ),
+    "gate.event_context_unresolved": Remedy(
+        "Supply an explicit working directory (run_command Cwd), exactly one workspace root, "
+        "or an absolute file path.",
         (),
     ),
     "gate.evidence_uncommitted": Remedy(
