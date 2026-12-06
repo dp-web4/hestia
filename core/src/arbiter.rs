@@ -177,6 +177,8 @@ fn lineage(plugin_id: &str) -> Option<&'static str> {
         id if id.starts_with("codex") => Some("openai"),
         id if id.starts_with("kimi") => Some("moonshot"),
         id if id.starts_with("gemini") => Some("google"),
+        // Gemini CLI's successor (#1746): the same vendor, so never independent of gemini.
+        id if id.starts_with("antigravity") => Some("google"),
         _ => None,
     }
 }
@@ -438,6 +440,14 @@ mod tests {
         // Session-proven: the appeal surfaces, which resolve their appellant from
         // `resolve_attributed_caller`. The asserted arm gets its own tests below.
         AppealParties { appellant, appellant_basis: AskerBasis::Session, deny_adjudicator: gate, arbiter }
+    }
+
+    /// #1746: Antigravity is Gemini CLI's successor from the same vendor. Unrecognised, it would
+    /// be its own lineage and could grade as independent of gemini; it is not.
+    #[test]
+    fn antigravity_shares_geminis_lineage_1746() {
+        assert_eq!(lineage("antigravity"), Some("google"));
+        assert_eq!(lineage("antigravity"), lineage("gemini"));
     }
 
     /// CLAUSE 0, the generalised #128 remedy. An appellant whose identity was never proven

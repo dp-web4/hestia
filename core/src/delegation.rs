@@ -450,9 +450,264 @@ pub fn operator_delegator(vault: &crate::vault::Vault, home: &std::path::Path) -
     Ok((agent_key_for_lct(&lct_id), kp))
 }
 
+/// One key a delegation may be verified against, bound to the delegator id it speaks for.
+///
+/// `id` is `agent_key_for_lct(derive_lct_id(key))`, the id `operator_delegator` stamps into
+/// `delegator_lct_id` when it signs, so it is recomputed from the key, never taken from a
+/// label. A delegation is checked ONLY against the key whose id equals the delegator it
+/// claims (`verify_against`): a signature by operator A over a record naming B as delegator
+/// is invalid, even though A is an authorized operator (#1813 review, cbp P2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifyingKey {
+    pub id: Uuid,
+    pub key: web4_core::crypto::PublicKey,
+}
+
+impl VerifyingKey {
+    pub fn new(key: web4_core::crypto::PublicKey) -> Self {
+        let id = agent_key_for_lct(&web4_core::derive_lct_id(&key));
+        Self { id, key }
+    }
+}
+
+/// The verifying keys, plus any source that was present but unusable. `notes` is non-empty
+/// when a key that EXISTS could not be read (a law entry that does not decode, a corrupt
+/// `operator.key`): that is surfaced even when other keys load, so a broken seed stays visible.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyingKeys {
+    pub keys: Vec<VerifyingKey>,
+    pub notes: Vec<String>,
+}
+
+/// Whether `d` is signed by the key of the delegator it names. A lookup by
+/// `delegator_lct_id`, then one signature check; a record whose claimed delegator has no key
+/// here is unverified.
+pub fn verify_against(keys: &[VerifyingKey], d: &DelegatedAuthority) -> bool {
+    keys.iter()
+        .find(|k| k.id == d.delegator_lct_id)
+        .map(|k| d.verify(&k.key).is_ok())
+        .unwrap_or(false)
+}
+
+/// The keys a delegation may be VERIFIED against: the operator's public keys, never a secret.
+///
+/// hestia #1763 slice 4 (the daemon holds the operator's public key only). Verifying a
+/// delegation needs only a public key, and the law already carries one for every operator it
+/// authorizes (`operator_access[].public_key_hex`, the same set the dashboard sign-in checks).
+/// So those come first, read from the law alone. A daemon whose state holds no `operator.key`
+/// still verifies every delegation an authorized operator signed.
+///
+/// The key `operator_delegator` signs with is ADDED when it can be read, so no box verifies
+/// less than it did before. TWO SOURCES feed that key, and removing one file does not remove
+/// both: `<home>/operator.key`, and when that file is absent, the vault's
+/// `ai_identity_secret` (the daemon's own identity key). On a vault initialised with an AI
+/// identity, deleting `operator.key` therefore still leaves the daemon a signing secret: it
+/// keeps verifying AND signing with its identity key. Slice 4b moves signing to the
+/// operator's side; until then "the daemon holds the operator's public key only" is true only
+/// on a vault with neither `operator.key` nor `ai_identity_secret` (#1813 review, mcnugget P2).
+///
+/// Keeping an UNLISTED on-disk key is a transition, not revocation: an operator removed from
+/// the law still verifies on a box whose `operator.key` is theirs. When 4b lands, verification
+/// should become law-only, so removing an operator from the law is the whole revocation.
+///
+/// Verification widens in one way: a delegation signed by ANY operator the law lists now
+/// verifies, not only the one whose seed sits in the daemon's home, but only as the delegator
+/// that key derives to (`verify_against`).
+///
+/// Errors only when there is no key at all, with every reason, so a refusal can name them.
+pub fn operator_verifying_keys(
+    vault: &crate::vault::Vault,
+    home: &std::path::Path,
+) -> Result<VerifyingKeys> {
+    let mut out = VerifyingKeys::default();
+    let push = |out: &mut VerifyingKeys, pk: web4_core::crypto::PublicKey| {
+        let vk = VerifyingKey::new(pk);
+        if !out.keys.contains(&vk) {
+            out.keys.push(vk);
+        }
+    };
+    let mut unusable: Vec<String> = Vec::new();
+    for op in &vault.policy().operator_access {
+        match op.public_key() {
+            Some(pk) => push(&mut out, pk),
+            None => unusable.push(op.lct_id.clone()),
+        }
+    }
+    if !unusable.is_empty() {
+        out.notes.push(format!("the law's operator keys do not decode ({})", unusable.join(", ")));
+    }
+    // A signing source that EXISTS but does not load is a corrupt seed, not an absent one:
+    // name it even when the law supplies keys (#1813 review, cbp nit).
+    let present = home.join("operator.key").exists() || vault.get("ai_identity_secret").is_some();
+    match operator_delegator(vault, home) {
+        Ok((_, kp)) => push(&mut out, kp.verifying_key()),
+        Err(e) if present => out.notes.push(format!("{e:#}")),
+        Err(e) if out.keys.is_empty() => {
+            let law = if unusable.is_empty() {
+                "the law lists no operator".to_string()
+            } else {
+                format!("the law's operator keys do not decode ({})", unusable.join(", "))
+            };
+            anyhow::bail!("{law}, and {e:#}");
+        }
+        Err(_) => {}
+    }
+    if out.keys.is_empty() {
+        anyhow::bail!("{}", out.notes.join("; "));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- #1763 slice 4: verification needs the operator's PUBLIC key only ----
+
+    fn law_vault(dir: &std::path::Path, operators: &[&KeyPair]) -> crate::vault::Vault {
+        let mut v = crate::vault::Vault::init(dir.join("vault.enc"), "p".into()).unwrap();
+        let mut policy = v.policy().clone();
+        for (i, kp) in operators.iter().enumerate() {
+            policy.operator_access.push(crate::vault::OperatorIdentity {
+                lct_id: format!("lct:test:op{i}"),
+                public_key_hex: hex::encode(kp.public_key_bytes()),
+                label: String::new(),
+            });
+        }
+        v.set_policy(policy).unwrap();
+        v
+    }
+
+    #[test]
+    fn a_daemon_with_no_operator_key_on_disk_verifies_against_the_law() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&op]);
+        assert!(!dir.path().join("operator.key").exists());
+        let vk = operator_verifying_keys(&vault, dir.path()).unwrap();
+        assert_eq!(vk.keys, vec![VerifyingKey::new(op.verifying_key())]);
+        assert!(vk.notes.is_empty());
+        // and signing still refuses: the daemon cannot sign as an operator whose seed it lacks
+        assert!(operator_delegator(&vault, dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_on_disk_signing_key_still_verifies_when_the_law_does_not_list_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = KeyPair::generate();
+        let unlisted = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&listed]);
+        std::fs::write(
+            dir.path().join("operator.key"),
+            serde_json::json!({ "secret_key_hex": hex::encode(unlisted.secret_key_bytes()) }).to_string(),
+        )
+        .unwrap();
+        let vk = operator_verifying_keys(&vault, dir.path()).unwrap();
+        assert_eq!(
+            vk.keys,
+            vec![VerifyingKey::new(listed.verifying_key()), VerifyingKey::new(unlisted.verifying_key())]
+        );
+    }
+
+    #[test]
+    fn the_same_key_in_the_law_and_on_disk_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&op, &op]);
+        std::fs::write(
+            dir.path().join("operator.key"),
+            serde_json::json!({ "secret_key_hex": hex::encode(op.secret_key_bytes()) }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            operator_verifying_keys(&vault, dir.path()).unwrap().keys,
+            vec![VerifyingKey::new(op.verifying_key())]
+        );
+    }
+
+    #[test]
+    fn no_key_anywhere_is_an_error_naming_both_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = law_vault(dir.path(), &[]);
+        let e = format!("{:#}", operator_verifying_keys(&vault, dir.path()).unwrap_err());
+        assert!(e.contains("the law lists no operator") && e.contains("no operator key on this box"), "{e}");
+    }
+
+    #[test]
+    fn a_law_key_that_does_not_decode_is_named_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = law_vault(dir.path(), &[]);
+        let mut policy = vault.policy().clone();
+        policy.operator_access.push(crate::vault::OperatorIdentity {
+            lct_id: "lct:test:broken".into(),
+            public_key_hex: "zz".into(),
+            label: String::new(),
+        });
+        vault.set_policy(policy).unwrap();
+        let e = format!("{:#}", operator_verifying_keys(&vault, dir.path()).unwrap_err());
+        assert!(e.contains("lct:test:broken"), "{e}");
+    }
+
+    #[test]
+    fn each_key_is_bound_to_the_delegator_id_the_signer_stamps() {
+        // #1813 review (cbp P2): the id a key verifies as is the one `operator_delegator`
+        // stamps, and a record claiming another operator's id does not verify against it.
+        let dir = tempfile::tempdir().unwrap();
+        let a = KeyPair::generate();
+        let b = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&a, &b]);
+        std::fs::write(
+            dir.path().join("operator.key"),
+            serde_json::json!({ "secret_key_hex": hex::encode(a.secret_key_bytes()) }).to_string(),
+        )
+        .unwrap();
+        let (a_id, a_kp) = operator_delegator(&vault, dir.path()).unwrap();
+        let keys = operator_verifying_keys(&vault, dir.path()).unwrap().keys;
+        assert_eq!(keys.iter().find(|k| k.key == a.verifying_key()).unwrap().id, a_id);
+        let b_id = VerifyingKey::new(b.verifying_key()).id;
+        let mut st = DelegationStore::default();
+        let own = st.create_delegation(a_id, Uuid::new_v4(), vec![], vec![], None, &a_kp).clone();
+        let forged = st.create_delegation(b_id, Uuid::new_v4(), vec![], vec![], None, &a_kp).clone();
+        assert!(verify_against(&keys, &own));
+        assert!(!verify_against(&keys, &forged), "A's signature claiming B must not verify");
+        let by_b = st.create_delegation(b_id, Uuid::new_v4(), vec![], vec![], None, &b).clone();
+        assert!(verify_against(&keys, &by_b));
+    }
+
+    #[test]
+    fn an_ai_identity_secret_still_signs_and_verifies_with_no_operator_key() {
+        // #1813 review (mcnugget P2): removing `operator.key` does NOT leave the daemon
+        // secret-free on a vault holding `ai_identity_secret`. Pinned so the docs cannot
+        // claim otherwise; slice 4b changes it.
+        let dir = tempfile::tempdir().unwrap();
+        let listed = KeyPair::generate();
+        let ident = KeyPair::generate();
+        let mut vault = law_vault(dir.path(), &[&listed]);
+        vault
+            .add(crate::vault::VaultEntry::new("ai_identity_secret", hex::encode(ident.secret_key_bytes())))
+            .unwrap();
+        assert!(!dir.path().join("operator.key").exists());
+        let vk = operator_verifying_keys(&vault, dir.path()).unwrap();
+        assert_eq!(
+            vk.keys,
+            vec![VerifyingKey::new(listed.verifying_key()), VerifyingKey::new(ident.verifying_key())]
+        );
+        let (_, kp) = operator_delegator(&vault, dir.path()).expect("the grant paths still sign");
+        assert_eq!(kp.verifying_key(), ident.verifying_key());
+    }
+
+    #[test]
+    fn a_corrupt_operator_key_is_noted_even_when_the_law_supplies_keys() {
+        // #1813 review (cbp nit): before 4a a bad seed surfaced as the error; it must not go
+        // silent just because the law now supplies a key.
+        let dir = tempfile::tempdir().unwrap();
+        let op = KeyPair::generate();
+        let vault = law_vault(dir.path(), &[&op]);
+        std::fs::write(dir.path().join("operator.key"), "not json").unwrap();
+        let vk = operator_verifying_keys(&vault, dir.path()).unwrap();
+        assert_eq!(vk.keys, vec![VerifyingKey::new(op.verifying_key())]);
+        assert!(vk.notes.iter().any(|n| n.contains("operator.key is not JSON")), "{:?}", vk.notes);
+    }
 
     // ---- #952: the first enforcement point, and the cases that would bite ----
 
