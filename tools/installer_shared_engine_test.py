@@ -359,6 +359,29 @@ def test_shared_engine_activation_precedes_member_entrypoints():
           "member hook entrypoints can be installed before the shared engine is active")
 
 
+def test_system_mode_verifies_the_engine_in_the_client_tree_not_the_operator_home():
+    """#1763, Nova's review of #1788: on a system host the operator's deploy home is not the gates'
+    home. After cutover (the operator home tombstoned, no `shared` there) the --hooks-only follow-up
+    must verify the engine the root step installed in the client tree, and must not ask for a root
+    install that already happened."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _home, _hh, env = build(tmp)
+        client = os.path.join(tmp, "opt-hestia")
+        rc, out = run(root, dict(env, HESTIA_HOME=client))  # stands in for the root step's engine
+        check(rc == 0, f"client-tree engine install failed: {out[-400:]}")
+        operator_home = os.path.join(tmp, "operator-home")  # tombstoned: no shared/ at all
+        os.makedirs(operator_home)
+        sys_env = dict(env, HESTIA_HOME=operator_home, HESTIA_CLIENT_HOME=client,
+                       HESTIA_HOOKS_ROOT=os.path.join(client, "hooks"))
+        rc, out = run(root, sys_env)
+        check("installed by the root step, verified" in out,
+              f"system mode did not verify the client-tree engine: {out[-600:]}")
+        check("run the root install step" not in out,
+              f"system mode asked for a root install that already happened: {out[-600:]}")
+        check(not os.path.lexists(os.path.join(operator_home, "shared")),
+              "system mode wrote an engine link into the operator home")
+
+
 def teardown_module(_module=None):
     """Deliver the accumulator to pytest as well as to the bare runner — see
     installer_derives_target_test.py, where a green-under-pytest that meant
@@ -375,6 +398,7 @@ if __name__ == "__main__":
     test_no_registered_member_is_state_neutral()
     test_manifest_declares_exactly_what_the_runtime_imports()
     test_shared_engine_activation_precedes_member_entrypoints()
+    test_system_mode_verifies_the_engine_in_the_client_tree_not_the_operator_home()
     for f in FAILS:
         print("FAIL", f)
     print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failure(s)")
