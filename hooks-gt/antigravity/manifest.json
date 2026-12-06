@@ -1,0 +1,56 @@
+{
+  "unit": "antigravity",
+  "member": "antigravity",
+  "digest_rule": "sha256 over the file bytes with the 64-hex value on its `hestia-gt-sha256:` header line replaced by 64 zeros; files without a header (JSON) are plain sha256",
+  "registration": "hooks/hooks.json",
+  "registration_note": null,
+  "files": [
+    {
+      "path": "hooks/hooks.json",
+      "sha256": "93fa61ef9fab85665e7d6f17418d7a3fa00a0b583355d3175e7794d8f2831d25",
+      "source": "plugins/antigravity/hooks/hooks.json"
+    },
+    {
+      "path": "hooks/pre_tool_use.py",
+      "sha256": "f0b0768037b5b22febb6d0e11c4d8bc36922646e52fd207db0229fd38c3d6d74",
+      "source": "plugins/antigravity/hooks/pre_tool_use.py"
+    },
+    {
+      "path": "hooks/witness.py",
+      "sha256": "e677f12a08d9b237786881c7fb3e228c1142df658e6d2bcbaff07356e4ffce91",
+      "source": "plugins/antigravity/hooks/witness.py"
+    }
+  ],
+  "engine": {
+    "unit": "_shared",
+    "gt_version": "40bc7ddc9e596e279b9f6e827f9ece1f7db86ed312f2753a2960b41b0763be93",
+    "files": [
+      {
+        "path": "hestia_gate_core.py",
+        "sha256": "92fefdf1f17f697f93cc9ac9f13c83977f15b1edddd2ca65f60afbf7ebb725e6"
+      },
+      {
+        "path": "hestia_gate_mechanism.py",
+        "sha256": "57f3b71cfd36aad5ad184ad6a4ff53e12a485e36638c2fb26de0c21abea52cbb"
+      },
+      {
+        "path": "hestia_governance_closure.py",
+        "sha256": "a1551c9800ffab72465ed2642cad37c611ff1ac53a9baaa3ecea4e565ea0eecf"
+      },
+      {
+        "path": "hestia_shell_classifier.py",
+        "sha256": "b3f508899069c0b894c792838d9d43925121ec4605cc7e30df22c7d7b425bce2"
+      },
+      {
+        "path": "hestia_single_gate.py",
+        "sha256": "a2d41618af550eb33293be2a79914cd0f569f8e8d2861abaad83ca5d44f9fbe7"
+      },
+      {
+        "path": "hestia_witness_core.py",
+        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
+      }
+    ]
+  },
+  "requires": [],
+  "gt_version": "c2a6dd9b8f25ff19ebde5dd65c82d2a983fd25dd2623f28fce2d4e449abc26cb"
+}
