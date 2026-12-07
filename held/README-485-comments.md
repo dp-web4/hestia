@@ -2,9 +2,11 @@
 
 | file | sha256 |
 |---|---|
-| `94b591eddc4480f07af059d4bbd3155dbc422e16d0ce9d7147cdeaca870cc57c.patch` | `94b591eddc4480f07af059d4bbd3155dbc422e16d0ce9d7147cdeaca870cc57c` |
+| `5b85b201e2a35990baa35b58db53f764eb226b11b96fda3ddfd431a5c37123ff.patch` | `5b85b201e2a35990baa35b58db53f764eb226b11b96fda3ddfd431a5c37123ff` |
 
-Base: main `4f04115c13e8bd53742a431a2f9583c2cf1f8db6`.
+Base: main `75eaeed4e7beac534f0c7f926bf2caa5d18a9b4b`.
+
+**Re-cut 2026-12-07 on main `75eaeed4`** (was `94b591ed…c57c` on `4f04115c`). #1821 merged and changed the generated mirror's antigravity manifest, and every held patch carries manifest hunks. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 4 tests; the same file fails 2 tests on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 27 + 31x4, `claim_self_write_test` 45/45; the eight closure suites with the closure preloaded; `git apply --check`. The generated closure is byte-identical to the previous cut's, so the real-Bash differential figure (369 of 37,354, all the class #1755 covers) is unchanged and was not re-run. Statements below that name `4f04115c` describe the previous base.
 
 **Re-cut 2026-12-07 on main `4f04115c`** (was `2034d569…ec79` on `8ebab99d`). #1669 merged and changed the generated mirror's manifests, and every held patch carries manifest hunks. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 4 tests; the same file fails 2 tests on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 27 + 31x4, `claim_self_write_test` 45/45; the eight closure suites with the closure preloaded; `git apply --check`. The generated closure is byte-identical to the previous cut's, so the real-Bash differential figure (369 of 37,354, all the class #1755 covers) is unchanged and was not re-run. Statements below that name `8ebab99d` describe the previous base.
 

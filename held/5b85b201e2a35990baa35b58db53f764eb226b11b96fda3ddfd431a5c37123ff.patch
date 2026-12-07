@@ -157,8 +157,8 @@ diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.
      ]
    },
    "requires": [],
--  "gt_version": "522d4b7f68d6a4a1e9d9d357197f754307216396df6c63059b7277221d84ac8c"
-+  "gt_version": "506422be6f8e98848cd574838f7cae28436af618206659d7256a37fba563985b"
+-  "gt_version": "57a006e58dbedc8d81070a6b62ff331d58aad44e42855aa13022ca1cfba0b612"
++  "gt_version": "2f014537c592c2458fd174153e5ad224d9f805d2600dacdfee83555a575fabd4"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
