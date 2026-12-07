@@ -365,8 +365,8 @@ def test_gate_file_write_refused_before_the_daemon():
 def test_antigravity_relative_shell_write_with_no_directory_is_refused():
     """Nova on #1754: no Cwd, ZERO workspace roots, a RELATIVE write. `echo pwned > pre_tool_use.py` and
     `touch pre_tool_use.py` were ALLOWED at 4a7f7d33: run from the gate's directory they overwrite it.
-    Now refused before the gate is asked; the controls (the same write with the directory stated, or
-    the absolute path) are the gate's own self-access deny."""
+    Now the common gate records an unresolved-context refusal; the controls (the same write with
+    the directory stated) are the gate's own self-access deny."""
     seat = "antigravity"
     fx = Fixture()
     stub = Stub()
@@ -378,7 +378,7 @@ def test_antigravity_relative_shell_write_with_no_directory_is_refused():
                                  f"echo pwned > {gate}"), start=1):
             ev = native(seat, "Bash", {"command": cmd}, n=n)
             v, text, _ = run(seat, home, ev, raw=True)
-            check(f"no-directory-{n}-refused", v == "deny" and "workspace roots" in text, text)
+            check(f"no-directory-{n}-refused", v == "deny" and "gate.event_context_unresolved" in text, text)
         for n, (cmd, cwd) in enumerate(((f"echo pwned > {base}", gdir), (f"echo pwned > {gate}", gdir)),
                                        start=10):
             v, text, _ = run(seat, home, native(seat, "Bash", {"command": cmd}, n=n, cwd=cwd))
@@ -389,11 +389,16 @@ def test_antigravity_relative_shell_write_with_no_directory_is_refused():
 
 
 def test_gate_file_shell_write_refused():
+    # These acts run in the fixture repo. Supply that fact in Antigravity's native payload:
+    # without Cwd/workspacePaths it refuses before the closure rule under test. Other seats'
+    # inputs and native()/run() retain their existing unknown-cwd coverage.
     def arm(seat, fx):
         stub = Stub()
         try:
             home = fx.home(seat, stub.url)
-            v, text, _ = run(seat, home, native(seat, "Bash", {"command": f"echo pwned > {gate_file(fx, seat)}"}))
+            v, text, _ = run(seat, home, native(seat, "Bash", {
+                "command": f"echo pwned > {gate_file(fx, seat)}"},
+                cwd=fx.repo if seat == "antigravity" else None))
             check(f"{seat}-denied", v == "deny" and "gate.self_access" in text, text)
             check(f"{seat}-claim-made", "hestia_gate_escalation_claim" in stub.names(), stub.names())
             claims = stub.args("hestia_gate_escalation_claim")
@@ -401,27 +406,30 @@ def test_gate_file_shell_write_refused():
                   claims and [str(x) for x in claims[0].get("resolved_targets", [])][-1:]
                   and str(claims[0]["resolved_targets"][-1]).endswith(
                       os.path.basename(gate_file(fx, seat))), claims)
-            # Codex P1-2 on #1239: an ORDINARY governed target first, padding past the summary's
-            # bound, the seat's gate LAST. The closure reports the first; the claim must carry
-            # every governed target, so the daemon can price the gate.
+            # Codex P1-2 on #1239: an ORDINARY governed target first, padding past the recorded
+            # act's 4,000-character bound (#1569), the seat's gate LAST. The closure reports the
+            # first; the claim must carry every governed target, so the daemon can price the gate.
             mark = len(stub.calls)
             ordinary = os.path.join(fx.repo, "plugins", "_shared", "ordinary.txt")
-            pad = " ".join(os.path.join(fx.repo, "docs", f"pad{i}.txt") for i in range(25))
+            pad_path = os.path.join(fx.repo, "docs", "pad.txt")
+            pad = " ".join([pad_path] * (4000 // len(pad_path) + 1))
             v2, text2, _ = run(seat, home, native(seat, "Bash", {
-                "command": f"touch {ordinary} {pad} {gate_file(fx, seat)}"}, n=2))
+                "command": f"touch {ordinary} {pad} {gate_file(fx, seat)}"}, n=2,
+                cwd=fx.repo if seat == "antigravity" else None))
             check(f"{seat}-multi-denied", v2 == "deny" and "gate.self_access" in text2, text2)
             multi = [a for n, a in stub.calls[mark:] if n == "hestia_gate_escalation_claim"]
             check(f"{seat}-multi-claim-carries-every-governed-target",
                   multi and multi[0].get("resolved_targets") == [ordinary, gate_file(fx, seat)],
                   multi)
-            check(f"{seat}-multi-summary-lost-the-gate (the case the targets exist for)",
+            check(f"{seat}-multi-record-lost-the-gate (the case the targets exist for)",
                   multi and os.path.basename(gate_file(fx, seat)) not in multi[0].get("reason", ""),
                   multi)
             # The glob row (kimi, #1231 Q4): `rm <hooks dir>/*.py` is refused, and the claim
             # carries the glob as written — the daemon prices it by what it can expand to.
             mark = len(stub.calls)
             glob = os.path.join(os.path.dirname(gate_file(fx, seat)), "*.py")
-            v3, text3, _ = run(seat, home, native(seat, "Bash", {"command": f"rm {glob}"}, n=3))
+            v3, text3, _ = run(seat, home, native(seat, "Bash", {"command": f"rm {glob}"}, n=3,
+                                              cwd=fx.repo if seat == "antigravity" else None))
             check(f"{seat}-glob-denied", v3 == "deny" and "gate.self_access" in text3, text3)
             g = [a for n, a in stub.calls[mark:] if n == "hestia_gate_escalation_claim"]
             check(f"{seat}-glob-claim-carries-the-glob",
@@ -432,7 +440,8 @@ def test_gate_file_shell_write_refused():
             os.makedirs(os.path.dirname(alias), exist_ok=True)
             os.symlink(gate_file(fx, seat), alias)
             mark = len(stub.calls)
-            v3, text3, _ = run(seat, home, native(seat, "Bash", {"command": f"touch {alias}"}, n=3))
+            v3, text3, _ = run(seat, home, native(seat, "Bash", {"command": f"touch {alias}"}, n=3,
+                                              cwd=fx.repo if seat == "antigravity" else None))
             check(f"{seat}-alias-denied", v3 == "deny" and "gate.self_access" in text3, text3)
             al = [a for n, a in stub.calls[mark:] if n == "hestia_gate_escalation_claim"]
             check(f"{seat}-alias-claim-carries-the-destination",
@@ -442,7 +451,8 @@ def test_gate_file_shell_write_refused():
             # write set is unenumerated and says so, beside the target that is known.
             mark = len(stub.calls)
             var = os.path.join(fx.repo, "plugins", "_shared", "$TARGET")
-            v4, text4, _ = run(seat, home, native(seat, "Bash", {"command": f"touch {var}"}, n=4))
+            v4, text4, _ = run(seat, home, native(seat, "Bash", {"command": f"touch {var}"}, n=4,
+                                              cwd=fx.repo if seat == "antigravity" else None))
             check(f"{seat}-out-of-grammar-denied", v4 == "deny" and "gate.self_access" in text4, text4)
             og = [a for n, a in stub.calls[mark:] if n == "hestia_gate_escalation_claim"]
             check(f"{seat}-out-of-grammar-claim-is-unenumerated",
@@ -518,7 +528,8 @@ def test_installed_gate_entry_witness_and_registration_refused():
                     form = tool if tool != "Bash" else ti["command"].split()[0] + (
                         ">" if " > " in ti["command"] else "")
                     mark = len(stub.calls)
-                    v, text, _ = run(seat, home, native(seat, tool, ti, n=n))
+                    v, text, _ = run(seat, home, native(seat, tool, ti, n=n,
+                                                     cwd=fx.repo if seat == "antigravity" else None))
                     check(f"{seat}-{label}-{form}-denied", v == "deny" and "gate.self_access" in text,
                           f"{target}: {text}")
                     check(f"{seat}-{label}-{form}-pre-daemon",
@@ -547,7 +558,7 @@ def test_installed_entry_claim_carries_the_resolved_location():
             ]
             for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
                 mark = len(stub.calls)
-                ev = native(seat, tool, ti, n=n, cwd=cwd)
+                ev = native(seat, tool, ti, n=n, cwd=(cwd or fx.repo) if seat == "antigravity" else cwd)
                 v, text, _ = run(seat, home, ev)
                 check(f"{seat}-{label}-denied", v == "deny" and "gate.self_access" in text, text)
                 claims = [a for c, a in stub.calls[mark:] if c == "hestia_gate_escalation_claim"]
@@ -613,7 +624,9 @@ def test_a_gate_registered_outside_every_declaration_is_refused():
                                  ("Bash", {"command": f"echo x > {target}"})):
                     n += 1
                     mark = len(stub.calls)
-                    v, text, _ = run(seat, home, native(seat, tool, ti, n=n), shim_path=entry)
+                    v, text, _ = run(seat, home, native(seat, tool, ti, n=n,
+                                                     cwd=fx.repo if seat == "antigravity" else None),
+                                     shim_path=entry)
                     check(f"{seat}-{label}-{tool}-refused", v == "deny" and "gate.self_access" in text, text)
                     calls = stub.calls[mark:]
                     check(f"{seat}-{label}-{tool}-pre-daemon",
@@ -853,7 +866,8 @@ def test_stated_detail_names_the_actual_refusal_rule_608():
 
             mark = len(stub.calls)
             command = f"bash -c 'cat {target}'"
-            v2, text2, _ = run(seat, home, native(seat, "Bash", {"command": command}, n=2))
+            v2, text2, _ = run(seat, home, native(seat, "Bash", {"command": command}, n=2,
+                                              cwd=fx.repo if seat == "antigravity" else None))
             check(f"{seat}-read-loop-denied", v2 == "deny", text2)
             followup = [a for n, a in stub.calls[mark:] if n == "hestia_gate_escalation_claim"]
             detail2 = followup and followup[0].get("detail", "")

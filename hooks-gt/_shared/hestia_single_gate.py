@@ -1,4 +1,4 @@
-# hestia-gt-sha256: 9e757dc71988f7032082d6c478256906530f2198ab0446308b4da94f57f19a5a  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118  (published ground truth; manifest: hooks-gt)
 """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
 One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -167,6 +167,10 @@ class GateEvent:
     #: nothing is judged exactly as before. Harness tools are still found by name in
     #: `egress_surfaces`; this field is for acts no harness tool name describes.
     egress: list = field(default_factory=list)
+    #: A translation fact: this event needs a cwd, but the harness supplied no unambiguous
+    #: directory. The adapter reports the fact; the common gate owns its refusal and record.
+    #: Default false preserves other harnesses' existing event interpretation (#1756).
+    cwd_unresolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -1105,7 +1109,7 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
     try:
         claimed = _bounded(
             inv.phase_deadline, mechanism.claim_self_write,
-            marker, ev.tool, inv.attempted, plugin_id=prof.member_id, role=_role(inv),
+            marker, ev.tool, inv.attempted_full or inv.attempted, plugin_id=prof.member_id, role=_role(inv),
             client_name=_client_name(prof), host_session_id=ev.session_id,
             invocation_key=inv.key,
             # THIS module stops a superseded invocation in every rollout mode (step 5), so it
@@ -1419,6 +1423,15 @@ def _sequence(inv: _Invocation, permitted_roles: str) -> GateDecision:
 
     d = _launch_role(inv, permitted_roles)
     if d is not None:
+        return _finalize(inv, d, consequential=False)
+
+    if inv.event.cwd_unresolved:
+        # This is a decided input refusal, not an unavailable gate. Keep the ordinary renderer,
+        # recorder and deadline; no scope/society work or action begins for an unresolved act.
+        d = GateDecision(
+            "deny", "gate.event_context_unresolved",
+            "the event needs a working directory, but the harness did not identify one unambiguously",
+            _remedy("gate.event_context_unresolved"), innate=True)
         return _finalize(inv, d, consequential=False)
 
     d = _governance_closure(inv)

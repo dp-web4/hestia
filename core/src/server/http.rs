@@ -1918,6 +1918,9 @@ pub async fn serve_with_options(
         .route("/api/agents/:id/bypass", post(agent_gate_bypass))
         .route("/api/agents/:id/restore", post(agent_gate_restore))
         .route("/api/chain", get(chain_query))
+        // Chain-signing status / dry run (#339, #1322). The ACT is mounted on the open router
+        // below, because a session is not what admits it.
+        .route("/api/chain/signing", get(super::chain_activation::chain_signing_status))
         // The admin ledger — governance history with status facets. Operator-gated for the same
         // reason /api/chain is: it is the society's whole record of who ruled on what.
         .route("/api/governance/ledger", get(governance_ledger))
@@ -2108,6 +2111,14 @@ pub async fn serve_with_options(
         // an operator establishes a session; issuing a challenge grants nothing).
         .route("/api/operator/challenge", post(operator_challenge))
         .route("/api/operator/session", post(operator_session))
+        // Activating chain signing on a legacy chain (#339, #1322): irreversible, so it is NOT
+        // behind the session gate, whose token is evidence for reversible acts only. The
+        // handler admits nothing without fresh per-act operator signatures meeting the law's
+        // irreversible quorum; reaching it grants nothing. See server/chain_activation.rs.
+        .route(
+            "/api/chain/signing/activate",
+            post(super::chain_activation::chain_signing_activate),
+        )
         // The app/daemon handshake (web4#904): {version, build_id, api_compat, started_at}. Open for the
         // same reason as the challenge — the app must learn whether it speaks this daemon's
         // API before it can sign in — and it reveals only what `hestia --version` prints.
@@ -3531,9 +3542,10 @@ pub(crate) async fn scope_decide_as(
         .trim()
         .to_string();
     let standing = body.get("standing").and_then(|v| v.as_bool()).unwrap_or(false);
-    // Exact by default (dp, 2026-09-08). Recursion is the operator's explicit choice at
-    // decide time, never something the asking member can set: a request names ONE path.
-    let recursive = body.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Exact by default (dp, 2026-09-08). A member may ASK for a subtree; the decider must say
+    // whether to honor that or narrow it to exact. Omitting the flag never infers a widening.
+    let recursive_arg = body.get("recursive").and_then(|v| v.as_bool());
+    let recursive = recursive_arg.unwrap_or(false);
     // ONE-TIME (2026-10-05; PRD_ALLOWLISTS §5's first duration): approve exactly the act the
     // gate refused, once, inside the claim window. Not a grant of reach — never served as
     // policy; only `hestia_scope_claim` spends it, and only for that act.
@@ -3644,6 +3656,16 @@ pub(crate) async fn scope_decide_as(
     }
     let (plugin_id, path, ask) = (req.plugin_id.clone(), req.path.clone(), req.reason.clone());
     let gate_origin = req.ext.gate.clone();
+    if granted && !once && recursive_arg.is_none() && req.recursive {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "this request asks for recursive reach; set recursive:true to honor it \
+                          or recursive:false to narrow it to the exact path"
+            })),
+        );
+    }
+    let recursive = recursive_arg.unwrap_or(if granted { false } else { req.recursive });
     // WHICH KINDS this request accepts comes from `scope_allowed_decisions` — the same function
     // every operator surface reads its offer from (`allowed_decisions` on the snapshot, the
     // request listing and the ledger), so a button the UI renders is one this check admits
@@ -14057,6 +14079,7 @@ mod disposition_tests {
         assert_eq!(v["path"], "/srv/view/a.txt");
         assert_eq!(v["act"], "cat /srv/view/a.txt", "the refused act is what a peer rules on: {v}");
         assert_eq!(v["origin"], "gate_deny");
+        assert_eq!(v["recursive"], false);
         assert_eq!(v["status"], "pending");
         assert_eq!(v["decidable"], true);
         assert_eq!(v["invited"], true);
@@ -14087,8 +14110,26 @@ mod disposition_tests {
         assert_eq!(inel["_hestia_error"]["code"], "hestia.scope_request_view_ineligible",
                    "no peer may rule an asserted asker's gate-opened ask, so none may read it: {inel}");
 
+        // A member-filed recursive ask discloses that reach BEFORE a peer records a standing
+        // refusal whose reach comes from the request. The gate's glob flag is a different field.
+        let member_root = _dir.path().join("member-recursive");
+        std::fs::create_dir_all(&member_root).unwrap();
+        let filed = crate::server::handler::tool_request_scope(&state, &serde_json::json!({
+            "plugin_id": "codex", "session_id": &asker, "path": member_root.to_str().unwrap(),
+            "recursive": true, "reason": "the peer must see the whole requested reach",
+        }))
+        .await
+        .unwrap();
+        let member_id = filed["request_id"].as_str().unwrap();
+        let member_view = view(&state, Some(&kimi), member_id).await;
+        assert_eq!(member_view["origin"], "member_request", "{member_view}");
+        assert_eq!(member_view["recursive"], true, "{member_view}");
+        assert_eq!(member_view["subtree"], false, "{member_view}");
+        assert_eq!(member_view["may_decide"], serde_json::json!(["refuse"]), "{member_view}");
+
         // Reading decides nothing.
         assert_eq!(state.lock().await.scope_requests[&id].granted, None);
+        assert_eq!(state.lock().await.scope_requests[member_id].granted, None);
     }
 
     /// #1470 review (Nova; second review): the audience is every member who may RULE the request,
@@ -14120,8 +14161,8 @@ mod disposition_tests {
         assert_eq!(after["decided_by"], "peer:claude-code");
     }
 
-    /// A peer decides ONCE, SESSION and STANDING (at a chosen recursive directory); the record
-    /// names the peer and its NOT-SAME basis, on the request and on the standing grant.
+    /// A peer decides ONCE, SESSION and STANDING at the asked path; the record names the peer
+    /// and its NOT-SAME basis, on the request and on the standing grant.
     #[tokio::test]
     async fn scope_peer_decide_once_session_standing_records_peer_and_basis() {
         let (_dir, state) = test_state().await;
@@ -14145,25 +14186,25 @@ mod disposition_tests {
         assert!(state.lock().await.has_scope_grant("codex", "/srv/peer/sess.txt"));
         let (st_id, _, _) = proven_claim(&state, "codex", &asker, "/srv/peer/tree/x.log").await;
         let st = peer(&state, &kimi, serde_json::json!({
-            "request_id": &st_id, "decision": "standing", "grant_path": "/srv/peer/tree",
-            "recursive": true, "reason": "the whole log tree"})).await;
+            "request_id": &st_id, "decision": "standing", "reason": "this exact log"})).await;
         assert_eq!(st["standing"], true, "{st}");
         let s = state.lock().await;
         let g = s.standing_scope.grants.iter().find(|g| g.member == "codex").expect("standing");
-        assert_eq!(g.path, "/srv/peer/tree");
-        assert!(g.recursive);
+        assert_eq!(g.path, "/srv/peer/tree/x.log");
+        assert!(!g.recursive);
         assert_eq!(g.granted_by, "peer:kimi-code", "the standing grant names the peer");
         let granted = s.recent_chain(40).into_iter()
             .find(|e| e.event_type == "scope_granted" && e.event_data["standing"] == true).unwrap();
         assert_eq!(granted.event_data["via"], "peer_not_same");
         assert_eq!(granted.event_data["peer_basis"]["arbiter"], "kimi-code");
-        // A breadth past the root is refused for a peer exactly as for the operator.
+        // Only the operator may choose an ancestor; a peer rules on the asked path.
         drop(s);
         let (r_id, _, _) = proven_claim(&state, "codex", &asker, "/srv/peer/root.txt").await;
         let bad = peer(&state, &kimi, serde_json::json!({
-            "request_id": &r_id, "decision": "standing", "grant_path": "/", "recursive": true,
+            "request_id": &r_id, "decision": "standing", "grant_path": "/srv/peer", "recursive": true,
             "reason": "everything please"})).await;
-        assert_eq!(bad["_hestia_error"]["code"], "hestia.scope_peer_decide_refused", "{bad}");
+        assert_eq!(bad["_hestia_error"]["code"], "hestia.scope_peer_decide_widens", "{bad}");
+        assert_eq!(state.lock().await.scope_requests[&r_id].granted, None);
     }
 
     /// An ASSERTED asker (no session) invites nobody and cannot be peer-cleared (clause 0); the
