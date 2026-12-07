@@ -2373,19 +2373,15 @@ impl ServerState {
     }
 
     /// Retire or reinstate an id and revoke EVERY grant it holds -- standing and live -- as one
-    /// step, with memory never looser than the vault.
-    ///
-    /// ORDER, and why (cbp, PR #1100 review, finding 3). The first cut saved the scope document,
-    /// then the retirement, and only then swapped BOTH into memory. A retirement save that
-    /// failed left the vault with the grants revoked and memory still enforcing them; the next
-    /// `commit_standing_scope` would have cloned memory and written the grants straight back.
-    /// And the 500 said "no grant was revoked", which was false on disk. So each store is swapped
-    /// into memory the moment ITS save succeeds -- the `apply_standing_revoke` rule: memory may
-    /// only ever be the tighter side -- and a failure names which half landed.
+    /// step. Standing, delegation and retirement candidates are serialized first, then committed
+    /// in one whole-vault replacement, so no prefix of those documents can commit by itself.
+    /// Their in-memory stores publish only after that save succeeds. A returned save error restores
+    /// the vault documents in memory; crash and ambiguous storage outcomes still need inspection.
     ///
     /// Live grants (cbp, finding 2) are the session-scoped `ScopeRequest`s. They are memory-only
     /// and lapse on their own, but "no window in which a retired id still reaches a path" is the
     /// claim, so they are marked revoked in the same act, last, after everything that can fail.
+    /// The terminal witness append is a separate recovery boundary (#1468).
     pub fn commit_retirement<F>(&mut self, reason: &str, mutate: F) -> Result<RetirementCommit>
     where
         F: FnOnce(&mut crate::server::retirement::RetirementStore) -> Option<String>,
@@ -2393,63 +2389,59 @@ impl ServerState {
         use anyhow::Context;
         let mut retired = self.retired_members.clone();
         let revoke_for = mutate(&mut retired);
+        let mut scope = self.standing_scope.clone();
         let mut standing: Vec<String> = Vec::new();
+        let mut delegations: Vec<String> = Vec::new();
+        let mut documents: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut legacy_files = Vec::new();
         if let Some(member) = revoke_for.as_deref() {
-            let mut scope = self.standing_scope.clone();
             for path in scope.grants.iter().filter(|g| g.member == member)
                 .map(|g| g.path.clone()).collect::<Vec<_>>()
             {
                 if scope.revoke(member, &path) { standing.push(path); }
             }
             if !standing.is_empty() {
-                crate::vault::save_doc(&mut self.vault, "scope", "standing", "standing-scope.json", &scope)
-                    .context("NOTHING changed: the standing-scope document did not persist")?;
-                *self.standing_scope = scope;
-                self.standing_scope_dirty = false;
+                let bytes = serde_json::to_vec_pretty(&scope)
+                    .context("serializing standing scope for retirement")?;
+                documents.push(("scope".into(), "standing".into(), bytes));
+                legacy_files.push("standing-scope.json");
             }
-        }
-        // DELEGATIONS BEFORE THE RETIREMENT IS RECORDED. Authority first, bookkeeping last:
-        // every channel this id holds is revoked before it is marked retired, so no failure can
-        // leave the state "retired, and possibly still empowered" -- the one shape an operator
-        // would read as finished. The earlier order recorded the retirement first, and this
-        // function's own test caught it. Keyed by the member's registry LCT; none, none.
-        let mut delegations: Vec<String> = Vec::new();
-        if let Some(member) = revoke_for.as_deref() {
             if let Some(lct) = self.member_registry.get(member).map(|l| l.lct_id()) {
                 let key = crate::delegation::agent_key_for_lct(&lct);
-                // `?`, NOT `if let Ok(..)`. `load_doc` answers Ok(default) for a MISSING
-                // document, so an Err here means the store exists and cannot be read -- and
-                // swallowing it produced `200 OK, revoked_delegations: []`, which is exactly
-                // what "this member had none" looks like, over a delegation still in force
-                // (cbp, PR #1106 review, probed). The same fail-open class as #1100's
-                // `unwrap_or(0)`: a channel that cannot be read has not been revoked.
+                // An unreadable store is not evidence that this member has no delegations.
+                // Read it before any candidate is offered to the single vault commit.
                 let mut store = crate::delegation::DelegationStore::load(&self.vault)
-                    .context("NOT RETIRED: the standing grants are revoked, but the delegation \
-                              store could not be READ, so this id's delegations are in an unknown \
-                              state -- nothing was marked retired; retry")?;
+                    .context("NOT RETIRED: the delegation store could not be READ before the atomic \
+                              retirement commit, so this id's delegations are in an unknown state; \
+                              no vault mutation was attempted")?;
                 for d in store.delegations.iter_mut().filter(|d| d.agent_lct_id == key && d.is_active()) {
                     d.revoke();
                     delegations.push(d.id.to_string());
                 }
                 if !delegations.is_empty() {
-                    store.save(&mut self.vault).context(
-                        "NOT RETIRED: the standing grants are revoked, but the delegation store \
-                         did not persist, so this id's delegations are still in force -- nothing \
-                         was marked retired; retry")?;
+                    let bytes = serde_json::to_vec_pretty(&store)
+                        .context("serializing delegations for retirement")?;
+                    documents.push(("presence".into(), "delegations".into(), bytes));
+                    legacy_files.push("delegations.json");
                 }
             }
         }
-        crate::server::retirement::save(&mut self.vault, &retired).with_context(|| {
-            if standing.is_empty() && delegations.is_empty() {
-                "NOTHING changed: the retirement did not persist".to_string()
-            } else {
-                // Names ONLY what landed. The live grants are revoked further down and have not
-                // been reached from here (cbp, #1106, finding 3).
-                format!("HALF landed: {} standing grant(s) and {} delegation(s) are revoked, and \
-                         nothing else -- the retirement did not persist, and this id's live grants \
-                         are untouched; retry", standing.len(), delegations.len())
-            }
-        })?;
+        documents.push(("members".into(), "retired".into(),
+            serde_json::to_vec_pretty(&retired).context("serializing retirement")?));
+        legacy_files.push("retired-members.json");
+        let document_refs: Vec<_> = documents.iter()
+            .map(|(namespace, name, bytes)| (namespace.as_str(), name.as_str(), bytes.as_slice()))
+            .collect();
+        self.vault.put_document_set(&document_refs).context(
+            "retirement and revocations have an UNKNOWN storage outcome; inspect the standing, \
+             delegation and retirement records before retrying")?;
+        for filename in legacy_files {
+            crate::vault::remove_legacy_sidecar(&self.vault, filename);
+        }
+        if !standing.is_empty() {
+            *self.standing_scope = scope;
+            self.standing_scope_dirty = false;
+        }
         self.retired_members = retired;
         let mut live: Vec<String> = Vec::new();
         if let Some(member) = revoke_for.as_deref() {

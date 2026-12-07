@@ -8499,9 +8499,10 @@ async fn agent_retire_inner(
     };
     let revoked = match s.commit_retirement(&reason, |st| { st.retire(rec); Some(plugin_id.clone()) }) {
         Ok(v) => v,
-        // The error names which half landed; do not summarise it into a claim it may contradict.
+        // A storage error does not prove that no document committed; retain the intent for reconciliation.
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": format!("{e:#}"),
+            "retired": serde_json::Value::Null, "recorded": false,
             "intentEntryHash": intent.hash,
         }))),
     };
@@ -8580,7 +8581,9 @@ async fn agent_reinstate(
     };
     if let Err(e) = s.commit_retirement(&reason, |st| { st.reinstate(&plugin_id); None }) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-            "error": format!("still retired: {e}"), "intentEntryHash": intent.hash })));
+            "error": format!("reinstatement has an UNKNOWN storage outcome; inspect before retrying: {e}"),
+            "retired": serde_json::Value::Null, "recorded": false,
+            "intentEntryHash": intent.hash })));
     }
     let mut done = record;
     if let Some(m) = done.as_object_mut() {
@@ -13587,6 +13590,55 @@ mod disposition_tests {
         let s = state.lock().await;
         let store = crate::delegation::DelegationStore::load(&s.vault).unwrap();
         assert!(store.active().is_empty(), "no delegation of a retired id is in force");
+    }
+
+    #[tokio::test]
+    async fn rejected_retirement_does_not_commit_a_prefix_of_authority_changes() {
+        let (dir, state) = test_state().await;
+        seed_operator_key(&state).await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        let (st, _) = deleg(&state, "kimi-code", Some(serde_json::json!({
+            "roles": ["witness"], "reason": "before retirement"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let legacy = ["standing-scope.json", "delegations.json", "retired-members.json"];
+        for filename in legacy {
+            std::fs::write(dir.path().join(filename), b"stale legacy fixture").unwrap();
+        }
+        let before = std::fs::read(dir.path().join("v.enc")).unwrap();
+        state.lock().await.vault.set_pre_save_barrier(
+            std::sync::Arc::new(|| Err("synthetic pre-save refusal".into())),
+        );
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body["retired"].is_null() && body["recorded"] == false, "{body}");
+        assert_eq!(std::fs::read(dir.path().join("v.enc")).unwrap(), before,
+                   "no document prefix may reach disk");
+        {
+            let s = state.lock().await;
+            assert!(!s.retired_members.is_retired("kimi-code"));
+            assert!(s.standing_scope.grants.iter().any(|g| g.member == "kimi-code" && g.path == "/fixture/reach"));
+            assert_eq!(crate::delegation::DelegationStore::load(&s.vault).unwrap().active().len(), 1);
+        }
+        for filename in legacy {
+            assert!(dir.path().join(filename).exists(), "a failed commit must preserve {filename}");
+        }
+
+        state.lock().await.vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["revoked_standing_paths"], serde_json::json!(["/fixture/reach"]));
+        assert_eq!(body["revoked_delegations"].as_array().unwrap().len(), 1);
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+        assert!(crate::delegation::DelegationStore::load(&reopened).unwrap().active().is_empty());
+        let scope: crate::server::standing_scope::StandingScopeStore = crate::vault::load_doc(
+            &reopened, "scope", "standing", "standing-scope.json",
+        ).unwrap();
+        assert!(!scope.grants.iter().any(|g| g.member == "kimi-code" && g.path == "/fixture/reach"));
+        for filename in legacy {
+            assert!(!dir.path().join(filename).exists(), "a successful commit migrates {filename}");
+        }
     }
 
     /// The chain must carry the pair, in order, with the authority change named -- so the act is

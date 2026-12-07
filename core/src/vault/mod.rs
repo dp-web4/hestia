@@ -446,9 +446,18 @@ impl Vault {
     /// preventing a rejected mutation from riding on a later save. Crash and ambiguous
     /// storage acknowledgements still require reconciliation.
     pub fn put_documents(&mut self, namespace: &str, entries: &[(String, Vec<u8>)]) -> Result<()> {
+        let entries: Vec<_> = entries.iter()
+            .map(|(name, bytes)| (namespace, name.as_str(), bytes.as_slice()))
+            .collect();
+        self.put_document_set(&entries)
+    }
+
+    /// Store a cross-namespace document set in one vault-file replacement.
+    /// A returned error restores every in-memory document to its pre-call value.
+    pub(crate) fn put_document_set(&mut self, entries: &[(&str, &str, &[u8])]) -> Result<()> {
         let snapshot = self.data.documents.clone();
-        for (name, bytes) in entries {
-            let doc = Document::master(namespace, name, bytes.clone());
+        for &(namespace, name, bytes) in entries {
+            let doc = Document::master(namespace, name, bytes.to_vec());
             match self.doc_pos(namespace, name) {
                 Some(i) => self.data.documents[i] = doc,
                 None => self.data.documents.push(doc),
@@ -657,12 +666,16 @@ pub fn save_doc<T: serde::Serialize>(
     vault
         .put_document(namespace, name, bytes)
         .with_context(|| format!("writing vault document {namespace}/{name}"))?;
+    remove_legacy_sidecar(vault, legacy_filename);
+    Ok(())
+}
+
+pub(crate) fn remove_legacy_sidecar(vault: &Vault, legacy_filename: &str) {
     if let Some(legacy) = vault.home_dir().map(|h| h.join(legacy_filename)) {
         if legacy.exists() {
             let _ = std::fs::remove_file(&legacy);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -812,6 +825,36 @@ mod tests {
         let reopened = Vault::open(path, "p".into()).unwrap();
         assert_eq!(reopened.get("keep").map(|e| e.secret.as_str()), Some("new"));
         assert_eq!(reopened.get("two").map(|e| e.secret.as_str()), Some("2"));
+    }
+
+    #[test]
+    fn cross_namespace_document_set_commits_or_rolls_back_every_document() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        vault.put_document("scope", "standing", b"old-standing".to_vec()).unwrap();
+        vault.put_document("members", "retired", b"old-retired".to_vec()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("stop".into())));
+        let error = vault.put_document_set(&[
+            ("scope", "standing", b"new-standing".as_slice()),
+            ("members", "retired", b"new-retired".as_slice()),
+        ]).unwrap_err();
+        assert!(matches!(error, CoreError::SaveBarrier(_)), "{error:?}");
+        assert_eq!(vault.get_document("scope", "standing").unwrap(), b"old-standing");
+        assert_eq!(vault.get_document("members", "retired").unwrap(), b"old-retired");
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path.clone(), "p".into()).unwrap();
+        assert_eq!(reopened.get_document("scope", "standing").unwrap(), b"old-standing");
+        assert_eq!(reopened.get_document("members", "retired").unwrap(), b"old-retired");
+
+        vault.put_document_set(&[
+            ("scope", "standing", b"new-standing".as_slice()),
+            ("members", "retired", b"new-retired".as_slice()),
+        ]).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(reopened.get_document("scope", "standing").unwrap(), b"new-standing");
+        assert_eq!(reopened.get_document("members", "retired").unwrap(), b"new-retired");
     }
 
     #[test]
