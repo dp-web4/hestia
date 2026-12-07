@@ -1728,8 +1728,8 @@ impl SqliteChainStore {
     /// Lifecycle events only, using the event-type index instead of parsing the whole chain.
     pub fn read_member_lifecycle_from(&self, from_position: u64, limit: u64) -> Result<Vec<ChainEntry>> {
         let conn = self.observed(&self.conn)?;
-        let rows = conn.prepare(MEMBER_LIFECYCLE_FROM_SQL)?
-            .query_map(params![from_position as i64, limit as i64], row_to_entry)?;
+        let mut stmt = conn.prepare(MEMBER_LIFECYCLE_FROM_SQL)?;
+        let rows = stmt.query_map(params![from_position as i64, limit as i64], row_to_entry)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
