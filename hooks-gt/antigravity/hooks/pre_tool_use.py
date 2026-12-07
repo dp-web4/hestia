@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: f0b0768037b5b22febb6d0e11c4d8bc36922646e52fd207db0229fd38c3d6d74  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: f1d14cd6df89cf53d67185d46c2598c826ca375db4b1d54072afccc1e2c3df89  (published ground truth; manifest: hooks-gt)
 """Hestia PreToolUse gate for Google Antigravity CLI (`agy`): the certified shim (#1746).
 
 This file is `plugins/_template/shim_template.py` with this harness's data and adapters. It
@@ -268,8 +268,10 @@ def to_event(gate, raw):
     tool = call.get("name")
     tool = tool if isinstance(tool, str) and tool else "?"
     # TWO VOCABULARIES. The CLI's is MEASURED (its own PreToolUse stdin, 2026-12-01): read_file,
-    # write_file and edit_file keyed `Path`. The IDE's is DOCUMENTED and was the only one here, so
-    # every CLI file act reached the law with no path and was allowed unjudged.
+    # write_file and edit_file keyed `Path`; lazy MCP calls dispatch through `call_mcp_tool`
+    # (`ServerName`, `ToolName`, `Arguments`), `list_resources` (`ServerName`), and `read_resource`
+    # (`ServerName`, `Uri`). The IDE's is DOCUMENTED and was the only one here, so every CLI file
+    # act reached the law with no path and was allowed unjudged.
     lineage_tool = {"run_command": "Shell",
                     "read_file": "Read", "write_file": "Write", "edit_file": "Edit",
                     "write_to_file": "Write",
@@ -301,8 +303,11 @@ def to_event(gate, raw):
         lineage_arg.pop("Target")
     reach = ("path", "paths", "file", "files", "dir", "directory", "directories", "folder",
              "destination", "dest", "source", "src", "target", "name", "location", "output")
+    mcp_wrapper_keys = {"call_mcp_tool": ("ServerName", "ToolName", "Arguments"),
+                        "list_resources": ("ServerName",),
+                        "read_resource": ("ServerName", "Uri")}.get(tool, ())
     unknown = sorted(k for k, v in args.items() if isinstance(k, str) and k[:1].isupper()
-                     and k not in lineage_arg and k != "Cwd"
+                     and k not in lineage_arg and k not in mcp_wrapper_keys and k != "Cwd"
                      and (k in ("To", "From", "Into", "Out") or k.lower().endswith(reach)
                           or (isinstance(v, str) and (os.path.isabs(v) or v.startswith("~")))))
     if unknown:
@@ -310,7 +315,41 @@ def to_event(gate, raw):
             f"{tool} carries {unknown[0]!r}, a path-like argument this shim has no translation "
             f"for: its reach cannot be read, so the act is refused (the shim's vocabulary tables "
             f"need this key; report it)")
-    ti = {lineage_arg.get(k, k): v for k, v in args.items()}
+    if mcp_wrapper_keys:
+        server = args.get("ServerName")
+        if not isinstance(server, str) or not server.strip():
+            raise ValueError(f"{tool} requires a non-empty string ServerName")
+        server = server.strip()
+        if tool == "call_mcp_tool":
+            mcp_tool = args.get("ToolName")
+            if not isinstance(mcp_tool, str) or not mcp_tool.strip():
+                raise ValueError("call_mcp_tool requires a non-empty string ToolName")
+            inner = args.get("Arguments")
+            if isinstance(inner, str):
+                inner = json.loads(inner) if inner.strip() else {}
+            if inner is None:
+                inner = {}
+            if not isinstance(inner, dict):
+                raise ValueError(f"call_mcp_tool.Arguments is a {type(inner).__name__}, not an object")
+            tool = f"mcp__{server}__{mcp_tool.strip()}"
+            ti = dict(inner)
+        elif tool == "list_resources":
+            tool = f"mcp__{server}__list_resources"
+            ti = {k: v for k, v in args.items() if k != "ServerName"}
+        else:
+            uri = args.get("Uri")
+            if not isinstance(uri, str) or not uri.strip():
+                raise ValueError("read_resource requires a non-empty string Uri")
+            uri = uri.strip()
+            tool = f"mcp__{server}__read_resource"
+            ti = {k: v for k, v in args.items() if k not in ("ServerName", "Uri")}
+            ti["uri"] = uri
+            ti["url"] = uri
+            if uri.lower().startswith("file://"):
+                from urllib.parse import unquote as _unquote, urlparse as _urlparse
+                ti["file_path"] = _unquote(_urlparse(uri).path)
+    else:
+        ti = {lineage_arg.get(k, k): v for k, v in args.items()}
     cwd = args.get("Cwd") if isinstance(args.get("Cwd"), str) and args.get("Cwd") else None
     cwd_unresolved = False
     if cwd is None:

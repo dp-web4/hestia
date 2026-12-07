@@ -281,6 +281,79 @@ run("CLI write_file into an out-of-scope repo is refused",
 run("CLI read_file in scope is allowed (the fix does not over-block)",
     cli("read_file", {"Path": C + "/hello.txt"}), "allow")
 
+print("--- A0a-mcp. CLI lazy MCP wrapper tools (call_mcp_tool / list_resources / read_resource) ---")
+t = shim.to_event(g, cli("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": {}}))
+check("call_mcp_tool translates to mcp__<server>__<tool> with unwrapped Arguments",
+      (t.tool, t.tool_input), ("mcp__membot__get_status", {}))
+t = shim.to_event(g, cli("call_mcp_tool", {"ServerName": "snarc", "ToolName": "snarc_search",
+                                           "Arguments": '{"query": "trust"}'}))
+check("call_mcp_tool accepts JSON-string Arguments",
+      (t.tool, t.tool_input), ("mcp__snarc__snarc_search", {"query": "trust"}))
+t = shim.to_event(g, cli("call_mcp_tool", {"ServerName": "membot", "ToolName": "list_cartridges",
+                                           "Arguments": None}))
+check("call_mcp_tool treats None Arguments as empty dict",
+      (t.tool, t.tool_input), ("mcp__membot__list_cartridges", {}))
+t = shim.to_event(g, cli("list_resources", {"ServerName": "membot"}))
+check("list_resources translates to mcp__<server>__list_resources",
+      (t.tool, t.tool_input), ("mcp__membot__list_resources", {}))
+t = shim.to_event(g, cli("read_resource", {"ServerName": "membot", "Uri": "membot://status"}))
+check("read_resource translates to mcp__<server>__read_resource with uri/url",
+      (t.tool, t.tool_input.get("uri"), t.tool_input.get("url"), "file_path" in t.tool_input),
+      ("mcp__membot__read_resource", "membot://status", "membot://status", False))
+t = shim.to_event(g, cli("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/hello%20world.txt"}))
+check("read_resource lifts file:// URI to file_path",
+      (t.tool, t.tool_input.get("file_path")), ("mcp__fs__read_resource", f"{C}/hello world.txt"))
+for name, args, why in (
+        ("call_mcp_tool", {"ToolName": "get_status", "Arguments": {}}, "missing ServerName"),
+        ("call_mcp_tool", {"ServerName": " ", "ToolName": "get_status", "Arguments": {}}, "blank ServerName"),
+        ("call_mcp_tool", {"ServerName": "membot", "Arguments": {}}, "missing ToolName"),
+        ("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": [1]},
+         "non-object Arguments"),
+        ("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": {},
+                           "Destination": P}, "extra path-like wrapper key"),
+        ("list_resources", {}, "list_resources missing ServerName"),
+        ("list_resources", {"ServerName": "membot", "Destination": P}, "list_resources extra path-like key"),
+        ("read_resource", {"ServerName": "membot"}, "read_resource missing Uri"),
+        ("read_resource", {"Uri": "membot://status"}, "read_resource missing ServerName")):
+    try:
+        shim.to_event(g, cli(name, args))
+        check(f"MCP wrapper refused: {why}", "accepted", "ValueError")
+    except ValueError:
+        check(f"MCP wrapper refused: {why}", "ValueError", "ValueError")
+# Under the allowing society, benign MCP calls allow and out-of-scope / secret / gate targets deny.
+run("call_mcp_tool benign membot:get_status is allowed",
+    cli("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": {}}), "allow")
+run("call_mcp_tool benign snarc:snarc_search is allowed",
+    cli("call_mcp_tool", {"ServerName": "snarc", "ToolName": "snarc_search",
+                          "Arguments": {"query": "trust"}}), "allow")
+run("call_mcp_tool targeting out-of-scope repo is denied by mcp__ repo scope",
+    cli("call_mcp_tool", {"ServerName": "github", "ToolName": "get_file",
+                          "Arguments": {"repository": "private-context"}}), "deny")
+run("call_mcp_tool targeting out-of-scope path is denied by mrh.path",
+    cli("call_mcp_tool", {"ServerName": "fs", "ToolName": "read",
+                          "Arguments": {"path": P + "/notes.md"}}), "deny")
+run("call_mcp_tool targeting a credential path is denied by egress.secret",
+    cli("call_mcp_tool", {"ServerName": "fs", "ToolName": "read",
+                          "Arguments": {"path": KEY}}), "deny")
+run("call_mcp_tool targeting seat's own gate is denied by governance closure",
+    cli("call_mcp_tool", {"ServerName": "fs", "ToolName": "write",
+                          "Arguments": {"file_path": gate_file}}), "deny")
+run("list_resources benign server is allowed",
+    cli("list_resources", {"ServerName": "membot"}), "allow")
+run("read_resource benign non-file URI is allowed",
+    cli("read_resource", {"ServerName": "membot", "Uri": "membot://status"}), "allow")
+run("read_resource in-scope file:// URI is allowed",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/hello.txt"}), "allow")
+run("read_resource out-of-scope file:// URI is denied by mrh.path",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://{P}/notes.md"}), "deny")
+run("read_resource credential file:// URI is denied by egress.secret",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://{KEY}"}), "deny")
+t_mcp_rel = shim.to_event(g, ev("call_mcp_tool",
+                                {"ServerName": "fs", "ToolName": "read", "Arguments": {"path": "n.py"}},
+                                workspacePaths=[C, P]))
+check("call_mcp_tool with relative path and two roots sets cwd_unresolved",
+      (t_mcp_rel.cwd_unresolved, t_mcp_rel.cwd), (True, None))
+
 print("--- A0b. no Cwd: an unresolved directory is a fact for the common gate (#1756) ---")
 # Zero or several workspace roots and an input that needs a directory: the adapter preserves
 # that fact, then the common gate decides and witnesses the refusal. It is not a gate outage.
