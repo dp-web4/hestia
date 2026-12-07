@@ -23,7 +23,8 @@ loss. The reverse — the installer setting something the template does not ment
 allowed here, because the installer legitimately substitutes host-derived values.
 
 Same class as `merged != deployed` and `registration != reachability`: two spellings of one
-fact, and the one nobody reads drifts.
+fact, and the one nobody reads drifts. #592 requires MemoryHigh to be OFF by default, with an
+explicit drop-in carrying 1G; the guard pins both that default and the opt-in path.
 """
 import pathlib
 import re
@@ -32,6 +33,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "deploy" / "templates" / "hestia.service"
 INSTALLER = ROOT / "deploy" / "fleet" / "install.sh"
+OPT_IN = ROOT / "deploy" / "templates" / "hestia.service.d" / "10-memory-high.conf"
 
 # The gauge's only input. Named explicitly as well as covered by the set comparison below,
 # so a future edit that drops BOTH files' copy still fails on something that says why.
@@ -52,6 +54,14 @@ def installer_unit_body(text):
         "whatever writes the unit now."
     )
     return m.group(1)
+
+
+def last_memory_high(text):
+    section = re.search(r"(?ms)^\[Service\][ \t]*\n(.*?)(?=^\[|\Z)", text)
+    if not section:
+        return None
+    assignments = re.findall(r"^MemoryHigh=(.*)$", section.group(1), re.M)
+    return assignments[-1].strip() if assignments else None
 
 
 def main():
@@ -80,7 +90,30 @@ def main():
         f"loses its only signal about whether a deploy landed."
     )
 
+    for name, text in (("template", template), ("installer", unit)):
+        assert last_memory_high(text) is None, f"{name} enables MemoryHigh by default"
+
+    assert last_memory_high(OPT_IN.read_text(encoding="utf-8")) == "1G", (
+        "the opt-in drop-in must carry exactly MemoryHigh=1G"
+    )
+    for token in (
+        '[ "${HESTIA_MEMORY_HIGH:-0}" = "1" ]',
+        'mkdir -p "$unit_dir/hestia.service.d"',
+        'cat > "$unit_dir/hestia.service.d/10-memory-high.conf"',
+        'rm -f "$unit_dir/hestia.service.d/10-memory-high.conf"',
+    ):
+        assert token in installer, f"the installer's explicit opt-in/disable path is missing: {token}"
+
+    for label, control, expected in [
+        ("removed", "[Service]\nMemoryCurrent=1G\n", None),
+        ("later override", "[Service]\nMemoryHigh=1G\nMemoryHigh=infinity\n", "infinity"),
+        ("misplaced", "[Install]\nMemoryHigh=1G\n", None),
+        ("last valid", "[Service]\nMemoryHigh=infinity\nMemoryHigh=1G\n", "1G"),
+    ]:
+        assert last_memory_high(control) == expected, f"{label}: memory control was not detected"
+
     print(f"ok: installer sets all {len(declared)} declared Environment vars {sorted(declared)}")
+    print("ok: both systemd producers default MemoryHigh off; the explicit drop-in pins 1G")
     return 0
 
 
