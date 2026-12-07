@@ -5446,8 +5446,9 @@ fn chain_snapshot(home: &std::path::Path) -> AnyResult<(Vault, tempfile::TempDir
     // Dropping `tmp` removes only the directory this call created.
     let tmp = chain_verify_snapshot_dir()?;
     let copy = tmp.path().join("witness.db");
-    hestia::storage::SqliteChainStore::backup_encrypted(home.join("witness.db"), &copy, key)
-        .context("snapshotting the witness chain")?;
+    let backup = hestia::storage::SqliteChainStore::backup_encrypted(home.join("witness.db"), &copy, key)
+        .context("snapshotting the witness chain");
+    let tmp = hestia::storage::chain::retain_unknown_snapshot_directory(tmp, backup)?;
     let store = hestia::storage::SqliteChainStore::open(&copy, key)?;
     Ok((vault, tmp, store))
 }
@@ -5524,9 +5525,6 @@ fn cmd_chain_verify(
 
     let (vault, _snapshot, store) = chain_snapshot(home)?;
     let v = store.verify_chain()?;
-    let backup = hestia::storage::SqliteChainStore::backup_encrypted(home.join("witness.db"), &copy, key)
-        .context("snapshotting the witness chain");
-    let tmp = hestia::storage::chain::retain_unknown_snapshot_directory(tmp, backup)?;
     let sovereign = hestia::sovereign::Sovereign::persisted_lct_id(&vault);
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
         "link_intact": v.link_intact(),
