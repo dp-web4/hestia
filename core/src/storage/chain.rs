@@ -883,10 +883,11 @@ pub struct SnapshotPublicationUnknown {
 }
 
 /// Keep an owned private directory for manual inspection on an unknown
-/// publication outcome. This preserves what remains, not necessarily the
-/// staging file; neither retention nor a later reopen proves crash durability.
-/// Other errors drop the directory normally. A retained encrypted snapshot
-/// needs an operator-owned retention and cleanup decision.
+/// publication outcome. Only the outer directory is retained; the inner staging
+/// directory may already be gone. A rerun with a fresh private destination is safe.
+/// Neither retention nor a later reopen proves crash durability. Other errors drop
+/// the directory normally. A retained encrypted snapshot needs an operator-owned
+/// retention and cleanup decision.
 pub fn retain_unknown_snapshot_directory(
     directory: tempfile::TempDir,
     result: Result<()>,
@@ -897,8 +898,8 @@ pub fn retain_unknown_snapshot_directory(
             let retained = directory.keep();
             Err(error.context(format!(
                 "snapshot directory retained for operator inspection at {}; \
-                 destination and staging files may or may not exist; do not retry or remove \
-                 until inspected under the applicable retention policy",
+                 destination and staging files may or may not exist. A rerun is safe with a \
+                 fresh private destination; inspect or remove the retained path under your retention policy",
                 retained.display()
             )))
         }
@@ -1035,6 +1036,8 @@ impl SqliteChainStore {
         before_publish();
         staged.persist_noclobber(destination_path)
             .map_err(|error| SnapshotPublicationUnknown { source: error.error })?;
+        // Production passes a no-op here, so only persist_noclobber errors are UNKNOWN.
+        // There is no parent-directory fsync after publication.
         after_publish().map_err(|source| SnapshotPublicationUnknown { source })?;
         Ok(())
     }
@@ -4816,6 +4819,8 @@ mod tests {
         assert!(error.downcast_ref::<SnapshotPublicationUnknown>().is_some());
         assert!(uncertain_path.join("snapshot").exists());
         assert!(format!("{error:#}").contains("retained for operator inspection"));
+        assert!(format!("{error:#}").contains("A rerun is safe with a fresh private destination"));
+        assert!(!format!("{error:#}").contains("do not retry"));
 
         let failed = tempfile::tempdir_in(root.path()).unwrap();
         let failed_path = failed.path().to_path_buf();
