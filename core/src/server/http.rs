@@ -14161,8 +14161,8 @@ mod disposition_tests {
         assert_eq!(after["decided_by"], "peer:claude-code");
     }
 
-    /// A peer decides ONCE, SESSION and STANDING (at a chosen recursive directory); the record
-    /// names the peer and its NOT-SAME basis, on the request and on the standing grant.
+    /// A peer decides ONCE, SESSION and STANDING at the asked path; the record names the peer
+    /// and its NOT-SAME basis, on the request and on the standing grant.
     #[tokio::test]
     async fn scope_peer_decide_once_session_standing_records_peer_and_basis() {
         let (_dir, state) = test_state().await;
@@ -14186,25 +14186,25 @@ mod disposition_tests {
         assert!(state.lock().await.has_scope_grant("codex", "/srv/peer/sess.txt"));
         let (st_id, _, _) = proven_claim(&state, "codex", &asker, "/srv/peer/tree/x.log").await;
         let st = peer(&state, &kimi, serde_json::json!({
-            "request_id": &st_id, "decision": "standing", "grant_path": "/srv/peer/tree",
-            "recursive": true, "reason": "the whole log tree"})).await;
+            "request_id": &st_id, "decision": "standing", "reason": "this exact log"})).await;
         assert_eq!(st["standing"], true, "{st}");
         let s = state.lock().await;
         let g = s.standing_scope.grants.iter().find(|g| g.member == "codex").expect("standing");
-        assert_eq!(g.path, "/srv/peer/tree");
-        assert!(g.recursive);
+        assert_eq!(g.path, "/srv/peer/tree/x.log");
+        assert!(!g.recursive);
         assert_eq!(g.granted_by, "peer:kimi-code", "the standing grant names the peer");
         let granted = s.recent_chain(40).into_iter()
             .find(|e| e.event_type == "scope_granted" && e.event_data["standing"] == true).unwrap();
         assert_eq!(granted.event_data["via"], "peer_not_same");
         assert_eq!(granted.event_data["peer_basis"]["arbiter"], "kimi-code");
-        // A breadth past the root is refused for a peer exactly as for the operator.
+        // Only the operator may choose an ancestor; a peer rules on the asked path.
         drop(s);
         let (r_id, _, _) = proven_claim(&state, "codex", &asker, "/srv/peer/root.txt").await;
         let bad = peer(&state, &kimi, serde_json::json!({
-            "request_id": &r_id, "decision": "standing", "grant_path": "/", "recursive": true,
+            "request_id": &r_id, "decision": "standing", "grant_path": "/srv/peer", "recursive": true,
             "reason": "everything please"})).await;
-        assert_eq!(bad["_hestia_error"]["code"], "hestia.scope_peer_decide_refused", "{bad}");
+        assert_eq!(bad["_hestia_error"]["code"], "hestia.scope_peer_decide_widens", "{bad}");
+        assert_eq!(state.lock().await.scope_requests[&r_id].granted, None);
     }
 
     /// An ASSERTED asker (no session) invites nobody and cannot be peer-cleared (clause 0); the
