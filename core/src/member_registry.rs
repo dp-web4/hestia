@@ -265,6 +265,10 @@ pub fn load_members(vault: &crate::vault::Vault) -> MemberRegistry {
 /// An authority-sensitive caller must not treat an unreadable or ambiguous
 /// identity map as a known-empty registry.
 pub fn load_members_checked(vault: &crate::vault::Vault) -> anyhow::Result<MemberRegistry> {
+    Ok(registry_from_persisted(load_persisted_members_checked(vault)?))
+}
+
+fn load_persisted_members_checked(vault: &crate::vault::Vault) -> anyhow::Result<Vec<PersistedMember>> {
     let persisted: Vec<PersistedMember> = crate::vault::load_doc_checked(
         vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE,
     )?;
@@ -276,7 +280,7 @@ pub fn load_members_checked(vault: &crate::vault::Vault) -> anyhow::Result<Membe
         anyhow::ensure!(ids.insert(member.plugin_id.clone()), "member registry contains a duplicate member id");
         anyhow::ensure!(identities.insert(member.lct.lct_id()), "member registry contains a duplicate member identity");
     }
-    Ok(registry_from_persisted(persisted))
+    Ok(persisted)
 }
 
 fn registry_from_persisted(persisted: Vec<PersistedMember>) -> MemberRegistry {
@@ -533,21 +537,19 @@ fn persist_mint(
     let secret_hex = hex::encode(secret);
     let public_key = keypair.verifying_key();
 
-    // Persist: reload the doc, append, save (append-only; other members untouched).
-    // An absent doc loads as `Ok(empty)`; a present-but-unreadable one is `Err`, and
-    // minting over it would both run the duplicate check against nothing and save a
-    // roster that erases every earlier member — so refuse before signing or saving.
-    let mut persisted: Vec<PersistedMember> =
-        match crate::vault::load_doc(vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE) {
-            Ok(persisted) => persisted,
-            Err(e) => {
-                eprintln!(
-                    "[members] REFUSED: '{id}' mint — the member document is unreadable ({e:#}); \
-                     not minting over it"
-                );
-                return None;
-            }
-        };
+    // An absent doc loads as `Ok(empty)`; unreadable or ambiguous identity authority
+    // refuses the mint before it can replace the roster with an incomplete one.
+    let mut persisted = match load_persisted_members_checked(vault) {
+        Ok(persisted) => persisted,
+        Err(e) => {
+            eprintln!("[members] REFUSED: '{id}' mint — member registry is unreadable or ambiguous ({e:#})");
+            return None;
+        }
+    };
+    if persisted.iter().any(|member| member.plugin_id == id) {
+        eprintln!("[members] REFUSED: persisted member is absent from the current registry; reconcile first");
+        return None;
+    }
     if let Some(existing) = persisted
         .iter()
         .find(|p| p.keypair_secret_hex == secret_hex || p.lct.public_key == public_key)
@@ -778,6 +780,37 @@ mod tests {
         std::fs::write(dir.path().join(MEMBERS_LEGACY_FILE), b"[]").unwrap();
         vault.seal_document(MEMBERS_NAMESPACE, MEMBERS_DOC, b"[]", "other-key").unwrap();
         assert!(load_members_checked(&vault).is_err());
+    }
+
+    #[test]
+    fn member_mint_must_not_overwrite_unreadable_registry() {
+        for sealed in [false, true] {
+            let (dir, mut vault) = fresh_vault();
+            if sealed {
+                vault.seal_document(MEMBERS_NAMESPACE, MEMBERS_DOC, b"[]", "other-key").unwrap();
+            } else {
+                vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, b"not json".to_vec()).unwrap();
+            }
+            let before = std::fs::read(dir.path().join("v.enc")).unwrap();
+            let mut registry = MemberRegistry::default();
+            let created = ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor");
+            let after = std::fs::read(dir.path().join("v.enc")).unwrap();
+            assert!(created.is_none() && before == after && registry.is_empty(),
+                    "unreadable registry was overwritten or advertised; sealed={sealed}, created={}, file_changed={}",
+                    created.is_some(), before != after);
+        }
+    }
+
+    #[test]
+    fn member_mint_must_not_replace_a_persisted_identity_missing_from_memory() {
+        let (dir, mut vault) = fresh_vault();
+        let mut original = MemberRegistry::default();
+        let existing = ensure_member(&mut vault, &mut original, "test-seat", false, "", "anchor").unwrap();
+        let before = std::fs::read(dir.path().join("v.enc")).unwrap();
+        let mut stale = MemberRegistry::default();
+        assert!(ensure_member(&mut vault, &mut stale, "test-seat", false, "", "anchor").is_none());
+        assert_eq!(std::fs::read(dir.path().join("v.enc")).unwrap(), before);
+        assert_eq!(load_members_checked(&vault).unwrap().get("test-seat").unwrap().lct_id(), existing);
     }
 
     #[test]
