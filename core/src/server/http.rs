@@ -13668,6 +13668,54 @@ mod disposition_tests {
     }
 
     #[tokio::test]
+    async fn post_rename_reload_does_not_unretire_another_member() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "y-member").await;
+        {
+            let mut s = state.lock().await;
+            s.retired_members.retire(crate::server::retirement::RetiredMember {
+                plugin_id: "x-member".into(), retired_at: 1, reason: "earlier candidate".into(),
+                evidence_ref: "fixture".into(), revoked_paths: vec![], was_active: false,
+                retired_by: "fixture".into(),
+            });
+            s.standing_scope_dirty = true;
+        }
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = retire(&state, "y-member", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], true);
+        let s = state.lock().await;
+        assert!(s.retired_members.is_retired("x-member"), "reload must not un-retire another member");
+        assert!(s.retired_members.is_retired("y-member"));
+        assert!(s.standing_scope_dirty);
+    }
+
+    #[tokio::test]
+    async fn post_rename_reinstatement_removes_only_its_target() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "y-member").await;
+        let (st, _) = retire(&state, "y-member", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK);
+        {
+            let mut s = state.lock().await;
+            s.retired_members.retire(crate::server::retirement::RetiredMember {
+                plugin_id: "x-member".into(), retired_at: 1, reason: "earlier candidate".into(),
+                evidence_ref: "fixture".into(), revoked_paths: vec![], was_active: false,
+                retired_by: "fixture".into(),
+            });
+            s.standing_scope_dirty = true;
+        }
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = reinstate(&state, "y-member", serde_json::json!({"reason":"restore"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        let s = state.lock().await;
+        assert!(s.retired_members.is_retired("x-member"));
+        assert!(!s.retired_members.is_retired("y-member"));
+        assert!(s.standing_scope_dirty);
+    }
+
+    #[tokio::test]
     async fn rejected_retirement_does_not_commit_a_prefix_of_authority_changes() {
         let (dir, state) = test_state().await;
         seed_operator_key(&state).await;

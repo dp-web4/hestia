@@ -2543,16 +2543,27 @@ impl ServerState {
             Ok((durable_retired, durable_scope)) => {
                 let observed_retired = durable_retired.is_retired(member);
                 let was_scope_dirty = self.standing_scope_dirty;
-                let was_retired = self.retired_members.is_retired(member);
-                if !(retiring && was_scope_dirty && was_retired && !observed_retired) {
-                    self.retired_members = durable_retired;
-                }
                 if was_scope_dirty {
+                    let mut merged = durable_retired.clone();
+                    for record in &self.retired_members.retired {
+                        if merged.get(&record.plugin_id).is_none() {
+                            merged.retired.push(record.clone());
+                        }
+                    }
+                    merged.generation = merged.generation.max(self.retired_members.generation);
+                    merged.retired.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+                    if !retiring && !observed_retired {
+                        merged.reinstate(member);
+                    }
+                    self.retired_members = merged;
                     if retiring && observed_retired {
+                        scope.grants.retain(|grant| durable_scope.grants.contains(grant));
+                        scope.generation = scope.generation.max(durable_scope.generation);
                         *self.standing_scope = scope;
                     }
                     self.standing_scope_dirty = true;
                 } else {
+                    self.retired_members = durable_retired;
                     *self.standing_scope = durable_scope;
                     self.standing_scope_dirty = false;
                 }
