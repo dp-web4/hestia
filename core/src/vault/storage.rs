@@ -36,12 +36,18 @@ const HEADER_LEN: usize = 4 + 1 + 16 + 12; // = 33
 #[cfg(test)]
 thread_local! {
     static FAIL_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fail one vault save on this test thread immediately before publication.
 #[cfg(test)]
 pub(crate) fn fail_next_save_before_rename() {
     FAIL_BEFORE_RENAME.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_save_after_rename() {
+    FAIL_AFTER_RENAME.with(|flag| flag.set(true));
 }
 
 /// The cleartext contents of the vault — serialized to JSON, then encrypted on disk.
@@ -311,6 +317,11 @@ pub fn save(path: &Path, passphrase: &str, data: &VaultData) -> Result<()> {
 
     tmp.persist(path)
         .map_err(|e| CoreError::io(path, e.error))?;
+
+    #[cfg(test)]
+    if FAIL_AFTER_RENAME.with(|flag| flag.replace(false)) {
+        return Err(CoreError::io(path, std::io::Error::other("synthetic post-rename failure")));
+    }
 
     Ok(())
 }
