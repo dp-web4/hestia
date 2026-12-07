@@ -247,9 +247,10 @@ enum Command {
     /// `hestia gate escalate <refusal_id> --as <member> --reason '...'` (dp, 2026-11-05: the
     /// gate opens none on its own); a scope refusal id is accepted too and goes to
     /// `hestia_scope_escalate`, or scope is asked for up front with `hestia_request_scope`.
-    /// Deciders rule with approve, deny and corroborate. This is a client over tools the
-    /// daemon already ships — it adds no authority and can only reach verdicts the daemon
-    /// would already permit.
+    /// Deciders rule with approve, deny and corroborate. Appeal a recorded policy deny with
+    /// `hestia gate appeal <deny_hash> --as <member> --reason '...'`. This is a client over
+    /// tools the daemon already ships — it adds no authority and can only reach verdicts the
+    /// daemon would already permit.
     Gate {
         #[command(subcommand)]
         cmd: GateCmd,
@@ -289,6 +290,17 @@ enum GateCmd {
         refusal_id: String,
         /// What you are doing, and why it needs this write. The decider has only this sentence
         /// and the refused act.
+        #[arg(long)]
+        reason: String,
+    },
+
+    /// Dispute ONE recorded policy deny through the witnessed appeal channel. The appeal is
+    /// filed as --as; the daemon refuses unless the deny was that member's. Identity is asserted
+    /// (see #63/#128). This is not a scope request.
+    Appeal {
+        /// The deny's chain hash, or an unambiguous hash prefix (not an escalation id)
+        deny_hash: String,
+        /// Why this refusal was wrong (at least 12 bytes after trimming outer whitespace)
         #[arg(long)]
         reason: String,
     },
@@ -1187,10 +1199,10 @@ enum ScopeCmd {
         /// Refuse it
         #[arg(long, group = "decision")]
         refuse: bool,
-        /// Grant at a directory ABOVE the asked path (needs --recursive; never the root)
+        /// Grant at the asked path (an ancestor is operator-only)
         #[arg(long)]
         grant_path: Option<String>,
-        /// Include everything below the granted path
+        /// Include everything below the asked path (requires a subtree deny)
         #[arg(long)]
         recursive: bool,
         /// What the grant lets the asker do: letters of r (read), w (write), e (execute),
@@ -1398,6 +1410,12 @@ pub fn run() -> AnyResult<()> {
                 GateCmd::Pending { json } => {
                     gate_cli::pending(&endpoint, asserted_id, &role, json)
                 }
+                GateCmd::Appeal { deny_hash, reason } => match asserted_id {
+                    Some(who) => gate_cli::gate_appeal(&endpoint, &who, &role, &deny_hash, &reason),
+                    None => anyhow::bail!(
+                        "hestia gate appeal needs --as <member>: the appeal is filed as that member, and the daemon checks that the deny matches it"
+                    ),
+                },
                 GateCmd::Appeals { json } => {
                     gate_cli::appeals(&endpoint, asserted_id, &role, json)
                 }
@@ -6975,6 +6993,7 @@ mod gate_help_tests {
         // Since dp 2026-11-05 the deny names a refusal id and the refused member's
         // remedy is `gate escalate`; approve is the decider's verb, and it exists.
         assert!(text.contains("hestia gate escalate <refusal_id>"), "{text}");
+        assert!(text.contains("hestia gate appeal <deny_hash>"), "{text}");
         assert!(!text.contains("never written"), "{text}");
     }
 

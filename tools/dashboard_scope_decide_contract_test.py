@@ -104,7 +104,7 @@ async function tick() {}
     why = UI[UI.index("const SCOPE_ONCE_ONLY_WHY"):]
     why = why[:why.index(";") + 1]
     return fake_dom + why + "\n" + "\n".join(fn_src(n) for n in names) + r"""
-async function renderOne(r, clickFirst, note) {
+async function renderOne(r, clickFirst, note, chooseRecursive) {
   scopeRenderedSig = null; SENT = null;
   for (const k of Object.keys(byId)) delete byId[k];
   renderScopeRequests({ pending_scope_requests: [r] });
@@ -117,6 +117,11 @@ async function renderOne(r, clickFirst, note) {
     const input = els.find(e => e.tag === 'input');
     input.value = note;
     for (const f of input.listeners.input || []) f();
+    if (chooseRecursive) {
+      const breadth = els.find(e => e.className === 'scope-breadth');
+      breadth.value = breadth.options[1].value;
+      for (const f of breadth.listeners.change || []) f();
+    }
     await buttons[0].click();
   }
   const breadth = els.find(e => e.className === 'scope-breadth');
@@ -136,6 +141,9 @@ async function renderOne(r, clickFirst, note) {
   out.member = await renderOne({ request_id: 'scope-m', origin: 'member_request', path: '/w/m.txt',
     reason: 'need it', recursive: true, secs_remaining: 60, claimed_by: 'kimi-code', once_available: false,
     enumerable: true, allowed_decisions: ['session', 'standing', 'refuse'] }, true, 'requested reach');
+  out.memberWidened = await renderOne({ request_id: 'scope-w', origin: 'member_request', path: '/w/w.txt',
+    reason: 'need the subtree', recursive: true, secs_remaining: 60, claimed_by: 'kimi-code', once_available: false,
+    enumerable: true, allowed_decisions: ['session', 'standing', 'refuse'] }, true, 'deliberate widening', true);
   const lrow = (over) => ({ status: 'open', kind: 'scope_request', id: 'scope-u', event_type: 'scope_requested',
     opened_at: '2026-10-13T00:00:00Z', opened_hash: 'ab'.repeat(32), plugin_id: 'codex', ...over });
   const lu = lrow({ allowed_decisions: ['once', 'refuse'] });
@@ -159,10 +167,8 @@ def main() -> int:
     check("re-issues are shown", "r.reissues" in g)
     check("a glob reach says only a recursive grant covers it", "r.subtree" in g and "only a recursive grant" in g)
     check("duration and breadth controls exist", "scope-duration" in g and "scope-breadth" in g)
-    check("the member's requested reach is explicit and selected",
-          "member asks for this path and below" in g
-          and "opt.grant_path === null && opt.recursive === !!r.recursive" in g
-          and "breadth.value = JSON.stringify(askedReach)" in g)
+    check("the member's requested reach is visible without becoming the default",
+          "member asks for this path and below" in g and "const askedReach" not in g)
     check("breadth is disabled for a one-time approval", "breadth.disabled = duration.value === 'once'" in g)
     check("one decide call carries duration and breadth",
           g.count("apiFetch('/api/scope/decide'") == 1 and "scopeDecideBody(r, granted" in g)
@@ -300,11 +306,15 @@ process.stdout.write(JSON.stringify(out));
         check("a member-filed request keeps grant and refuse", m["buttons"] == ["grant", "refuse"], m)
         check("a recursive member ask is named on the member-filed row",
               "member asks for this path and below" in m["html"], m["html"])
-        check("a recursive member ask selects the requested reach, not exact",
-              m["breadth"]["grant_path"] is None and m["breadth"]["recursive"] is True, m["breadth"])
-        check("granting a recursive member ask sends the selected recursive reach",
+        check("a recursive member ask defaults to exact, not the requested widening",
+              m["breadth"]["grant_path"] is None and m["breadth"]["recursive"] is False, m["breadth"])
+        check("the default grant sends exact reach",
               m["sent"] == {"request_id": "scope-m", "granted": True, "reason": "requested reach",
-                            "standing": False, "recursive": True}, m["sent"])
+                            "standing": False, "recursive": False}, m["sent"])
+        w = ro["memberWidened"]
+        check("an explicitly selected recursive reach is sent when the operator widens",
+              w["sent"] == {"request_id": "scope-w", "granted": True, "reason": "deliberate widening",
+                            "standing": False, "recursive": True}, w["sent"])
         lu, lp, le = ro["ledgerUnenum"], ro["ledgerPath"], ro["ledgerEsc"]
         check("ledger: an unenumerated scope row offers 'Approve once' and 'Refuse' with the why",
               "Approve once</button>" in lu and ">Refuse</button>" in lu and ">approve</button>" not in lu
