@@ -8497,7 +8497,11 @@ async fn agent_retire_inner(
         evidence_ref: evidence_ref.clone(), revoked_paths: held.clone(), was_active: recent > 0,
         retired_by: retired_by.clone(),
     };
-    let revoked = match s.commit_retirement(&plugin_id, &reason, |st| { st.retire(rec); Some(plugin_id.clone()) }) {
+    let terminal_record = stamp_gate(record.clone(), &gate);
+    let revoked = match s.commit_retirement(
+        &plugin_id, &reason, &intent.hash, terminal_record,
+        |st| { st.retire(rec); Some(plugin_id.clone()) },
+    ) {
         Ok(v) => v,
         // A storage error does not prove that no document committed; retain the intent for reconciliation.
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
@@ -8506,16 +8510,10 @@ async fn agent_retire_inner(
             "intentEntryHash": intent.hash,
         }))),
     };
-    // The success record is the intent's, plus what actually happened -- so the pair reads as
-    // one act on the chain and a reader never has to join two shapes.
-    let mut done = record.clone();
-    if let Some(m) = done.as_object_mut() {
-        m.insert("revoked_standing_paths".into(), serde_json::json!(revoked.standing));
-        m.insert("revoked_live_paths".into(), serde_json::json!(revoked.live));
-        m.insert("revoked_delegations".into(), serde_json::json!(revoked.delegations));
-        m.insert("intent".into(), serde_json::json!(intent.hash));
-    }
-    let entry = match s.append_chain("member_retired", stamp_gate(done, &gate)) {
+    // The vault journal carries this exact record and its observed effects for restart recovery.
+    let entry = match s.append_chain_once(
+        &format!("member_retired:{}", intent.hash), "member_retired", revoked.terminal_record.clone(),
+    ) {
         Ok(entry) => entry,
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": format!("retirement and revocations committed, but the terminal witness failed; \
@@ -8579,17 +8577,20 @@ async fn agent_reinstate(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("witnessing intent: {e}")}))),
     };
-    if let Err(e) = s.commit_retirement(&plugin_id, &reason, |st| { st.reinstate(&plugin_id); None }) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+    let terminal_record = stamp_gate(record.clone(), &gate);
+    let revoked = match s.commit_retirement(
+        &plugin_id, &reason, &intent.hash, terminal_record,
+        |st| { st.reinstate(&plugin_id); None },
+    ) {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": format!("reinstatement storage outcome required reconciliation: {e}"),
             "retired": e.observed_retired, "recorded": false,
-            "intentEntryHash": intent.hash })));
-    }
-    let mut done = record;
-    if let Some(m) = done.as_object_mut() {
-        m.insert("intent".into(), serde_json::json!(intent.hash));
-    }
-    let entry = match s.append_chain("member_reinstated", stamp_gate(done, &gate)) {
+            "intentEntryHash": intent.hash }))),
+    };
+    let entry = match s.append_chain_once(
+        &format!("member_reinstated:{}", intent.hash), "member_reinstated", revoked.terminal_record.clone(),
+    ) {
         Ok(entry) => entry,
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": format!("reinstatement committed, but the terminal witness failed; \
@@ -13721,6 +13722,57 @@ mod disposition_tests {
         }
         let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
         assert!(!crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_a_journal_backed_terminal_witness_exactly_once() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, _) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        drop(state);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let chain = recovered.recent_chain(30);
+        let terminals: Vec<_> = chain.iter().filter(|e| e.event_type == "member_retired").collect();
+        assert_eq!(terminals.len(), 1, "restart must complete the committed witness once");
+        assert_eq!(terminals[0].event_data["revoked_standing_paths"], serde_json::json!(["/fixture/reach"]));
+        drop(recovered);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        assert_eq!(recovered.recent_chain(30).iter()
+            .filter(|e| e.event_type == "member_retired").count(), 1, "recovery is idempotent");
+    }
+
+    #[tokio::test]
+    async fn restart_marks_an_uncommitted_intent_unknown_without_fabricating_success() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        state.lock().await.vault.set_pre_save_barrier(
+            std::sync::Arc::new(|| Err("synthetic pre-save refusal".into())),
+        );
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        drop(state);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let chain = recovered.recent_chain(30);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_lifecycle_outcome_unknown").count(), 1);
+        drop(recovered);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let chain = recovered.recent_chain(30);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_lifecycle_outcome_unknown").count(), 1,
+                   "an unchanged UNKNOWN is not appended again on every restart");
     }
 
     /// The chain must carry the pair, in order, with the authority change named -- so the act is

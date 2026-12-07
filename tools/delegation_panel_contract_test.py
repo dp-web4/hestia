@@ -81,9 +81,9 @@ def source_contract() -> None:
     # An unreadable delegation store is not "this member had none" (the fail-open cbp probed).
     check("retirement propagates a delegation-store read failure",
           "crate::delegation::DelegationStore::load(&self.vault)\n                    .context(" in ST)
-    check("...and leaves the id UN-retired, so nothing reads as finished",
+    check("...and reads the store before the single authority-document commit",
           ST.index("let mut store = crate::delegation::DelegationStore::load(&self.vault)")
-          < ST.index("crate::server::retirement::save(&mut self.vault, &retired)"))
+          < ST.index("self.vault.put_document_set"))
     # The CLI is the fourth door and had no check at all.
     CLI = (ROOT / "core/src/cli.rs").read_text()
     check("the delegate CLI refuses a retired id too",
@@ -93,8 +93,8 @@ def source_contract() -> None:
     check("the delegator is the operator's own key, never a throwaway",
           "crate::delegation::operator_delegator(&s.vault, &s.home)" in RS)
     check("retiring revokes delegations", "delegations.push(d.id.to_string());" in ST)
-    check("a half-landed retirement names only what landed",
-          "the retirement did not persist, and this id's live grants" in ST and "are untouched; retry" in ST)
+    check("an uncertain retirement reloads and reports the observed state",
+          "reconcile_retirement_error" in ST and "observed_retired" in ST)
 
 
 def run(expr: str, arg) -> object:

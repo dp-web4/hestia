@@ -441,6 +441,9 @@ pub struct RetirementCommit {
     /// Delegated-authority ids marked revoked -- the third channel a retired id must not keep.
     #[serde(default)]
     pub delegations: Vec<String>,
+    /// The exact record committed in the lifecycle journal, ready for idempotent witnessing.
+    #[serde(skip)]
+    pub terminal_record: serde_json::Value,
 }
 
 #[derive(Debug)]
@@ -1750,6 +1753,10 @@ impl ServerState {
         // Log the zero too. "restored 0" and "did not look" are different facts, and only one of
         // them used to be visible.
         eprintln!("[hestia] restored {restored} live escalation(s) from the chain");
+        let lifecycle_recovered = st.reconcile_member_lifecycle_witnesses()?;
+        if lifecycle_recovered > 0 {
+            eprintln!("[hestia] reconciled {lifecycle_recovered} member lifecycle outcome record(s)");
+        }
         // Restore whatever the trust cache lost: replay from where it is current.
         match st.replay_trust_projection(trust_projection_from) {
             Ok(n) if n > 0 => eprintln!("[hestia] trust projection: replayed {n} row(s) from {trust_projection_from}"),
@@ -2404,8 +2411,14 @@ impl ServerState {
     /// and lapse on their own, but "no window in which a retired id still reaches a path" is the
     /// claim, so they are marked revoked in the same act, last, after everything that can fail.
     /// The terminal witness append is a separate recovery boundary (#1468).
-    pub fn commit_retirement<F>(&mut self, member: &str, reason: &str, mutate: F)
-        -> std::result::Result<RetirementCommit, RetirementCommitError>
+    pub fn commit_retirement<F>(
+        &mut self,
+        member: &str,
+        reason: &str,
+        intent_hash: &str,
+        mut terminal_record: serde_json::Value,
+        mutate: F,
+    ) -> std::result::Result<RetirementCommit, RetirementCommitError>
     where
         F: FnOnce(&mut crate::server::retirement::RetirementStore) -> Option<String>,
     {
@@ -2449,6 +2462,30 @@ impl ServerState {
                 }
             }
         }
+        let now = crate::server::gate_escalation::now_secs();
+        let mut live: Vec<String> = revoke_for.as_deref().map(|member| {
+            self.scope_requests.values()
+                .filter(|request| request.plugin_id == member && request.is_live(now))
+                .map(|request| request.path.clone()).collect()
+        }).unwrap_or_default();
+        standing.sort(); live.sort(); delegations.sort();
+        if revoke_for.is_some() {
+            if let Some(fields) = terminal_record.as_object_mut() {
+                fields.insert("revoked_standing_paths".into(), serde_json::json!(standing.clone()));
+                fields.insert("revoked_live_paths".into(), serde_json::json!(live.clone()));
+                fields.insert("revoked_delegations".into(), serde_json::json!(delegations.clone()));
+            }
+        }
+        if let Some(fields) = terminal_record.as_object_mut() {
+            fields.insert("intent".into(), serde_json::json!(intent_hash));
+        }
+        let operation = if revoke_for.is_some() { "retire" } else { "reinstate" };
+        let journal = serde_json::json!({
+            "journal_version": 1, "committed": true, "intentEntryHash": intent_hash,
+            "operation": operation, "terminal_record": terminal_record.clone(),
+        });
+        documents.push(("members".into(), format!("lifecycle-{intent_hash}"),
+            serde_json::to_vec_pretty(&journal).context("serializing lifecycle journal")?));
         documents.push(("members".into(), "retired".into(),
             serde_json::to_vec_pretty(&retired).context("serializing retirement")?));
         legacy_files.push("retired-members.json");
@@ -2470,11 +2507,10 @@ impl ServerState {
             self.standing_scope_dirty = false;
         }
         self.retired_members = retired;
-        let mut live = revoke_for.as_deref()
-            .map(|member| self.revoke_live_for_retirement(member, reason))
-            .unwrap_or_default();
-        standing.sort(); live.sort(); delegations.sort();
-        Ok(RetirementCommit { standing, live, delegations })
+        if let Some(member) = revoke_for.as_deref() {
+            let _ = self.revoke_live_for_retirement_at(member, reason, now);
+        }
+        Ok(RetirementCommit { standing, live, delegations, terminal_record })
     }
 
     fn reconcile_retirement_error(
@@ -2530,7 +2566,10 @@ impl ServerState {
     }
 
     fn revoke_live_for_retirement(&mut self, member: &str, reason: &str) -> Vec<String> {
-        let now = crate::server::gate_escalation::now_secs();
+        self.revoke_live_for_retirement_at(member, reason, crate::server::gate_escalation::now_secs())
+    }
+
+    fn revoke_live_for_retirement_at(&mut self, member: &str, reason: &str, now: u64) -> Vec<String> {
         let mut live = Vec::new();
         for request in self.scope_requests.values_mut()
             .filter(|request| request.plugin_id == member && request.is_live(now))
@@ -2556,6 +2595,111 @@ impl ServerState {
             .map(|s| s.acquired.get())
             .unwrap_or(super::peer_cred::Acquisition::Asserted)
             .row_caller()
+    }
+
+    fn reconcile_member_lifecycle_witnesses(&mut self) -> Result<usize> {
+        let mut intents = Vec::new();
+        let mut completed = HashSet::new();
+        let mut unknown = HashSet::new();
+        let mut cursor = 0;
+        loop {
+            let batch = self.chain_store.read_from(cursor, 5_000)?;
+            if batch.is_empty() { break; }
+            cursor = batch.last().unwrap().chain_position + 1;
+            for entry in batch {
+                match entry.event_type.as_str() {
+                    "member_retire_intent" | "member_reinstate_intent" => intents.push(entry),
+                    "member_retired" | "member_reinstated" => {
+                        if let Some(intent) = entry.event_data["intent"].as_str() {
+                            completed.insert(intent.to_string());
+                        }
+                    }
+                    "member_lifecycle_outcome_unknown" => {
+                        if let Some(intent) = entry.event_data["intent"].as_str() {
+                            unknown.insert(intent.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut appended = 0;
+        for intent in intents {
+            let intent_hash = intent.hash.clone();
+            if completed.contains(&intent_hash) { continue; }
+            let (operation, terminal_type) = match intent.event_type.as_str() {
+                "member_retire_intent" => ("retire", "member_retired"),
+                "member_reinstate_intent" => ("reinstate", "member_reinstated"),
+                _ => continue,
+            };
+            let plugin_id = intent.event_data["plugin_id"].as_str().unwrap_or("").to_string();
+            match self.lifecycle_terminal_from_journal(&intent, operation) {
+                Ok(Some(terminal)) => {
+                    self.append_chain_once(
+                        &format!("{terminal_type}:{intent_hash}"), terminal_type, terminal,
+                    )?;
+                    appended += 1;
+                }
+                Ok(None) => {
+                    if !unknown.contains(&intent_hash) {
+                        self.append_chain_once(
+                            &format!("member_lifecycle_outcome_unknown:{intent_hash}"),
+                            "member_lifecycle_outcome_unknown",
+                            serde_json::json!({
+                                "intent": intent_hash, "plugin_id": plugin_id, "operation": operation,
+                                "observed_retired": self.retired_members.is_retired(&plugin_id),
+                                "reason": "no committed lifecycle journal exists for this intent",
+                            }),
+                        )?;
+                        appended += 1;
+                    }
+                }
+                Err(error) => {
+                    if !unknown.contains(&intent_hash) {
+                        self.append_chain_once(
+                            &format!("member_lifecycle_outcome_unknown:{intent_hash}"),
+                            "member_lifecycle_outcome_unknown",
+                            serde_json::json!({
+                                "intent": intent_hash, "plugin_id": plugin_id, "operation": operation,
+                                "observed_retired": self.retired_members.is_retired(&plugin_id),
+                                "reason": format!("lifecycle journal is invalid: {error:#}"),
+                            }),
+                        )?;
+                        appended += 1;
+                    }
+                }
+            }
+        }
+        Ok(appended)
+    }
+
+    fn lifecycle_terminal_from_journal(
+        &self,
+        intent: &ChainEntry,
+        operation: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let intent_hash = &intent.hash;
+        let name = format!("lifecycle-{intent_hash}");
+        let matches: Vec<_> = self.vault.document_index().into_iter()
+            .filter(|item| item.namespace == "members" && item.name == name)
+            .collect();
+        anyhow::ensure!(matches.len() <= 1, "duplicate lifecycle journals for {intent_hash}");
+        if matches.is_empty() { return Ok(None); }
+        let bytes = self.vault.get_document("members", &name)
+            .ok_or_else(|| anyhow::anyhow!("lifecycle journal for {intent_hash} is sealed or unreadable"))?;
+        let journal: serde_json::Value = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(journal["journal_version"] == 1, "unsupported lifecycle journal version");
+        anyhow::ensure!(journal["committed"] == true, "lifecycle journal is not committed");
+        anyhow::ensure!(journal["intentEntryHash"] == intent_hash, "lifecycle journal intent mismatch");
+        anyhow::ensure!(journal["operation"] == operation, "lifecycle journal operation mismatch");
+        let terminal = journal["terminal_record"].clone();
+        anyhow::ensure!(terminal["intent"] == intent_hash, "terminal record intent mismatch");
+        anyhow::ensure!(
+            terminal["plugin_id"] == intent.event_data["plugin_id"],
+            "terminal record member mismatch"
+        );
+        Ok(Some(terminal))
     }
 
     /// Append a chain entry under the sovereign LCT.
