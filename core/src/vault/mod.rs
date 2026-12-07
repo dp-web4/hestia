@@ -161,21 +161,29 @@ impl Vault {
             return Err(CoreError::CredentialAlreadyExists(entry.name));
         }
         self.data.entries.push(entry);
-        self.save()
+        if let Err(error) = self.save() {
+            self.data.entries.pop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Replace an entry (or add it if it doesn't exist).
     pub fn upsert(&mut self, entry: VaultEntry) -> Result<()> {
         if let Some(idx) = self.data.entries.iter().position(|e| e.name == entry.name) {
-            self.data.entries[idx] = entry;
+            let before = std::mem::replace(&mut self.data.entries[idx], entry);
+            if let Err(error) = self.save() {
+                self.data.entries[idx] = before;
+                return Err(error);
+            }
+            Ok(())
         } else {
-            self.data.entries.push(entry);
+            self.add(entry)
         }
-        self.save()
     }
 
-    /// Replace or add SEVERAL entries as ONE commit: all of them land, or none does.
-    /// On a failed save the in-memory entries roll back too, so memory and disk agree.
+    /// Replace or add SEVERAL entries in one vault-file replacement.
+    /// A failed save restores the in-memory entries; a post-rename failure can leave disk changed.
     pub fn upsert_many(&mut self, entries: &[VaultEntry]) -> Result<()> {
         let snapshot = self.data.entries.clone();
         for entry in entries {
@@ -206,7 +214,10 @@ impl Vault {
             .position(|e| e.name == name)
             .ok_or_else(|| CoreError::CredentialNotFound(name.to_string()))?;
         let removed = self.data.entries.remove(idx);
-        self.save()?;
+        if let Err(error) = self.save() {
+            self.data.entries.insert(idx, removed);
+            return Err(error);
+        }
         Ok(removed)
     }
 
@@ -750,6 +761,38 @@ mod tests {
         let reopened = Vault::open(path, "p".into()).unwrap();
         assert_eq!(reopened.get("keep").map(|e| e.secret.as_str()), Some("new"));
         assert_eq!(reopened.get("two").map(|e| e.secret.as_str()), Some("2"));
+    }
+
+    #[test]
+    fn rejected_entry_edits_cannot_ride_on_later_document_save() {
+        let mut leaked = Vec::new();
+        for op in ["add", "replace", "remove"] {
+            let (_dir, path) = temp_path();
+            let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+            vault.add(VaultEntry::new("existing", "original")).unwrap();
+            vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+            let failed = match op {
+                "add" => vault.add(VaultEntry::new("new", "rejected")).is_err(),
+                "replace" => vault.upsert(VaultEntry::new("existing", "rejected")).is_err(),
+                _ => vault.remove("existing").is_err(),
+            };
+            assert!(failed);
+            assert!(vault.get("new").is_none(), "{op}: rejected addition remained in memory");
+            assert_eq!(vault.get("existing").map(|e| e.secret.as_str()), Some("original"),
+                       "{op}: failed edit changed the in-memory entry");
+            let before = Vault::open(path.clone(), "p".into()).unwrap();
+            assert!(before.get("new").is_none());
+            assert_eq!(before.get("existing").unwrap().secret, "original");
+
+            vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+            vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+            let after = Vault::open(path, "p".into()).unwrap();
+            if after.get("new").is_some()
+                || after.get("existing").map(|e| e.secret.as_str()) != Some("original") {
+                leaked.push(op);
+            }
+        }
+        assert!(leaked.is_empty(), "rejected entry operations later persisted: {leaked:?}");
     }
 
     #[test]
