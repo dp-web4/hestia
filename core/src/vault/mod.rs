@@ -217,6 +217,18 @@ impl Vault {
         Ok(())
     }
 
+    /// Keep a rejected policy edit out of later saves. A save error can still
+    /// have an unknown disk outcome if storage failed after its rename.
+    fn edit_policy<T>(&mut self, edit: impl FnOnce(&mut VaultPolicyState) -> T) -> Result<T> {
+        let before = self.data.policy.clone();
+        let value = edit(&mut self.data.policy);
+        if let Err(error) = self.save() {
+            self.data.policy = before;
+            return Err(error);
+        }
+        Ok(value)
+    }
+
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -263,8 +275,7 @@ impl Vault {
 
     /// Replace the vault's policy state and persist.
     pub fn set_policy(&mut self, policy: VaultPolicyState) -> Result<()> {
-        self.data.policy = policy;
-        self.save()
+        self.edit_policy(|current| *current = policy)
     }
 
     /// Convenience: change just the active preset, keeping overrides + custom rules.
@@ -273,22 +284,19 @@ impl Vault {
         if !crate::policy::is_preset_name(preset_name) {
             return Err(CoreError::InvalidPreset(preset_name.to_string()));
         }
-        self.data.policy.active_preset = preset_name.to_string();
-        self.save()
+        self.edit_policy(|policy| policy.active_preset = preset_name.to_string())
     }
 
     /// Set (or replace) a per-rule override on a *preset* rule — change its
     /// decision and/or enable/disable it. This is the "edit specifically" path
     /// for the rules that ship with a preset. Sealed on success.
     pub fn set_policy_override(&mut self, rule_id: &str, ov: PolicyOverride) -> Result<()> {
-        self.data.policy.overrides.insert(rule_id.to_string(), ov);
-        self.save()
+        self.edit_policy(|policy| { policy.overrides.insert(rule_id.to_string(), ov); })
     }
 
     /// Remove a per-rule override (revert that preset rule to its default).
     pub fn clear_policy_override(&mut self, rule_id: &str) -> Result<()> {
-        self.data.policy.overrides.remove(rule_id);
-        self.save()
+        self.edit_policy(|policy| { policy.overrides.remove(rule_id); })
     }
 
     /// Set (replace) the per-`(instance, role)` policy overlay for one
@@ -302,65 +310,60 @@ impl Vault {
         role: &str,
         rules: Vec<crate::policy::PolicyRule>,
     ) -> Result<()> {
-        self.data
-            .policy
-            .set_instance_overlay(plugin_id, role, rules);
-        self.save()
+        self.edit_policy(|policy| { policy.set_instance_overlay(plugin_id, role, rules); })
     }
 
     /// Add or replace (by `id`) a custom rule layered on top of the preset.
     /// The "edit by category or specifically" path — the rule's `match` may be a
     /// category match or a tool/pattern match. Sealed on success.
     pub fn upsert_custom_rule(&mut self, rule: crate::policy::PolicyRule) -> Result<()> {
-        let rules = &mut self.data.policy.custom_rules;
-        match rules.iter_mut().find(|r| r.id == rule.id) {
-            Some(slot) => *slot = rule,
-            None => rules.push(rule),
-        }
-        self.save()
+        self.edit_policy(|policy| {
+            let rules = &mut policy.custom_rules;
+            match rules.iter_mut().find(|r| r.id == rule.id) {
+                Some(slot) => *slot = rule,
+                None => rules.push(rule),
+            }
+        })
     }
 
     /// Remove a custom rule by id. Returns whether one was removed.
     pub fn remove_custom_rule(&mut self, rule_id: &str) -> Result<bool> {
-        let before = self.data.policy.custom_rules.len();
-        self.data.policy.custom_rules.retain(|r| r.id != rule_id);
-        let removed = self.data.policy.custom_rules.len() != before;
-        self.save()?;
-        Ok(removed)
+        self.edit_policy(|policy| {
+            let before = policy.custom_rules.len();
+            policy.custom_rules.retain(|r| r.id != rule_id);
+            policy.custom_rules.len() != before
+        })
     }
 
     /// Add or replace (by `id`) a rule in a constellation-role overlay (#403
     /// role-scoped law). Overlay rules are folded into the base by strictest
     /// verdict at query time, so they can only tighten. Sealed on success.
     pub fn upsert_role_rule(&mut self, role: &str, rule: crate::policy::PolicyRule) -> Result<()> {
-        let rules = self
-            .data
-            .policy
-            .role_overlays
-            .entry(role.to_string())
-            .or_default();
-        match rules.iter_mut().find(|r| r.id == rule.id) {
-            Some(slot) => *slot = rule,
-            None => rules.push(rule),
-        }
-        self.save()
+        self.edit_policy(|policy| {
+            let rules = policy.role_overlays.entry(role.to_string()).or_default();
+            match rules.iter_mut().find(|r| r.id == rule.id) {
+                Some(slot) => *slot = rule,
+                None => rules.push(rule),
+            }
+        })
     }
 
     /// Remove a rule from a role overlay by id; drops the overlay entry when it
     /// empties (so `role_configs` builds no engine for it). Returns whether a
     /// rule was removed.
     pub fn remove_role_rule(&mut self, role: &str, rule_id: &str) -> Result<bool> {
-        let mut removed = false;
-        if let Some(rules) = self.data.policy.role_overlays.get_mut(role) {
-            let before = rules.len();
-            rules.retain(|r| r.id != rule_id);
-            removed = rules.len() != before;
-            if rules.is_empty() {
-                self.data.policy.role_overlays.remove(role);
+        self.edit_policy(|policy| {
+            let mut removed = false;
+            if let Some(rules) = policy.role_overlays.get_mut(role) {
+                let before = rules.len();
+                rules.retain(|r| r.id != rule_id);
+                removed = rules.len() != before;
+                if rules.is_empty() {
+                    policy.role_overlays.remove(role);
+                }
             }
-        }
-        self.save()?;
-        Ok(removed)
+            removed
+        })
     }
 
     // ---- Documents: config / metadata / state, enclosed in the vault ----
@@ -387,15 +390,13 @@ impl Vault {
     /// Store a master-tier document (config / metadata / state). Plaintext is
     /// held inside the outer-encrypted vault. Upserts by (namespace, name).
     pub fn put_document(&mut self, namespace: &str, name: &str, bytes: Vec<u8>) -> Result<()> {
-        let doc = Document::master(namespace, name, bytes);
-        match self.doc_pos(namespace, name) {
-            Some(i) => self.data.documents[i] = doc,
-            None => self.data.documents.push(doc),
-        }
-        self.save()
+        // Use the same in-memory rollback as the batch path. In particular,
+        // a rejected pre-save durability barrier must not leave this failed
+        // mutation staged for a later, otherwise unrelated save.
+        self.put_documents(namespace, &[(name.to_owned(), bytes)])
     }
 
-    /// Store SEVERAL master-tier documents as ONE commit: all of them land, or none does.
+    /// Store SEVERAL master-tier documents in one vault-file replacement.
     ///
     /// `put_document` saves per call, so a caller writing a set writes a sequence of commits,
     /// and a failure partway leaves the vault holding a prefix of what was intended. For an
@@ -403,10 +404,10 @@ impl Vault {
     /// namespace) a prefix is the worst outcome available — it is neither the old state nor
     /// the new one, and a ratchet that refuses non-empty namespaces can then never repair it.
     ///
-    /// The vault file is written whole, so staging every document and saving once IS the
-    /// atomic commit. On a failed save the in-memory index is rolled back to its snapshot, so
-    /// memory and disk still agree: without that, a caller that ignored the error would go on
-    /// serving documents the vault does not contain.
+    /// The vault file is written whole, so staging every document and saving once avoids a
+    /// partial document set. On an error the in-memory index is rolled back to its snapshot,
+    /// preventing a rejected mutation from riding on a later save. This does not prove disk
+    /// was unchanged: storage may report an error after rename, which requires reconciliation.
     pub fn put_documents(&mut self, namespace: &str, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let snapshot = self.data.documents.clone();
         for (name, bytes) in entries {
@@ -601,6 +602,83 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("vault.enc");
         (dir, path)
+    }
+
+    #[test]
+    fn failed_single_document_save_does_not_change_live_document() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path, "p".into()).unwrap();
+        vault.put_document("scope", "standing", b"old".to_vec()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+
+        assert!(vault.put_document("scope", "standing", b"failed".to_vec()).is_err());
+        assert_eq!(vault.get_document("scope", "standing").unwrap(), b"old");
+        assert!(vault.put_document("scope", "new", b"failed".to_vec()).is_err());
+        assert!(vault.get_document("scope", "new").is_none());
+    }
+
+    #[test]
+    fn failed_single_document_save_cannot_ride_on_later_unrelated_save() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        vault.put_document("scope", "standing", b"old".to_vec()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vault.put_document("scope", "standing", b"failed".to_vec()).is_err());
+        assert_eq!(Vault::open(path.clone(), "p".into()).unwrap()
+            .get_document("scope", "standing").unwrap(), b"old");
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(reopened.get_document("scope", "standing").unwrap(), b"old");
+        assert_eq!(reopened.get_document("unrelated", "record").unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_policy_save_cannot_ride_on_later_document_save() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        assert_eq!(vault.policy().active_preset, "safety");
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vault.set_active_preset("permissive").is_err());
+        assert_eq!(Vault::open(path.clone(), "p".into()).unwrap().policy().active_preset, "safety");
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(reopened.get_document("unrelated", "record").unwrap(), b"new");
+        assert_eq!(reopened.policy().active_preset, "safety");
+    }
+
+    #[test]
+    fn rejected_policy_insert_remove_and_overlay_leave_no_staged_changes() {
+        use crate::policy::{PolicyDecision, PolicyMatch, PolicyRule};
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        let rule = PolicyRule {
+            id: "synthetic-rule".into(), name: "synthetic".into(), priority: 5,
+            decision: PolicyDecision::Deny, reason: None, r#match: PolicyMatch::default(),
+        };
+        vault.upsert_custom_rule(rule.clone()).unwrap();
+        vault.set_policy_override("warn-network", PolicyOverride {
+            decision: Some(PolicyDecision::Deny), enabled: None,
+        }).unwrap();
+        let before = serde_json::to_value(vault.policy()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+
+        assert!(vault.clear_policy_override("warn-network").is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+        assert!(vault.remove_custom_rule("synthetic-rule").is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+        assert!(vault.set_instance_overlay("synthetic", "role", vec![rule.clone()]).is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+        assert!(vault.upsert_role_rule("role", rule).is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(serde_json::to_value(reopened.policy()).unwrap(), before);
     }
 
     #[test]
