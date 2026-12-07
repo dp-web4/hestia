@@ -4683,7 +4683,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
         {
-            let mut conn = store.observed(&store.conn).unwrap();
+            let mut conn = store.conn.lock().unwrap();
             let tx = conn.transaction().unwrap();
             for position in 0..50_000u64 {
                 let event_type = if position % 1_000 == 0 { "member_retire_intent" } else { "outcome" };
