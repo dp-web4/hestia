@@ -183,10 +183,7 @@ function ScopeRequestCard({
     durations.includes("session") ? "session" : (durations[0] ?? "once"),
   );
   const breadths = scopeBreadthOptions(req.path, !!req.subtree);
-  const [breadthIdx, setBreadthIdx] = useState(() => {
-    const asked = breadths.findIndex((b) => b.grantPath === null && b.recursive === !!req.recursive);
-    return asked < 0 ? 0 : asked;
-  });
+  const [breadthIdx, setBreadthIdx] = useState(0);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const fromGate = req.origin === "gate_deny";
