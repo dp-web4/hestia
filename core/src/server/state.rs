@@ -1360,9 +1360,12 @@ impl ServerState {
     /// `passphrase` is the vault passphrase — used to derive the storage key
     /// that seals the witness chain + trust files.
     pub fn open(mut vault: Vault, home: &Path, passphrase: &str) -> Result<Self> {
+        use anyhow::Context as _;
         // Validate retirement authority before startup can mint identities or open mutation paths.
-        let retired_members = crate::server::retirement::load(&vault)?;
-        let mut member_registry = crate::member_registry::load_members_checked(&vault)?;
+        let retired_members = crate::server::retirement::load(&vault)
+            .context("loading retirement authority at startup; inspect and repair the vault record with the daemon stopped, then restart")?;
+        let mut member_registry = crate::member_registry::load_members_checked(&vault)
+            .context("loading member identity authority at startup; inspect and repair the named member record with the daemon stopped, then restart")?;
         // One stable storage key (Argon2 once) seals both the witness chain
         // (SQLCipher) and the trust files.
         let store_key = crate::storage::storage_key(home, passphrase)
@@ -3293,7 +3296,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
         vault.put_document("members", "registry", b"not json".to_vec()).unwrap();
-        assert!(ServerState::open(vault, dir.path(), "p").is_err());
+        let error = match ServerState::open(vault, dir.path(), "p") {
+            Err(error) => error,
+            Ok(_) => panic!("unreadable member authority must refuse startup"),
+        };
+        assert!(format!("{error:#}").contains("daemon stopped"), "the refusal needs a recovery step: {error:#}");
         assert!(!dir.path().join("witness.db").exists());
     }
 

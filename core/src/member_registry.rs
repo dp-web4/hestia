@@ -269,24 +269,28 @@ pub fn load_members_checked(vault: &crate::vault::Vault) -> anyhow::Result<Membe
 }
 
 fn load_persisted_members_checked(vault: &crate::vault::Vault) -> anyhow::Result<Vec<PersistedMember>> {
+    use anyhow::Context as _;
     let persisted: Vec<PersistedMember> = crate::vault::load_doc_checked(
         vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE,
     )?;
     let mut ids = HashSet::new();
     let mut identities = HashSet::new();
     for member in &persisted {
-        anyhow::ensure!(!member.plugin_id.trim().is_empty() && member.plugin_id.trim() == member.plugin_id,
-                        "member registry contains an empty or noncanonical member id");
-        anyhow::ensure!(ids.insert(member.plugin_id.clone()), "member registry contains a duplicate member id");
-        anyhow::ensure!(identities.insert(member.lct.lct_id()), "member registry contains a duplicate member identity");
-        anyhow::ensure!(member.lct.verify_binding(), "member registry contains an invalid identity binding");
-        let decoded = zeroize::Zeroizing::new(hex::decode(&member.keypair_secret_hex)
-            .map_err(|_| anyhow::anyhow!("member registry contains an invalid custodial key"))?);
-        let secret = zeroize::Zeroizing::new(<[u8; 32]>::try_from(decoded.as_slice())
-            .map_err(|_| anyhow::anyhow!("member registry contains an invalid custodial key"))?);
-        let keypair = web4_core::crypto::KeyPair::from_secret_bytes(&secret);
-        anyhow::ensure!(keypair.verifying_key() == member.lct.public_key,
-                        "member registry contains a custodial key that does not bind its identity");
+        (|| -> anyhow::Result<()> {
+            anyhow::ensure!(!member.plugin_id.trim().is_empty() && member.plugin_id.trim() == member.plugin_id,
+                            "member registry contains an empty or noncanonical member id");
+            anyhow::ensure!(ids.insert(member.plugin_id.clone()), "member registry contains a duplicate member id");
+            anyhow::ensure!(identities.insert(member.lct.lct_id()), "member registry contains a duplicate member identity");
+            anyhow::ensure!(member.lct.verify_binding(), "member registry contains an invalid identity binding");
+            let decoded = zeroize::Zeroizing::new(hex::decode(&member.keypair_secret_hex)
+                .map_err(|_| anyhow::anyhow!("member registry contains an invalid custodial key"))?);
+            let secret = zeroize::Zeroizing::new(<[u8; 32]>::try_from(decoded.as_slice())
+                .map_err(|_| anyhow::anyhow!("member registry contains an invalid custodial key"))?);
+            let keypair = web4_core::crypto::KeyPair::from_secret_bytes(&secret);
+            anyhow::ensure!(keypair.verifying_key() == member.lct.public_key,
+                            "member registry contains a custodial key that does not bind its identity");
+            Ok(())
+        })().with_context(|| format!("checking member registry entry '{}'", member.plugin_id))?;
     }
     Ok(persisted)
 }
@@ -811,7 +815,8 @@ mod tests {
         let mut unsigned = original.clone();
         unsigned[0]["lct"]["binding_proof"] = serde_json::Value::Null;
         vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, serde_json::to_vec(&unsigned).unwrap()).unwrap();
-        assert!(load_members_checked(&vault).is_err(), "an unsigned member binding is not verified identity");
+        let error = load_members_checked(&vault).err().unwrap();
+        assert!(format!("{error:#}").contains("test-seat"), "the refusal must name the member to inspect: {error:#}");
         let mut wrong_secret = original;
         wrong_secret[0]["keypair_secret_hex"] = serde_json::json!(hex::encode([9u8; 32]));
         vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, serde_json::to_vec(&wrong_secret).unwrap()).unwrap();
