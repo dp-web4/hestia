@@ -443,6 +443,27 @@ pub struct RetirementCommit {
     pub delegations: Vec<String>,
 }
 
+#[derive(Debug)]
+pub struct RetirementCommitError {
+    /// The retirement state observed after reloading durable authority, or None when unreadable.
+    pub observed_retired: Option<bool>,
+    pub error: String,
+}
+
+impl std::fmt::Display for RetirementCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl std::error::Error for RetirementCommitError {}
+
+impl From<anyhow::Error> for RetirementCommitError {
+    fn from(error: anyhow::Error) -> Self {
+        Self { observed_retired: None, error: format!("{error:#}") }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScopeRevocation {
     pub at: u64,
@@ -2375,14 +2396,16 @@ impl ServerState {
     /// Retire or reinstate an id and revoke EVERY grant it holds -- standing and live -- as one
     /// step. Standing, delegation and retirement candidates are serialized first, then committed
     /// in one whole-vault replacement, so no prefix of those documents can commit by itself.
-    /// Their in-memory stores publish only after that save succeeds. A returned save error restores
-    /// the vault documents in memory; crash and ambiguous storage outcomes still need inspection.
+    /// Their in-memory stores publish only after that save succeeds. A save error reloads durable
+    /// authority and returns the observed retirement state; if reload fails, retirement holds the
+    /// authority-reducing candidate in memory and requires restart.
     ///
     /// Live grants (cbp, finding 2) are the session-scoped `ScopeRequest`s. They are memory-only
     /// and lapse on their own, but "no window in which a retired id still reaches a path" is the
     /// claim, so they are marked revoked in the same act, last, after everything that can fail.
     /// The terminal witness append is a separate recovery boundary (#1468).
-    pub fn commit_retirement<F>(&mut self, reason: &str, mutate: F) -> Result<RetirementCommit>
+    pub fn commit_retirement<F>(&mut self, member: &str, reason: &str, mutate: F)
+        -> std::result::Result<RetirementCommit, RetirementCommitError>
     where
         F: FnOnce(&mut crate::server::retirement::RetirementStore) -> Option<String>,
     {
@@ -2432,9 +2455,13 @@ impl ServerState {
         let document_refs: Vec<_> = documents.iter()
             .map(|(namespace, name, bytes)| (namespace.as_str(), name.as_str(), bytes.as_slice()))
             .collect();
-        self.vault.put_document_set(&document_refs).context(
+        if let Err(error) = self.vault.put_document_set(&document_refs).context(
             "retirement and revocations have an UNKNOWN storage outcome; inspect the standing, \
-             delegation and retirement records before retrying")?;
+             delegation and retirement records before retrying") {
+            return Err(self.reconcile_retirement_error(
+                member, revoke_for.is_some(), scope, retired, reason, error,
+            ));
+        }
         for filename in legacy_files {
             crate::vault::remove_legacy_sidecar(&self.vault, filename);
         }
@@ -2443,17 +2470,77 @@ impl ServerState {
             self.standing_scope_dirty = false;
         }
         self.retired_members = retired;
-        let mut live: Vec<String> = Vec::new();
-        if let Some(member) = revoke_for.as_deref() {
-            let now = crate::server::gate_escalation::now_secs();
-            for r in self.scope_requests.values_mut().filter(|r| r.plugin_id == member && r.is_live(now)) {
-                r.revoked = Some(ScopeRevocation {
-                    at: now, by: "operator".into(), reason: format!("retired: {reason}") });
-                live.push(r.path.clone());
-            }
-        }
+        let mut live = revoke_for.as_deref()
+            .map(|member| self.revoke_live_for_retirement(member, reason))
+            .unwrap_or_default();
         standing.sort(); live.sort(); delegations.sort();
         Ok(RetirementCommit { standing, live, delegations })
+    }
+
+    fn reconcile_retirement_error(
+        &mut self,
+        member: &str,
+        retiring: bool,
+        scope: crate::server::standing_scope::StandingScopeStore,
+        retired: crate::server::retirement::RetirementStore,
+        reason: &str,
+        error: anyhow::Error,
+    ) -> RetirementCommitError {
+        let recovered = self.vault.reload_from_disk(|vault| {
+            let durable_retired = crate::server::retirement::load(vault)?;
+            let durable_scope: crate::server::standing_scope::StandingScopeStore =
+                crate::vault::load_doc_checked(vault, "scope", "standing", "standing-scope.json")?;
+            let _ = crate::delegation::DelegationStore::load(vault)?;
+            Ok((durable_retired, durable_scope))
+        });
+        match recovered {
+            Ok((durable_retired, durable_scope)) => {
+                let observed_retired = durable_retired.is_retired(member);
+                self.retired_members = durable_retired;
+                *self.standing_scope = durable_scope;
+                self.standing_scope_dirty = false;
+                if retiring && observed_retired {
+                    let _ = self.revoke_live_for_retirement(member, reason);
+                }
+                RetirementCommitError {
+                    observed_retired: Some(observed_retired),
+                    error: format!("{error:#}; reloaded durable authority"),
+                }
+            }
+            Err(recovery_error) => {
+                if retiring {
+                    *self.standing_scope = scope;
+                    self.standing_scope_dirty = true;
+                    self.retired_members = retired;
+                    let _ = self.revoke_live_for_retirement(member, reason);
+                }
+                let memory = if retiring {
+                    "memory holds the authority-reducing candidate; restart is required"
+                } else {
+                    "memory remains retired; restart is required"
+                };
+                RetirementCommitError {
+                    observed_retired: None,
+                    error: format!(
+                        "{error:#}; reloading durable authority failed ({recovery_error:#}); {memory}"
+                    ),
+                }
+            }
+        }
+    }
+
+    fn revoke_live_for_retirement(&mut self, member: &str, reason: &str) -> Vec<String> {
+        let now = crate::server::gate_escalation::now_secs();
+        let mut live = Vec::new();
+        for request in self.scope_requests.values_mut()
+            .filter(|request| request.plugin_id == member && request.is_live(now))
+        {
+            request.revoked = Some(ScopeRevocation {
+                at: now, by: "operator".into(), reason: format!("retired: {reason}"),
+            });
+            live.push(request.path.clone());
+        }
+        live
     }
 
     /// `(caller_basis, caller_uid)` for a row written under `session`: how that session id was

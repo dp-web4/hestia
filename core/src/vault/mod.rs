@@ -82,6 +82,23 @@ impl Vault {
         Self::open(self.path.clone(), self.passphrase.clone())
     }
 
+    /// Reload the current file without replacing this Vault or its writer lease.
+    /// If a dependent authority read fails, the pre-reload in-memory data is restored.
+    pub(crate) fn reload_from_disk<T>(
+        &mut self,
+        read: impl FnOnce(&Vault) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let before = self.data.clone();
+        self.data = storage::load(&self.path, &self.passphrase)?;
+        match read(self) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.data = before;
+                Err(error)
+            }
+        }
+    }
+
     /// Open an existing vault file at `path` using `passphrase`.
     pub fn open(path: PathBuf, passphrase: String) -> Result<Self> {
         let data = storage::load(&path, &passphrase)?;

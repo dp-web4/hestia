@@ -8497,12 +8497,12 @@ async fn agent_retire_inner(
         evidence_ref: evidence_ref.clone(), revoked_paths: held.clone(), was_active: recent > 0,
         retired_by: retired_by.clone(),
     };
-    let revoked = match s.commit_retirement(&reason, |st| { st.retire(rec); Some(plugin_id.clone()) }) {
+    let revoked = match s.commit_retirement(&plugin_id, &reason, |st| { st.retire(rec); Some(plugin_id.clone()) }) {
         Ok(v) => v,
         // A storage error does not prove that no document committed; retain the intent for reconciliation.
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-            "error": format!("{e:#}"),
-            "retired": serde_json::Value::Null, "recorded": false,
+            "error": e.to_string(),
+            "retired": e.observed_retired, "recorded": false,
             "intentEntryHash": intent.hash,
         }))),
     };
@@ -8579,10 +8579,10 @@ async fn agent_reinstate(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("witnessing intent: {e}")}))),
     };
-    if let Err(e) = s.commit_retirement(&reason, |st| { st.reinstate(&plugin_id); None }) {
+    if let Err(e) = s.commit_retirement(&plugin_id, &reason, |st| { st.reinstate(&plugin_id); None }) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-            "error": format!("reinstatement has an UNKNOWN storage outcome; inspect before retrying: {e}"),
-            "retired": serde_json::Value::Null, "recorded": false,
+            "error": format!("reinstatement storage outcome required reconciliation: {e}"),
+            "retired": e.observed_retired, "recorded": false,
             "intentEntryHash": intent.hash })));
     }
     let mut done = record;
@@ -13611,7 +13611,7 @@ mod disposition_tests {
         );
         let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        assert!(body["retired"].is_null() && body["recorded"] == false, "{body}");
+        assert!(body["retired"] == false && body["recorded"] == false, "{body}");
         assert_eq!(std::fs::read(dir.path().join("v.enc")).unwrap(), before,
                    "no document prefix may reach disk");
         {
@@ -13639,6 +13639,60 @@ mod disposition_tests {
         for filename in legacy {
             assert!(!dir.path().join(filename).exists(), "a successful commit migrates {filename}");
         }
+    }
+
+    #[tokio::test]
+    async fn post_rename_retirement_error_reloads_committed_authority() {
+        let (dir, state) = test_state().await;
+        seed_operator_key(&state).await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        let (st, _) = deleg(&state, "kimi-code", Some(serde_json::json!({
+            "roles": ["witness"], "reason": "before retirement"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], true);
+        assert_eq!(body["recorded"], false);
+        {
+            let s = state.lock().await;
+            assert!(s.retired_members.is_retired("kimi-code"), "memory must publish the observed commit");
+            assert!(!s.standing_scope.grants.iter().any(|g| g.member == "kimi-code"));
+            assert!(crate::delegation::DelegationStore::load(&s.vault).unwrap().active().is_empty());
+            let chain = s.recent_chain(20);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retire_intent").count(), 1);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        }
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+        assert!(crate::delegation::DelegationStore::load(&reopened).unwrap().active().is_empty());
+        let scope: crate::server::standing_scope::StandingScopeStore = crate::vault::load_doc(
+            &reopened, "scope", "standing", "standing-scope.json",
+        ).unwrap();
+        assert!(!scope.grants.iter().any(|g| g.member == "kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn post_rename_reinstatement_error_reloads_committed_authority() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        let (st, _) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK);
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = reinstate(&state, "kimi-code", serde_json::json!({"reason":"restore"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        assert_eq!(body["recorded"], false);
+        {
+            let s = state.lock().await;
+            assert!(!s.retired_members.is_retired("kimi-code"));
+            let chain = s.recent_chain(20);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_reinstate_intent").count(), 1);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_reinstated").count(), 0);
+        }
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(!crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
     }
 
     /// The chain must carry the pair, in order, with the authority change named -- so the act is
