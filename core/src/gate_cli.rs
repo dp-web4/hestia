@@ -441,9 +441,10 @@ pub fn scope_pending(endpoint: &str, asserted_id: Option<String>, role: &str, js
             print_scope_requests(&r);
             println!(
                 "\na NOT-SAME peer decides a gate-opened request: hestia scope decide <id> --as \
-                 <peer-seat> --once|--session|--standing|--refuse [--grant-path <dir> \
-                 --recursive] --reason '...'. The asker cannot decide its own. The operator may \
-                 override on the dashboard or the app."
+                 <peer-seat> --once|--session|--standing|--refuse [--grant-path <asked-path> \
+                 --recursive] --reason '...'. Recursive reach requires a subtree deny, and only \
+                 the operator may choose an ancestor. The asker cannot decide its own. The \
+                 operator may override on the dashboard or the app."
             );
         }
     }

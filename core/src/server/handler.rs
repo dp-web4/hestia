@@ -502,7 +502,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_request_scope",
-            "Ask for read access to ONE path outside your granted MRH. Requires an absolute path and a stated reason — the decider has only that sentence to rule on. A member-filed ask goes to the operator. A dispatcher filing after a deny may also pass origin=dispatcher_after_deny and deny_witness=<chain hash>; the daemon promotes that ask to the NOT-SAME peer tier only when the live session, member, enforced mrh deny, recorded act and exact-or-parent path all check out, and advertises this as supports=[request_origin] on hestia_scope_status. A policy deny carries no complete-act authorization digest, so these asks accept session/standing grants or refusal, never an unspendable one-time approval. DIFFERENT CHANNEL FROM hestia_appeal, on purpose: an appeal asks whether a deny was WRONG and yields a verdict on conduct; this accepts the deny and asks for reach. An upheld appeal grants no access, and a granted request repairs no score. Any grant is MEMORY-ONLY and dies with the daemon — it never edits your identity file. Returns pending and permits nothing; no answer within the window is a refusal, not a retry",
+            "Ask for read access to ONE path outside your granted MRH. Requires an absolute path and a stated reason — the decider has only that sentence to rule on. recursive=true asks for the subtree too; the decider may honor that or narrow it to exact only when exact reach would authorize the refused act. A member-filed ask goes to the operator. A dispatcher filing after a deny may also pass origin=dispatcher_after_deny and deny_witness=<chain hash>; the daemon promotes that ask to the NOT-SAME peer tier only when the live session, member, enforced mrh deny, recorded act and path all check out (the exact target, or its parent for a glob deny), and advertises this as supports=[request_origin] on hestia_scope_status. A policy deny carries no complete-act authorization digest, so these asks accept session/standing grants or refusal, never an unspendable one-time approval. DIFFERENT CHANNEL FROM hestia_appeal, on purpose: an appeal asks whether a deny was WRONG and yields a verdict on conduct; this accepts the deny and asks for reach. An upheld appeal grants no access, and a granted request repairs no score. Any grant is MEMORY-ONLY and dies with the daemon — it never edits your identity file. Returns pending and permits nothing; no answer within the window is a refusal, not a retry",
         ),
         t(
             "hestia_scope_status",
@@ -510,7 +510,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_scope_peer_decide",
-            "Rule ANOTHER member's gate-opened or verified dispatcher-after-deny scope request as a NOT-SAME PEER (dp, 2026-10-05: scope escalations go to peers, the operator is the override). Pass your own live session_id, the request_id, decision = once (only with a complete-act digest) | session | standing | refuse, a reason (the asker reads it), and for session/standing optionally grant_path (the asked path or a directory above it, never the root) with recursive=true, and modes (a string of r read, w write, e execute, d delete; default all four, #1345). Refused by name when: you are the asker (in either direction — the asker can never decide its own request); the asker was never proven against a session (NOT-SAME cannot peer-clear an asserted name, eligibility clause 0); you are not a recognised reasoner; a grant was requested for a member-filed ask (a peer may still REFUSE one). The record names you (granted_by peer:<you>), the channel (peer_not_same) and your NOT-SAME basis",
+            "Rule ANOTHER member's gate-opened or verified dispatcher-after-deny scope request as a NOT-SAME PEER (dp, 2026-10-05: scope escalations go to peers, the operator is the override). Pass your own live session_id, the request_id, decision = once (only with a complete-act digest) | session | standing | refuse, a reason (the asker reads it), and for session/standing optionally recursive=true only when the witnessed deny covered a subtree, grant_path (the asked path only; ancestors are operator-only), and modes (a string of r read, w write, e execute, d delete; default all four, #1345). Refused by name when: you are the asker (in either direction — the asker can never decide its own request); the asker was never proven against a session (NOT-SAME cannot peer-clear an asserted name, eligibility clause 0); you are not a recognised reasoner; a grant was requested for a member-filed ask (a peer may still REFUSE one). The record names you (granted_by peer:<you>), the channel (peer_not_same) and your NOT-SAME basis",
         ),
         t(
             "hestia_scope_request_view",
@@ -31089,6 +31089,50 @@ fn nonexistent_scope_detail(s: &crate::server::state::ServerState, plugin_id: &s
     out
 }
 
+fn scope_grant_covers_request(
+    s: &crate::server::state::ServerState,
+    plugin_id: &str,
+    path: &str,
+    recursive: bool,
+) -> bool {
+    if !recursive {
+        return s.has_scope_grant(plugin_id, path);
+    }
+    let now = crate::server::gate_escalation::now_secs();
+    use crate::server::standing_scope::covers_path;
+    let overlaps = |root: &str, reach: bool| {
+        covers_path(root, reach, path) || covers_path(path, true, root)
+    };
+    let live: Vec<_> = s
+        .scope_requests
+        .values()
+        .filter(|r| r.plugin_id == plugin_id && r.is_live(now))
+        .collect();
+    let own = s.standing_scope.live_for(plugin_id, now);
+    // A recursive answer covers every descendant, not merely the root. Any overlapping narrowed
+    // grant vetoes the dedup: an extra request is safe, while `already_granted` must not hide a
+    // narrower exact root or descendant behind an all-mode floor or wider grant.
+    if live.iter().any(|r| overlaps(r.reach_path(), r.recursive) && !r.ext.modes.is_all())
+        || own.iter().any(|g| overlaps(&g.path, g.recursive) && !g.modes.is_all())
+    {
+        return false;
+    }
+    if live.iter().any(|r| {
+        r.recursive && r.ext.modes.is_all() && covers_path(r.reach_path(), true, path)
+    }) || own.iter().any(|g| g.recursive && g.modes.is_all() && g.covers(path)) {
+        return true;
+    }
+    let narrowed: Vec<(String, bool, crate::server::grant_modes::Modes)> = live
+        .iter()
+        .filter(|r| !r.ext.modes.is_all())
+        .map(|r| (r.reach_path().to_string(), r.recursive, r.ext.modes))
+        .chain(own.iter().filter(|g| !g.modes.is_all())
+               .map(|g| (g.path.clone(), g.recursive, g.modes)))
+        .collect();
+    let floor = s.standing_scope.floor_for(&narrowed);
+    floor.reach.iter().any(|f| f.recursive && f.covers(path))
+}
+
 fn act_mentions_path_token(act: &str, target: &str) -> bool {
     fn boundary(c: char) -> bool {
         c.is_whitespace()
@@ -31161,9 +31205,9 @@ fn dispatcher_origin(
         .parent()
         .map(|p| super::state::normalize_scope_path(&p.to_string_lossy()));
     // A home-root ask needs evidence that the root is the member's home, not merely an ancestor
-    // the caller named. Neither this request nor the deny row carries that fact, so only the two
-    // containment shapes that need no such inference are promoted here.
-    if path != target && parent.as_deref() != Some(path) {
+    // the caller named. An exact file ask is covered by its own deny; a parent ask is covered only
+    // when the deny was for the whole glob, since an exact parent grant cannot authorize a file.
+    if path != target && !(subtree && parent.as_deref() == Some(path)) {
         return None;
     }
     let tool = d.get("tool_name").and_then(Value::as_str).unwrap_or("unknown");
@@ -31217,6 +31261,7 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
     let reason = require_string(args, "reason")?;
 
     let path = normalize_scope_path(&raw_path);
+    let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
     // ONE FILE, stated as a rule rather than left to good manners. A member asking for `/` and
     // being granted it would be a scope grab wearing a request's clothes — and it would carry
     // the operator's genuine approval, which is worse than an ungoverned read because it looks
@@ -31307,22 +31352,35 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         }
     }
 
-    // An already-live grant answers the ask without a second act. Told plainly rather than
-    // silently deduplicated, so a member never wonders whether its request went nowhere.
-    if s.has_scope_grant(&plugin_id, &path) {
+    // An already-live grant answers the ask without a second act. Compare the REACH, not merely
+    // the root: an exact grant on this directory cannot answer a request for its whole subtree.
+    if scope_grant_covers_request(&s, &plugin_id, &path, recursive) {
         return Ok(json!({
             "status": "already_granted",
             "path": path,
-            "note": "you already hold a live grant for this exact path; no new request was filed",
+            "recursive": recursive,
+            "note": "you already hold a live grant for this reach; no new request was filed",
         }));
     }
 
-    // A STANDING REFUSAL covering the path (hestia#1417): the door is closed until the operator
-    // lifts it, so the ask is not filed and the member is told why, in the decider's words.
-    if let Some(r) = s.standing_scope.refusal_for(&plugin_id, &path) {
+    // A STANDING REFUSAL covering the asked root OR the requested subtree (hestia#1417): the
+    // door is closed until the operator lifts it. An exact root refusal must not be bypassed by
+    // spelling the same ask as a recursive one; a refusal below the root blocks overlap too.
+    let refusal = s.standing_scope.refusal_for(&plugin_id, &path).or_else(|| {
+        if recursive {
+            s.standing_scope.refusals.iter().find(|r| {
+                r.member == plugin_id
+                    && crate::server::standing_scope::covers_path(&path, true, &r.path)
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(r) = refusal {
         return Ok(json!({
             "status": "refused_standing",
             "path": path,
+            "recursive": recursive,
             "refused_by": r.refused_by,
             "refused_at": r.refused_at,
             "reason": r.reason,
@@ -31342,6 +31400,10 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         optional_string(args, "deny_witness"),
         asker_basis,
     );
+    // A single-file deny is not evidence for a recursive grant. Keep that widening member-filed
+    // for the operator, never peer-decided.
+    let recursive_ask_downgraded = recursive && gate_origin.as_ref().is_some_and(|origin| !origin.subtree);
+    let gate_origin = if recursive_ask_downgraded { None } else { gate_origin };
     // ONE DENY BACKS ONE ASK. Without this, one witnessed deny could be presented again and
     // again, each time opening a fresh peer-decidable request and waking every invited peer; and
     // a deny a peer had already ruled on could be presented to a different peer for a second
@@ -31410,7 +31472,7 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         decided_by: None,
         decided_at: None,
         decision_reason: None,
-        recursive: false,
+        recursive,
         revoked: None,
         ext: ScopeRequestExt {
             gate: gate_origin.clone(),
@@ -31430,6 +31492,7 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         // ever diverge in a way that surprises someone, the record shows where.
         "path": path,
         "path_as_asked": raw_path,
+        "recursive": recursive,
         "reason": reason,
         "origin": if gate_origin.is_some() { "dispatcher_after_deny" } else { "member_request" },
         "invited_peers": invited,
@@ -31470,6 +31533,7 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         "request_id": id,
         "status": "pending",
         "path": path,
+        "recursive": recursive,
         "origin": if gate_origin.is_some() { "dispatcher_after_deny" } else { "member_request" },
         "expires_at": now + SCOPE_REQUEST_TTL_SECS,
         "witnessEntryHash": entry.hash,
@@ -31484,9 +31548,16 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         },
         // Said here because this is exactly the moment a member is deciding which door to use,
         // and the two doors have been confused once already.
-        "note": "this asks for REACH. If you believe the deny itself was wrong, that is \
-                 hestia_appeal — a different question, separately witnessed, and an upheld \
-                 appeal still grants no reach",
+        "note": if recursive_ask_downgraded {
+            "a single-file deny cannot back a recursive peer decision, so this recursive ask is \
+             operator-only. Ask again with recursive=false to let a peer review the exact path \
+             using the same deny. This asks for REACH; if you believe the deny itself was wrong, \
+             use hestia_appeal instead"
+        } else {
+            "this asks for REACH. If you believe the deny itself was wrong, that is \
+             hestia_appeal — a different question, separately witnessed, and an upheld \
+             appeal still grants no reach"
+        },
     }))
 }
 
@@ -32702,10 +32773,10 @@ pub(crate) async fn tool_scope_withdraw(state: &SharedState, args: &Value) -> To
 /// `hestia_scope_peer_decide` — a NOT-SAME PEER rules another member's GATE-OPENED scope request
 /// (dp, 2026-10-05: "scope escalations should go to peers not to me").
 ///
-/// The same choices the operator has — this act once, for the session, or standing; exact, or
-/// recursive at a directory above the asked path (never the root) — through the SAME decision
-/// function (`http::scope_decide_as`), so the rules cannot drift. What a peer needs that the
-/// operator does not:
+/// The same durations the operator has — this act once, for the session, or standing — through
+/// the SAME decision function (`http::scope_decide_as`), so the rules cannot drift. A peer grant
+/// stays at the asked path and is recursive only when the witnessed deny covered a subtree;
+/// choosing an ancestor is operator-only. What a peer needs that the operator does not:
 ///   * a live session (the arbiter is resolved, never asserted);
 ///   * NOT-SAME by `arbiter::eligibility_for`: never the asker (in EITHER direction — dp: "the
 ///     asker can never decide its own request"), never an asserted asker's request (clause 0),
@@ -32721,7 +32792,7 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
         return Err(anyhow::anyhow!("reason is too thin — the asker reads it"));
     }
     let session_id_arg = optional_session_id(args);
-    let (arbiter, asker, basis, req_subtree) = {
+    let (arbiter, asker, basis, req_subtree, req_path, gate_subtree) = {
         let s = state.lock().await;
         let Some(arb) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
             return Err(anyhow::anyhow!(
@@ -32781,8 +32852,16 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
             "origin": if req.ext.gate.is_some() { "gate_deny" } else { "member_request" },
             "eligibility": "arbiter::eligibility_for (NOT-SAME)",
         });
-        let req_subtree = req.ext.gate.as_ref().is_some_and(|g| g.subtree);
-        (arb.plugin_id, req.plugin_id.clone(), basis, req_subtree)
+        let gate_subtree = req.ext.gate.as_ref().is_some_and(|g| g.subtree);
+        let req_subtree = gate_subtree || req.recursive;
+        (
+            arb.plugin_id,
+            req.plugin_id.clone(),
+            basis,
+            req_subtree,
+            req.path.clone(),
+            gate_subtree,
+        )
     };
     let mut body = json!({ "request_id": request_id, "reason": reason });
     match decision.as_str() {
@@ -32790,8 +32869,8 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
             body["granted"] = json!(false);
             // A peer may make a refusal STANDING (hestia#1417): it widens nothing. Lifting
             // one stays the operator's. Its REACH is the request's, never the peer's (Nova on
-            // #1418): a peer refuses the ask presented, exact unless the gate-opened act was
-            // itself a subtree glob, and cannot invent a broader durable prohibition.
+            // #1418): a peer refuses the ask presented, exact unless the request itself asked
+            // for subtree reach, and cannot invent a broader durable prohibition.
             if args.get("standing").and_then(Value::as_bool).unwrap_or(false) {
                 body["standing"] = json!(true);
                 body["recursive"] = json!(req_subtree);
@@ -32799,15 +32878,36 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
         }
         "once" => { body["granted"] = json!(true); body["once"] = json!(true); }
         "session" | "standing" => {
+            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let grant_path = optional_string(args, "grant_path")
+                .map(|p| crate::server::state::normalize_scope_path(&p))
+                .filter(|p| !p.is_empty());
+            if (recursive && !gate_subtree)
+                || grant_path.as_deref().is_some_and(|gp| gp != req_path.as_str())
+            {
+                return Ok(hestia_error_envelope(
+                    "hestia.scope_peer_decide_widens",
+                    "a peer grant must stay at the asked path, and recursive reach requires \
+                     the witnessed deny itself to cover a subtree; leave any broader reach to \
+                     the operator",
+                    Some(json!({
+                        "request_id": request_id.as_str(),
+                        "asker": asker.as_str(),
+                        "path": req_path.as_str(),
+                        "next": "grant at the asked path with the reach the witnessed deny \
+                                 supports, or leave the widening to the operator",
+                    })),
+                ));
+            }
             body["granted"] = json!(true);
             body["standing"] = json!(decision == "standing");
-            body["recursive"] = json!(args.get("recursive").and_then(Value::as_bool).unwrap_or(false));
+            body["recursive"] = json!(recursive);
             // What the grant lets the asker DO (#1345); absent = all four. Validated by the
             // decide path itself, so a peer and the operator are held to one rule.
             if let Some(m) = args.get("modes").filter(|v| !v.is_null()) {
                 body["modes"] = m.clone();
             }
-            if let Some(gp) = optional_string(args, "grant_path") {
+            if let Some(gp) = grant_path {
                 body["grant_path"] = json!(gp);
             }
         }
@@ -32914,6 +33014,7 @@ pub(crate) async fn tool_scope_request_view(state: &SharedState, args: &Value) -
         "asker_basis": asker_basis,
         "path": req.path,
         "reason": req.reason,
+        "recursive": req.recursive,
         "origin": if gate.is_some() { "gate_deny" } else { "member_request" },
         "act": gate.map(|g| g.act.clone()),
         "rule": gate.map(|g| g.rule.clone()),
@@ -35825,7 +35926,7 @@ mod dispatcher_origin_tests {
     }
 
     #[tokio::test]
-    async fn a_proven_dispatcher_deny_is_peer_decidable_in_both_directions() {
+    async fn a_proven_dispatcher_deny_supports_an_exact_peer_grant() {
         let (_dir, state) = test_state().await;
         let asker = connect(&state, "kimi-code").await;
         let peer = connect(&state, "codex").await;
@@ -35890,32 +35991,186 @@ mod dispatcher_origin_tests {
             assert!(!allowed.contains(&"once"));
             assert!(allowed.contains(&"session") && allowed.contains(&"standing"));
         }
+    }
 
-        // The parent ask needs its own witnessed deny: the first one is spent (one deny backs
-        // one ask), and reusing it here would be a second, wider ruling on the same evidence.
-        let reused = request(&state, Some(&asker), &target,
-                             Some("dispatcher_after_deny"), Some(&deny.hash)).await;
-        assert_eq!(reused["origin"], "member_request", "{reused}");
-        let sibling_deny = deny_for(&state, "kimi-code", &sibling, "mrh.path").await;
-        let parent = request(&state, Some(&asker), &target,
-                             Some("dispatcher_after_deny"), Some(&sibling_deny.hash)).await;
-        assert_eq!(parent["origin"], "dispatcher_after_deny", "{parent}");
-        let parent_id = parent["request_id"].as_str().unwrap().to_string();
-        let unbound = tool_scope_peer_decide(&state, &json!({
-            "request_id": parent_id, "session_id": peer,
-            "decision": "once", "reason": "a display act is not an authorization digest",
+    #[tokio::test]
+    async fn a_single_file_deny_cannot_back_a_recursive_peer_request() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+
+        let widened = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "a single-file deny must not prove a whole subtree",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": true,
         }))
         .await
         .unwrap();
-        assert_eq!(unbound["_hestia_error"]["code"], "hestia.scope_peer_decide_refused", "{unbound}");
+        assert_eq!(widened["origin"], "member_request", "{widened}");
+        assert_eq!(widened["invited_peers"], json!([]), "{widened}");
+        assert!(widened["note"].as_str().unwrap().contains("recursive=false"), "{widened}");
+        let id = widened["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&id].ext.gate.is_none());
         let refused = tool_scope_peer_decide(&state, &json!({
-            "request_id": parent_id, "session_id": peer,
-            "decision": "refuse", "reason": "the parent ask is not needed for this work",
+            "request_id": id, "session_id": peer, "decision": "session",
+            "reason": "a peer cannot widen beyond the refused act",
         }))
         .await
         .unwrap();
-        assert_eq!(refused["granted"], false, "{refused}");
-        assert_eq!(refused["decided_by"], "peer:codex", "{refused}");
+        assert_eq!(refused["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed", "{refused}");
+
+        let exact = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "the same deny still covers an exact request",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(exact["origin"], "dispatcher_after_deny", "{exact}");
+        assert!(exact["invited_peers"].as_array().unwrap().contains(&json!("codex")), "{exact}");
+        let id = exact["request_id"].as_str().unwrap().to_string();
+        let ancestor = _dir.path().to_string_lossy().into_owned();
+        let chain_before = state.lock().await.chain_len();
+        for extra in [
+            json!({"recursive": true}),
+            json!({"recursive": true, "grant_path": ancestor.clone()}),
+            json!({"grant_path": ancestor.clone()}),
+        ] {
+            let mut args = json!({
+                "request_id": id, "session_id": peer, "decision": "session",
+                "reason": "a peer cannot widen beyond the refused act",
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            let refused = tool_scope_peer_decide(&state, &args).await.unwrap();
+            assert_eq!(
+                refused["_hestia_error"]["code"], "hestia.scope_peer_decide_widens",
+                "{extra}: {refused}"
+            );
+            assert_eq!(state.lock().await.scope_requests[&id].granted, None, "{extra}");
+            assert_eq!(state.lock().await.chain_len(), chain_before, "{extra}");
+        }
+
+        let granted = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "recursive": false, "reason": "the exact path is what the deny witnessed",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(granted["granted"], true, "{granted}");
+        assert_eq!(granted["recursive"], false, "{granted}");
+        assert_eq!(granted["grant_path"], path, "{granted}");
+    }
+
+    #[tokio::test]
+    async fn a_single_file_deny_cannot_back_a_parent_directory_peer_request() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let parent = std::path::Path::new(&path).parent().unwrap().to_string_lossy().into_owned();
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+
+        let parent_ask = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": parent,
+            "reason": "an exact parent grant would not authorize the refused file",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(parent_ask["origin"], "member_request", "{parent_ask}");
+        assert_eq!(parent_ask["invited_peers"], json!([]), "{parent_ask}");
+        let parent_id = parent_ask["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&parent_id].ext.gate.is_none());
+
+        let parent_decision = tool_scope_peer_decide(&state, &json!({
+            "request_id": parent_id, "session_id": peer, "decision": "session",
+            "recursive": false, "reason": "a single-file deny does not witness its parent",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            parent_decision["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed",
+            "{parent_decision}"
+        );
+
+        let exact = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "the same deny still covers the exact refused file",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(exact["origin"], "dispatcher_after_deny", "{exact}");
+        assert!(exact["invited_peers"].as_array().unwrap().contains(&json!("codex")), "{exact}");
+    }
+
+    #[tokio::test]
+    async fn a_glob_backed_exact_ask_requires_a_recursive_decision() {
+        use crate::server::http::{scope_decide_as, ScopeDecider};
+
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let child = evidence(_dir.path(), "tree/child.txt");
+        let tree = std::path::Path::new(&child).parent().unwrap().to_string_lossy().into_owned();
+        let target = format!("{tree}/*");
+        let deny = deny_for(&state, "kimi-code", &target, "mrh.path").await;
+        let opened = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": tree,
+            "reason": "an exact ask must not pretend to cover the refused glob",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(opened["origin"], "dispatcher_after_deny", "{opened}");
+        let id = opened["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&id].ext.gate.as_ref().unwrap().subtree);
+        let chain_before = state.lock().await.chain_len();
+
+        let peer_exact = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "recursive": false, "reason": "an exact grant cannot authorize the refused glob",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(peer_exact["_hestia_error"]["code"], "hestia.scope_peer_decide_refused", "{peer_exact}");
+        assert!(peer_exact["_hestia_error"]["message"].as_str().unwrap().contains("glob"), "{peer_exact}");
+        assert_eq!(state.lock().await.scope_requests[&id].granted, None);
+        assert_eq!(state.lock().await.chain_len(), chain_before);
+
+        let (status, axum::Json(operator_exact)) = scope_decide_as(
+            state.clone(),
+            json!({
+                "request_id": id, "granted": true, "standing": false,
+                "recursive": false, "reason": "an exact grant cannot authorize the refused glob",
+            }),
+            ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{operator_exact}");
+        assert!(operator_exact["error"].as_str().unwrap().contains("glob"), "{operator_exact}");
+        assert_eq!(state.lock().await.scope_requests[&id].granted, None);
+        assert_eq!(state.lock().await.chain_len(), chain_before);
+
+        let recursive = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "recursive": true, "reason": "the witnessed deny covered this whole subtree",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(recursive["granted"], true, "{recursive}");
+        assert_eq!(recursive["recursive"], true, "{recursive}");
+        assert_eq!(recursive["grant_path"], tree, "{recursive}");
+        assert!(state.lock().await.has_scope_grant("kimi-code", &child));
     }
 
     #[tokio::test]
@@ -43023,6 +43278,232 @@ mod existence_first_tests {
         let r = tool_request_scope(&state, &json!({"plugin_id": "cbp-being", "session_id": sid,
             "path": f.to_str().unwrap(), "reason": "to read an existing file"})).await.unwrap();
         assert_eq!(r["status"], "pending", "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_recursive_request_survives_an_exact_grant_and_the_decider_chooses_the_reach() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let sid = session(&state).await;
+        let root = dir.path().join("home-root");
+        std::fs::create_dir_all(&root).unwrap();
+        state.lock().await.standing_scope.grants.push(crate::server::standing_scope::StandingGrant {
+            member: "cbp-being".into(), path: root.to_str().unwrap().into(), granted_at: 0,
+            granted_by: "operator".into(), reason: "exact root only".into(), expires_at: None,
+            request_id: None, recursive: false, modes: crate::server::grant_modes::Modes::ALL,
+        });
+        let asked = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+            "recursive": true, "reason": "to read the journal below this directory",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(asked["status"], "pending", "{asked}");
+        assert_eq!(asked["recursive"], true);
+        let request_id = asked["request_id"].as_str().unwrap().to_string();
+        {
+            let s = state.lock().await;
+            assert_eq!(s.scope_requests[&request_id].recursive, true);
+            let row = s
+                .chain_store
+                .read_recent_by_types(None, &["scope_requested"], 1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(row.event_data["recursive"], true);
+        }
+        let snapshot = state.lock().await.dashboard_snapshot(20);
+        let pending = snapshot.pending_scope_requests.iter()
+            .find(|r| r["request_id"] == request_id.as_str())
+            .expect("the dashboard serves the pending recursive ask");
+        assert_eq!(pending["recursive"], true, "the browser receives the asked reach");
+        drop(snapshot);
+        state.lock().await.standing_scope.grants.push(crate::server::standing_scope::StandingGrant {
+            member: "cbp-being".into(), path: root.join("*").to_str().unwrap().into(), granted_at: 0,
+            granted_by: "operator".into(), reason: "a literal star is not recursive reach".into(),
+            expires_at: None, request_id: None, recursive: false,
+            modes: crate::server::grant_modes::Modes::ALL,
+        });
+        let literal_star = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+            "recursive": true, "reason": "a literal star file must not satisfy the subtree",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(literal_star["status"], "pending", "{literal_star}");
+
+        let (status, axum::Json(refusal)) = crate::server::http::scope_decide_as(
+            state.clone(),
+            json!({"request_id": request_id, "granted": true, "standing": true,
+                   "reason": "the requested subtree is justified"}),
+            crate::server::http::ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refusal}");
+        assert!(refusal["error"].as_str().unwrap().contains("set recursive:true"));
+        assert_eq!(
+            state.lock().await.scope_requests[&request_id]
+                .status(crate::server::gate_escalation::now_secs()),
+            "pending"
+        );
+
+        let (status, axum::Json(decision)) = crate::server::http::scope_decide_as(
+            state.clone(),
+            json!({"request_id": request_id, "granted": true, "standing": true,
+                   "recursive": true, "reason": "the requested subtree is justified"}),
+            crate::server::http::ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{decision}");
+        assert_eq!(decision["recursive"], true);
+        {
+            let s = state.lock().await;
+            assert_eq!(s.scope_requests[&request_id].recursive, true);
+            assert!(s.has_scope_grant("cbp-being", root.join("journal/today.md").to_str().unwrap()));
+        }
+        let deduped = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+            "recursive": true, "reason": "the same subtree is already granted",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(deduped["status"], "already_granted", "{deduped}");
+
+        let narrower = dir.path().join("narrower");
+        std::fs::create_dir_all(&narrower).unwrap();
+        let asked = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": narrower.to_str().unwrap(),
+            "recursive": true, "reason": "ask for breadth but let the operator narrow it",
+        }))
+        .await
+        .unwrap();
+        let request_id = asked["request_id"].as_str().unwrap().to_string();
+        let (status, axum::Json(decision)) = crate::server::http::scope_decide_as(
+            state.clone(),
+            json!({"request_id": request_id, "granted": true, "recursive": false,
+                   "reason": "exact is enough for this request"}),
+            crate::server::http::ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{decision}");
+        assert_eq!(decision["recursive"], false);
+        assert_eq!(state.lock().await.scope_requests[&request_id].recursive, false);
+
+        let refused_path = dir.path().join("peer-refused-recursive");
+        std::fs::create_dir_all(&refused_path).unwrap();
+        let asked = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": refused_path.to_str().unwrap(),
+            "recursive": true, "reason": "a standing refusal must preserve the asked reach",
+        }))
+        .await
+        .unwrap();
+        let request_id = asked["request_id"].as_str().unwrap().to_string();
+        let peer = tool_connect(&state, &json!({"plugin_id": "claude-code", "host_agent": "peer"}))
+            .await
+            .unwrap();
+        let view = tool_scope_request_view(&state, &json!({
+            "request_id": request_id, "session_id": peer["sessionId"],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(view["origin"], "member_request", "{view}");
+        assert_eq!(view["recursive"], true, "the peer sees the reach it refuses: {view}");
+        assert_eq!(view["subtree"], false, "a member ask is not a gate glob: {view}");
+        assert_eq!(view["may_decide"], json!(["refuse"]), "{view}");
+        let decision = tool_scope_peer_decide(&state, &json!({
+            "request_id": request_id, "decision": "refuse", "standing": true,
+            "session_id": peer["sessionId"], "reason": "refuse the recursive ask, not its reach",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(decision["granted"], false, "{decision}");
+        let s = state.lock().await;
+        assert_eq!(s.scope_requests[&request_id].recursive, true);
+        let refusal = s.standing_scope.refusals.iter()
+            .find(|r| r.path == refused_path.to_str().unwrap())
+            .expect("the standing refusal is stored");
+        assert_eq!(refusal.recursive, true);
+    }
+
+    #[tokio::test]
+    async fn recursive_grant_dedup_respects_modes_and_own_grant_precedence() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let mut s = state.lock().await;
+        s.standing_scope.floor.push(crate::server::standing_scope::FloorEntry {
+            path: "/a".into(), added_at: 0, added_by: "operator".into(),
+            reason: "exact floor first".into(), recursive: false,
+            modes: crate::server::grant_modes::Modes::ALL,
+        });
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a/child", false));
+        s.standing_scope.floor[0].recursive = true;
+        assert!(scope_grant_covers_request(&s, "cbp-being", "/a", true));
+        let own = |path: &str, recursive: bool, modes: &str| {
+            crate::server::standing_scope::StandingGrant {
+                member: "cbp-being".into(), path: path.into(), granted_at: 0,
+                granted_by: "operator".into(), reason: "a narrower overlap must stay visible".into(),
+                expires_at: None, request_id: None, recursive,
+                modes: crate::server::grant_modes::Modes::parse(modes).unwrap(),
+            }
+        };
+        s.standing_scope.grants.push(own("/a", false, "w"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "an exact write-only root narrows the asked root even with an all-mode floor");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a/child", false, "w"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "an exact write-only descendant is a hole in whole-subtree coverage");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a", true, "w"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "a recursive narrowed own grant wins over the all-mode floor");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a/sibling", false, "r"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a/target", true),
+            "a narrowed sibling withholds the parent floor from the gate, so the raw floor \
+             must not dedup a recursive ask for an otherwise uncovered target");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/b", false, "w"));
+        assert!(scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "a disjoint narrowed grant does not block a covered request");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a/child", false, "rwed"));
+        assert!(scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "an all-mode overlap does not invent a coverage hole");
+    }
+
+    #[tokio::test]
+    async fn a_recursive_request_cannot_reopen_a_standing_refusal() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let sid = session(&state).await;
+        for (name, refusal_path, recursive) in [
+            ("exact-root", "exact-root", false),
+            ("nested-refusal", "nested-refusal/child", true),
+            ("exact-child", "exact-child/child", false),
+        ] {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let refusal_path = dir.path().join(refusal_path);
+            state.lock().await.standing_scope.refusals.push(
+                crate::server::standing_scope::StandingRefusal {
+                    member: "cbp-being".into(), path: refusal_path.to_str().unwrap().into(),
+                    recursive, refused_at: 0, refused_by: "operator".into(),
+                    reason: "the standing refusal must hold".into(), request_id: None, modes: None,
+                },
+            );
+            let asked = tool_request_scope(&state, &json!({
+                "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+                "recursive": true, "reason": "this must not reopen the standing refusal",
+            }))
+            .await
+            .unwrap();
+            assert_eq!(asked["status"], "refused_standing", "{asked}");
+            assert_eq!(asked["reason"], "the standing refusal must hold");
+            assert!(state.lock().await.scope_requests.is_empty());
+        }
+        assert!(state.lock().await.chain_store.read_recent_by_types(
+            None, &["scope_requested"], 1).unwrap().is_empty());
     }
 
     #[tokio::test]
