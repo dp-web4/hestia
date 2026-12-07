@@ -281,6 +281,147 @@ run("CLI write_file into an out-of-scope repo is refused",
 run("CLI read_file in scope is allowed (the fix does not over-block)",
     cli("read_file", {"Path": C + "/hello.txt"}), "allow")
 
+print("--- A0a-mcp. CLI lazy MCP wrapper tools (call_mcp_tool / list_resources / read_resource) ---")
+t = shim.to_event(g, cli("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": {}}))
+check("call_mcp_tool translates to mcp__<server>__<tool> with unwrapped Arguments",
+      (t.tool, t.tool_input), ("mcp__membot__get_status", {}))
+t = shim.to_event(g, cli("call_mcp_tool", {"ServerName": "snarc", "ToolName": "snarc_search",
+                                           "Arguments": '{"query": "trust"}'}))
+check("call_mcp_tool accepts JSON-string Arguments",
+      (t.tool, t.tool_input), ("mcp__snarc__snarc_search", {"query": "trust"}))
+t = shim.to_event(g, cli("call_mcp_tool", {"ServerName": "membot", "ToolName": "list_cartridges",
+                                           "Arguments": None}))
+check("call_mcp_tool treats None Arguments as empty dict",
+      (t.tool, t.tool_input), ("mcp__membot__list_cartridges", {}))
+t = shim.to_event(g, cli("list_resources", {"ServerName": "membot"}))
+check("list_resources translates to disjoint mcp__<server>__resource__list",
+      (t.tool, t.tool_input), ("mcp__membot__resource__list", {}))
+t = shim.to_event(g, cli("read_resource", {"ServerName": "membot", "Uri": "membot://status"}))
+check("read_resource translates to disjoint mcp__<server>__resource__read with uri/url",
+      (t.tool, t.tool_input.get("uri"), t.tool_input.get("url"), "file_path" in t.tool_input),
+      ("mcp__membot__resource__read", "membot://status", "membot://status", False))
+t = shim.to_event(g, cli("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/hello%20world.txt"}))
+check("read_resource lifts canonical file:/// URI to file_path",
+      (t.tool, t.tool_input.get("file_path")), ("mcp__fs__resource__read", f"{C}/hello world.txt"))
+t = shim.to_event(g, cli("read_resource", {"ServerName": "fs", "Uri": f"file://localhost{C}/hello.txt"}))
+check("read_resource lifts file://localhost/... URI to file_path",
+      (t.tool, t.tool_input.get("file_path")), ("mcp__fs__resource__read", f"{C}/hello.txt"))
+# Differential injectivity (#1821 review): distinct actual (wrapper, ServerName, ToolName) calls
+# must NEVER share a policy identity, including server tools named list_resources/read_resource.
+distinct_calls = [
+    ("call_mcp_tool", {"ServerName": "s", "ToolName": "list_resources", "Arguments": {}}),
+    ("list_resources", {"ServerName": "s"}),
+    ("call_mcp_tool", {"ServerName": "s", "ToolName": "read_resource", "Arguments": {}}),
+    ("read_resource", {"ServerName": "s", "Uri": "membot://status"}),
+    ("call_mcp_tool", {"ServerName": "s", "ToolName": "resource", "Arguments": {}}),
+    ("call_mcp_tool", {"ServerName": "a-b", "ToolName": "c", "Arguments": {}}),
+    ("call_mcp_tool", {"ServerName": "a", "ToolName": "b-c", "Arguments": {}}),
+    ("call_mcp_tool", {"ServerName": "a_b", "ToolName": "c", "Arguments": {}}),
+    ("call_mcp_tool", {"ServerName": "a", "ToolName": "b_c", "Arguments": {}}),
+    ("call_mcp_tool", {"ServerName": "s.v1", "ToolName": "t.v2", "Arguments": {}}),
+]
+mapped_ids = [shim.to_event(g, cli(n, a)).tool for n, a in distinct_calls]
+check("all distinct MCP wrapper calls yield strictly distinct lineage identities",
+      len(set(mapped_ids)), len(distinct_calls))
+check("call_mcp_tool(s, list_resources) does not collide with list_resources(s)",
+      mapped_ids[0] != mapped_ids[1], True)
+check("call_mcp_tool(s, read_resource) does not collide with read_resource(s)",
+      mapped_ids[2] != mapped_ids[3], True)
+# Collision-prone, whitespace-padded, malformed, and unsafe file-URI inputs are refused before the gate.
+for name, args, why in (
+        ("call_mcp_tool", {"ToolName": "get_status", "Arguments": {}}, "missing ServerName"),
+        ("call_mcp_tool", {"ServerName": " ", "ToolName": "get_status", "Arguments": {}}, "blank ServerName"),
+        ("call_mcp_tool", {"ServerName": " membot", "ToolName": "get_status", "Arguments": {}},
+         "leading whitespace ServerName (not normalized)"),
+        ("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status ", "Arguments": {}},
+         "trailing whitespace ToolName (not normalized)"),
+        ("call_mcp_tool", {"ServerName": "a__b", "ToolName": "c", "Arguments": {}},
+         "double-underscore ServerName collision vector"),
+        ("call_mcp_tool", {"ServerName": "a", "ToolName": "b__c", "Arguments": {}},
+         "double-underscore ToolName collision vector"),
+        ("call_mcp_tool", {"ServerName": "s", "ToolName": "resource__list", "Arguments": {}},
+         "spoofed resource__list ToolName"),
+        ("call_mcp_tool", {"ServerName": "s", "ToolName": "resource__read", "Arguments": {}},
+         "spoofed resource__read ToolName"),
+        ("call_mcp_tool", {"ServerName": "a_", "ToolName": "b", "Arguments": {}},
+         "trailing underscore ServerName boundary vector"),
+        ("call_mcp_tool", {"ServerName": "a", "ToolName": "_b", "Arguments": {}},
+         "leading underscore ToolName boundary vector"),
+        ("call_mcp_tool", {"ServerName": "a/b", "ToolName": "c", "Arguments": {}},
+         "slash in ServerName"),
+        ("call_mcp_tool", {"ServerName": "membot", "Arguments": {}}, "missing ToolName"),
+        ("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": [1]},
+         "non-object Arguments"),
+        ("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": {},
+                           "Destination": P}, "extra path-like wrapper key"),
+        ("list_resources", {}, "list_resources missing ServerName"),
+        ("list_resources", {"ServerName": "a__b"}, "list_resources double-underscore ServerName"),
+        ("list_resources", {"ServerName": "membot", "Destination": P}, "list_resources extra path-like key"),
+        ("read_resource", {"ServerName": "membot"}, "read_resource missing Uri"),
+        ("read_resource", {"Uri": "membot://status"}, "read_resource missing ServerName"),
+        ("read_resource", {"ServerName": "fs", "Uri": f" file://{C}/hello.txt"},
+         "read_resource whitespace-padded Uri"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file://remotehost{C}/hello.txt"},
+         "read_resource file:// nonlocal authority"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file://user@localhost{C}/hello.txt"},
+         "read_resource file:// userinfo authority"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file:{P}/notes.md"},
+         "read_resource non-canonical single-slash file: URI"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/a%2F..%2F..%2Fetc%2Fpasswd"},
+         "read_resource file:// percent-encoded slash %2F"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/a%5Cb"},
+         "read_resource file:// percent-encoded backslash %5C"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/a%00.txt"},
+         "read_resource file:// percent-encoded NUL %00"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/hello.txt?raw=1"},
+         "read_resource file:// query string"),
+        ("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/hello.txt#top"},
+         "read_resource file:// fragment"),
+        ("read_resource", {"ServerName": "fs", "Uri": "file://localhost"},
+         "read_resource file:// empty path")):
+    try:
+        shim.to_event(g, cli(name, args))
+        check(f"MCP wrapper refused: {why}", "accepted", "ValueError")
+    except ValueError:
+        check(f"MCP wrapper refused: {why}", "ValueError", "ValueError")
+# Under the allowing society, benign MCP calls allow and out-of-scope / secret / gate targets deny.
+run("call_mcp_tool benign membot:get_status is allowed",
+    cli("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": {}}), "allow")
+run("call_mcp_tool benign snarc:snarc_search is allowed",
+    cli("call_mcp_tool", {"ServerName": "snarc", "ToolName": "snarc_search",
+                          "Arguments": {"query": "trust"}}), "allow")
+run("call_mcp_tool targeting out-of-scope repo is denied by mcp__ repo scope",
+    cli("call_mcp_tool", {"ServerName": "github", "ToolName": "get_file",
+                          "Arguments": {"repository": "private-context"}}), "deny")
+run("call_mcp_tool targeting out-of-scope path is denied by mrh.path",
+    cli("call_mcp_tool", {"ServerName": "fs", "ToolName": "read",
+                          "Arguments": {"path": P + "/notes.md"}}), "deny")
+run("call_mcp_tool targeting a credential path is denied by egress.secret",
+    cli("call_mcp_tool", {"ServerName": "fs", "ToolName": "read",
+                          "Arguments": {"path": KEY}}), "deny")
+run("call_mcp_tool targeting seat's own gate is denied by governance closure",
+    cli("call_mcp_tool", {"ServerName": "fs", "ToolName": "write",
+                          "Arguments": {"file_path": gate_file}}), "deny")
+run("list_resources benign server is allowed",
+    cli("list_resources", {"ServerName": "membot"}), "allow")
+run("read_resource benign non-file URI is allowed",
+    cli("read_resource", {"ServerName": "membot", "Uri": "membot://status"}), "allow")
+run("read_resource in-scope file:// URI is allowed",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://{C}/hello.txt"}), "allow")
+run("read_resource in-scope file://localhost URI is allowed",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://localhost{C}/hello.txt"}), "allow")
+run("read_resource out-of-scope file:// URI is denied by mrh.path",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://{P}/notes.md"}), "deny")
+run("read_resource out-of-scope file://localhost URI is denied by mrh.path",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://localhost{P}/notes.md"}), "deny")
+run("read_resource credential file:// URI is denied by egress.secret",
+    cli("read_resource", {"ServerName": "fs", "Uri": f"file://{KEY}"}), "deny")
+t_mcp_rel = shim.to_event(g, ev("call_mcp_tool",
+                                {"ServerName": "fs", "ToolName": "read", "Arguments": {"path": "n.py"}},
+                                workspacePaths=[C, P]))
+check("call_mcp_tool with relative path and two roots sets cwd_unresolved",
+      (t_mcp_rel.cwd_unresolved, t_mcp_rel.cwd), (True, None))
+
 print("--- A0b. no Cwd: an unresolved directory is a fact for the common gate (#1756) ---")
 # Zero or several workspace roots and an input that needs a directory: the adapter preserves
 # that fact, then the common gate decides and witnesses the refusal. It is not a gate outage.
