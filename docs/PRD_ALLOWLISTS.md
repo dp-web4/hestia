@@ -811,8 +811,9 @@ up to three NOT-SAME peers over the mesh (`review_request`, `hestia://scope/<id>
 chosen like gate-escalation invitations: recorded members other than the asker and its aliases,
 with a review door, admitted by `arbiter::eligibility_for` in the granting direction. A peer rules
 with `hestia_scope_peer_decide` (or `hestia scope decide <id> --as <seat>`): once, session or
-standing, at the breadth it picks, with a reason — through the SAME decision function the
-operator's override uses. The asker can never decide its own request (either direction); an
+standing, with a reason — through the SAME decision function the operator's override uses. A peer
+grant stays at the asked path and may be recursive only when the witnessed deny covered a subtree;
+choosing an ancestor is operator-only. The asker can never decide its own request (either direction); an
 ASSERTED asker's request invites nobody and cannot be peer-cleared (eligibility clause 0), so it
 is the operator's. The record names the peer (`granted_by: peer:<id>`), the channel
 (`peer_not_same`) and the NOT-SAME basis (independence, asker basis). The operator surfaces show
@@ -828,7 +829,7 @@ eligibility (live session, never the asker or its aliases, `arbiter::eligibility
 never carries the asker's grants, floor or other requests.
 
 **The decision** (`POST /api/scope/decide` for the operator's override, both surfaces,
-`docs/operator-surfaces`; the same rules for a peer):
+`docs/operator-surfaces`; a peer uses the same duration rules, with the breadth limit above):
 duration — `once` (gate-opened requests only: they recorded an act to bind), session (memory,
 expires), or standing (vault, survives restart, revocable) — and, for session and standing,
 breadth: the asked path, or a directory above it (`grant_path`, always recursive; never the root).
@@ -838,8 +839,8 @@ delegated seat's signed `hestia scope arbitrate`.
 
 **What this does not fix, said here so it is not rediscovered:** pending requests are still
 memory-only and die with the daemon (#908); the 8 h request window is still shorter than the
-mesh's delivery latency (#956); the member still cannot ask for recursion itself (#1022's member
-half); grants now RECORD a mode (r/w/e/d, #1345 part A) but the gate does not yet enforce it, so a
+mesh's delivery latency (#956); grants now RECORD a mode (r/w/e/d, #1345 part A) but the gate
+does not yet enforce it, so a
 grant narrower than rwed is withheld from the gate entirely (fail closed) until #1345 part B; and a
 shell path the parser cannot see (code
 inside `python -c`, a variable set earlier in the same command, `cd` followed by relative paths)
