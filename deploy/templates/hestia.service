@@ -104,8 +104,8 @@ Environment=MALLOC_ARENA_MAX=2
 # Above MemoryHigh, anonymous memory can swap and allocating threads throttle; gate
 # timeouts fail closed, and Restart=on-failure does not fire. Track memory.events high
 # and gate-unavailable frequency before treating the bound as validated. This is not the
-# hard MemoryMax kill switch.
-MemoryHigh=1G
+# hard MemoryMax kill switch. MemoryHigh is OFF by default: opt in by installing
+# hestia.service.d/10-memory-high.conf, whose only assignment is MemoryHigh=1G.
 # Optional workspace handed to agent-inventory for the dashboard read list.
 # Installers should render this from explicit operator configuration. Unset or
 # empty means the inventory must report inference/unknown rather than guess.

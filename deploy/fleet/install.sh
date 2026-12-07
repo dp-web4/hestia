@@ -21,6 +21,7 @@
 #   HESTIA_SKIP_HOOK if set, do NOT wire ~/.claude/settings.json hooks
 #   HESTIA_SKIP_DEPLOY   if set, do NOT install the deploy supervisor (dashboard update button)
 #   HESTIA_AUTO_UPDATE   =1 also arms the 4-hourly deploy timer (default: installed but OFF)
+#   HESTIA_MEMORY_HIGH   =1 opt into MemoryHigh=1G (default: no memory ceiling)
 #
 set -euo pipefail
 
@@ -252,8 +253,8 @@ Environment=MALLOC_ARENA_MAX=2
 # Above MemoryHigh, anonymous memory can swap and allocating threads throttle; gate
 # timeouts fail closed, and Restart=on-failure does not fire. Track memory.events high
 # and gate-unavailable frequency before treating the bound as validated. This is not the
-# hard MemoryMax kill switch.
-MemoryHigh=1G
+# hard MemoryMax kill switch. MemoryHigh is OFF by default: HESTIA_MEMORY_HIGH=1
+# renders hestia.service.d/10-memory-high.conf; no MemoryHigh assignment appears here.
 # The workspace the daemon hands to agent-inventory when the dashboard asks for the
 # read list. Without it the inventory falls back to a compiled-in default that is only
 # correct on the machine it was written on, and — correctly — degrades its whole report
@@ -273,6 +274,16 @@ StandardError=journal
 [Install]
 WantedBy=default.target
 UNIT
+  if [ "${HESTIA_MEMORY_HIGH:-0}" = "1" ]; then
+    mkdir -p "$unit_dir/hestia.service.d"
+    cat > "$unit_dir/hestia.service.d/10-memory-high.conf" <<'UNIT'
+[Service]
+MemoryHigh=1G
+UNIT
+    chmod 644 "$unit_dir/hestia.service.d/10-memory-high.conf"
+  else
+    rm -f "$unit_dir/hestia.service.d/10-memory-high.conf"
+  fi
   # `cat >` inherits the caller's umask, so a permissive umask writes a
   # world-writable unit (nomad's live unit was mode 755, which systemd-analyze
   # warns on). Pin it rather than depend on the environment.
