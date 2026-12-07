@@ -254,8 +254,9 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
     // name: the unanswered budget (`would_deny`) counts the channel's rows whose member is the
     // sender or `same_entity` with it. Keying the count on one LCT would have given each alias of
     // a member its own budget, failing OPEN; `same_entity` (with the operator's alias records)
-    // is the repair the appeal pools use. Predicate, with the comparison pinned below.
-    ("server/handler.rs::tool_channel_send", &[
+    // is the repair the appeal pools use. Predicate, with the comparison pinned below. #1719 moved
+    // the body into `tool_channel_send_with_clock`; the wrapper now only supplies the clock.
+    ("server/handler.rs::tool_channel_send_with_clock", &[
         ".filter(|r| r.member == who.plugin_id || s.same_entity(&r.member, &who.plugin_id))",
         "let Some(member_lct) = s.member_lct(&who.plugin_id) else {",
     ], SiteClass::Predicate),
@@ -343,8 +344,41 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
         "let adjudicator_instance_lct = s.member_lct(&adjudicator.plugin_id);",
         "let subject_instance_lct = s.member_lct(&subject_plugin_id);",
     ], SiteClass::Predicate),
+    ("server/handler.rs::tool_cross_chain_checkpoint", &[
+        "let Some(observer_lct) = s.member_lct(&caller.plugin_id) else {",
+    ], SiteClass::Naming),
     ("server/handler.rs::tool_witness_decision", &[
         "let instance_lct = s.member_lct(&plugin_id);",
+    ], SiteClass::Naming),
+    // ADDED 2026-11-28 (legion-claude, history_witness v1 / entity accounts S2a). NAMES the
+    // entity that owns the witnessed log, from the PROVEN session's plugin_id (never an
+    // argument); `None` (a synthetic member) refuses and records nothing. No derived name is
+    // compared to decide control flow: the witness key is per name, so two aliases of one
+    // member keep separate witness sequences — naming, not a gate. Naming.
+    ("server/handler.rs::tool_witness_history_append", &[
+        "let Some(entity_lct) = s.member_lct(&who.plugin_id) else {",
+    ], SiteClass::Naming),
+    // ADDED 2026-12-01 (legion-claude, action_receipt v1 / entity accounts S2a receipts). NAMES
+    // the reporter of a receipt (`reported_by`, the per-reporter seq and key spaces, and the
+    // about-index subject when the receipt names no `about_lct`), from the PROVEN session's
+    // plugin_id (never an argument); `None` (a synthetic member) refuses and records nothing.
+    // The one comparison on it, `about_lct == reporter` (`receipt.about_self`), is made in
+    // `server/receipt.rs::parse_offer` on the passed-in name, and refuses only a second
+    // spelling of "my own act": it admits nobody and keeps nobody out of anything. Two aliases of one member keep separate receipt sequences, as they
+    // keep separate witness sequences. Naming.
+    ("server/handler.rs::tool_receipt_append", &[
+        "let Some(reporter_lct) = s.member_lct(&who.plugin_id) else {",
+    ], SiteClass::Naming),
+    // ADDED 2026-12-01 (legion-claude, same change). NAMES the member an in-flight action was
+    // begun under, from the action's own session. The derived name IS compared, with the
+    // reporter's (`same_member: begun_by.as_deref() == Some(reporter_lct)`), and that is why
+    // this note exists: the comparison is RECORDED on the receipt row as `observed.action.
+    // same_member` and decides nothing — both results append the same receipt, refuse nothing
+    // and return the same reply shape. Filed Naming on that reading; a reader who makes
+    // `same_member` refuse or admit anything has made this a Predicate and must re-file it.
+    // An alias of the reporter's member reads `false` here (names are compared, not members).
+    ("server/handler.rs::observed_receipt_action", &[
+        "let begun_by = s.sessions.get(&action.session_id).and_then(|sess| s.member_lct(&sess.plugin_id));",
     ], SiteClass::Naming),
     // ADDED 2026-07-28 (claude-code, #84 — the RDF projection). The census went red on this
     // site the moment it was written, which is the instrument working: it scheduled the
@@ -519,7 +553,9 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
     // Was two identical lines; the duplicate was the hand-rolled fallback payload this
     // change deleted in favour of `opened_payload`. The remaining line is the claim
     // response's own attribution, which is not the chain entry and did not move.
-    ("server/handler.rs::tool_gate_escalation_claim", &[
+    // 2026-11-05: the body moved into `gate_escalation_claim_inner` (shared by the gate's claim
+    // and the member's deliberate escalation); the naming site is the same `claimed` row.
+    ("server/handler.rs::gate_escalation_claim_inner", &[
         "\"subject_instance_lct\": s.member_lct(&esc.plugin_id),",
     ], SiteClass::Naming),
     // ADDED 2026-09-29 (#1169, the reclaim of one lost claim answer, #1166/#774). Red on CI
@@ -593,7 +629,9 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
     // attendance). (2) Compared to decide control flow? No — every decision keys on
     // `(plugin_id, path)` strings, the request id and the act digest; the derived LCT is
     // serialised into the entry and read by nothing. Naming.
-    ("server/handler.rs::tool_scope_claim", &[
+    // 2026-11-05: the body moved into `scope_claim_inner` (shared by the gate's claim and the
+    // member's deliberate `tool_scope_escalate`); same two lines, same Naming class.
+    ("server/handler.rs::scope_claim_inner", &[
         "\"subject_instance_lct\": s.member_lct(&plugin_id),",
         "\"subject_instance_lct\": s.member_lct(&plugin_id),",
     ], SiteClass::Naming),
@@ -601,6 +639,13 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
         "\"subject_instance_lct\": s.member_lct(&plugin_id),",
     ], SiteClass::Naming),
     ("server/handler.rs::scope_claim_settle", &[
+        "\"subject_instance_lct\": s.member_lct(&plugin_id),",
+    ], SiteClass::Naming),
+    // #1297 (2026-11-23): `tool_scope_withdraw` NAMES the asker on its `scope_withdrawn` row.
+    // Naming only. Who may withdraw is decided earlier, by plain equality of the session's
+    // resolved `plugin_id` with the request's (`hestia.scope_withdraw_not_yours`), not by a
+    // derived name: an alias of the asker cannot withdraw, which is the narrow direction.
+    ("server/handler.rs::tool_scope_withdraw", &[
         "\"subject_instance_lct\": s.member_lct(&plugin_id),",
     ], SiteClass::Naming),
     // READING for `scope_peer_pool` and `tool_scope_peer_decide` (dp, 2026-10-05: "scope
@@ -819,7 +864,7 @@ const MEMBER_LCT_CENSUS: &[(&str, &[&str], SiteClass)] = &[
 /// comparison — or a pinned comparison at a Naming site — is red on arrival.
 const MEMBER_LCT_PREDICATE_CENSUS: &[(&str, &[&str])] = &[
     // #1344: the channel-send budget counts the sender's rows AND its aliases'.
-    ("server/handler.rs::tool_channel_send", &[
+    ("server/handler.rs::tool_channel_send_with_clock", &[
         ".filter(|r| r.member == who.plugin_id || s.same_entity(&r.member, &who.plugin_id))",
     ]),
     // #1232 (2026-10-11): the scope-request peer pool (excludes the asker's aliases) and the
@@ -1334,11 +1379,58 @@ const REGISTRY_CENSUS: &[(&str, &[&str])] = &[
         "let Some(arbiter_lct_id) = s.member_registry.get(&arb.plugin_id).map(|l| l.lct_id()) else {",
         "let Some(lct) = s.member_registry.get(&arb.plugin_id) else {",
     ]),
-    ("server/handler.rs::tool_connect", &[
+    // ADDED 2026-11-23 (hub-claude second pass on #1710, closing mcnugget-claude's census hold at
+    // `d2a9c4df`; reading drafted by mcnugget-claude, corrected against the code where noted).
+    // Delegation EVIDENCE (#1320, record-only slice) is a new reader of presence, at three sites:
+    //
+    // * `delegation_gate.rs::build` enumerates the registry to derive each member's agent key
+    //   (`agent_key_for_lct`) so an operator-signed `act` scope can be matched to the session.
+    // * `tool_query_policy` and `tool_witness_decision` hand the registry to `build` and record
+    //   the resulting finding on the decision row.
+    //
+    // READING, against the question this table schedules — is this a safety use of presence?
+    // NOT TODAY. Every finding is serialized with `mode: record` and `verdict_changed: false`,
+    // and nothing on the decision path reads it: the verdict is computed before and without it.
+    //
+    // DEGRADATION DIRECTION, stated exactly because the short version is wrong in two places:
+    // * A registry that is empty or lacks the member yields no MEMBER key. That is `unkeyed`
+    //   only when there is also no role key, or no delegation names the role key. A session
+    //   absent from the registry whose role has an LCT can still record `match` with
+    //   `matched_via: role`. Absence removes member coverage; it does not remove role coverage.
+    // * Fillers are NOT excluded. `build` keys every row of `iter_sorted()`, fillers included
+    //   (compare `cmd_delegate_grant`, which filters them from its suggestions). A filler is
+    //   keyed like any member and would match a delegation granted to its key.
+    //
+    // THIS READING EXPIRES with #1320's enforcement slice. The day a verdict reads the finding,
+    // `build`'s use of presence decides whether an act is covered and becomes a SAFETY use. The
+    // enforcement PR must redo this entry rather than inherit "evidence-only", and must answer
+    // the two points above on purpose: may a role key cover a session the registry does not
+    // hold, and may a filler be keyed at all.
+    ("server/delegation_gate.rs::build", &[
+        "for (id, lct) in members.iter_sorted() {",
+    ]),
+    ("server/handler.rs::tool_query_policy", &[
+        "&s.member_registry,",
+    ]),
+    ("server/handler.rs::tool_witness_decision", &[
+        "&s.member_registry,",
+    ]),
+    // RENAMED 2026-12-01 (legion-claude, #1773 gaps 1 and 2): the same producer, the same call.
+    // `tool_connect`'s body moved into `tool_connect_handed`, which also takes how the caller
+    // was admitted (its listener and kernel uid) so the session can remember it; `tool_connect`
+    // is now the in-process wrapper. The mint is unchanged and reads nothing new: the
+    // acquisition basis is not consulted to decide whether a member is minted.
+    ("server/handler.rs::tool_connect_handed", &[
+        "crate::member_registry::ensure_member(",
+    ]),
+    // Startup preloading is a producer, not an authorization decision. It mints only the
+    // durable LCT that the member's first connect would mint later; synthetic and shared
+    // pseudo-seat exclusions stay explicit, and no session, role or grant is created.
+    ("server/state.rs::warm_configured_members", &[
         "crate::member_registry::ensure_member(",
     ]),
     ("server/state.rs::open", &[
-        "let member_registry = crate::member_registry::load_members(&vault);",
+        "let mut member_registry = crate::member_registry::load_members(&vault);",
     ]),
 ];
 

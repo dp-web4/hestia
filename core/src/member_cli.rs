@@ -40,38 +40,46 @@ use std::time::Duration;
 /// One challenge-signed operator session against the local daemon. Mirrors
 /// `tools/seed_seat_config.py`'s `Operator.call` — bearer token, JSON in/out,
 /// daemon error text surfaced verbatim (it is the diagnosis).
-struct OperatorSession {
+pub(crate) struct OperatorSession {
     client: reqwest::blocking::Client,
     base: String,
     token: String,
     /// The operator principal the daemon resolved (for display — the record's
     /// author comes from the daemon's side of the same session).
-    operator: String,
+    pub(crate) operator: String,
+}
+
+/// Read an operator credential file (JSON `{lct_id, secret_key_hex}`). The key is read here,
+/// never printed, and never leaves the process.
+pub(crate) fn load_operator_credential(
+    key_path: &Path,
+) -> Result<(String, web4_core::crypto::KeyPair)> {
+    let cred_text = std::fs::read_to_string(key_path)
+        .with_context(|| format!("reading operator credential {}", key_path.display()))?;
+    let cred: serde_json::Value = serde_json::from_str(&cred_text)
+        .with_context(|| format!("parsing {} — expected {{lct_id, secret_key_hex}}", key_path.display()))?;
+    let lct_id = cred["lct_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("{}: missing 'lct_id'", key_path.display()))?
+        .to_string();
+    let secret_hex = cred["secret_key_hex"]
+        .as_str()
+        .ok_or_else(|| anyhow!("{}: missing 'secret_key_hex'", key_path.display()))?;
+    let secret = hex::decode(secret_hex.trim())
+        .with_context(|| format!("{}: 'secret_key_hex' is not hex", key_path.display()))?;
+    let seed: [u8; 32] = secret
+        .get(..32)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow!("{}: need at least 32 secret bytes", key_path.display()))?;
+    Ok((lct_id, web4_core::crypto::KeyPair::from_secret_bytes(&seed)))
 }
 
 impl OperatorSession {
     /// Challenge → sign → session. The key is read here and never leaves the
     /// process. Errors refuse loudly: a session that cannot open is the whole
     /// answer, and continuing without one would mint nothing anyway.
-    fn open(endpoint: &str, key_path: &Path) -> Result<Self> {
-        let cred_text = std::fs::read_to_string(key_path)
-            .with_context(|| format!("reading operator credential {}", key_path.display()))?;
-        let cred: serde_json::Value = serde_json::from_str(&cred_text)
-            .with_context(|| format!("parsing {} — expected {{lct_id, secret_key_hex}}", key_path.display()))?;
-        let lct_id = cred["lct_id"]
-            .as_str()
-            .ok_or_else(|| anyhow!("{}: missing 'lct_id'", key_path.display()))?
-            .to_string();
-        let secret_hex = cred["secret_key_hex"]
-            .as_str()
-            .ok_or_else(|| anyhow!("{}: missing 'secret_key_hex'", key_path.display()))?;
-        let secret = hex::decode(secret_hex.trim())
-            .with_context(|| format!("{}: 'secret_key_hex' is not hex", key_path.display()))?;
-        let seed: [u8; 32] = secret
-            .get(..32)
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| anyhow!("{}: need at least 32 secret bytes", key_path.display()))?;
-        let keypair = web4_core::crypto::KeyPair::from_secret_bytes(&seed);
+    pub(crate) fn open(endpoint: &str, key_path: &Path) -> Result<Self> {
+        let (lct_id, keypair) = load_operator_credential(key_path)?;
 
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -128,7 +136,7 @@ impl OperatorSession {
         })
     }
 
-    fn get(&self, path: &str) -> Result<serde_json::Value> {
+    pub(crate) fn get(&self, path: &str) -> Result<serde_json::Value> {
         let resp = self
             .client
             .get(format!("{}{path}", self.base))
@@ -144,7 +152,7 @@ impl OperatorSession {
         Ok(answer)
     }
 
-    fn post(&self, path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+    pub(crate) fn post(&self, path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
         let resp = self
             .client
             .post(format!("{}{path}", self.base))
