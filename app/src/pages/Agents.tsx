@@ -340,7 +340,9 @@ export function Agents() {
 
       {unrecorded.map((item, index) => (
         <div role="alert" className="error-banner" key={index}>
-          {item.act} for {item.member} committed, but its terminal witness failed. Inspect before retrying.
+          {item.act} for {item.member}{item.result.terminal === "append_failed"
+            ? ", committed, but its terminal witness failed."
+            : ": terminal outcome not recorded."} Inspect before retrying.
           <pre>{JSON.stringify(item.result, null, 2)}</pre>
         </div>
       ))}

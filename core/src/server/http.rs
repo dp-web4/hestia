@@ -8567,7 +8567,7 @@ async fn agent_retire_inner(
         // A storage error does not prove that no document committed; retain the intent for reconciliation.
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": e.to_string(),
-            "retired": e.observed_retired, "recorded": false,
+            "retired": e.observed_retired, "recorded": false, "terminal": "not_attempted",
             "intentEntryHash": intent.hash,
         }))),
     };
@@ -8579,7 +8579,7 @@ async fn agent_retire_inner(
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": format!("retirement and revocations committed, but the terminal witness failed; \
                               inspect the current record before retrying: {error}"),
-            "retired": true, "recorded": false,
+            "retired": true, "recorded": false, "terminal": "append_failed",
             "revoked_standing_paths": revoked.standing,
             "revoked_live_paths": revoked.live,
             "revoked_delegations": revoked.delegations,
@@ -8654,7 +8654,7 @@ async fn agent_reinstate(
         Ok(value) => value,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": e.to_string(),
-            "retired": e.observed_retired, "recorded": false,
+            "retired": e.observed_retired, "recorded": false, "terminal": "not_attempted",
             "intentEntryHash": intent.hash }))),
     };
     let entry = match s.append_chain_once(
@@ -8664,7 +8664,7 @@ async fn agent_reinstate(
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
             "error": format!("reinstatement committed, but the terminal witness failed; \
                               inspect the current record before retrying: {error}"),
-            "retired": false, "recorded": false,
+            "retired": false, "recorded": false, "terminal": "append_failed",
             "grants_not_restored": existing.revoked_paths,
             "generation": s.retired_members.generation,
             "intentEntryHash": intent.hash,
@@ -13025,6 +13025,7 @@ mod disposition_tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["retired"], true);
         assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "append_failed");
         assert!(body["intentEntryHash"].is_string());
         assert!(body["error"].as_str().unwrap().contains("committed"));
         let s = state.lock().await;
@@ -13051,6 +13052,7 @@ mod disposition_tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["retired"], false);
         assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "append_failed");
         assert!(body["intentEntryHash"].is_string());
         assert!(body["error"].as_str().unwrap().contains("committed"));
         let s = state.lock().await;
@@ -13828,6 +13830,7 @@ mod disposition_tests {
         let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert!(body["retired"] == false && body["recorded"] == false, "{body}");
+        assert_eq!(body["terminal"], "not_attempted");
         let error = body["error"].as_str().unwrap();
         assert!(!error.contains("UNKNOWN"), "{error}");
         assert!(error.contains("no retirement was committed"), "{error}");
@@ -13872,6 +13875,7 @@ mod disposition_tests {
         let (st, body) = reinstate(&state, "kimi-code", serde_json::json!({"reason":"restore"})).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert!(body["retired"] == true && body["recorded"] == false, "{body}");
+        assert_eq!(body["terminal"], "not_attempted");
         let error = body["error"].as_str().unwrap();
         assert!(!error.contains("UNKNOWN"), "{error}");
         assert!(error.contains("no reinstatement was committed"), "{error}");
@@ -13892,6 +13896,7 @@ mod disposition_tests {
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["retired"], true);
         assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "not_attempted");
         let error = body["error"].as_str().unwrap();
         assert!(error.contains("retirement storage outcome is UNKNOWN"), "{error}");
         assert_eq!(error.matches("synthetic post-rename failure").count(), 1, "{error}");
@@ -13952,6 +13957,7 @@ mod disposition_tests {
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["retired"], false);
         assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "not_attempted");
         {
             let s = state.lock().await;
             assert!(!s.retired_members.is_retired("kimi-code"));
