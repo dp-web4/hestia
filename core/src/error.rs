@@ -63,6 +63,13 @@ pub enum CoreError {
     #[error("HOME directory not set")]
     NoHomeDirectory,
 
+    #[error("vault publication outcome UNKNOWN at {path}: {source}")]
+    VaultPublicationUnknown {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     /// A vault save was refused because the witness chain could not first be made durable
     /// (group commit): the vault may never get ahead of the chain rows that justify it.
     #[error("vault save refused: {0}")]

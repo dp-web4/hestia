@@ -2403,9 +2403,10 @@ impl ServerState {
     /// Retire or reinstate an id and revoke EVERY grant it holds -- standing and live -- as one
     /// step. Standing, delegation and retirement candidates are serialized first, then committed
     /// in one whole-vault replacement, so no prefix of those documents can commit by itself.
-    /// Their in-memory stores publish only after that save succeeds. A save error reloads durable
-    /// authority and returns the observed retirement state; if reload fails, retirement holds the
-    /// authority-reducing candidate in memory and requires restart.
+    /// Their in-memory stores publish only after that save succeeds. Definitive pre-publication
+    /// failures leave memory untouched. A publication-ambiguous error reloads durable authority
+    /// without loosening dirty state; if reload fails, retirement holds the tighter candidate and
+    /// requires restart.
     ///
     /// Live grants (cbp, finding 2) are the session-scoped `ScopeRequest`s. They are memory-only
     /// and lapse on their own, but "no window in which a retired id still reaches a path" is the
@@ -2495,6 +2496,15 @@ impl ServerState {
         if let Err(error) = self.vault.put_document_set(&document_refs).context(
             "retirement and revocations have an UNKNOWN storage outcome; inspect the standing, \
              delegation and retirement records before retrying") {
+            if !matches!(
+                error.downcast_ref::<crate::error::CoreError>(),
+                Some(crate::error::CoreError::VaultPublicationUnknown { .. })
+            ) {
+                return Err(RetirementCommitError {
+                    observed_retired: Some(self.retired_members.is_retired(member)),
+                    error: format!("{error:#}; the save failed before publication, so no retirement was committed and memory was not reloaded"),
+                });
+            }
             return Err(self.reconcile_retirement_error(
                 member, revoke_for.is_some(), scope, retired, reason, error,
             ));
@@ -2532,9 +2542,20 @@ impl ServerState {
         match recovered {
             Ok((durable_retired, durable_scope)) => {
                 let observed_retired = durable_retired.is_retired(member);
-                self.retired_members = durable_retired;
-                *self.standing_scope = durable_scope;
-                self.standing_scope_dirty = false;
+                let was_scope_dirty = self.standing_scope_dirty;
+                let was_retired = self.retired_members.is_retired(member);
+                if !(retiring && was_scope_dirty && was_retired && !observed_retired) {
+                    self.retired_members = durable_retired;
+                }
+                if was_scope_dirty {
+                    if retiring && observed_retired {
+                        *self.standing_scope = scope;
+                    }
+                    self.standing_scope_dirty = true;
+                } else {
+                    *self.standing_scope = durable_scope;
+                    self.standing_scope_dirty = false;
+                }
                 if retiring && observed_retired {
                     let _ = self.revoke_live_for_retirement(member, reason);
                 }
@@ -2551,9 +2572,11 @@ impl ServerState {
                     let _ = self.revoke_live_for_retirement(member, reason);
                 }
                 let memory = if retiring {
-                    "memory holds the authority-reducing candidate; restart is required"
+                    "memory holds the authority-reducing candidate; restart is required; \
+                     subsequent vault writes may be refused by generation CAS until then"
                 } else {
-                    "memory remains retired; restart is required"
+                    "memory remains retired; restart is required; \
+                     subsequent vault writes may be refused by generation CAS until then"
                 };
                 RetirementCommitError {
                     observed_retired: None,
@@ -2635,7 +2658,11 @@ impl ServerState {
             };
             let plugin_id = intent.event_data["plugin_id"].as_str().unwrap_or("").to_string();
             match self.lifecycle_terminal_from_journal(&intent, operation) {
-                Ok(Some(terminal)) => {
+                Ok(Some(mut terminal)) => {
+                    if let Some(fields) = terminal.as_object_mut() {
+                        fields.insert("recovered_at_startup".into(), true.into());
+                        fields.insert("intent_chain_position".into(), intent.chain_position.into());
+                    }
                     self.append_chain_once(
                         &format!("{terminal_type}:{intent_hash}"), terminal_type, terminal,
                     )?;

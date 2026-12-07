@@ -13621,6 +13621,53 @@ mod disposition_tests {
     }
 
     #[tokio::test]
+    async fn presave_retirement_refusal_preserves_a_dirty_standing_revoke() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "codex").await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "codex", "/codex/private", false).await;
+        {
+            let mut s = state.lock().await;
+            s.vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("stop".into())));
+            assert!(s.apply_standing_revoke("codex", "/codex/private").is_err());
+            assert!(s.standing_scope_dirty);
+            assert!(!s.standing_scope.grants.iter().any(|g| g.member == "codex"));
+        }
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        let s = state.lock().await;
+        assert!(!s.standing_scope.grants.iter().any(|g| g.member == "codex"),
+                "a pre-publication refusal must not reopen a dirty revocation");
+        assert!(s.standing_scope_dirty, "the dirty retry evidence must survive");
+        assert!(!s.retired_members.is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn post_rename_reload_preserves_a_dirty_standing_revoke() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "codex").await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "codex", "/codex/private", false).await;
+        {
+            let mut s = state.lock().await;
+            s.vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("stop".into())));
+            assert!(s.apply_standing_revoke("codex", "/codex/private").is_err());
+            assert!(s.standing_scope_dirty);
+            s.vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        }
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], true);
+        let s = state.lock().await;
+        assert!(!s.standing_scope.grants.iter().any(|g| g.member == "codex"),
+                "reload must not overwrite memory that is tighter than the vault");
+        assert!(s.standing_scope_dirty, "the dirty retry evidence must survive");
+        assert!(s.retired_members.is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
     async fn rejected_retirement_does_not_commit_a_prefix_of_authority_changes() {
         let (dir, state) = test_state().await;
         seed_operator_key(&state).await;
@@ -13707,7 +13754,7 @@ mod disposition_tests {
         register_member(&state, "kimi-code").await;
         seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
         crate::vault::storage::fail_next_save_after_rename();
-        crate::vault::storage::fail_next_load();
+        crate::vault::storage::fail_load_after(1);
         let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert!(body["retired"].is_null(), "an unreadable outcome must not be guessed: {body}");
@@ -13766,6 +13813,8 @@ mod disposition_tests {
         let chain = recovered.recent_chain(30);
         let terminals: Vec<_> = chain.iter().filter(|e| e.event_type == "member_retired").collect();
         assert_eq!(terminals.len(), 1, "restart must complete the committed witness once");
+        assert_eq!(terminals[0].event_data["recovered_at_startup"], true);
+        assert!(terminals[0].event_data["intent_chain_position"].is_number());
         assert_eq!(terminals[0].event_data["revoked_standing_paths"], serde_json::json!(["/fixture/reach"]));
         let intent_hash = terminals[0].event_data["intent"].as_str().unwrap();
         assert!(recovered.vault.get_document("members", &format!("lifecycle-{intent_hash}")).is_none(),
