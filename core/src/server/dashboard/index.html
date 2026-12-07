@@ -2356,7 +2356,9 @@
       // `connected` = alive + wired (or acted in the last hour). `engaged` is the
       // narrower "active in the last hour" signal used to filter stats. An idle
       // but connected session stays connected — it does NOT flip to "disconnect".
-      if (o.connected) {
+      // WIRED IS KNOWN (dp, 2026-12-02, #1782): a member with a wired, verified gate is drawn
+      // as a harness whether or not it has acted, never as a '+ connect' offer.
+      if (o.connected || o.wired) {
         // ANY connected orchestrator is selectable — idle or active — so its history/policy stays
         // viewable regardless of current activity (dp). Idle just shows an 'idle' badge; it still
         // carries data-pid so the click handler attaches and filters to it.
@@ -2366,11 +2368,13 @@
           ? ` · ${t.grains} trust grains, level = worst of ${t.measured} measured`
             + (t.measured < t.grains ? ` (${t.grains - t.measured} unmeasured — absence of evidence, not low trust)` : '')
           : '';
-        const state = o.engaged ? `active${grains}` : 'idle';
+        const quiet = o.connected ? 'idle' : 'gate wired and verified, no acts in this window';
+        const state = o.engaged ? `active${grains}` : quiet;
+        const standing = o.connected ? 'connected' : 'wired';
         const badge = o.engaged
           ? (t.action_count != null ? `<span class="count">${fmt.int(t.action_count)}</span>` : '')
           : `<span class="orch-idle">idle</span>`;
-        return `<span class="orch-chip${sel}" data-pid="${escapeHtml(o.id)}" title="connected · ${state} — click to view its history/stats&#10;&#10;governance id: ${escapeHtml(o.id)} — the id the chain records and the id a grant must name; the label is only a display name">
+        return `<span class="orch-chip${sel}" data-pid="${escapeHtml(o.id)}" title="${standing} · ${state} — click to view its history/stats&#10;&#10;governance id: ${escapeHtml(o.id)} — the id the chain records and the id a grant must name; the label is only a display name">
                   ${govDot(o.id)}<span>${memberAliases[o.id] ? memberName(o.id) : escapeHtml(o.name)}</span><span class="orch-id">${escapeHtml(o.id)}</span>
                   ${t.level ? `<span class="level">${escapeHtml(t.level)}</span>` : ''}
                   ${badge}
@@ -3647,6 +3651,9 @@
         : ['● checking for updates…', 'unknown', 'checking…', null, 'quiet'];
     } else if (updating) {
       view = ['● updating…', 'unknown', updateState === 'held' ? 'update held' : 'updating…', null, 'quiet'];
+    } else if (updateState === 'staged') {
+      // A system host stages the release; the operator's root step installs it (#1763).
+      view = ['● release staged: waiting for the root install step', 'unknown', null, null, 'quiet'];
     } else if (state === 'stale') {
       // The running build is not the one this box last installed: an install did not finish.
       view = ['! install incomplete', 'stale', updateFailed ? 'retry update' : 'update', 'update', updateFailed ? 'failed' : ''];
@@ -4049,7 +4056,8 @@
              (r.reissues ?? 0) > 0 ? ` · re-issued ${Number(r.reissues)}×` : ''}${
              r.subtree ? ' · a glob over this directory: only a recursive grant covers it' : ''}</div>
            <div class="esc-meta scope-route">${scopeRouteText(r)}</div>`
-        : `<div class="esc-why">why: ${why ? escapeHtml(why) : '(none stated)'}</div>`;
+        : `<div class="esc-why">why: ${why ? escapeHtml(why) : '(none stated)'}</div>${
+             r.recursive ? '<div class="esc-meta">member asks for this path and below</div>' : ''}`;
       row.innerHTML = `
         <div class="esc-row-head">
           <span class="esc-tool">${fromGate ? 'refused' : 'read'}</span>

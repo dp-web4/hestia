@@ -599,8 +599,79 @@ pub enum WitnessInstall {
     /// Chain already carries signing evidence: installed, signing continues.
     AlreadySigned,
     /// Unsigned rows and no signing evidence: NOT installed, appends stay unsigned until the
-    /// migration decision is made (see `activate_signing_on_legacy_chain`).
+    /// operator activates signing (see `activate_signing_with_record`).
     LegacyDeferred,
+}
+
+/// What [`SqliteChainStore::activate_signing_with_record`] found and bound, read inside the
+/// transaction that commits the activation row. This is the evidence the activation row
+/// carries: where the unsigned prefix ends and which key signs from there.
+///
+/// It records what the chain HELD at activation. It does not authenticate the prefix: rows
+/// before `signed_from_position` were written unsigned, and anyone holding the storage key
+/// could have rewritten them (and re-linked their hashes) before this point.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyActivationEvidence {
+    pub chain_id: String,
+    /// Number of legacy unsigned rows, which is also the activation row's position.
+    pub prefix_len: u64,
+    pub last_unsigned_position: u64,
+    /// The legacy `hash` of the last unsigned row; the activation row's `prev_hash`.
+    pub last_unsigned_hash: String,
+    pub signed_from_position: u64,
+    pub witness_lct: String,
+    pub witness_public_key: String,
+    pub policy_generation: String,
+}
+
+/// Why a legacy activation was refused. Every variant is decided before the first write of the
+/// transaction, so a refused activation leaves the database untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyActivationRefusal {
+    /// The chain already carries signing evidence from this position.
+    AlreadySigned { signed_from: u64 },
+    /// Nothing to activate: an empty chain signs from genesis with no boundary.
+    EmptyChain,
+    /// The chain is not the one the caller named.
+    ChainIdMismatch { expected: String, found: String },
+    /// The chain holds fewer rows than the caller saw when deciding.
+    PrefixShorter { min_prefix_len: u64, found: u64 },
+}
+
+impl std::fmt::Display for LegacyActivationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadySigned { signed_from } => write!(
+                f,
+                "chain signing is already active: rows from position {signed_from} on are signed; \
+                 there is no legacy activation left to perform"
+            ),
+            Self::EmptyChain => write!(
+                f,
+                "the witness chain is empty: there is no unsigned prefix to activate after; a \
+                 fresh chain is signed from genesis with no boundary"
+            ),
+            Self::ChainIdMismatch { expected, found } => write!(
+                f,
+                "the witness chain is {found}, not the chain this activation names ({expected})"
+            ),
+            Self::PrefixShorter { min_prefix_len, found } => write!(
+                f,
+                "the witness chain holds {found} rows, fewer than the {min_prefix_len} this \
+                 activation was decided on"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LegacyActivationRefusal {}
+
+/// The legacy activation riding one append (see `append_inner`).
+struct ActivationArgs<'a> {
+    signer: Arc<ChainWitnessSigner>,
+    expect_chain_id: &'a str,
+    min_prefix_len: u64,
+    build: &'a dyn Fn(&LegacyActivationEvidence) -> Result<serde_json::Value>,
 }
 
 /// Witness chain persisted to SQLite. Locking is internal so the store
@@ -778,6 +849,14 @@ fn refuse_snapshot_alias(source: &Path, destination: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+const LATEST_POLICY_DECISION_FOR_MEMBER_SQL: &str =
+    "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+     FROM chain_entries
+     WHERE chain_position >= ?4
+       AND +event_type IN (?2, ?3)
+       AND json_extract(event_data, '$.plugin_id') = ?1
+     ORDER BY chain_position DESC";
 
 impl SqliteChainStore {
     /// Copy one consistent encrypted chain snapshot while its live daemon may
@@ -991,9 +1070,9 @@ impl SqliteChainStore {
     ///
     /// A chain holding unsigned rows and no signing evidence is a LEGACY chain: the signer is NOT
     /// installed, nothing is written, and this handle keeps appending unsigned rows. Starting to
-    /// sign such a chain records a boundary after an unsigned prefix, which is the migration
-    /// decision Decision 0014 §6 leaves open (archive-and-sign-from-genesis vs keep the prefix)
-    /// — so it is a separate, explicit call ([`Self::activate_signing_on_legacy_chain`]), never a
+    /// sign such a chain records a boundary after an unsigned prefix, which is the per-deployment
+    /// migration decision of Decision 0014 §6 (archive-and-sign-from-genesis vs keep the prefix)
+    /// — so it is a separate, explicit act ([`Self::activate_signing_with_record`]), never a
     /// side effect of opening the store (Codex review of #1322).
     pub fn install_witness_signer(&self, signer: Arc<ChainWitnessSigner>) -> Result<WitnessInstall> {
         let mode = {
@@ -1021,8 +1100,9 @@ impl SqliteChainStore {
 
     /// The explicit legacy activation: install `signer` on a chain that already holds unsigned
     /// rows, so the next append records `signed_from_position` after them and everything earlier
-    /// stays `legacy_unsigned`. No daemon or CLI path calls this; it exists so the migration
-    /// decision can be made (and tested) as its own authorized change.
+    /// stays `legacy_unsigned`. This is the bare primitive: it checks nothing, records no
+    /// evidence, and leaves the boundary to whichever row happens to be appended next. No daemon
+    /// or CLI path calls it; the operator path is [`Self::activate_signing_with_record`].
     pub fn activate_signing_on_legacy_chain(&self, signer: Arc<ChainWitnessSigner>) -> Result<()> {
         {
             let conn = self.conn.lock().unwrap();
@@ -1031,6 +1111,48 @@ impl SqliteChainStore {
         self.legacy_activation.store(true, Ordering::Release);
         *self.signer.write().unwrap() = Some(signer);
         Ok(())
+    }
+
+    /// The operator path for the legacy activation (#339 / #1322): start signing a chain that
+    /// holds unsigned rows, with the activation row itself as the first signed row.
+    ///
+    /// One transaction decides and acts. Inside it the store checks that the chain has no
+    /// signing evidence, is not empty, is the chain `expect_chain_id` names and holds at least
+    /// `min_prefix_len` rows; reads where the unsigned prefix ends; asks `build` for the row's
+    /// event data given that evidence; then inserts the row, its signature and
+    /// `signed_from_position` together. So `signed_from_position` is the activation row's own
+    /// position, and no other row can land between the evidence and the boundary. `signer` is
+    /// installed on this handle only after the commit.
+    ///
+    /// A refusal is a [`LegacyActivationRefusal`] (downcast the error) and writes nothing: the
+    /// checks precede the first write, and any later failure rolls the transaction back.
+    pub fn activate_signing_with_record(
+        &self,
+        signer: Arc<ChainWitnessSigner>,
+        expect_chain_id: &str,
+        min_prefix_len: u64,
+        event_type: &str,
+        signer_lct: &str,
+        build: &dyn Fn(&LegacyActivationEvidence) -> Result<serde_json::Value>,
+    ) -> Result<(ChainEntry, LegacyActivationEvidence)> {
+        let seen = std::cell::RefCell::new(None);
+        let recording = |evidence: &LegacyActivationEvidence| {
+            *seen.borrow_mut() = Some(evidence.clone());
+            build(evidence)
+        };
+        let args = ActivationArgs { signer, expect_chain_id, min_prefix_len, build: &recording };
+        let (entry, _inserted) = self.append_inner(
+            None,
+            &[],
+            event_type,
+            serde_json::Value::Null,
+            signer_lct,
+            Some(&args),
+        )?;
+        let evidence = seen
+            .into_inner()
+            .context("legacy activation committed without reading its evidence")?;
+        Ok((entry, evidence))
     }
 
     /// The installed chain witness, if any.
@@ -1177,7 +1299,7 @@ impl SqliteChainStore {
         event_data: serde_json::Value,
         signer_lct: &str,
     ) -> Result<ChainEntry> {
-        self.append_inner(None, event_type, event_data, signer_lct)
+        self.append_inner(None, &[], event_type, event_data, signer_lct, None)
             .map(|(entry, _inserted)| entry)
     }
 
@@ -1215,15 +1337,47 @@ impl SqliteChainStore {
         signer_lct: &str,
     ) -> Result<(ChainEntry, bool)> {
         anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
-        self.append_inner(Some(event_key), event_type, event_data, signer_lct)
+        self.append_inner(Some(event_key), &[], event_type, event_data, signer_lct, None)
+    }
+
+    /// [`append_once`](Self::append_once), with MORE keys bound to the same row in the same
+    /// transaction, for a fact that is looked up several ways (an action receipt: by the
+    /// reporter's seq, by the reporter's own key, and by its position among the receipts
+    /// about one subject).
+    ///
+    /// `event_key` keeps `append_once`'s replay rule, and a replay must also name only keys
+    /// of that row: an alias that is unbound or bound elsewhere refuses the replay (it is
+    /// never bound late). Each of `alias_keys` is a lookup only: it is bound when the row is
+    /// inserted, and an alias already bound to another row refuses the append, so nothing
+    /// lands. Either every key names the row or none does; a
+    /// crash cannot leave a row reachable by one and not another.
+    pub fn append_once_aliased(
+        &self,
+        event_key: &str,
+        alias_keys: &[&str],
+        event_type: &str,
+        event_data: serde_json::Value,
+        signer_lct: &str,
+    ) -> Result<(ChainEntry, bool)> {
+        anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
+        for (i, alias) in alias_keys.iter().enumerate() {
+            anyhow::ensure!(!alias.trim().is_empty(), "witness alias_key must not be empty");
+            anyhow::ensure!(
+                *alias != event_key && !alias_keys[..i].contains(alias),
+                "witness alias_key '{alias}' repeats another key of the same row"
+            );
+        }
+        self.append_inner(Some(event_key), alias_keys, event_type, event_data, signer_lct, None)
     }
 
     fn append_inner(
         &self,
         event_key: Option<&str>,
+        alias_keys: &[&str],
         event_type: &str,
-        event_data: serde_json::Value,
+        mut event_data: serde_json::Value,
         signer_lct: &str,
+        activation: Option<&ActivationArgs<'_>>,
     ) -> Result<(ChainEntry, bool)> {
         // Durability lost: nothing more may be acknowledged as witnessed until a restart
         // rebuilds memory from what the chain actually holds.
@@ -1231,7 +1385,14 @@ impl SqliteChainStore {
             !self.durability.poisoned(),
             "witness chain refuses appends: an fsync failed and the daemon must restart"
         );
-        let signer = self.signer.read().unwrap().clone();
+        // The write connection is taken BEFORE the signer is read. A legacy activation installs
+        // its signer while still holding this lock, so an append queued behind it reads the new
+        // signer rather than a stale `None` (which the downgrade refusal below would reject).
+        let mut conn = self.conn.lock().unwrap();
+        let signer = match activation {
+            Some(act) => Some(act.signer.clone()),
+            None => self.signer.read().unwrap().clone(),
+        };
         let signer_lct: String = match &signer {
             Some(s) => s.canonical_signer(signer_lct),
             None => signer_lct.to_string(),
@@ -1241,7 +1402,6 @@ impl SqliteChainStore {
             Some(s) => s.canonical_signer(recorded) == signer_lct,
             None => recorded == signer_lct,
         };
-        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
         if let Some(key) = event_key {
@@ -1265,10 +1425,40 @@ impl SqliteChainStore {
                         && same_signer(&entry.signer_lct),
                     "witness event_key '{key}' was replayed with a different fact"
                 );
+                // A replay names the same keys too: an alias the first append bound to this
+                // row must still name it, and a new alias is refused rather than bound late.
+                for alias in alias_keys {
+                    let bound: Option<i64> = tx
+                        .query_row(
+                            "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                            params![alias],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    anyhow::ensure!(
+                        bound == Some(entry.chain_position as i64),
+                        "witness event_key '{key}' was replayed with alias_key '{alias}', \
+                         which does not name that row"
+                    );
+                }
                 // A replay answers with a row that may be committed but not yet fsynced: the
                 // retrying request must wait for it exactly as the first one does.
                 super::durability::note_appended(&self.durability, entry.chain_position + 1);
                 return Ok((entry, false));
+            }
+        }
+        for alias in alias_keys {
+            let bound: Option<i64> = tx
+                .query_row(
+                    "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                    params![alias],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(pos) = bound {
+                anyhow::bail!(
+                    "witness alias_key '{alias}' is already bound to the row at position {pos}"
+                );
             }
         }
 
@@ -1293,7 +1483,47 @@ impl SqliteChainStore {
         // deleted metadata row nor a concurrent writer can slip an unsigned row past it. It is
         // read for signed appends too: a malformed record refuses every append.
         let boundary = signing_boundary(&tx)?;
-        if signer.is_none() {
+        if let Some(act) = activation {
+            // The legacy activation. Every refusal is decided here, before the first write.
+            if let Some(signed_from) = boundary {
+                return Err(LegacyActivationRefusal::AlreadySigned { signed_from }.into());
+            }
+            if chain_position == 0 {
+                return Err(LegacyActivationRefusal::EmptyChain.into());
+            }
+            let genesis: String = tx.query_row(
+                "SELECT hash FROM chain_entries ORDER BY chain_position ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let chain_id = chain_id_for_genesis(&genesis);
+            if chain_id != act.expect_chain_id {
+                return Err(LegacyActivationRefusal::ChainIdMismatch {
+                    expected: act.expect_chain_id.to_string(),
+                    found: chain_id,
+                }
+                .into());
+            }
+            if chain_position < act.min_prefix_len {
+                return Err(LegacyActivationRefusal::PrefixShorter {
+                    min_prefix_len: act.min_prefix_len,
+                    found: chain_position,
+                }
+                .into());
+            }
+            let evidence = LegacyActivationEvidence {
+                chain_id,
+                prefix_len: chain_position,
+                last_unsigned_position: chain_position - 1,
+                last_unsigned_hash: prev_hash.clone(),
+                signed_from_position: chain_position,
+                witness_lct: act.signer.witness_lct().to_string(),
+                witness_public_key: act.signer.public_key_hex().to_string(),
+                policy_generation: act.signer.policy_generation(),
+            };
+            event_data = (act.build)(&evidence)?;
+            record_signer_aliases(&tx, &act.signer)?;
+        } else if signer.is_none() {
             if let Some(from) = boundary {
                 anyhow::bail!(
                     "witness chain refuses an unsigned append: rows from position {from} on are \
@@ -1339,6 +1569,13 @@ impl SqliteChainStore {
                 "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
                  VALUES (?1, ?2, ?3)",
                 params![key, chain_position as i64, hash],
+            )?;
+        }
+        for alias in alias_keys {
+            tx.execute(
+                "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
+                 VALUES (?1, ?2, ?3)",
+                params![alias, chain_position as i64, hash],
             )?;
         }
         if let Some(signer) = &signer {
@@ -1400,6 +1637,11 @@ impl SqliteChainStore {
             new_chain_id = Some(chain_id);
         }
         tx.commit()?;
+        if let Some(act) = activation {
+            // Installed only now that the boundary is committed, and while the write connection
+            // is still held: the next append on this handle signs.
+            *self.signer.write().unwrap() = Some(act.signer.clone());
+        }
         if let Some(id) = new_chain_id {
             let mut cached = self.chain_id.lock().unwrap();
             if cached.is_none() {
@@ -1926,20 +2168,19 @@ impl SqliteChainStore {
         }
     }
 
+    /// Find the newest decision or allow at or after `since_position` for which `matches` holds.
     pub fn find_latest_policy_decision_for_member(
         &self,
         plugin_id: &str,
+        since_position: u64,
         mut matches: impl FnMut(&ChainEntry) -> bool,
     ) -> Result<Option<ChainEntry>> {
         let conn = self.observed(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
-             FROM chain_entries
-             WHERE event_type IN (?2, ?3)
-               AND json_extract(event_data, '$.plugin_id') = ?1
-             ORDER BY chain_position DESC",
+        let mut stmt = conn.prepare(LATEST_POLICY_DECISION_FOR_MEMBER_SQL)?;
+        let rows = stmt.query_map(
+            params![plugin_id, DECISION_EVENT, ALLOW_EVENT, since_position as i64],
+            row_to_entry,
         )?;
-        let rows = stmt.query_map(params![plugin_id, DECISION_EVENT, ALLOW_EVENT], row_to_entry)?;
         for row in rows {
             let entry = row??;
             if matches(&entry) {
@@ -3987,6 +4228,68 @@ mod tests {
         assert!(err.to_string().contains("partial"), "{err}");
     }
 
+    #[test]
+    fn dispatcher_decision_lookup_uses_the_presented_deny_floor() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/before", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let deny = store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let target_matches = |entry: &ChainEntry| entry.event_data["target"] == json!("/current");
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, deny.hash, "the floor includes the presented deny");
+
+        let allow = store.append(
+            ALLOW_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "allow"}),
+            "lct:test",
+        )
+        .unwrap();
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, allow.hash);
+
+        let mut visited = 0;
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", allow.chain_position + 1, |_| {
+                visited += 1;
+                true
+            })
+            .unwrap();
+        assert!(found.is_none());
+        assert_eq!(visited, 0, "rows below the floor must not reach the matcher");
+
+        let conn = store.observed(&store.read_conn).unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {LATEST_POLICY_DECISION_FOR_MEMBER_SQL}");
+        let plan: Vec<String> = conn
+            .prepare(&explain)
+            .unwrap()
+            .query_map(
+                params!["kimi-code", DECISION_EVENT, ALLOW_EVENT, deny.chain_position as i64],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("INTEGER PRIMARY KEY (rowid>?)"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
     /// #1555: the bounded liveness scan stays on the rowid range. If the planner took the
     /// event_type index instead, it would visit every actor row in the chain again and the
     /// window would bound nothing.
@@ -4644,6 +4947,217 @@ mod tests {
         assert_eq!(store.chain_id(), Some(chain_id_for_genesis(&legacy[0])));
     }
 
+    // ---------------------------------------------- the operator path for the legacy activation
+
+    /// Every persisted fact of the chain database, as text: a refused act must leave this equal.
+    fn dump(path: &Path) -> String {
+        let conn = raw(path);
+        let mut out = String::new();
+        for sql in [
+            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp \
+               FROM chain_entries ORDER BY chain_position",
+            "SELECT chain_position, row_hash, signature_version, chain_id, witness_lct, \
+                    witness_public_key, policy_generation, signature \
+               FROM chain_signatures ORDER BY chain_position",
+            "SELECT key, value FROM chain_meta ORDER BY key",
+            "SELECT event_key, chain_position, entry_hash FROM chain_event_keys ORDER BY event_key",
+            "SELECT chain_position, plugin_id FROM chain_subjects ORDER BY chain_position, plugin_id",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..cols {
+                    let v: rusqlite::types::Value = row.get(i).unwrap();
+                    out.push_str(&format!("{v:?}|"));
+                }
+                out.push('\n');
+            }
+            out.push_str("--\n");
+        }
+        out
+    }
+
+    fn legacy_store(dir: &TempDir, rows: u64) -> (PathBuf, SqliteChainStore, Vec<String>) {
+        let path = dir.path().join("w.db");
+        let store = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        let hashes = (0..rows)
+            .map(|i| store.append("evt", json!({"i": i}), "lct:old").unwrap().hash)
+            .collect();
+        (path, store, hashes)
+    }
+
+    fn activate(
+        store: &SqliteChainStore,
+        w: Arc<ChainWitnessSigner>,
+        chain_id: &str,
+        min_prefix_len: u64,
+    ) -> Result<(ChainEntry, LegacyActivationEvidence)> {
+        store.activate_signing_with_record(
+            w,
+            chain_id,
+            min_prefix_len,
+            "chain_signing_activated",
+            "lct:web4:hestia:sovereign:phase1-placeholder",
+            &|evidence| Ok(json!({"evidence": evidence})),
+        )
+    }
+
+    fn refusal(r: Result<(ChainEntry, LegacyActivationEvidence)>) -> LegacyActivationRefusal {
+        r.unwrap_err().downcast::<LegacyActivationRefusal>().expect("a typed refusal")
+    }
+
+    /// The activation row is the first signed row: it records where the unsigned prefix ended,
+    /// the boundary is its own position, and the prefix is untouched and still legacy_unsigned.
+    #[test]
+    fn the_activation_row_is_the_first_signed_row_and_records_the_prefix() {
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 3);
+        let w = witness(1);
+        w.set_policy_generation("policy:sha256:abc");
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        assert_eq!(store.install_witness_signer(w.clone()).unwrap(), WitnessInstall::LegacyDeferred);
+
+        let (row, evidence) = activate(&store, w.clone(), &chain_id, 3).unwrap();
+        assert_eq!(row.chain_position, 3);
+        assert_eq!(row.prev_hash, legacy[2]);
+        assert_eq!(row.signer_lct, w.witness_lct(), "the anchor alias is stored as the real LCT");
+        assert_eq!(
+            evidence,
+            LegacyActivationEvidence {
+                chain_id: chain_id.clone(),
+                prefix_len: 3,
+                last_unsigned_position: 2,
+                last_unsigned_hash: legacy[2].clone(),
+                signed_from_position: 3,
+                witness_lct: w.witness_lct().to_string(),
+                witness_public_key: w.public_key_hex().to_string(),
+                policy_generation: "policy:sha256:abc".into(),
+            }
+        );
+        assert_eq!(row.event_data["evidence"], serde_json::to_value(&evidence).unwrap());
+        assert_eq!(store.signed_from().unwrap(), Some(3));
+        let rec = store.signature_for(3).unwrap().unwrap();
+        assert_eq!((rec.row_hash.as_str(), rec.policy_generation.as_str()), (row.hash.as_str(), "policy:sha256:abc"));
+        assert!(store.signature_for(2).unwrap().is_none());
+        assert_eq!(store.len().unwrap(), 4, "the cached length counts the activation row");
+
+        // The handle signs from here on without any further act.
+        store.append("evt", json!({"i": 4}), "lct:new").unwrap();
+        let v = store.verify_chain().unwrap();
+        assert!(v.link_intact() && v.signatures_authentic(), "{v:?}");
+        assert_eq!((v.length, v.legacy_unsigned, v.signed_valid), (5, 3, 2));
+        assert_eq!((v.first_signed_position, v.recorded_signed_from), (Some(3), Some(3)));
+        let now: Vec<String> = store.read_from(0, 3).unwrap().into_iter().map(|e| e.hash).collect();
+        assert_eq!(now, legacy, "no historical row was rewritten");
+
+        // A restart finds an already-signed chain and keeps signing.
+        drop(store);
+        let again = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        assert_eq!(again.install_witness_signer(witness(1)).unwrap(), WitnessInstall::AlreadySigned);
+        again.append("evt", json!({"i": 5}), "lct:new").unwrap();
+        let v = again.verify_chain().unwrap();
+        assert!(v.link_intact() && v.signatures_authentic(), "{v:?}");
+        assert_eq!((v.length, v.legacy_unsigned, v.signed_valid), (6, 3, 3));
+    }
+
+    /// Refused on a signed chain, an empty chain, the wrong chain and a shorter chain than the
+    /// one decided on. Each refusal leaves every table as it was and installs no signer.
+    #[test]
+    fn a_refused_activation_changes_nothing() {
+        // Already signed, by a previous activation.
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 2);
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        activate(&store, witness(1), &chain_id, 2).unwrap();
+        let before = dump(&path);
+        assert_eq!(
+            refusal(activate(&store, witness(2), &chain_id, 0)),
+            LegacyActivationRefusal::AlreadySigned { signed_from: 2 }
+        );
+        assert_eq!(dump(&path), before);
+        assert_eq!(store.witness_signer().unwrap().witness_lct(), witness(1).witness_lct());
+
+        // Signed from genesis: never legacy.
+        let dir = TempDir::new().unwrap();
+        let (path, store, _w) = signed_store(&dir);
+        let e0 = store.append("evt", json!({"i": 0}), "lct:a").unwrap();
+        let before = dump(&path);
+        assert_eq!(
+            refusal(activate(&store, witness(1), &chain_id_for_genesis(&e0.hash), 0)),
+            LegacyActivationRefusal::AlreadySigned { signed_from: 0 }
+        );
+        assert_eq!(dump(&path), before);
+
+        // Empty.
+        let dir = TempDir::new().unwrap();
+        let (path, store, _) = legacy_store(&dir, 0);
+        let before = dump(&path);
+        assert_eq!(refusal(activate(&store, witness(1), "hestia-chain:any", 0)), LegacyActivationRefusal::EmptyChain);
+        assert_eq!(dump(&path), before);
+        assert!(store.witness_signer().is_none());
+        assert_eq!(store.len().unwrap(), 0);
+
+        // Another chain, then a chain shorter than the one decided on.
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 2);
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        let before = dump(&path);
+        assert!(matches!(
+            refusal(activate(&store, witness(1), "hestia-chain:other", 2)),
+            LegacyActivationRefusal::ChainIdMismatch { .. }
+        ));
+        assert_eq!(
+            refusal(activate(&store, witness(1), &chain_id, 3)),
+            LegacyActivationRefusal::PrefixShorter { min_prefix_len: 3, found: 2 }
+        );
+        assert_eq!(dump(&path), before);
+        assert!(store.witness_signer().is_none());
+        assert_eq!((store.len().unwrap(), store.signed_from().unwrap()), (2, None));
+        // Still a legacy chain: an unsigned append works and nothing was activated.
+        store.append("evt", json!({"i": 2}), "lct:old").unwrap();
+        assert_eq!(store.verify_chain().unwrap().legacy_unsigned, 3);
+    }
+
+    /// A failure after the checks (the record cannot be built, or the signature insert aborts)
+    /// rolls the whole act back: no row, no boundary, no alias record, no signer.
+    #[test]
+    fn a_failed_activation_rolls_back_and_installs_no_signer() {
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 2);
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        let before = dump(&path);
+        let err = store
+            .activate_signing_with_record(witness(1), &chain_id, 2, "chain_signing_activated", "lct:a",
+                &|_| anyhow::bail!("no record"))
+            .unwrap_err();
+        assert!(err.to_string().contains("no record"), "{err:#}");
+        assert_eq!(dump(&path), before);
+
+        tamper(&path, "CREATE TRIGGER no_sig BEFORE INSERT ON chain_signatures \
+                       BEGIN SELECT RAISE(ABORT, 'signature refused'); END;");
+        assert!(activate(&store, witness(1), &chain_id, 2).is_err());
+        tamper(&path, "DROP TRIGGER no_sig");
+        assert_eq!(dump(&path), before);
+        assert!(store.witness_signer().is_none());
+        assert_eq!((store.len().unwrap(), store.signed_from().unwrap()), (2, None));
+    }
+
+    /// The exported segment across the boundary verifies offline with the same shape.
+    #[test]
+    fn a_segment_across_the_activation_boundary_reports_prefix_and_suffix() {
+        let dir = TempDir::new().unwrap();
+        let (_path, store, legacy) = legacy_store(&dir, 2);
+        let w = witness(1);
+        let (row, _) = activate(&store, w.clone(), &chain_id_for_genesis(&legacy[0]), 2).unwrap();
+        store.append("evt", json!({"i": 3}), "lct:new").unwrap();
+        let segment = store.export_segment(0, 3, w.witness_lct()).unwrap();
+        assert_eq!(segment.signed_from_position, Some(row.chain_position));
+        let report = verify_chain_segment(&segment);
+        assert_eq!((report.checked_entries, report.legacy_unsigned, report.signed_valid), (4, 2, 2));
+        assert!(report.tampered.is_empty() && report.link_intact, "{report:?}");
+    }
+
     /// The activation cannot happen by race either (#1322 review): a witness installed while the
     /// chain was empty must not start signing after another handle wrote unsigned rows, since
     /// that would record a boundary after an unsigned prefix. Checked inside the append tx.
@@ -4912,6 +5426,54 @@ mod tests {
         let (again, inserted) = s.append_once("k1", "evt", json!({"n": 1}), anchor).unwrap();
         assert!(!inserted);
         assert_eq!(again.hash, first.hash);
+    }
+
+    /// Every key of an aliased append names the one row; a replay of the first key appends
+    /// nothing; an alias bound elsewhere refuses the append whole.
+    #[test]
+    fn an_aliased_append_binds_every_key_to_one_row_or_none() {
+        let dir = TempDir::new().unwrap();
+        let s = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        let (row, inserted) = s
+            .append_once_aliased("seq|0", &["key|a", "about|0"], "evt", json!({"n": 0}), "lct:a")
+            .unwrap();
+        assert!(inserted);
+        for k in ["seq|0", "key|a", "about|0"] {
+            assert_eq!(s.event_by_key(k).unwrap().unwrap().hash, row.hash, "{k}");
+        }
+        let (again, inserted) = s
+            .append_once_aliased("seq|0", &["key|a", "about|0"], "evt", json!({"n": 0}), "lct:a")
+            .unwrap();
+        assert!(!inserted);
+        assert_eq!(again.hash, row.hash);
+        // A replay whose aliases do not all name the row is refused, and binds nothing:
+        // an alias of another row, and a fresh alias that would be bound late.
+        s.append_once_aliased("seq|9", &["key|z"], "evt", json!({"n": 9}), "lct:a").unwrap();
+        for aliases in [["key|a", "key|z"], ["key|a", "about|7"]] {
+            let err = s.append_once_aliased("seq|0", &aliases, "evt", json!({"n": 0}), "lct:a");
+            assert!(err.is_err(), "replay with {aliases:?}");
+        }
+        assert!(s.event_by_key("about|7").unwrap().is_none(), "no alias bound by a replay");
+        assert_eq!(s.len().unwrap(), 2);
+        // One alias is taken, whichever it is: a new row under fresh other keys must not
+        // land, and the fresh alias beside the taken one must not be left bound.
+        for aliases in [["key|a", "about|1"], ["key|b", "about|0"]] {
+            let err = s.append_once_aliased("seq|1", &aliases, "evt", json!({"n": 1}), "lct:a");
+            assert!(err.is_err(), "{aliases:?}");
+            assert_eq!(s.len().unwrap(), 2);
+            for k in ["seq|1", "key|b", "about|1"] {
+                assert!(s.event_by_key(k).unwrap().is_none(), "no half-bound row: {k}");
+            }
+        }
+        // A key cannot repeat within one row, and an empty alias is refused.
+        assert!(s.append_once_aliased("k", &["k"], "evt", json!({}), "lct:a").is_err());
+        assert!(s.append_once_aliased("k", &["x", "x"], "evt", json!({}), "lct:a").is_err());
+        assert!(s.append_once_aliased("k", &["x", " "], "evt", json!({}), "lct:a").is_err());
+        assert_eq!(s.len().unwrap(), 2);
+        // No aliases is a plain append_once.
+        let (plain, inserted) = s.append_once_aliased("k", &[], "evt", json!({}), "lct:a").unwrap();
+        assert!(inserted);
+        assert_eq!(s.event_by_key("k").unwrap().unwrap().hash, plain.hash);
     }
 
     /// #339 test 10: a pinned signature from a fixed key over the wire golden fields. Ed25519 is

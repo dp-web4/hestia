@@ -6,6 +6,7 @@
 mod agents;
 pub mod adjudicator;
 pub mod api_version;
+pub mod chain_activation;
 mod dashboard;
 pub mod decision_witness;
 pub mod delegation_gate;
@@ -15,6 +16,7 @@ pub mod governance_ledger;
 pub mod grant_modes;
 pub mod grant_target;
 pub mod history_witness;
+pub mod receipt;
 pub mod repository_target;
 mod handler;
 mod http;

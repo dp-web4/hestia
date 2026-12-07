@@ -8,16 +8,23 @@ the deadline this harness's real registration allows, and renders the verdict. E
 step is the common gate's.
 
 HARNESS FACTS (data below, not code), read from Google's documentation
-(antigravity.google/docs/hooks and /docs/build-plugins, read 2026-11-28). Closed source, so
-DOCUMENTED, not source-verified like gemini; the first live run is owed (#1746 ask 4):
+(antigravity.google/docs/hooks and /docs/build-plugins, read 2026-11-28) and, for the event, from
+the CLI's own PreToolUse stdin, captured live by the seat itself on 2026-12-01 (agy's first
+session on cbp; #1746 ask 4). Closed source, so not source-verified like gemini:
   - registration: `~/.gemini/config/hooks.json` (global) or `<workspace>/.agents/hooks.json`.
     The top level is keyed by an arbitrary hook GROUP name; hestia's group is named `hooks`, so
     the file reads exactly as the nested `hooks.<Event>[].hooks[].command` layout every other
     JSON harness uses, and the registration readers need no new shape. `timeout` in SECONDS, 30
     when an entry declares none. `/hooks` in the TUI lists what loaded.
-  - the event carries no event name, no session id and no cwd: it is camelCase
-    `toolCall: {name, args}` plus `conversationId`, `workspacePaths`, `stepIdx`, and the
-    argument keys are PascalCase (`CommandLine`, `AbsolutePath`, `TargetFile`, ...).
+  - the event is camelCase `toolCall: {name, args, id}` plus `conversationId`, `cwd`,
+    `workspacePaths`, `hookEventName`, `stepIdx`, and the argument keys are PascalCase.
+    MEASURED (the CLI): `read_file {Path}`, `write_file {Path, Content, Overwrite}`,
+    `edit_file {Path, Target, Replacement}`, `run_command {CommandLine, WaitMsBeforeAsync}` with
+    no per-call `Cwd`, and a top-level `cwd`. DOCUMENTED (the IDE), not seen live: `view_file
+    {AbsolutePath}`, `write_to_file {TargetFile, CodeContent}`, `replace_file_content`, `list_dir`,
+    `find_by_name`, `grep_search`, `read_url_content`, run_command's `Cwd`. Both are translated.
+    The shim shipped with the documented names only, and the CLI's file tools reached the law with
+    no path at all (allowed, unjudged); so a PascalCase path-like key in NEITHER table is refused.
   - the verdict is ONE JSON object on stdout at exit 0, `decision` REQUIRED (`allow` hands on to
     the next hook or the default policy; `deny` hard-blocks). A non-zero exit "is logged as a hook
     execution error and ignored (failing open)". A third-party report (manaflow-ai/cmux#5358)
@@ -27,7 +34,7 @@ DOCUMENTED, not source-verified like gemini; the first live run is owed (#1746 a
     the event or decide still prints a deny (see hooks.json and the README).
 
 HARNESS-DIFFERENCE: read_harness_event - fd 1 is the verdict channel, so sys.stdout is rebound to stderr before anything else runs; then one JSON object on stdin.
-HARNESS-DIFFERENCE: to_event - antigravity's vocabulary (run_command/CommandLine, view_file/AbsolutePath, write_to_file and replace_file_content/TargetFile, list_dir, find_by_name, grep_search, read_url_content/Url, search_web) becomes the lineage vocabulary; run_command's per-call `Cwd` is rendered as the `cd <Cwd> && <line>` it executes, so the directory is judged as reach; the event has no cwd, so `Cwd`, else the first workspace path, stands in; `conversationId` is the session.
+HARNESS-DIFFERENCE: to_event - antigravity's vocabulary, the CLI's measured names (read_file/write_file/edit_file with `Path`, run_command/CommandLine) and the IDE's documented ones (view_file/AbsolutePath, write_to_file and replace_file_content/TargetFile, list_dir, find_by_name, grep_search, read_url_content/Url, search_web), becomes the lineage vocabulary; a PascalCase path-like key in neither table is refused, not passed through unjudged; the directory is run_command's per-call `Cwd`, else the event's `cwd`, else the one workspace root, and a shell line is rendered as the `cd <dir> && <line>` it executes, so the directory is judged as reach; `conversationId` is the session.
 HARNESS-DIFFERENCE: emit - EVERY verdict is exit 0 with one stdout JSON object carrying the required `decision` (allow included): a non-zero exit is ignored by this harness, so it can carry no verdict.
 """
 from __future__ import annotations
@@ -259,24 +266,61 @@ def to_event(gate, raw):
         raise ValueError(f"toolCall.args is a {type(args).__name__}, not an object")
     tool = call.get("name")
     tool = tool if isinstance(tool, str) and tool else "?"
-    lineage_tool = {"run_command": "Shell", "write_to_file": "Write",
+    # TWO VOCABULARIES. The CLI's is MEASURED (its own PreToolUse stdin, 2026-12-01): read_file,
+    # write_file and edit_file keyed `Path`. The IDE's is DOCUMENTED and was the only one here, so
+    # every CLI file act reached the law with no path and was allowed unjudged.
+    lineage_tool = {"run_command": "Shell",
+                    "read_file": "Read", "write_file": "Write", "edit_file": "Edit",
+                    "write_to_file": "Write",
                     "replace_file_content": "Edit", "multi_replace_file_content": "Edit",
                     "view_file": "Read", "list_dir": "Read", "find_by_name": "Glob",
                     "grep_search": "Grep", "read_url_content": "WebFetch",
                     "search_web": "WebSearch"}
-    lineage_arg = {"CommandLine": "command", "AbsolutePath": "file_path",
+    lineage_arg = {"CommandLine": "command",
+                   "Path": "file_path", "Content": "content", "Target": "old_string",
+                   "Replacement": "new_string",
+                   "AbsolutePath": "file_path",
                    "TargetFile": "file_path", "CodeContent": "content",
                    "TargetContent": "old_string", "ReplacementContent": "new_string",
                    "DirectoryPath": "path", "SearchDirectory": "path", "SearchPath": "path",
                    "Pattern": "pattern", "Query": "pattern", "Url": "url"}
+    # A PascalCase key in NEITHER table is a vocabulary this shim does not know. Passed through,
+    # the law finds no path under it and allows the act unjudged, which is how the CLI's `Path`
+    # went by. (PascalCase is this harness's own argument spelling; an MCP tool's lower/camelCase
+    # keys are not touched.) An untranslated key is refused on either of two readings, the second
+    # from the review of #1770 (Nova, mcnugget-claude: `move_file {Path, Destination: <gate>}`
+    # translated with the gate file unread):
+    #   its NAME reads as a path or as the other end of a move (`Destination`, `NewName`, `To`);
+    #   its VALUE is an absolute or home path, whatever the name.
+    # Not every untranslated key: agy's own non-file tools (browser_click {Selector}) carry keys
+    # this shim has no reason to know, and refusing them all would refuse the tools.
+    # `Target` is an edit's old text and nothing else: under any other tool it is untranslated,
+    # never filed as payload, where a destination would ride past the law.
+    if lineage_tool.get(tool) != "Edit":
+        lineage_arg.pop("Target")
+    reach = ("path", "paths", "file", "files", "dir", "directory", "directories", "folder",
+             "destination", "dest", "source", "src", "target", "name", "location", "output")
+    unknown = sorted(k for k, v in args.items() if isinstance(k, str) and k[:1].isupper()
+                     and k not in lineage_arg and k != "Cwd"
+                     and (k in ("To", "From", "Into", "Out") or k.lower().endswith(reach)
+                          or (isinstance(v, str) and (os.path.isabs(v) or v.startswith("~")))))
+    if unknown:
+        raise ValueError(
+            f"{tool} carries {unknown[0]!r}, a path-like argument this shim has no translation "
+            f"for: its reach cannot be read, so the act is refused (the shim's vocabulary tables "
+            f"need this key; report it)")
     ti = {lineage_arg.get(k, k): v for k, v in args.items()}
     cwd = args.get("Cwd") if isinstance(args.get("Cwd"), str) and args.get("Cwd") else None
+    cwd_unresolved = False
+    if cwd is None:
+        # The CLI states the directory once, on the event (`cwd`), and has no per-call Cwd.
+        cwd = raw.get("cwd") if isinstance(raw.get("cwd"), str) and raw.get("cwd") else None
     if cwd is None:
         # NO PER-CALL Cwd: THE WORKSPACE ROOT ONLY WHEN THERE IS EXACTLY ONE. A guessed first root
         # (or none) judged a relative write from a directory nobody chose, and HUB, then Nova on
         # #1754, measured `allow` for a relative write/edit/shell with zero or two roots while the
         # same act with an explicit directory was denied. Zero or several roots and an input that
-        # needs a directory is refused here: an act whose reach cannot be read is not judged.
+        # needs a directory carries that translation fact to the common gate (#1756).
         roots = raw.get("workspacePaths")
         roots = [r for r in roots if isinstance(r, str) and r] if isinstance(roots, list) else []
         if len(roots) == 1:
@@ -291,10 +335,7 @@ def to_event(gate, raw):
                         if isinstance(ti.get(k), str) and ti[k] and not os.path.isabs(ti[k])]
             shell = tool == "run_command" and isinstance(ti.get("command"), str)
             if relative or shell:
-                raise ValueError(
-                    f"{'run_command without Cwd' if shell else 'a relative path ' + repr(relative[0])}"
-                    f" and {len(roots)} workspace roots: the directory it acts in cannot be read, so"
-                    f" the act is refused; give an absolute path, or run_command's Cwd")
+                cwd_unresolved = True
     if tool == "run_command" and cwd and isinstance(ti.get("command"), str):
         # The model picks run_command's directory per call (or the one workspace root runs it);
         # what runs is `cd <dir> && <line>`, and spelled that way the law reads the directory as
@@ -304,7 +345,7 @@ def to_event(gate, raw):
     session = raw.get("conversationId")
     return gate.GateEvent(tool=lineage_tool.get(tool, tool), tool_input=ti, cwd=cwd,
                           session_id=session if isinstance(session, str) else None,
-                          tool_use_id=None, raw=raw)
+                          tool_use_id=None, raw=raw, cwd_unresolved=cwd_unresolved)
 
 
 def emit(gate, decision) -> int:

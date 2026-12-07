@@ -86,6 +86,12 @@ pub struct Session {
     /// Guard B (HUB ruling 2026-07-24): this is NEVER an authorization discriminator — no policy/authz
     /// decision may key off it (nor off `soft_lct`). It names a session; it never confers capability.
     pub host_session_id: Option<String>,
+    /// HOW this session id was handed out (#1773): set at mint from the connect's caller
+    /// decision, and lowered — never raised — when the same id is handed to a caller on another
+    /// basis (see [`AcquisitionCell`](super::peer_cred::AcquisitionCell)). Not serialized: the
+    /// chain row and the connect reply are where it is read.
+    #[serde(skip)]
+    pub acquired: super::peer_cred::AcquisitionCell,
 }
 
 /// In-flight R6 action.
@@ -229,9 +235,9 @@ pub struct ScopeRequest {
     pub decided_by: Option<String>,
     pub decided_at: Option<u64>,
     pub decision_reason: Option<String>,
-    /// Set by the OPERATOR at decide time, never by the asking member: a request names one
-    /// path (the doc comment above still holds), and whether the answer reaches the subtree
-    /// under it is the operator's explicit choice. Exact by default (dp, 2026-09-08).
+    /// Whether the member asked for the subtree under `path`, or only the path itself. Exact by
+    /// default (dp, 2026-09-08). The decider must explicitly honor that reach or narrow it to
+    /// exact; an omitted flag never infers a widening.
     #[serde(default)]
     pub recursive: bool,
     /// Set when the operator revokes a LIVE grant before it lapses (dp, 2026-09-15: "i want to
@@ -898,6 +904,11 @@ pub struct ServerState {
     /// at startup for the same reason as `config_findings_open`: a restart that forgot an open
     /// finding would re-witness it, and lose the duration of its eventual resolution.
     pub gate_findings_open: HashMap<String, crate::server::gate_watch::OpenGateFinding>,
+    /// Members whose own wired gate files all verified on the last `gate_watch` pass (#1782).
+    /// This is the agents screen's "known harness" list (dp, 2026-12-02: if it is wired, it
+    /// is known). RAM-only: empty until the first pass, which runs at startup, and empty
+    /// again whenever the gate set cannot be established.
+    pub gate_wired_verified: Vec<String>,
     /// Member → the projection digest it PRESENTED on its last connect, against what the vault
     /// expected at that moment (#944 liveness). RAM-only and rebuilt by the next connect: a
     /// seat that has not connected since the restart has no liveness claim, which is the truth.
@@ -924,6 +935,12 @@ pub struct ServerState {
     /// The dry-run session lookup returns a real bearer id for a claimed member/host pair,
     /// so it is admitted only when the HTTP listener is loopback. Off-host ownership is #824.
     pub allow_connect_dry_run: bool,
+    /// #1773 gap 3: refuse every session acquisition that arrives over TCP (`serve
+    /// --refuse-tcp-sessions`). Over TCP a caller is named only by the member it asserts, so
+    /// any local process could take any member's session; with this set, a session is had
+    /// only over the unix socket, where the kernel names the caller. Off by default: a machine
+    /// turns it on once its clients reach the socket.
+    pub refuse_tcp_sessions: bool,
     pub actions: HashMap<Uuid, InFlightAction>,
     /// BEHIND AN `Arc` SO A HEAVY READ NEED NOT HOLD THE GLOBAL STATE LOCK.
     ///
@@ -1409,8 +1426,9 @@ impl ServerState {
         // every row appended from here on is signed in its own insert transaction, and rows
         // appended "as the sovereign" name the real key-derived LCT (the anchor string above is
         // recorded as its alias). A LEGACY chain (unsigned rows, no signing evidence) is left
-        // unsigned: activating it is the separate migration decision (#1322 review), never a
-        // side effect of startup. A chain that is already signed and a key that cannot be
+        // unsigned: activating it is the separate, operator-signed act in
+        // `server::chain_activation` (#1322 review), never a side effect of startup. A chain
+        // that is already signed and a key that cannot be
         // recovered is a refusal to start: the alternative is a daemon whose every append
         // fails, or a silent downgrade.
         match crate::sovereign::Sovereign::chain_witness_signer(&vault) {
@@ -1421,7 +1439,9 @@ impl ServerState {
                     eprintln!(
                         "[hestia] WARNING: witness chain is LEGACY UNSIGNED ({} rows, no signing \
                          boundary); chain signing is NOT activated and rows this boot are \
-                         UNSIGNED. Activation is a pending migration decision (#339/#1322).",
+                         UNSIGNED. Activation is an explicit, irreversible operator act \
+                         (#339/#1322): `hestia chain-signing status` reports what it would do, \
+                         `hestia chain-signing activate` does it. Take a verified backup first.",
                         chain_store.len()?
                     );
                 }
@@ -1586,12 +1606,14 @@ impl ServerState {
             // and the chain keeps asserting an open finding forever.
             config_findings_open: crate::server::seat_config::rehydrate_open_findings(&chain_store),
             gate_findings_open: crate::server::gate_watch::rehydrate(&chain_store),
+            gate_wired_verified: Vec::new(),
             seat_live: HashMap::new(),
             scope_tally: std::collections::HashMap::new(),
             vault,
             sessions: crate::server::published::Sessions::default(),
             // In-process/IPC handlers are local; the HTTP bind may narrow this before serving.
             allow_connect_dry_run: true,
+            refuse_tcp_sessions: false,
             actions: HashMap::new(),
             // Rebuilt from the chain + settle record, so a late witness for an action from before
             // this restart finds its row and its charge state (one-gate stage A). Evaluated
@@ -2009,7 +2031,7 @@ impl ServerState {
             .values()
             .any(|r| r.plugin_id == plugin_id && r.grants_for(&want, now, needed))
             // A STANDING grant answers the same question — "is there a grant of record for
-            // exactly this path" — so a member re-asking for a path it durably holds hears
+            // this reach" — so a member re-asking for a path it durably holds hears
             // `already_granted` instead of filing an ask nobody needs to rule on.
             || self.standing_scope.has_live_for(plugin_id, &want, now, needed)
     }
@@ -2439,6 +2461,21 @@ impl ServerState {
         Ok(RetirementCommit { standing, live, delegations })
     }
 
+    /// `(caller_basis, caller_uid)` for a row written under `session`: how that session id was
+    /// acquired, in the row vocabulary of
+    /// [`Acquisition::row_caller`](super::peer_cred::Acquisition::row_caller). A session that is
+    /// gone, or none at all, is `("token", None)` — the weakest claim, never a guess upward.
+    ///
+    /// It describes the SESSION, not the call: the id is a bearer value, and a call presenting
+    /// it is not re-checked against the uid it was acquired by (not planned: #1773).
+    pub fn session_caller(&self, session: Option<&Uuid>) -> (&'static str, Option<u32>) {
+        session
+            .and_then(|id| self.sessions.get(id))
+            .map(|s| s.acquired.get())
+            .unwrap_or(super::peer_cred::Acquisition::Asserted)
+            .row_caller()
+    }
+
     /// Append a chain entry under the sovereign LCT.
     pub fn append_chain(
         &self,
@@ -2469,6 +2506,26 @@ impl ServerState {
             self.chain_store
                 .append_once(event_key, event_type, event_data, &self.sovereign_lct)
                 .map(|(entry, _)| entry)
+        })
+    }
+
+    /// [`append_chain_once`](Self::append_chain_once) with more lookup keys bound to the same
+    /// row in the same transaction. Returns the row and whether this call inserted it
+    /// (`false` = a replay of `event_key` whose aliases all already name that row).
+    pub fn append_chain_once_aliased(
+        &self,
+        event_key: &str,
+        alias_keys: &[&str],
+        event_type: &str,
+        event_data: serde_json::Value,
+    ) -> Result<(ChainEntry, bool)> {
+        #[cfg(test)]
+        if self.chain_fault_on.contains(event_type) {
+            anyhow::bail!("injected chain fault on {event_type} (test seam)");
+        }
+        super::state_lock::time_section("chain.append", || {
+            self.chain_store
+                .append_once_aliased(event_key, alias_keys, event_type, event_data, &self.sovereign_lct)
         })
     }
 
@@ -2956,7 +3013,7 @@ impl ServerState {
 }
 
 impl ServerState {
-    fn build_publication(&self) -> crate::server::published::PolicyPublication {
+    pub(super) fn build_publication(&self) -> crate::server::published::PolicyPublication {
         use crate::server::published::PolicyPublication;
         PolicyPublication {
             version: self.publication_version,
@@ -4178,6 +4235,7 @@ mod tests {
                 soft_lct: "lct:test:a".into(),
                 connected_at: Utc::now(),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
         state.sessions.insert(
@@ -4196,6 +4254,7 @@ mod tests {
                 soft_lct: "lct:test:b".into(),
                 connected_at: Utc::now() + chrono::Duration::seconds(1),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
 

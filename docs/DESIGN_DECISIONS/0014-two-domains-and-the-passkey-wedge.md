@@ -302,6 +302,20 @@ there is no column to hold one. The primitive is correct (N marks verify against
 > unnecessary. On a fresh chain the same code signs from entry zero with no boundary to explain.
 > Whether to archive the live chain or keep the boundary is still open for dp to rule on.
 
+> **Freshness, keep-the-prefix has an operator path (2026-12-03).** The choice above is made per
+> deployment, and until now only one side of it could be carried out: a legacy chain stayed
+> unsigned because nothing called the activation. `hestia chain-signing status` / `activate`
+> (`server::chain_activation`) is that path: an irreversible act authorized by per-act operator
+> signatures meeting the law's irreversible quorum, whose single effect is a
+> `chain_signing_activated` row that is the first signed row and records where the unsigned prefix
+> ended (length, last position, last hash), the chain id and the witness key.
+> `signed_from_position` is that row's position. **This is the coexistence §6 set out to avoid, and
+> its cost is unchanged:** the prefix is not authenticated. Anyone holding the storage key could
+> have rewritten it before activation; the activation row pins it only from that moment on. A
+> deployment that needs an authenticated history from entry zero still has to archive and re-create
+> (§6.2), which this path neither does nor forecloses: an activated chain can be archived later
+> exactly as an unsigned one can.
+
 > **The app should be the first signer.** It is a new surface with no legacy, its acts are
 > consequential (they fill the sovereign role), and it already depends on `ed25519-dalek`. Making the
 > app's acts signed from its first release produces the reference implementation the harness gates
