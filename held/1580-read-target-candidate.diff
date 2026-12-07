@@ -27,20 +27,21 @@
      # (#1247 named this `resolved`; re-stacked on #1239, whose cleared `resolved` is the tuple
      # above, it is `landing`.)
      landing: Optional[str] = None
-@@ -1835,6 +1836,54 @@
+@@ -1835,6 +1836,55 @@
      return out
  
  
 +def _read_position_mentions_with_cwd(tool_name: str, tool_input: Any, cwd: Optional[str]) -> list:
 +    """`(mention, effective_cwd)` pairs for read classification and witness evidence.
 +
-+    Simple commands without heredocs use the same literal-`cd` accumulator as write classification.
++    Simple commands without heredocs, pipelines or subshells use the literal-`cd` accumulator.
 +    Other shapes retain the invocation cwd rather than inventing a location the parser cannot prove.
 +    """
 +    if not isinstance(tool_input, dict) or tool_name not in (_BASH_TOOLS | _COMPOSED_READ_TOOLS):
 +        return [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
 +    cmd = tool_input.get("command")
-+    if not isinstance(cmd, str) or not cmd.strip() or "<<" in cmd:
++    if not isinstance(cmd, str) or not cmd.strip() or "<<" in cmd \
++            or any(op in cmd for op in ("(", ")", "|")):
 +        return [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
 +    try:
 +        toks = _tokenize(cmd)
@@ -82,7 +83,7 @@
  def _resolve_closure(closure: Optional[Closure]):
      try:
          if closure is None:
-@@ -1920,10 +1969,11 @@
+@@ -1920,10 +1970,11 @@
      # Phase 2 — READ mentions. Internal errors here must NOT block (reads cannot mutate the
      # closure; failing closed here is the FP loop). Nothing write-shaped can reach this phase.
      try:
@@ -120,7 +121,7 @@
  
  
  def check(name, cond, detail=""):
-@@ -50,6 +50,17 @@
+@@ -50,6 +50,31 @@
      check("grep_is_read", v2.classification == "read", str(v2))
  
  
@@ -135,10 +136,24 @@
 +    check("cd_read_landing_is_effective_target", v.landing == os.path.realpath(target), str(v))
 +
 +
++def test_read_landing_does_not_leak_cd_across_shell_scopes():
++    root = tempfile.mkdtemp(prefix="hgc-read-scope-")
++    target = os.path.join(root, "plugins", "kimi", "hooks", "pre_tool_use.py")
++    os.makedirs(os.path.dirname(target), exist_ok=True)
++    open(target, "w").close()
++    for command in (
++        "(cd /elsewhere); cat plugins/kimi/hooks/pre_tool_use.py",
++        "cd /elsewhere | true; cat plugins/kimi/hooks/pre_tool_use.py",
++    ):
++        v = cls("Bash", {"command": command}, cwd=root)
++        check("scoped_cd_read_is_read", v.classification == "read", str(v))
++        check("scoped_cd_keeps_invocation_landing", v.landing == os.path.realpath(target), str(v))
++
++
  def test_chained_benign_rm_not_write_unless_target_in_closure():
      # The chained-rm FP: an earlier READ names the closure; the rm's own target does not.
      v = cls("Bash", {"command":
-@@ -264,16 +275,16 @@
+@@ -264,16 +289,16 @@
  
  
  def test_internal_error_on_read_path_stays_read():
@@ -158,11 +173,12 @@
  
  
  def test_classify_never_raises_on_garbage_input():
-@@ -765,6 +776,7 @@
+@@ -765,6 +790,8 @@
      test_fused_operator_runs_do_not_hide_a_write_496,
      test_496_pins_do_not_refuse_benign_forms,
      test_readonly_find_naming_hook_is_read,
 +    test_read_landing_tracks_literal_cd_487,
++    test_read_landing_does_not_leak_cd_across_shell_scopes,
      test_chained_benign_rm_not_write_unless_target_in_closure,
      test_edit_write_parity,
      test_bash_redirect_into_hooks_is_write,
