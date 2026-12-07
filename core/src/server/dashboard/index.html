@@ -4100,9 +4100,6 @@
         o.value = JSON.stringify(opt); o.textContent = opt.label;
         breadth.appendChild(o);
       }
-      const askedReach = scopeBreadthOptions(path, !!r.subtree)
-        .find(opt => opt.grant_path === null && opt.recursive === !!r.recursive);
-      if (askedReach) breadth.value = JSON.stringify(askedReach);
       const syncBreadth = () => { breadth.disabled = duration.value === 'once'; };
       const chosenDuration = () => (onceOnly ? 'once' : duration.value);
       duration.addEventListener('change', syncBreadth);
