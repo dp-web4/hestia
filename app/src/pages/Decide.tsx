@@ -228,7 +228,7 @@ function ScopeRequestCard({
           {req.role ? ` · ${req.role}` : ""}
         </dd>
         <dt>path</dt>
-        {/* Exactly one path. The asker cannot request recursion; only the ruler can grant it.
+        {/* One root path. The member may ask for its subtree; the ruler honors or narrows that.
             An act the gate could not enumerate names no path (dp, 2026-10-10). */}
         {!scopeEnumerable(req) ? (
           <dd data-scope-once-only>
@@ -278,6 +278,12 @@ function ScopeRequestCard({
             <dt>their reason</dt>
             {/* Whole: truncating the asker's words is how a request gets ruled on its summary. */}
             <dd className="pre">{req.reason || <span className="muted">— none given —</span>}</dd>
+            {req.recursive && (
+              <>
+                <dt>reach</dt>
+                <dd>member asks for this path and below</dd>
+              </>
+            )}
           </>
         )}
       </dl>
