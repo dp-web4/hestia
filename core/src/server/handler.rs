@@ -25294,11 +25294,11 @@ fn opened_payload(
         // Explicit null when the opener stated no act, so a census can count that class
         // rather than confuse it with a row that predates the field.
         "act_digest": esc.act_digest,
-        // THE ACT ITSELF (#1066) — the exact text the digest above was computed from. On the
-        // chain because the struct is restored from here: without it a restart would turn
-        // every pending ask back into a digest nobody can read. `rehydrate` restores it only
-        // if it still hashes to `act_digest`.
+        // The display summary and WHICH preimage the digest commits to. Legacy rows bind this
+        // text; canonical-v1 rows bind the full normalized request, whose preimage is not shown.
+        // Replay verifies the summary using this marker instead of guessing the digest domain.
         "act_text": esc.act_text,
+        "act_text_binding": esc.act_text_binding.as_str(),
         // WHICH BYTES this approval is being asked for (#1056), when the act named a source
         // the daemon could read. On the chain for the same reason the act digest is: the
         // binding must survive a restart. Explicit null when nothing was measurable, so a
@@ -28011,7 +28011,7 @@ async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolRe
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .map(super::gate_escalation::EscalationStore::act_digest_of)
+        .map(super::gate_escalation::EscalationStore::canonical_act_digest_of)
         .or_else(|| {
             attempted_act
                 .as_deref()
@@ -28301,11 +28301,12 @@ async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolRe
     // it refuses, the reason rides on whatever this call answers next.
     let mut reclaim_refused: Option<&'static str> = None;
     if let Some(k) = &request_key {
-        match s.gate_escalations.reclaimable(
+        match s.gate_escalations.reclaimable_with_act_digest(
             k,
             &plugin_id,
             &marker,
             attempted_act.as_deref(),
+            canonical_act.as_deref(),
             attempted_payload.as_deref(),
             proven_host_session_id.as_deref(),
             invocation_key.as_deref(),

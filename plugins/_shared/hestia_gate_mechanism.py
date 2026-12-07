@@ -1757,7 +1757,10 @@ def scope_act_canonical(tool_name, tool_input, cwd, host_session_id) -> str:
 
 def scope_act_digest(tool_name, tool_input, cwd, host_session_id) -> str:
     """THE ACT BINDING for a one-time scope approval: sha256 over `scope_act_canonical`.
-    Only the digest leaves this process (#1232 P1-1)."""
+    This helper sends nothing, but the claim path sends the complete canonical JSON to the
+    configured daemon endpoint for validation and hashing. Escalation and claim witness rows
+    carry the resulting digest, not the preimage; transport and daemon logging are outside
+    this helper's control (#600)."""
     import hashlib
     return hashlib.sha256(scope_act_canonical(tool_name, tool_input, cwd, host_session_id)
                           .encode("utf-8")).hexdigest()
