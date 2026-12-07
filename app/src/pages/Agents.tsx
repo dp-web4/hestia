@@ -120,12 +120,16 @@ function MemberLifecycle({
   m,
   inventoryFresh,
   inventoryGeneration,
+  retirementGeneration,
+  standingGeneration,
   onActed,
   onUnrecorded,
 }: {
   m: UnaccountedMember;
   inventoryFresh: boolean;
   inventoryGeneration: number;
+  retirementGeneration?: number;
+  standingGeneration?: number;
   onActed: () => void;
   onUnrecorded: (member: string, act: "Retirement" | "Reinstatement", result: Record<string, unknown>) => void;
 }) {
@@ -134,21 +138,38 @@ function MemberLifecycle({
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   // Set only by the daemon's live-member refusal. The operator ticks it; it is never pre-set.
-  const [answer, setAnswer] = useState<{ generation: number; question: Extract<MemberActOutcome, { outcome: "needs_confirmation" }> } | null>(null);
+  const [answer, setAnswer] = useState<{
+    question: Extract<MemberActOutcome, { outcome: "needs_confirmation" }>;
+    retirementGeneration?: number;
+    standingGeneration?: number;
+  } | null>(null);
   const [confirm, setConfirm] = useState(false);
-  const question = answer?.generation === inventoryGeneration ? answer.question : null;
+  const latestInventoryGeneration = useRef(inventoryGeneration);
+  latestInventoryGeneration.current = inventoryGeneration;
+  const question = answer?.question ?? null;
 
   const act = async () => {
     if (!inventoryFresh) return;
+    const requestGeneration = inventoryGeneration;
+    const confirmedAnswer = question && confirm ? answer : null;
+    const observed = confirmedAnswer ?? { retirementGeneration, standingGeneration };
     setBusy(true);
     setMsg(null);
     try {
       const out = m.retired
         ? await reinstateAgent(m.id, reason)
-        : await retireAgent(m.id, reason, ref, !!question && confirm);
+        : await retireAgent(
+            m.id, reason, ref, !!confirmedAnswer, observed.retirementGeneration, observed.standingGeneration,
+          );
       if (out.outcome === "needs_confirmation") {
-        setAnswer({ generation: inventoryGeneration, question: out });
-        setConfirm(false);
+        if (requestGeneration === latestInventoryGeneration.current) {
+          setAnswer({
+            question: out,
+            retirementGeneration: observed.retirementGeneration,
+            standingGeneration: observed.standingGeneration,
+          });
+          setConfirm(false);
+        }
       } else if (out.outcome === "retired_unrecorded" || out.outcome === "reinstated_unrecorded") {
         onUnrecorded(m.id, out.outcome === "retired_unrecorded" ? "Retirement" : "Reinstatement", out.result);
         onActed();
@@ -466,7 +487,8 @@ export function Agents() {
                   {m.retired ? " · retired on this seat" : ""}
                 </span>
               </h3>
-              <MemberLifecycle m={m} inventoryFresh={inventoryFresh} inventoryGeneration={inventoryGeneration} onActed={refresh}
+              <MemberLifecycle m={m} inventoryFresh={inventoryFresh} inventoryGeneration={inventoryGeneration}
+                retirementGeneration={snap?.retirement_generation} standingGeneration={snap?.standing_generation} onActed={refresh}
                 onUnrecorded={(member, act, result) => setUnrecorded((items) => [...items, { member, act, result }])} />
             </article>
           ))}

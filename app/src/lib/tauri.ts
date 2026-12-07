@@ -100,14 +100,19 @@ export async function agentsInventory(): Promise<AgentInventory> {
  * Retire a member id on this seat: revokes its standing, live and delegated authority. A reason
  * and a reference are required. The daemon refuses an id that acted in the last 24h unless
  * `confirmActive` is sent; that comes back as `needs_confirmation` with the evidence.
+ * The expected generations belong to the snapshot the operator reviewed, not a fresh click-time read.
  */
 export async function retireAgent(
   id: string,
   reason: string,
   evidenceRef: string,
   confirmActive = false,
+  expectedRetirementGeneration?: number,
+  expectedStandingGeneration?: number,
 ): Promise<MemberActOutcome> {
-  return invoke("retire_agent", { id, reason, evidenceRef, confirmActive });
+  return invoke("retire_agent", {
+    id, reason, evidenceRef, confirmActive, expectedRetirementGeneration, expectedStandingGeneration,
+  });
 }
 
 /** Undo a retirement. The authority revoked then is NOT restored; the result names it. */

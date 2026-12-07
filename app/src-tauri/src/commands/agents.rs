@@ -127,6 +127,8 @@ pub async fn retire_agent(
     reason: Option<String>,
     evidence_ref: Option<String>,
     confirm_active: Option<bool>,
+    expected_retirement_generation: Option<u64>,
+    expected_standing_generation: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let id = check_member_id(&id)?;
     let reason = check_text("a reason", reason.as_deref())?;
@@ -140,8 +142,6 @@ pub async fn retire_agent(
     if let Some(already) = already_retired(&snap, &id) {
         return Ok(already);
     }
-    let expected_retirement_generation = snap.get("retirement_generation").and_then(|v| v.as_u64());
-    let expected_standing_generation = snap.get("standing_generation").and_then(|v| v.as_u64());
     let body = serde_json::json!({
         "reason": reason,
         "ref": evidence_ref,

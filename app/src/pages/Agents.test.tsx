@@ -355,7 +355,7 @@ describe("Agents", () => {
       fireEvent.change(ref, { target: { value: "dp 2026-09-28" } });
       fireEvent.click(screen.getByRole("button", { name: "Retire" }));
       expect(await screen.findByText(/12 act\(s\) in the last 24h/)).toBeTruthy();
-      expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo of claude-code", "dp 2026-09-28", false);
+      expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo of claude-code", "dp 2026-09-28", false, undefined, undefined);
       const btn = screen.getByRole("button", { name: "Retire" }) as HTMLButtonElement;
       expect(btn.disabled).toBe(true);
       const box = screen.getByRole("checkbox") as HTMLInputElement;
@@ -363,17 +363,24 @@ describe("Agents", () => {
       fireEvent.click(box);
       fireEvent.click(btn);
       await waitFor(() =>
-        expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo of claude-code", "dp 2026-09-28", true),
+        expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo of claude-code", "dp 2026-09-28", true, undefined, undefined),
       );
       expect(await screen.findByText(/Retired on this seat/)).toBeTruthy();
     });
 
-    it("invalidates the live-member confirmation on refresh but retains the fields", async () => {
+    it("keeps the rendered generations through confirmation and refresh", async () => {
       operatorStatus.mockResolvedValue(signedIn);
       agentsInventory.mockResolvedValue(inventory([claude]));
-      getDashboard.mockResolvedValue({ retired: [], members: ["caude-code"], trust: [] });
+      getDashboard.mockReset();
+      getDashboard.mockResolvedValueOnce({
+        retired: [], members: ["caude-code"], trust: [], retirement_generation: 7, standing_generation: 11,
+      }).mockResolvedValue({
+        retired: [], members: ["caude-code"], trust: [], retirement_generation: 8, standing_generation: 12,
+      });
       retireAgent.mockReset();
-      retireAgent.mockResolvedValue({ outcome: "needs_confirmation", detail: "live member", acts_recently: 12, unmeasurable: false, window_hours: 24 });
+      retireAgent.mockResolvedValueOnce({
+        outcome: "needs_confirmation", detail: "live member", acts_recently: 12, unmeasurable: false, window_hours: 24,
+      }).mockResolvedValueOnce({ outcome: "retired", result: { ok: true } });
       render(<Agents />);
       const button = await screen.findByRole("button", { name: "Retire" }) as HTMLButtonElement;
       const [reason, ref] = screen.getAllByRole("textbox") as HTMLInputElement[];
@@ -381,15 +388,18 @@ describe("Agents", () => {
       fireEvent.change(ref, { target: { value: "issue 123" } });
       fireEvent.click(button);
       fireEvent.click(await screen.findByRole("checkbox"));
+      expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo", "issue 123", false, 7, 11);
       fireEvent.focus(window);
+      await waitFor(() => expect(getDashboard).toHaveBeenCalledTimes(2));
       await waitFor(() => expect(button.disabled).toBe(false));
-      expect(screen.queryByRole("checkbox")).toBeNull();
+      expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(true);
       expect(reason.value).toBe("typo");
       expect(ref.value).toBe("issue 123");
       fireEvent.click(button);
-      await screen.findByRole("checkbox");
-      expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo", "issue 123", false);
-      expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+      await waitFor(() =>
+        expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo", "issue 123", true, 7, 11),
+      );
+      expect(await screen.findByText(/Retired on this seat/)).toBeTruthy();
     });
 
     it("ignores a live-member refusal returned after a refresh began", async () => {
