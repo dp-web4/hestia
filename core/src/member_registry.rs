@@ -452,8 +452,9 @@ fn member_legacy_alias(plugin_id: &str, sovereign_anchor: &str) -> LegacyAlias {
 ///
 /// `sovereign_lct` is the LCT-anchor string (for the legacy alias + `created_by`
 /// lineage); `sovereign_lct_id` is the sovereign's canonical id (the `mrh.bound`
-/// parent target). Persist failure is logged and swallowed — the member simply
-/// isn't published yet (fail-open; presence is not a safety gate).
+/// parent target). Persist failure returns no identity, so this boot does not advertise
+/// presence it cannot reproduce. If the row reached disk, a later mint attempt refuses
+/// and asks for a daemon restart rather than replacing that identity.
 pub fn ensure_member(
     vault: &mut crate::vault::Vault,
     registry: &mut MemberRegistry,
@@ -570,7 +571,7 @@ fn persist_mint(
         }
     };
     if persisted.iter().any(|member| member.plugin_id == id) {
-        eprintln!("[members] REFUSED: persisted member is absent from the current registry; reconcile first");
+        eprintln!("[members] REFUSED: '{id}' is persisted but not loaded; restart the daemon to load it");
         return None;
     }
     if let Some(existing) = persisted
@@ -609,7 +610,7 @@ fn persist_mint(
     ) {
         eprintln!(
             "[members] WARNING: persisting member LCT for '{id}' failed ({e}) — \
-             not published this boot; re-mints on next sighting"
+             not published this boot; if the row reached disk, restart to load it before retrying"
         );
         return None; // not durable → don't advertise presence we can't reproduce
     }

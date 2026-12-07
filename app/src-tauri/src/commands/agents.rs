@@ -142,10 +142,10 @@ pub async fn retire_agent(
     if let Some(already) = already_retired(&snap, &id) {
         return Ok(already);
     }
-    let expected_retirement_generation = require_rendered_generation(
+    let expected_retirement_generation = require_request_generation(
         &snap, "retirement_generation", expected_retirement_generation,
     )?;
-    let expected_standing_generation = require_rendered_generation(
+    let expected_standing_generation = require_request_generation(
         &snap, "standing_generation", expected_standing_generation,
     )?;
     let body = serde_json::json!({
@@ -161,14 +161,14 @@ pub async fn retire_agent(
     retire_outcome(status, value)
 }
 
-fn require_rendered_generation(
+fn require_request_generation(
     snapshot: &serde_json::Value,
     field: &str,
     supplied: Option<u64>,
 ) -> Result<Option<u64>, String> {
     if supplied.is_none() && snapshot.get(field).is_some() {
         return Err(format!(
-            "{field} is required from the rendered dashboard snapshot; refusing an unbound retirement"
+            "{field} is exposed by the current daemon but missing from the request; refresh the rendered view before retiring"
         ));
     }
     Ok(supplied)
@@ -276,11 +276,11 @@ mod tests {
     #[test]
     fn current_dashboard_generations_cannot_be_dropped() {
         let current = json!({"retirement_generation": 7, "standing_generation": 11});
-        assert_eq!(require_rendered_generation(&current, "retirement_generation", Some(7)).unwrap(), Some(7));
-        assert!(require_rendered_generation(&current, "retirement_generation", None).is_err());
-        assert!(require_rendered_generation(&current, "standing_generation", None).is_err());
+        assert_eq!(require_request_generation(&current, "retirement_generation", Some(7)).unwrap(), Some(7));
+        assert!(require_request_generation(&current, "retirement_generation", None).is_err());
+        assert!(require_request_generation(&current, "standing_generation", None).is_err());
         let legacy = json!({});
-        assert_eq!(require_rendered_generation(&legacy, "retirement_generation", None).unwrap(), None);
+        assert_eq!(require_request_generation(&legacy, "retirement_generation", None).unwrap(), None);
     }
 
     /// The guard's 409 is a question carrying evidence, not a failure and not a race.
