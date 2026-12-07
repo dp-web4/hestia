@@ -255,9 +255,13 @@ impl Vault {
     /// Replace the policy lists and persist. Operator-only surface: the caller is
     /// responsible for having established operator authority BEFORE reaching here.
     pub fn set_policy_lists(&mut self, lists: policy_lists::PolicyLists) -> Result<()> {
-        self.data.policy_lists = lists;
+        let before = std::mem::replace(&mut self.data.policy_lists, lists);
+        if let Err(error) = self.save() {
+            self.data.policy_lists = before;
+            return Err(error);
+        }
         self.policy_lists_gen = next_policy_lists_gen();
-        self.save()
+        Ok(())
     }
 
     /// Ratified gate hashes. Read freely; only the operator surface may write them.
@@ -679,6 +683,33 @@ mod tests {
         vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
         let reopened = Vault::open(path, "p".into()).unwrap();
         assert_eq!(serde_json::to_value(reopened.policy()).unwrap(), before);
+    }
+
+    #[test]
+    fn rejected_policy_lists_cannot_ride_on_later_document_save() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        let generation = vault.policy_lists_generation();
+        let mut lists = policy_lists::PolicyLists::new();
+        lists.insert("synthetic".into(), policy_lists::PolicyList {
+            name: "synthetic".into(), description: "test only".into(),
+            kind: policy_lists::ListKind::Allow, entries: vec!["synthetic".into()],
+            bound_to: vec!["synthetic".into()], grants: vec![], enabled: true,
+        });
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vault.set_policy_lists(lists.clone()).is_err());
+        assert!(Vault::open(path.clone(), "p".into()).unwrap().policy_lists().is_empty());
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert!(reopened.policy_lists().is_empty());
+        assert!(vault.policy_lists().is_empty());
+        assert_eq!(vault.policy_lists_generation(), generation);
+
+        vault.set_policy_lists(lists.clone()).unwrap();
+        assert_ne!(vault.policy_lists_generation(), generation);
+        assert_eq!(Vault::open(reopened.path().to_path_buf(), "p".into()).unwrap().policy_lists(), lists);
     }
 
     #[test]
