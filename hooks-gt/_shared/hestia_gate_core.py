@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 7c4f8ee862049f73ab72d5e870e920ef14004ddd990ab1ed0e57abea1c664abe  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: e3507a33b30f677a6503f83d45e177b9ba5aef15394607224bd79b03ba3d1a65  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -1440,8 +1440,8 @@ def _exact_grant_hint(path: str, scopes, workspace: str) -> str:
 
     Returns "" when no exact root contains the path (nothing to explain — the path is
     simply outside every grant), else one sentence naming the deepest such root and the
-    spelling that would reach. Naming the operator's act is deliberate: the member cannot
-    widen its own grant, and should not go looking for a way to."""
+    spelling that would reach. Naming the member's request verb is deliberate: the member
+    cannot widen its own grant, but it can ask an operator or delegate to decide that reach."""
     cand = os.path.realpath(os.path.normpath(path)).replace("\\", "/").rstrip("/")
     exact_roots = sorted((root for root, recursive in _scope_roots_with_reach(scopes, workspace)
                           if not recursive and cand.startswith(root + "/")), key=len, reverse=True)
@@ -1450,7 +1450,8 @@ def _exact_grant_hint(path: str, scopes, workspace: str) -> str:
     root = exact_roots[0]
     return (f"; note: your grant path:{root} is EXACT — it reaches that path itself and nothing "
             f"beneath it. A recursive grant (path:{root}{RECURSIVE_SUFFIX}) would reach this; "
-            f"only an operator can make it so")
+            f"ask for it with hestia_request_scope(path={root}, recursive=true, reason=...) "
+            f"for an operator or delegate to decide")
 
 
 def _did_you_mean(path: str, scopes, workspace: str, admits=None) -> str:
