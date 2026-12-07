@@ -315,14 +315,21 @@ def to_event(gate, raw):
             f"for: its reach cannot be read, so the act is refused (the shim's vocabulary tables "
             f"need this key; report it)")
     if mcp_wrapper_keys:
+        import re as _re
+        # Policy identity must be injective across (wrapper, ServerName, ToolName): refuse
+        # whitespace/punctuation/delimiters rather than normalizing, forbid `__` and leading or
+        # trailing `_` in both halves so `mcp__<server>__<tool>` always splits uniquely into 3
+        # segments, and place resource wrappers in the disjoint 4-segment namespace
+        # `mcp__<server>__resource__(list|read)` so they can never collide with a server tool
+        # named `list_resources` or `read_resource` (#1821 review).
+        mcp_id = _re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
         server = args.get("ServerName")
-        if not isinstance(server, str) or not server.strip():
-            raise ValueError(f"{tool} requires a non-empty string ServerName")
-        server = server.strip()
+        if not isinstance(server, str) or not mcp_id.fullmatch(server) or "__" in server:
+            raise ValueError(f"{tool} carries an invalid or ambiguous ServerName {server!r}")
         if tool == "call_mcp_tool":
             mcp_tool = args.get("ToolName")
-            if not isinstance(mcp_tool, str) or not mcp_tool.strip():
-                raise ValueError("call_mcp_tool requires a non-empty string ToolName")
+            if not isinstance(mcp_tool, str) or not mcp_id.fullmatch(mcp_tool) or "__" in mcp_tool:
+                raise ValueError(f"call_mcp_tool carries an invalid or ambiguous ToolName {mcp_tool!r}")
             inner = args.get("Arguments")
             if isinstance(inner, str):
                 inner = json.loads(inner) if inner.strip() else {}
@@ -330,23 +337,42 @@ def to_event(gate, raw):
                 inner = {}
             if not isinstance(inner, dict):
                 raise ValueError(f"call_mcp_tool.Arguments is a {type(inner).__name__}, not an object")
-            tool = f"mcp__{server}__{mcp_tool.strip()}"
+            tool = f"mcp__{server}__{mcp_tool}"
             ti = dict(inner)
         elif tool == "list_resources":
-            tool = f"mcp__{server}__list_resources"
+            tool = f"mcp__{server}__resource__list"
             ti = {k: v for k, v in args.items() if k != "ServerName"}
         else:
+            from urllib.parse import unquote as _unquote, urlparse as _urlparse
             uri = args.get("Uri")
-            if not isinstance(uri, str) or not uri.strip():
-                raise ValueError("read_resource requires a non-empty string Uri")
-            uri = uri.strip()
-            tool = f"mcp__{server}__read_resource"
+            if (not isinstance(uri, str) or not uri or uri != uri.strip()
+                    or any(ord(c) < 32 for c in uri)):
+                raise ValueError(f"read_resource carries an invalid or ambiguous Uri {uri!r}")
+            tool = f"mcp__{server}__resource__read"
             ti = {k: v for k, v in args.items() if k not in ("ServerName", "Uri")}
             ti["uri"] = uri
             ti["url"] = uri
-            if uri.lower().startswith("file://"):
-                from urllib.parse import unquote as _unquote, urlparse as _urlparse
-                ti["file_path"] = _unquote(_urlparse(uri).path)
+            parsed = _urlparse(uri)
+            if parsed.scheme.lower() == "file":
+                if not uri[:7].lower() == "file://":
+                    raise ValueError(f"read_resource refuses non-canonical file URI {uri!r}")
+                if parsed.netloc.lower() not in ("", "localhost"):
+                    raise ValueError(
+                        f"read_resource refuses file URI with nonlocal authority {parsed.netloc!r}")
+                if parsed.params or parsed.query or parsed.fragment:
+                    raise ValueError(
+                        f"read_resource refuses file URI with params/query/fragment {uri!r}")
+                raw_path = parsed.path
+                low_path = raw_path.lower()
+                if ("%2f" in low_path or "%5c" in low_path or "%00" in low_path
+                        or "\\" in raw_path or "\x00" in raw_path):
+                    raise ValueError(
+                        f"read_resource refuses file URI with encoded separator or NUL {uri!r}")
+                decoded = _unquote(raw_path)
+                if not decoded.startswith("/") or "\\" in decoded or "\x00" in decoded:
+                    raise ValueError(
+                        f"read_resource refuses file URI whose local path cannot be established {uri!r}")
+                ti["file_path"] = decoded
     else:
         ti = {lineage_arg.get(k, k): v for k, v in args.items()}
     cwd = args.get("Cwd") if isinstance(args.get("Cwd"), str) and args.get("Cwd") else None
