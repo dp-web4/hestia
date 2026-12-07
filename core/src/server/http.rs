@@ -8397,8 +8397,29 @@ async fn agent_retire_inner(
         );
     }
     let confirm_active = body.get("confirm_active").and_then(|v| v.as_bool()).unwrap_or(false);
-    let expected_retirement_generation = body.get("expected_retirement_generation").and_then(|v| v.as_u64());
-    let expected_standing_generation = body.get("expected_standing_generation").and_then(|v| v.as_u64());
+    let expected_generation = |key: &str| -> std::result::Result<Option<u64>, String> {
+        let value = body.get(key);
+        if !require_unretired {
+            return Ok(value.and_then(|v| v.as_u64()));
+        }
+        match value {
+            None => Ok(None),
+            Some(value) => value.as_u64().map(Some)
+                .ok_or_else(|| format!("{key} must be an unsigned integer when supplied")),
+        }
+    };
+    let expected_retirement_generation = match expected_generation("expected_retirement_generation") {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": error, "code": "invalid_expected_generation",
+        }))),
+    };
+    let expected_standing_generation = match expected_generation("expected_standing_generation") {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": error, "code": "invalid_expected_generation",
+        }))),
+    };
     let mut s = state.lock().await;
 
     // Bind the precondition and the retirement commit under the same lock.
@@ -12775,6 +12796,27 @@ mod disposition_tests {
             .expect("the accepted view is witnessed");
         assert_eq!(intent.event_data["expected_retirement_generation"], retirement_generation);
         assert_eq!(intent.event_data["expected_standing_generation"], standing_generation);
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_rejects_malformed_expected_generations() {
+        let (_dir, state) = test_state().await;
+        let old_chain = state.lock().await.recent_chain(100).len();
+        for field in ["expected_retirement_generation", "expected_standing_generation"] {
+            for malformed in [
+                serde_json::json!("3"), serde_json::json!(-1),
+                serde_json::json!(1.5), serde_json::json!(null),
+            ] {
+                let mut request = serde_json::json!({"reason":"malformed", "ref":"r"});
+                request[field] = malformed;
+                let (status, body) = retire_if_unretired(&state, "old-id", request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field} must be validated");
+                assert_eq!(body["code"], "invalid_expected_generation");
+                let s = state.lock().await;
+                assert!(!s.retired_members.is_retired("old-id"));
+                assert_eq!(s.recent_chain(100).len(), old_chain, "invalid input writes no intent");
+            }
+        }
     }
 
     #[tokio::test]

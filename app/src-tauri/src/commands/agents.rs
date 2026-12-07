@@ -142,6 +142,12 @@ pub async fn retire_agent(
     if let Some(already) = already_retired(&snap, &id) {
         return Ok(already);
     }
+    let expected_retirement_generation = require_rendered_generation(
+        &snap, "retirement_generation", expected_retirement_generation,
+    )?;
+    let expected_standing_generation = require_rendered_generation(
+        &snap, "standing_generation", expected_standing_generation,
+    )?;
     let body = serde_json::json!({
         "reason": reason,
         "ref": evidence_ref,
@@ -153,6 +159,19 @@ pub async fn retire_agent(
         daemon::request_status(&state, reqwest::Method::POST, &format!("/api/agents/{id}/retire-if-unretired"), Some(body))
             .await?;
     retire_outcome(status, value)
+}
+
+fn require_rendered_generation(
+    snapshot: &serde_json::Value,
+    field: &str,
+    supplied: Option<u64>,
+) -> Result<Option<u64>, String> {
+    if supplied.is_none() && snapshot.get(field).is_some() {
+        return Err(format!(
+            "{field} is required from the rendered dashboard snapshot; refusing an unbound retirement"
+        ));
+    }
+    Ok(supplied)
 }
 
 fn already_retired(snapshot: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
@@ -252,6 +271,16 @@ mod tests {
         assert!(check_text("a reason", Some(&"x".repeat(513))).is_err());
         assert!(check_text("a reason", Some("bell\u{7}")).is_err());
         assert_eq!(check_text("a reason", Some(" typo id ")).unwrap(), "typo id");
+    }
+
+    #[test]
+    fn current_dashboard_generations_cannot_be_dropped() {
+        let current = json!({"retirement_generation": 7, "standing_generation": 11});
+        assert_eq!(require_rendered_generation(&current, "retirement_generation", Some(7)).unwrap(), Some(7));
+        assert!(require_rendered_generation(&current, "retirement_generation", None).is_err());
+        assert!(require_rendered_generation(&current, "standing_generation", None).is_err());
+        let legacy = json!({});
+        assert_eq!(require_rendered_generation(&legacy, "retirement_generation", None).unwrap(), None);
     }
 
     /// The guard's 409 is a question carrying evidence, not a failure and not a race.
