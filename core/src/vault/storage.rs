@@ -337,14 +337,14 @@ pub fn save(path: &Path, passphrase: &str, data: &VaultData) -> Result<()> {
     tmp.persist(path)
         .map_err(|e| CoreError::VaultPublicationUnknown {
             path: path.to_path_buf(),
-            source: e.error,
+            cause: e.error,
         })?;
 
     #[cfg(test)]
     if FAIL_AFTER_RENAME.with(|flag| flag.replace(false)) {
         return Err(CoreError::VaultPublicationUnknown {
             path: path.to_path_buf(),
-            source: std::io::Error::other("synthetic post-rename failure"),
+            cause: std::io::Error::other("synthetic post-rename failure"),
         });
     }
 
