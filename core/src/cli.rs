@@ -1199,10 +1199,10 @@ enum ScopeCmd {
         /// Refuse it
         #[arg(long, group = "decision")]
         refuse: bool,
-        /// Grant at a directory ABOVE the asked path (needs --recursive; never the root)
+        /// Grant at the asked path (an ancestor is operator-only)
         #[arg(long)]
         grant_path: Option<String>,
-        /// Include everything below the granted path
+        /// Include everything below the asked path (requires a subtree deny)
         #[arg(long)]
         recursive: bool,
         /// What the grant lets the asker do: letters of r (read), w (write), e (execute),
