@@ -1715,6 +1715,167 @@ def test_generation_stamp_brackets_the_install():
           drop in code and code.index(drop) < first_write, True)
 
 
+# --- integration: two harnesses in one config tree (#1746) ---------------------------
+# Gemini CLI and Antigravity both live in `~/.gemini`: gemini reads `settings.json` (hooks under
+# `hooks.<Event>`), antigravity reads `config/hooks.json` (hooks under `<group>.<Event>`). A gate
+# in one file must never be credited to the other harness, and a governed one must never hide an
+# ungoverned one beside it. Real config_scopes, real walk, a temporary HOME; only the executable
+# lookup and the registry are stubbed.
+class _TwoHarnessRegistry:
+    source, ref, degraded = "origin/main", "test", None
+    DECLARED = {
+        "gemini": {"gate": ["BeforeTool"], "observe": ["AfterTool"],
+                   "targets": {"observe": ["witness.py"]}},
+        "antigravity": {"gate": ["PreToolUse"], "observe": ["PostToolUse"],
+                        "targets": {"observe": ["witness.py"]}},
+    }
+
+    def has(self, plugin_dir):
+        return plugin_dir in self.DECLARED
+
+    def harnesses(self):
+        return sorted(self.DECLARED)
+
+    def expects(self, plugin_dir):
+        return dict(self.DECLARED.get(plugin_dir, {}))
+
+    def member(self, plugin_dir):
+        return plugin_dir if plugin_dir in self.DECLARED else None
+
+
+def _hook(command):
+    return {"type": "command", "command": command}
+
+
+def _two_harness(tmp: Path, *, gemini: bool, agy: bool, agy_group: str = "hooks",
+                 agy_enabled: bool = True, project_agy: bool = False,
+                 agy_witness_tail: str = "") -> dict:
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    home, ws = tmp / "home", tmp / "ws"
+    (home / ".gemini" / "config").mkdir(parents=True)
+    (ws / "repo").mkdir(parents=True)
+    gem_gate, gem_wit = tmp / "gem" / "before_tool.py", tmp / "gem" / "witness.py"
+    agy_gate, agy_wit = tmp / "agy" / "pre_tool_use.py", tmp / "agy" / "witness.py"
+    for f in (gem_gate, gem_wit, agy_gate, agy_wit):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("# fixture hook\n")
+    settings = {"hooksConfig": {"enabled": True}}
+    if gemini:
+        settings["hooks"] = {
+            "BeforeTool": [{"matcher": ".*", "hooks": [_hook(f"python3 {gem_gate}")]}],
+            "AfterTool": [{"matcher": ".*", "hooks": [_hook(f"python3 {gem_wit}")]}],
+        }
+    (home / ".gemini" / "settings.json").write_text(json.dumps(settings))
+    # A foreign group always sits in the file, as on a real machine: it names no hestia target.
+    groups = {"my-linter": {"PreToolUse": [{"matcher": "run_command",
+                                            "hooks": [_hook("./scripts/lint.sh")]}]}}
+    agy_groups = {}
+    if agy:
+        deny = "printf '%s' '{\"decision\":\"deny\",\"reason\":\"gate failed\"}'"
+        agy_groups[agy_group] = {
+            "PreToolUse": [{"matcher": "*", "hooks": [_hook(f"python3 {agy_gate} || {deny}")]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [_hook(f"python3 {agy_wit}{agy_witness_tail}")]}],
+        }
+        if not agy_enabled:
+            agy_groups[agy_group]["enabled"] = False
+    if project_agy:
+        (ws / "repo" / ".agents").mkdir()
+        (ws / "repo" / ".agents" / "hooks.json").write_text(json.dumps(agy_groups))
+    else:
+        groups.update(agy_groups)
+    (home / ".gemini" / "config" / "hooks.json").write_text(json.dumps(groups))
+
+    hhome = tmp / "hestia-home"
+    (hhome / "seats").mkdir(parents=True)
+    for m in ("gemini", "antigravity"):
+        (hhome / "seats" / (m + inventory.PROJECTION_SUFFIX)).write_text("# fixture\n")
+    saved = (inventory.HOME, inventory.WORKSPACE, inventory._SCAN, inventory.real_executable,
+             inventory.REGISTRY, os.environ.get("HESTIA_HOME"))
+    inventory.HOME, inventory.WORKSPACE, inventory._SCAN = home, ws, None
+    inventory.real_executable = lambda exes, roots: f"/usr/bin/{exes[0]}"
+    inventory.REGISTRY = _TwoHarnessRegistry()
+    own(gem_gate, gem_wit, agy_gate, agy_wit)
+    os.environ["HESTIA_HOME"] = str(hhome)
+    try:
+        return {a: inventory.inspect(a, []) for a in ("gemini", "antigravity")}
+    finally:
+        inventory._PROVENANCE = None
+        (inventory.HOME, inventory.WORKSPACE, inventory._SCAN, inventory.real_executable,
+         inventory.REGISTRY, old) = saved
+        if old is None:
+            os.environ.pop("HESTIA_HOME", None)
+        else:
+            os.environ["HESTIA_HOME"] = old
+
+
+def test_gemini_and_antigravity_are_told_apart_by_file():
+    with tempfile.TemporaryDirectory() as d:
+        _two_harness_cases(Path(d) / "t")
+
+
+def _two_harness_cases(t: Path):
+    names = inventory.names_for("antigravity")
+    check("agy: the executable is agy", names[0][0], "agy")
+    check("agy: its config dir is the ~/.gemini SUBDIR", names[1], [".gemini/config"])
+
+    r = _two_harness(t, gemini=True, agy=False)
+    check("gemini-only: gemini governed", r["gemini"]["governed"], True)
+    check("gemini-only: antigravity NOT governed", r["antigravity"]["governed"], False)
+    check("gemini-only: antigravity installed", r["antigravity"]["installed"], True)
+    check("gemini-only: the agy gap is a MISWIRED gate",
+          any(f.startswith("MISWIRED: no live hestia hook on gate") for f in
+              r["antigravity"]["findings"]), True)
+    read = {c["path"] for c in r["antigravity"]["configs_read"]}
+    check("gemini-only: antigravity read config/hooks.json and nothing of gemini's",
+          sorted(Path(x).name for x in read), ["hooks.json"])
+    check("gemini-only: gemini never read config/hooks.json",
+          any(c["path"].endswith("config/hooks.json") for c in r["gemini"]["configs_read"]), False)
+    check("classify: antigravity is a gap beside a governed gemini",
+          "antigravity" in str(inventory.classify(list(r.values()))), True)
+
+    r = _two_harness(t, gemini=False, agy=True)
+    check("agy-only: antigravity governed", r["antigravity"]["governed"], True)
+    check("agy-only: gemini NOT governed", r["gemini"]["governed"], False)
+    check("agy-only: the agy gate is not credited to gemini",
+          r["gemini"]["roles_wired"].get("gate"), [])
+
+    r = _two_harness(t, gemini=True, agy=True)
+    check("both: gemini governed", r["gemini"]["governed"], True)
+    check("both: antigravity governed", r["antigravity"]["governed"], True)
+
+    # The group name is antigravity's to ignore: hestia's is `hooks`, but any group counts.
+    r = _two_harness(t, gemini=False, agy=True, agy_group="hestia-gate")
+    check("any group name: antigravity governed", r["antigravity"]["governed"], True)
+
+    # #1815: the shipped template writes the witness as `.../witness.py; printf '%s' '{}'`.
+    # The `;` flush against the path is a separator, not part of the file name.
+    tail = "; printf '%s' '{}'"
+    r = _two_harness(t, gemini=False, agy=True, agy_witness_tail=tail)
+    check("template witness line: antigravity governed", r["antigravity"]["governed"], True)
+    check("template witness line: no DEAD_HOOK on witness.py;",
+          [f for f in r["antigravity"]["findings"] if "witness.py;" in f], [])
+    check("template witness line: target is the file, not the file and its semicolon",
+          sorted(Path(h["path"]).name for h in r["antigravity"]["hook_targets"]
+                 if h["event"] == "PostToolUse"), ["witness.py"])
+    check("hook_targets strips a flush separator",
+          inventory.hook_targets("python3 /x/witness.py; printf '%s' '{}'", None), ["/x/witness.py"])
+    check("hook_targets: a bare separator token is still skipped",
+          inventory.hook_targets("python3 /x/a.py ; /x/b.sh&& /x/c.sh|", None),
+          ["/x/a.py", "/x/b.sh", "/x/c.sh"])
+
+    r = _two_harness(t, gemini=False, agy=True, agy_enabled=False)
+    check("disabled group: antigravity NOT governed", r["antigravity"]["governed"], False)
+
+    r = _two_harness(t, gemini=False, agy=True, project_agy=True)
+    check("project .agents/hooks.json: antigravity governed", r["antigravity"]["governed"], True)
+    check("project .agents/hooks.json: read as project scope",
+          [c["scope"] for c in r["antigravity"]["configs_read"]
+           if c["path"].endswith(".agents/hooks.json")], ["project"])
+    check("project .agents/hooks.json: never read for gemini",
+          any(c["path"].endswith(".agents/hooks.json") for c in r["gemini"]["configs_read"]), False)
+
+
 def teardown_module(module):
     """Deliver this file's accumulated failures to a harness that reads exceptions.
 
@@ -1751,6 +1912,7 @@ if __name__ == "__main__":
     test_generation_stamp_brackets_the_install()
     test_an_atlas_does_not_veto_hestias_own_agent_ids()
     test_a_being_is_found_by_its_launcher_not_by_a_hook()
+    test_gemini_and_antigravity_are_told_apart_by_file()
     test_unit_verdict()
     with tempfile.TemporaryDirectory() as d:
         test_verdict(Path(d))

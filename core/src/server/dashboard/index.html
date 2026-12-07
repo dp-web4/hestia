@@ -2356,7 +2356,9 @@
       // `connected` = alive + wired (or acted in the last hour). `engaged` is the
       // narrower "active in the last hour" signal used to filter stats. An idle
       // but connected session stays connected — it does NOT flip to "disconnect".
-      if (o.connected) {
+      // WIRED IS KNOWN (dp, 2026-12-02, #1782): a member with a wired, verified gate is drawn
+      // as a harness whether or not it has acted, never as a '+ connect' offer.
+      if (o.connected || o.wired) {
         // ANY connected orchestrator is selectable — idle or active — so its history/policy stays
         // viewable regardless of current activity (dp). Idle just shows an 'idle' badge; it still
         // carries data-pid so the click handler attaches and filters to it.
@@ -2366,11 +2368,13 @@
           ? ` · ${t.grains} trust grains, level = worst of ${t.measured} measured`
             + (t.measured < t.grains ? ` (${t.grains - t.measured} unmeasured — absence of evidence, not low trust)` : '')
           : '';
-        const state = o.engaged ? `active${grains}` : 'idle';
+        const quiet = o.connected ? 'idle' : 'gate wired and verified, no acts in this window';
+        const state = o.engaged ? `active${grains}` : quiet;
+        const standing = o.connected ? 'connected' : 'wired';
         const badge = o.engaged
           ? (t.action_count != null ? `<span class="count">${fmt.int(t.action_count)}</span>` : '')
           : `<span class="orch-idle">idle</span>`;
-        return `<span class="orch-chip${sel}" data-pid="${escapeHtml(o.id)}" title="connected · ${state} — click to view its history/stats&#10;&#10;governance id: ${escapeHtml(o.id)} — the id the chain records and the id a grant must name; the label is only a display name">
+        return `<span class="orch-chip${sel}" data-pid="${escapeHtml(o.id)}" title="${standing} · ${state} — click to view its history/stats&#10;&#10;governance id: ${escapeHtml(o.id)} — the id the chain records and the id a grant must name; the label is only a display name">
                   ${govDot(o.id)}<span>${memberAliases[o.id] ? memberName(o.id) : escapeHtml(o.name)}</span><span class="orch-id">${escapeHtml(o.id)}</span>
                   ${t.level ? `<span class="level">${escapeHtml(t.level)}</span>` : ''}
                   ${badge}
@@ -2606,6 +2610,11 @@
       // what tells the operator which of three look-alikes they have hold of.
       if (res.status === 409 && out && out.acts_recently) {
         if (!confirm(`"${id}" has taken ${out.acts_recently} act(s) in the last ${out.window_hours}h — this is a LIVE member, not a phantom.\n\nRetiring it revokes its standing grants. Continue?`)) return;
+        [res, out] = await send(true);
+      } else if (res.status === 409 && out && out.unmeasurable) {
+        // #1748: the server asks the operator to confirm past a failed look, so this page must
+        // offer that, not dead-end at "retire failed". It shows the server's reason in full.
+        if (!confirm(`hestia could not count "${id}"'s recent acts, so whether it is live is unknown:\n\n${out.error}\n\nRetire it anyway? Only if you have checked yourself that it is not a live seat.`)) return;
         [res, out] = await send(true);
       }
       if (!res.ok) throw new Error(out?.error || `HTTP ${res.status}`);
@@ -3642,6 +3651,9 @@
         : ['● checking for updates…', 'unknown', 'checking…', null, 'quiet'];
     } else if (updating) {
       view = ['● updating…', 'unknown', updateState === 'held' ? 'update held' : 'updating…', null, 'quiet'];
+    } else if (updateState === 'staged') {
+      // A system host stages the release; the operator's root step installs it (#1763).
+      view = ['● release staged: waiting for the root install step', 'unknown', null, null, 'quiet'];
     } else if (state === 'stale') {
       // The running build is not the one this box last installed: an install did not finish.
       view = ['! install incomplete', 'stale', updateFailed ? 'retry update' : 'update', 'update', updateFailed ? 'failed' : ''];
@@ -4044,7 +4056,8 @@
              (r.reissues ?? 0) > 0 ? ` · re-issued ${Number(r.reissues)}×` : ''}${
              r.subtree ? ' · a glob over this directory: only a recursive grant covers it' : ''}</div>
            <div class="esc-meta scope-route">${scopeRouteText(r)}</div>`
-        : `<div class="esc-why">why: ${why ? escapeHtml(why) : '(none stated)'}</div>`;
+        : `<div class="esc-why">why: ${why ? escapeHtml(why) : '(none stated)'}</div>${
+             r.recursive ? '<div class="esc-meta">member asks for this path and below</div>' : ''}`;
       row.innerHTML = `
         <div class="esc-row-head">
           <span class="esc-tool">${fromGate ? 'refused' : 'read'}</span>
@@ -5138,6 +5151,21 @@
     }
   }
 
+  // #1760: an approval whose claim window passed unspent is still an approval. The asker's
+  // byte-identical re-issue revives and claims it until expires_at + the claim window
+  // (gate_escalation::decided_horizon's outer cap); after that it can no longer be spent.
+  // Said here so the operator is not invited to approve the same act a second time.
+  const LEDGER_CLAIM_WINDOW_SECS = 600;
+  function ledgerLapseNote(r) {
+    const when = escapeHtml(ledgerFmtWhen(r.lapsed_unclaimed_at));
+    const last = (typeof r.expires_at === 'number') ? r.expires_at + LEDGER_CLAIM_WINDOW_SECS : null;
+    if (last && Date.now() / 1000 < last) {
+      return `unclaimed when its claim window passed (${when}); the asker's exact re-issue can still `
+        + `claim it until ${escapeHtml(new Date(last * 1000).toLocaleTimeString())} — no need to approve it again`;
+    }
+    return `unclaimed when its claim window passed (${when}); it can no longer be spent`;
+  }
+
   function renderLedgerRow(r) {
     const who = [r.role, r.plugin_id].filter(Boolean).join('@') || 'unknown';
     const decidable = r.status === 'open' && (r.kind === 'escalation' || r.kind === 'scope_request');
@@ -5163,6 +5191,7 @@
         ${r.detail ? `<div class="esc-what">${escapeHtml(r.detail)}</div>` : ''}
         ${r.open_not_in_window ? '<div class="ledger-verdict"><em>the original request is outside this window</em></div>' : ''}
         ${r.claimed_at ? `<div class="ledger-verdict">approval was claimed ${escapeHtml(ledgerFmtWhen(r.claimed_at))}</div>` : ''}
+        ${r.lapsed_unclaimed_at && !r.claimed_at ? `<div class="ledger-verdict">${ledgerLapseNote(r)}</div>` : ''}
         ${r.corroborations && r.corroborations.length
             ? `<div class="ledger-verdict">corroborated by ${escapeHtml(r.corroborations.join(', '))}</div>` : ''}
         ${verdict ? `<div class="ledger-verdict">${verdict}</div>` : ''}
@@ -5657,6 +5686,11 @@
       bypassable: !!(x.member || x.plugin) && (Array.isArray(x.hook_targets) ? x.hook_targets : [])
         .some(t => t && t.is_gate === true && t.owned_by_hestia === true),
       bypass: null,
+      // Offered only where the daemon could act: a governed member the inventory fully classified.
+      // The route refuses an unclassified record (`unknown` non-empty) before it changes anything,
+      // so a button there would only ever produce that refusal.
+      canUngovern: groupKey === 'governed' && !!(x.member || x.plugin)
+        && !(Array.isArray(x.unknown) && x.unknown.length > 0),
     };
   }
 
@@ -5733,6 +5767,8 @@
                   title="Undo the retirement. The authority revoked at retirement is NOT restored.">reinstate</button>`
               : `<button type="button" class="pol-btn pol-remove" data-retire="${escapeHtml(r.governanceId)}"
                   title="Stop this id being a party on this seat: revokes its standing, live and delegated authority. Not deletion — the chain keeps every act it made, and it is reversible.">retire…</button>`}
+            ${r.canUngovern ? `<button type="button" class="pol-btn pol-remove" data-ungovern="${escapeHtml(r.governanceId)}"
+              title="Remove this member's seat authority and Hestia-owned hooks, and quarantine its rendered projection, as one recorded operator act (not atomic: a run that stops part-way is finished by running it again). The chain keeps its history.">unwire…</button>` : ''}
             ${r.bypass ? `${badge('red', 'BYPASSED', 'gate bypassed by the operator at ' + r.bypass.at + ' — ' + r.bypass.reason + '. This member acts UNGOVERNED until restored.')}
               <button type="button" class="pol-btn-add" data-gate-restore="${escapeHtml(r.governanceId)}"
                 title="Put this member's gate back exactly as it was registered. Witnessed.">restore gate</button>`
@@ -5770,6 +5806,49 @@
     if (!b) return;
     e.stopPropagation();
     registerDiscovered(b.dataset.register);
+  }, true);
+
+  async function ungovernAgent(member) {
+    if (!confirm(`UNWIRE "${member}"?\n\n` +
+        `This removes its seat authority and every Hestia-owned hook, and quarantines its rendered ` +
+        `projection, as one recorded operator act. It is not atomic: if it stops part-way, the ` +
+        `member is refused (not ungoverned) until you run it again, and the result says what was ` +
+        `and was not removed. Hooks Hestia does not own are left in place and listed. The ` +
+        `projection and chain history are preserved. After it restarts, the member is no longer ` +
+        `configured or gated.\n\nContinue?`)) return;
+    const reason = prompt(`Why remove ${member}'s governance wiring? (recorded on the chain)`);
+    if (!reason || !reason.trim()) return;
+    try {
+      const res = await apiFetch(`/api/agents/${encodeURIComponent(member)}/ungovern`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        // A refusal can leave the member WITHOUT its authority (a failed rollback) or without a
+        // terminal record: say so, or "refused" reads as "intact" (obligation 5, never hidden).
+        let msg = out?.error || `HTTP ${res.status}`;
+        if (out?.unknownOutcome)
+          msg += `\n\nWARNING: the registrar outcome is UNKNOWN, not a proven refusal. No rollback or completion was claimed; authority remains removed and the projection quarantined. Reconcile a fresh inventory and the harness config before retrying the open intent.`;
+        if (out?.unknownOutcomeRecorded === false)
+          msg += `\n\nWARNING: the unknown outcome could not be recorded (${out.unknownOutcomeRecordError}); the original intent remains open.`;
+        if (Array.isArray(out?.rollback_errors) && out.rollback_errors.length)
+          msg += `\n\nWARNING: rollback was incomplete, so ${member} was NOT put back as it was (it may now be refused, not intact): ${out.rollback_errors.join('; ')}`;
+        if (out?.failureRecorded === false)
+          msg += `\n\nWARNING: this refusal was not recorded on the chain (${out.failureRecordError}); the next attempt will report itself as completing it.`;
+        if (Array.isArray(out?.hooks_left_unowned) && out.hooks_left_unowned.length)
+          msg += `\n\nHooks hestia does not own were left in place: ${out.hooks_left_unowned.join(', ')}`;
+        throw new Error(msg);
+      }
+      alert(out.message + (out.recorded === false ? `\n\nWARNING: the act landed but its terminal witness failed: ${out.recordError}` : ''));
+      discoverLoad();
+    } catch (e) { alert(`unwire refused: ${e.message}`); }
+  }
+  document.addEventListener('click', e => {
+    const b = e.target && e.target.closest && e.target.closest('[data-ungovern]');
+    if (!b) return;
+    e.stopPropagation();
+    ungovernAgent(b.dataset.ungovern);
   }, true);
 
   // BYPASS / RESTORE a member's gate (dp, 2026-09-28): "useful for instances when an update locks

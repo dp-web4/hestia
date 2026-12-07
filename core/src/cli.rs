@@ -113,6 +113,26 @@ enum Command {
         /// Generates an ephemeral keypair; production should load from vault.
         #[arg(long)]
         callback: bool,
+
+        /// ALSO serve on this unix socket (S2a.0). A socket caller's kernel uid is checked at
+        /// `hestia_connect` against `<home>/caller-uids.json`; the TCP bind is unchanged.
+        /// Put the socket in a directory the calling uids can traverse (e.g. `/run/hestia/`,
+        /// mode 0711): a 0666 socket inside a 0700 home is unreachable for every other uid.
+        /// The map is refused unless it and the home are owned by the daemon's uid and neither
+        /// is group- or other-writable (`chmod 700` a home that `init` created under umask 002).
+        /// On Linux the start is refused inside a user namespace that maps no other uid (a
+        /// systemd USER unit with sandbox options): every other caller would read as uid 65534.
+        /// Run as a system unit with `User=` instead (#1789).
+        #[arg(long)]
+        unix: Option<std::path::PathBuf>,
+
+        /// Hand out sessions ONLY over the unix socket (#1773 gap 3). A `hestia_connect` (or
+        /// session hand-out) over TCP is refused with `hestia.caller.tcp_refused` and recorded.
+        /// Over TCP a caller is named only by the member it asserts, so any local process could
+        /// take any member's session; turn this on once a machine's clients reach the socket.
+        /// Requires --unix. The TCP listener stays up for the dashboard and its REST surface.
+        #[arg(long, requires = "unix")]
+        refuse_tcp_sessions: bool,
     },
 
     /// Launch the terminal dashboard against a running daemon
@@ -177,6 +197,24 @@ enum Command {
         key: PathBuf,
     },
 
+    /// Chain signing on a LEGACY (unsigned) witness chain (#339, #1322): `status` reports what
+    /// an activation would do and changes nothing; `activate` starts signing from the next
+    /// row, keeping the unsigned prefix as it is. Activation is IRREVERSIBLE and is signed per
+    /// act by the operator key(s), against the running daemon.
+    ChainSigning {
+        #[command(subcommand)]
+        cmd: ChainSigningCmd,
+
+        /// Daemon URL
+        #[arg(long, default_value = "http://127.0.0.1:7711", global = true)]
+        endpoint: String,
+
+        /// Operator credential file (JSON `{lct_id, secret_key_hex}`), as for `member`. Given
+        /// before the subcommand (`hestia chain-signing --key K status`) or via the environment.
+        #[arg(long, env = "HESTIA_OPERATOR_KEY")]
+        key: PathBuf,
+    },
+
     /// Channel sends (#1344, shadow): bind a member's channel, list the outbox, and mark a
     /// send answered. Operator-signed, like `member`.
     Channel {
@@ -209,9 +247,10 @@ enum Command {
     /// `hestia gate escalate <refusal_id> --as <member> --reason '...'` (dp, 2026-11-05: the
     /// gate opens none on its own); a scope refusal id is accepted too and goes to
     /// `hestia_scope_escalate`, or scope is asked for up front with `hestia_request_scope`.
-    /// Deciders rule with approve, deny and corroborate. This is a client over tools the
-    /// daemon already ships — it adds no authority and can only reach verdicts the daemon
-    /// would already permit.
+    /// Deciders rule with approve, deny and corroborate. Appeal a recorded policy deny with
+    /// `hestia gate appeal <deny_hash> --as <member> --reason '...'`. This is a client over
+    /// tools the daemon already ships — it adds no authority and can only reach verdicts the
+    /// daemon would already permit.
     Gate {
         #[command(subcommand)]
         cmd: GateCmd,
@@ -251,6 +290,17 @@ enum GateCmd {
         refusal_id: String,
         /// What you are doing, and why it needs this write. The decider has only this sentence
         /// and the refused act.
+        #[arg(long)]
+        reason: String,
+    },
+
+    /// Dispute ONE recorded policy deny through the witnessed appeal channel. The appeal is
+    /// filed as --as; the daemon refuses unless the deny was that member's. Identity is asserted
+    /// (see #63/#128). This is not a scope request.
+    Appeal {
+        /// The deny's chain hash, or an unambiguous hash prefix (not an escalation id)
+        deny_hash: String,
+        /// Why this refusal was wrong (at least 12 bytes after trimming outer whitespace)
         #[arg(long)]
         reason: String,
     },
@@ -341,6 +391,39 @@ enum GateCmd {
         /// evidence)
         #[arg(long)]
         argument: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ChainSigningCmd {
+    /// The dry run: the chain's signing state, the prefix length, the head hash, the witness
+    /// key, the quorum the law requires, and whether an activation would proceed. Read-only.
+    Status {
+        /// Print the daemon's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Activate chain signing: the next row appended is the activation row, the first signed
+    /// row, recording where the unsigned prefix ended. IRREVERSIBLE: there is no deactivation,
+    /// and from then on the daemon will not start without its witness key. The prefix stays
+    /// unsigned and is NOT authenticated by this act. Take a verified backup first.
+    Activate {
+        /// The chain id `status` reported (the chain you decided to activate).
+        #[arg(long)]
+        confirm_chain_id: String,
+        /// The chain length `status` reported. The chain may have grown; it must not be shorter.
+        #[arg(long)]
+        min_prefix_len: u64,
+        /// Why (recorded in the activation row).
+        #[arg(long)]
+        reason: String,
+        /// A further operator's credential file, once per co-signer, when the law's
+        /// irreversible quorum needs more than one distinct operator.
+        #[arg(long = "cosign-key", value_name = "FILE")]
+        cosign_key: Vec<PathBuf>,
+        /// You state that a backup of the hestia home exists and has been verified.
+        #[arg(long)]
+        backup_verified: bool,
     },
 }
 
@@ -1070,6 +1153,21 @@ enum ScopeCmd {
         #[arg(long, default_value = "http://127.0.0.1:7711")]
         endpoint: String,
     },
+    /// Withdraw YOUR OWN still-pending scope request because the probe is no longer needed
+    /// (#1297). This only narrows: the request becomes terminal withdrawn, never a grant.
+    Withdraw {
+        /// Your own pending request id (from `scope pending` or hestia_scope_status)
+        request_id: String,
+        /// Why this request is no longer needed
+        #[arg(long)]
+        reason: String,
+        /// Your own member id; only the proven asker may withdraw the request
+        #[arg(long = "as")]
+        as_member: String,
+        /// Daemon MCP endpoint
+        #[arg(long, default_value = "http://127.0.0.1:7711")]
+        endpoint: String,
+    },
     /// List pending scope requests, including the ones the GATE opened on a refused act (with
     /// the act). Read-only: the operator rules them on the dashboard or the app.
     Pending {
@@ -1101,10 +1199,10 @@ enum ScopeCmd {
         /// Refuse it
         #[arg(long, group = "decision")]
         refuse: bool,
-        /// Grant at a directory ABOVE the asked path (needs --recursive; never the root)
+        /// Grant at the asked path (an ancestor is operator-only)
         #[arg(long)]
         grant_path: Option<String>,
-        /// Include everything below the granted path
+        /// Include everything below the asked path (requires a subtree deny)
         #[arg(long)]
         recursive: bool,
         /// What the grant lets the asker do: letters of r (read), w (write), e (execute),
@@ -1269,7 +1367,9 @@ pub fn run() -> AnyResult<()> {
             cmd_chain_verify(&home, segment.as_deref(), trusted_witness_key,
                              expect_chain_id, expect_previous_hash, expect_end_hash)
         }
-        Command::Serve { bind, allow_remote, callback } => cmd_serve(&home, &bind, allow_remote, callback),
+        Command::Serve { bind, allow_remote, callback, unix, refuse_tcp_sessions } => {
+            cmd_serve(&home, &bind, allow_remote, callback, unix, refuse_tcp_sessions)
+        }
         Command::Dashboard { endpoint } => hestia::tui::run(&endpoint),
         Command::Scope(ScopeCmd::Arbitrate { request_id, grant, deny, reason, as_member, endpoint, target }) => {
             if grant == deny {
@@ -1292,6 +1392,9 @@ pub fn run() -> AnyResult<()> {
             hestia::gate_cli::scope_peer_decide(&endpoint, &as_member, &request_id, decision,
                                                 grant_path, recursive, modes, &reason)
         }
+        Command::Scope(ScopeCmd::Withdraw { request_id, reason, as_member, endpoint }) => {
+            hestia::gate_cli::scope_withdraw(&endpoint, &as_member, &request_id, &reason)
+        }
         Command::Scope(ScopeCmd::Escalate { refusal_id, reason, as_member, endpoint }) => {
             hestia::gate_cli::scope_escalate(&endpoint, &as_member, &refusal_id, &reason)
         }
@@ -1307,6 +1410,12 @@ pub fn run() -> AnyResult<()> {
                 GateCmd::Pending { json } => {
                     gate_cli::pending(&endpoint, asserted_id, &role, json)
                 }
+                GateCmd::Appeal { deny_hash, reason } => match asserted_id {
+                    Some(who) => gate_cli::gate_appeal(&endpoint, &who, &role, &deny_hash, &reason),
+                    None => anyhow::bail!(
+                        "hestia gate appeal needs --as <member>: the appeal is filed as that member, and the daemon checks that the deny matches it"
+                    ),
+                },
                 GateCmd::Appeals { json } => {
                     gate_cli::appeals(&endpoint, asserted_id, &role, json)
                 }
@@ -1336,6 +1445,22 @@ pub fn run() -> AnyResult<()> {
                 }
             }
         }
+        Command::ChainSigning { cmd, endpoint, key } => match cmd {
+            ChainSigningCmd::Status { json } => hestia::chain_signing_cli::status(&endpoint, &key, json),
+            ChainSigningCmd::Activate { confirm_chain_id, min_prefix_len, reason, cosign_key, backup_verified } => {
+                let answer = hestia::chain_signing_cli::activate(&hestia::chain_signing_cli::ActivateArgs {
+                    endpoint: &endpoint,
+                    key_path: &key,
+                    cosign_keys: &cosign_key,
+                    reason: &reason,
+                    confirm_chain_id: &confirm_chain_id,
+                    min_prefix_len,
+                    backup_verified,
+                })?;
+                hestia::chain_signing_cli::report(&answer);
+                Ok(())
+            }
+        },
         Command::Channel { cmd, endpoint, key } => match cmd {
             ChannelCmd::Answer { outbox_id } => hestia::member_cli::channel_answer(&endpoint, &key, outbox_id),
             ChannelCmd::Bind { member, channel_id, recipient_class, address, adapter, reason } => {
@@ -1585,11 +1710,35 @@ fn resolve_home(cli: &Cli) -> AnyResult<PathBuf> {
     default_hestia_home().context("could not resolve hestia home directory")
 }
 
+/// Before using a Windows home, remove inherited access at its root and verify the whole tree.
+/// Existing explicit grants survive parent ACL changes, and protected child directories may not
+/// inherit at all: refuse those exceptions (and reparse points), including an unused .passphrase.
+/// Every accepted directory must pass owner-only access to future children. Unix is unchanged.
+fn restrict_home_on_windows(home: &std::path::Path) -> AnyResult<()> {
+    #[cfg(windows)]
+    hestia::fsperm::restrict_private_tree(home)
+        .with_context(|| format!("restricting {} to its owner", home.display()))?;
+    let _ = home;
+    Ok(())
+}
+
 /// Read `$HESTIA_HOME/.passphrase` without putting its value in the daemon environment.
 fn read_passphrase_file(home: &std::path::Path) -> AnyResult<Option<String>> {
     let path = home.join(".passphrase");
     if !path.exists() {
         return Ok(None);
+    }
+    // Windows: refuse a passphrase another account can read. After restrict_home_on_windows the file
+    // inherits owner-only, unless it carries its own explicit grant to someone else (hestia #342).
+    #[cfg(windows)]
+    if !hestia::fsperm::is_private(&path).with_context(|| format!("checking {}", path.display()))? {
+        anyhow::bail!(
+            "{} is readable by accounts other than this one; refusing to unlock the vault with it. \
+             Remove its extra permissions (icacls \"{}\" /reset, then restart) or delete it and \
+             use HESTIA_PASSPHRASE.",
+            path.display(),
+            path.display()
+        );
     }
     let pp = std::fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?
@@ -1674,6 +1823,7 @@ fn prompt_secret() -> AnyResult<String> {
 
 fn cmd_init(home: &std::path::Path, force: bool, ai: bool) -> AnyResult<()> {
     std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
+    restrict_home_on_windows(home)?;
     let path = vault_path(home);
     if path.exists() && !force {
         anyhow::bail!(
@@ -1776,7 +1926,14 @@ fn bind_is_loopback(bind: &str) -> bool {
     host.trim_start_matches('[').trim_end_matches(']').eq_ignore_ascii_case("localhost")
 }
 
-fn cmd_serve(home: &std::path::Path, bind: &str, allow_remote: bool, callback: bool) -> AnyResult<()> {
+fn cmd_serve(
+    home: &std::path::Path,
+    bind: &str,
+    allow_remote: bool,
+    callback: bool,
+    unix: Option<std::path::PathBuf>,
+    refuse_tcp_sessions: bool,
+) -> AnyResult<()> {
     // Default-refuse off-device binds: the daemon's REST surface
     // (/api/vault, /api/policy, /api/chain, ...) is unauthenticated, so a
     // non-loopback bind hands it to anything that can route to the port.
@@ -1800,6 +1957,11 @@ fn cmd_serve(home: &std::path::Path, bind: &str, allow_remote: bool, callback: b
              port has full vault/policy/chain access."
         );
     }
+    // Before the passphrase, the vault and the chain replay: a socket that could never identify
+    // a second uid fails the start in a moment, with the reason, like a bind failure (#1789).
+    if unix.is_some() {
+        hestia::server::peer_cred::refuse_unix_where_peer_uids_are_hidden(home)?;
+    }
 
     let path = hestia::vault::vault_path(home);
     if !path.exists() {
@@ -1808,6 +1970,7 @@ fn cmd_serve(home: &std::path::Path, bind: &str, allow_remote: bool, callback: b
             path.display()
         );
     }
+    restrict_home_on_windows(home)?;
     let passphrase = serve_passphrase(home, "Vault passphrase: ")?;
     let vault = hestia::Vault::open(path, passphrase.clone())?;
     println!("Vault unlocked. Starting Hestia MCP server on {bind}...");
@@ -1842,7 +2005,11 @@ fn cmd_serve(home: &std::path::Path, bind: &str, allow_remote: bool, callback: b
         .enable_all()
         .build()
         .context("building tokio runtime")?;
-    runtime.block_on(hestia::server::serve_with_callback(state, bind, callback_kp))?;
+    if refuse_tcp_sessions {
+        println!("Sessions are handed out only over the unix socket (--refuse-tcp-sessions).");
+        runtime.block_on(async { state.lock().await.refuse_tcp_sessions = true });
+    }
+    runtime.block_on(hestia::server::serve_with_options(state, bind, callback_kp, unix))?;
 
     // Cleanup
     let _ = std::fs::remove_file(&endpoint_file);
@@ -2342,12 +2509,7 @@ fn cmd_witness_confer(
         return Ok(());
     }
 
-    let passphrase = prompt_passphrase("Vault passphrase: ")?;
-    let path = vault_path(home);
-    if !path.exists() {
-        anyhow::bail!("no vault at {} — run `hestia init` first", path.display());
-    }
-    let vault = Vault::open(path, passphrase.clone())?;
+    let (vault, passphrase) = open_vault_with_passphrase(home)?;
     let state = hestia::server::ServerState::open(vault, home, &passphrase)?;
 
     match state.confer_citizenship(
@@ -2715,6 +2877,7 @@ fn open_vault_with_passphrase(home: &std::path::Path) -> AnyResult<(Vault, Strin
             path.display()
         );
     }
+    restrict_home_on_windows(home)?;
     let passphrase = prompt_passphrase("Vault passphrase: ")?;
     let vault = Vault::open(path, passphrase.clone())?;
     Ok((vault, passphrase))
@@ -3916,34 +4079,18 @@ fn write_new_router_channel_key(
     member_lct: uuid::Uuid,
     seed: &[u8; 32],
 ) -> AnyResult<String> {
-    use std::io::Write;
-
     let dir = home.join("router-memberships");
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating router membership directory {}", dir.display()))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("securing router membership directory {}", dir.display()))?;
-    }
+    // Owner-only directory and key on every platform (hestia #342): 0o700/0o600 on Unix as before,
+    // an owner-only protected DACL on Windows, where these calls used to be skipped.
+    hestia::fsperm::restrict_dir(&dir)
+        .with_context(|| format!("securing router membership directory {}", dir.display()))?;
 
     let path = dir.join(format!("{member_lct}.key"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&path)
+    hestia::fsperm::write_private_new(&path, seed)
         .with_context(|| format!("creating dedicated router key {}", path.display()))?;
-    file.write_all(seed)
-        .with_context(|| format!("writing dedicated router key {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing dedicated router key {}", path.display()))?;
     #[cfg(unix)]
     {
         // The vault record written next makes this pathname authoritative.
@@ -4254,9 +4401,7 @@ fn write_public_evidence_atomic(path: &std::path::Path, bytes: &[u8]) -> AnyResu
     drop(file);
     std::fs::rename(&tmp, path)
         .with_context(|| format!("publishing router certificate {}", path.display()))?;
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    let _ = hestia::fsync::sync_dir(parent);
     Ok(())
 }
 
@@ -5269,7 +5414,7 @@ fn open_witnessed_chain(
             {
                 eprintln!(
                     "WARNING: witness chain is legacy unsigned; signing is not activated \
-                     (pending migration decision, #1322), rows from this pass will be UNSIGNED"
+                     (see `hestia chain-signing status`), rows from this pass will be UNSIGNED"
                 );
             }
         }
@@ -6781,11 +6926,18 @@ mod member_key_source_tests {
 
 #[cfg(test)]
 mod passphrase_file_tests {
-    use super::read_passphrase_file;
+    use super::{read_passphrase_file, restrict_home_on_windows};
+
+    /// A throwaway home, owner-only on Windows as `init`/`serve` leave it (a no-op on Unix).
+    fn home() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        restrict_home_on_windows(dir.path()).unwrap();
+        dir
+    }
 
     #[test]
     fn a_missing_file_is_not_a_source_and_crlf_is_only_a_line_ending() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home();
         assert_eq!(read_passphrase_file(dir.path()).unwrap(), None);
         std::fs::write(dir.path().join(".passphrase"), " value with spaces \r\n").unwrap();
         assert_eq!(
@@ -6796,10 +6948,28 @@ mod passphrase_file_tests {
 
     #[test]
     fn an_empty_file_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home();
         std::fs::write(dir.path().join(".passphrase"), "\r\n").unwrap();
         let error = read_passphrase_file(dir.path()).unwrap_err().to_string();
         assert!(error.contains(".passphrase") && error.contains("empty"), "{error}");
+    }
+    /// Windows (hestia #342): a passphrase file someone else may read is refused, never used.
+    #[cfg(windows)]
+    #[test]
+    fn a_passphrase_readable_by_others_is_refused_on_windows() {
+        let dir = home();
+        let path = dir.path().join(".passphrase");
+        std::fs::write(&path, "pp\n").unwrap();
+        assert_eq!(read_passphrase_file(dir.path()).unwrap().as_deref(), Some("pp"));
+        // S-1-1-0 is Everyone, named by SID so the test does not depend on the system language.
+        let out = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "icacls: {}", String::from_utf8_lossy(&out.stderr));
+        let error = read_passphrase_file(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("readable by accounts other than this one"), "{error}");
     }
 }
 
@@ -6823,6 +6993,7 @@ mod gate_help_tests {
         // Since dp 2026-11-05 the deny names a refusal id and the refused member's
         // remedy is `gate escalate`; approve is the decider's verb, and it exists.
         assert!(text.contains("hestia gate escalate <refusal_id>"), "{text}");
+        assert!(text.contains("hestia gate appeal <deny_hash>"), "{text}");
         assert!(!text.contains("never written"), "{text}");
     }
 
