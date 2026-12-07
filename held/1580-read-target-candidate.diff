@@ -27,64 +27,112 @@
      # (#1247 named this `resolved`; re-stacked on #1239, whose cleared `resolved` is the tuple
      # above, it is `landing`.)
      landing: Optional[str] = None
-@@ -1835,6 +1836,56 @@
+@@ -1835,6 +1836,104 @@
      return out
  
  
 +def _read_position_mentions_with_cwd(tool_name: str, tool_input: Any, cwd: Optional[str]) -> list:
-+    """`(mention, effective_cwd)` pairs for read classification and witness evidence.
++    """`(mention, effective_cwd)` pairs, with invocation-cwd evidence always retained.
 +
-+    Simple commands without heredocs, pipelines or subshells use the literal-`cd` accumulator.
-+    Other shapes retain the invocation cwd rather than inventing a location the parser cannot prove.
++    A literal `cd` changes the effective cwd only where its success governs the read. `|| exit` or
++    `|| return` is accepted; other ORs, pipelines, backgrounds and subshells are not. Conditional
++    `&&` chains end at `;` or a newline. Redirect operands and `cd -`/computed dirs are not paths
++    the classifier can prove, so they leave the invocation cwd in force.
 +    """
++    fallback = lambda: [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
 +    if not isinstance(tool_input, dict) or tool_name not in (_BASH_TOOLS | _COMPOSED_READ_TOOLS):
-+        return [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
++        return fallback()
 +    cmd = tool_input.get("command")
 +    if not isinstance(cmd, str) or not cmd.strip() or "<<" in cmd:
-+        return [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
++        return fallback()
 +    try:
 +        toks = _tokenize(cmd)
 +    except Exception:
-+        return [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
-+    if any(t in ("(", ")", "|", "|&") for t in toks):
-+        return [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
-+    out, words = [], []
-+    eff = cwd or ""
++        return fallback()
 +
-+    def flush():
-+        nonlocal eff
-+        if not words:
++    def or_exit(index):
++        j = index + 1
++        if j >= len(toks):
++            return False
++        if toks[j] in ("exit", "return"):
++            j += 1
++            if j < len(toks) and toks[j].isdigit():
++                j += 1
++            return j == len(toks) or toks[j] in (";", "\n")
++        if toks[j] != "{":
++            return False
++        j += 1
++        found = False
++        while j < len(toks) and toks[j] != "}":
++            found = found or toks[j] in ("exit", "return")
++            j += 1
++        if not found:
++            return False
++        j += 1
++        return j == len(toks) or toks[j] in (";", "\n")
++
++    out, simple = [], []
++    eff, prev_sep, conditional_cd, cd_allowed = cwd or "", None, False, True
++
++    def flush(after):
++        nonlocal eff, conditional_cd, cd_allowed
++        if not simple:
 +            return
-+        stripped = _strip_wrappers(words)
-+        out.extend((w, eff) for w in words)
++        out.extend((w, eff) for w in simple if not _is_punct(w))
++        clean, skip = [], False
++        for t in simple:
++            if skip:
++                skip = False
++                continue
++            if t in ("<", ">", "<<", "<<<", ">>", "<&", ">&", "<>", ">|", "&>", "&>>"):
++                if clean and clean[-1].isdigit():
++                    clean.pop()
++                skip = True
++                continue
++            if not _is_punct(t):
++                clean.append(t)
++        stripped = _strip_wrappers(clean)
 +        if not stripped:
 +            return
 +        base = os.path.basename(stripped[0]) if isinstance(stripped[0], str) else ""
 +        if base != "cd":
 +            return
 +        rest = [a for a in stripped[1:] if not a.startswith("-")]
-+        if not rest:
++        if not rest or rest[0] == "-" or _has_subst(rest[0]):
++            eff, conditional_cd, cd_allowed = cwd or "", False, False
++            return
++        if not cd_allowed:
++            return
++        if prev_sep == "&&" and after in (";", "\n"):
++            eff, conditional_cd, cd_allowed = cwd or "", False, False
 +            return
 +        d = rest[0]
-+        if _has_subst(d):
-+            return
 +        eff = d if (os.path.isabs(d) or d.startswith("~")) \
 +            else os.path.normpath(os.path.join(eff or ".", d))
++        conditional_cd = conditional_cd or prev_sep == "&&" or after == "&&"
 +
-+    for t in toks:
-+        if t in _SEPARATORS:
-+            flush()
-+            words = []
-+        elif not _is_punct(t):
-+            words.append(t)
-+    flush()
-+    return out
++    for index, t in enumerate(toks):
++        if t not in _SEPARATORS:
++            simple.append(t)
++            continue
++        flush(t)
++        simple = []
++        if t in ("|", "|&", "&", "(", ")") or (t == "||" and not or_exit(index)):
++            eff, conditional_cd, cd_allowed = cwd or "", False, False
++        elif t in (";", "\n"):
++            if conditional_cd:
++                eff = cwd or ""
++            conditional_cd = False
++        prev_sep = t
++    flush(None)
++    out.extend(fallback())
++    return list(dict.fromkeys(out))
 +
 +
  def _resolve_closure(closure: Optional[Closure]):
      try:
          if closure is None:
-@@ -1920,10 +1971,11 @@
+@@ -1920,10 +2019,11 @@
      # Phase 2 — READ mentions. Internal errors here must NOT block (reads cannot mutate the
      # closure; failing closed here is the FP loop). Nothing write-shaped can reach this phase.
      try:
@@ -122,7 +170,7 @@
  
  
  def check(name, cond, detail=""):
-@@ -50,6 +50,33 @@
+@@ -50,6 +50,70 @@
      check("grep_is_read", v2.classification == "read", str(v2))
  
  
@@ -153,10 +201,47 @@
 +        check("scoped_cd_keeps_invocation_landing", v.landing == os.path.realpath(target), str(v))
 +
 +
++def test_read_landing_proves_conditional_cd_and_keeps_path_evidence():
++    root = tempfile.mkdtemp(prefix="hgc-read-conditional-")
++    notes = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
++    shared = os.path.join(root, "plugins", "_shared", "notes.md")
++    for target in (notes, shared):
++        os.makedirs(os.path.dirname(target), exist_ok=True)
++        open(target, "w").close()
++    rows = (
++        ("cd /nonexist 2>/dev/null || true; cat hooks/notes.txt", f"{root}/plugins/kimi", notes),
++        ("true || cd /tmp; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /tmp & cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /tmp&cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /tmp & wait; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("false && cd /tmp; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd ..; cd - >/dev/null; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd ..; cd -; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /nonexist 2>/dev/null || return 2; cat hooks/notes.txt", f"{root}/plugins/kimi", notes),
++        ("cd plugins && cat kimi/hooks/notes.txt | head", root, notes),
++        ("cd plugins && cat kimi/hooks/notes.txt |& head", root, notes),
++        ("cd 2>/dev/null plugins && cat kimi/hooks/notes.txt", root, notes),
++        ("cd /tmp && echo ok; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd plugins && echo ok && cat kimi/hooks/notes.txt", root, notes),
++    )
++    for command, cwd, target in rows:
++        v = cls("Bash", {"command": command}, cwd=cwd)
++        check("conditional_cd_read_is_read", v.classification == "read", f"{command}: {v}")
++        check("conditional_cd_landing", v.landing == os.path.realpath(target), f"{command}: {v}")
++    for tool, tool_input in (
++        ("search", {"command": "grep -rn x .", "path": "_shared/notes.md"}),
++        ("git_read", {"command": "log", "path": "_shared/notes.md"}),
++        ("Bash", {"command": "ls", "file_path": "_shared/notes.md"}),
++    ):
++        v = cls(tool, tool_input, cwd=f"{root}/plugins")
++        check("path_key_read_is_read", v.classification == "read", f"{tool}: {v}")
++        check("path_key_landing", v.landing == os.path.realpath(shared), f"{tool}: {v}")
++
++
  def test_chained_benign_rm_not_write_unless_target_in_closure():
      # The chained-rm FP: an earlier READ names the closure; the rm's own target does not.
      v = cls("Bash", {"command":
-@@ -264,16 +291,16 @@
+@@ -264,16 +328,16 @@
  
  
  def test_internal_error_on_read_path_stays_read():
@@ -176,12 +261,13 @@
  
  
  def test_classify_never_raises_on_garbage_input():
-@@ -765,6 +792,8 @@
+@@ -765,6 +829,9 @@
      test_fused_operator_runs_do_not_hide_a_write_496,
      test_496_pins_do_not_refuse_benign_forms,
      test_readonly_find_naming_hook_is_read,
 +    test_read_landing_tracks_literal_cd_487,
 +    test_read_landing_does_not_leak_cd_across_shell_scopes,
++    test_read_landing_proves_conditional_cd_and_keeps_path_evidence,
      test_chained_benign_rm_not_write_unless_target_in_closure,
      test_edit_write_parity,
      test_bash_redirect_into_hooks_is_write,
