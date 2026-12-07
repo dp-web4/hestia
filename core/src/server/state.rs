@@ -2493,18 +2493,22 @@ impl ServerState {
         let document_refs: Vec<_> = documents.iter()
             .map(|(namespace, name, bytes)| (namespace.as_str(), name.as_str(), bytes.as_slice()))
             .collect();
-        if let Err(error) = self.vault.put_document_set(&document_refs).context(
-            "retirement and revocations have an UNKNOWN storage outcome; inspect the standing, \
-             delegation and retirement records before retrying") {
+        if let Err(error) = self.vault.put_document_set(&document_refs) {
+            let error = anyhow::Error::new(error);
+            let operation = if revoke_for.is_some() { "retirement" } else { "reinstatement" };
             if !matches!(
                 error.downcast_ref::<crate::error::CoreError>(),
                 Some(crate::error::CoreError::VaultPublicationUnknown { .. })
             ) {
                 return Err(RetirementCommitError {
                     observed_retired: Some(self.retired_members.is_retired(member)),
-                    error: format!("{error:#}; the save failed before publication, so no retirement was committed and memory was not reloaded"),
+                    error: format!("{error:#}; the save failed before publication, so no {operation} was committed and memory was not reloaded"),
                 });
             }
+            let error = error.context(format!(
+                "{operation} storage outcome is UNKNOWN; inspect the standing, delegation and \
+                 retirement records before retrying"
+            ));
             return Err(self.reconcile_retirement_error(
                 member, revoke_for.is_some(), scope, retired, reason, error,
             ));

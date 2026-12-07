@@ -63,7 +63,7 @@ pub enum CoreError {
     #[error("HOME directory not set")]
     NoHomeDirectory,
 
-    #[error("vault publication outcome UNKNOWN at {path}: {source}")]
+    #[error("vault publication outcome UNKNOWN at {path}")]
     VaultPublicationUnknown {
         path: PathBuf,
         #[source]

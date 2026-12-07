@@ -8603,7 +8603,7 @@ async fn agent_reinstate(
     ) {
         Ok(value) => value,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-            "error": format!("reinstatement storage outcome required reconciliation: {e}"),
+            "error": e.to_string(),
             "retired": e.observed_retired, "recorded": false,
             "intentEntryHash": intent.hash }))),
     };
@@ -13735,6 +13735,9 @@ mod disposition_tests {
         let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert!(body["retired"] == false && body["recorded"] == false, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("UNKNOWN"), "{error}");
+        assert!(error.contains("no retirement was committed"), "{error}");
         assert_eq!(std::fs::read(dir.path().join("v.enc")).unwrap(), before,
                    "no document prefix may reach disk");
         {
@@ -13765,6 +13768,24 @@ mod disposition_tests {
     }
 
     #[tokio::test]
+    async fn presave_reinstatement_refusal_reports_the_definitive_operation() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        state.lock().await.vault.set_pre_save_barrier(
+            std::sync::Arc::new(|| Err("synthetic pre-save refusal".into())),
+        );
+        let (st, body) = reinstate(&state, "kimi-code", serde_json::json!({"reason":"restore"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body["retired"] == true && body["recorded"] == false, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("UNKNOWN"), "{error}");
+        assert!(error.contains("no reinstatement was committed"), "{error}");
+        assert!(state.lock().await.retired_members.is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
     async fn post_rename_retirement_error_reloads_committed_authority() {
         let (dir, state) = test_state().await;
         seed_operator_key(&state).await;
@@ -13778,6 +13799,9 @@ mod disposition_tests {
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["retired"], true);
         assert_eq!(body["recorded"], false);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("retirement storage outcome is UNKNOWN"), "{error}");
+        assert_eq!(error.matches("synthetic post-rename failure").count(), 1, "{error}");
         {
             let s = state.lock().await;
             assert!(s.retired_members.is_retired("kimi-code"), "memory must publish the observed commit");
