@@ -92,13 +92,14 @@ pub const ENGINE_PLUGIN_ID: &str = "_shared";
 /// A discovered shim with no readable engine record has unknown coverage, never a green verdict.
 pub fn with_deployed_engine(
     discovered: Result<Vec<(String, String)>, String>,
+    home: &Path,
 ) -> Result<Vec<(String, String)>, String> {
-    let path = std::env::var_os("HESTIA_CURRENT_BUILD_FILE").map(PathBuf::from);
+    let path = super::dashboard::deployment_authority_path(home);
     // A system host (#1763) keeps its state in /var/lib/hestia and the engine gates import in the
     // client tree, /opt/hestia. The unit names that tree explicitly; it is never inferred from a
     // link, so a repointed link cannot carry the trust boundary with it.
     let client_root = std::env::var_os("HESTIA_CLIENT_ROOT").map(PathBuf::from);
-    with_deployed_engine_in(discovered, path.as_deref(), client_root.as_deref())
+    with_deployed_engine_in(discovered, Some(&path), client_root.as_deref())
 }
 
 fn with_deployed_engine_at(
@@ -144,6 +145,9 @@ fn with_deployed_engine_in(
     }
     let path = current_build
         .ok_or_else(|| "shared engine deployment record is not configured".to_string())?;
+    if let Some(error) = super::dashboard::deployment_authority_file_error(path) {
+        return Err(format!("shared engine {error}"));
+    }
     let bytes = std::fs::read(path)
         .map_err(|e| format!("shared engine deployment record is unreadable: {e}"))?;
     let document: Value = serde_json::from_slice(&bytes)
@@ -654,6 +658,33 @@ mod tests {
         assert_eq!(seen[0].key, COVERAGE_KEY);
         assert_eq!(seen[0].status, "unknown");
         assert_eq!(status_document(&seen, &HashMap::new(), 0, 0)["status"], "UNKNOWN");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_default_engine_authority_rejects_a_symlinked_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let shim = gate(home, "shim.py", "shim");
+        let shared = home.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let engine = gate(&shared, "engine.py", "engine");
+        let authority = home.join("current-build.json");
+        std::fs::write(&authority, serde_json::json!({
+            "shared_engine": [{"file": "engine.py", "path": engine.clone(), "sha256": "0".repeat(64)}]
+        }).to_string()).unwrap();
+        let discovered = || Ok(vec![("claude-code".to_string(), shim.clone())]);
+        let resolved = super::super::dashboard::deployment_authority_path_from(None, home);
+        assert_eq!(resolved, authority);
+
+        let regular = with_deployed_engine_at(discovered(), Some(&resolved)).unwrap();
+        assert_eq!(regular[1], (ENGINE_PLUGIN_ID.to_string(), engine));
+
+        let target = home.join("authority-target.json");
+        std::fs::rename(&authority, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &authority).unwrap();
+        let err = with_deployed_engine_at(discovered(), Some(&resolved)).unwrap_err();
+        assert!(err.contains("deployment authority must not be a symlink"), "{err}");
     }
 
     #[test]
