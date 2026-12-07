@@ -37,6 +37,7 @@ const HEADER_LEN: usize = 4 + 1 + 16 + 12; // = 33
 thread_local! {
     static FAIL_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fail one vault save on this test thread immediately before publication.
@@ -49,6 +50,11 @@ pub(crate) fn fail_next_save_before_rename() {
 #[cfg(test)]
 pub(crate) fn fail_next_save_after_rename() {
     FAIL_AFTER_RENAME.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_load() {
+    FAIL_NEXT_LOAD.with(|flag| flag.set(true));
 }
 
 /// The cleartext contents of the vault — serialized to JSON, then encrypted on disk.
@@ -216,6 +222,10 @@ pub fn default_hestia_home() -> Result<PathBuf> {
 
 /// Read the vault file from disk, decrypt with the passphrase, return the data.
 pub fn load(path: &Path, passphrase: &str) -> Result<VaultData> {
+    #[cfg(test)]
+    if FAIL_NEXT_LOAD.with(|flag| flag.replace(false)) {
+        return Err(CoreError::io(path, std::io::Error::other("synthetic load failure")));
+    }
     if !path.exists() {
         return Err(CoreError::VaultNotFound(path.to_path_buf()));
     }

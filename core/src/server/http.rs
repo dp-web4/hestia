@@ -13674,6 +13674,34 @@ mod disposition_tests {
     }
 
     #[tokio::test]
+    async fn failed_reload_after_commit_fails_closed_without_claiming_outcome() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        crate::vault::storage::fail_next_save_after_rename();
+        crate::vault::storage::fail_next_load();
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body["retired"].is_null(), "an unreadable outcome must not be guessed: {body}");
+        assert!(body["error"].as_str().unwrap().contains("restart is required"));
+        {
+            let s = state.lock().await;
+            assert!(s.retired_members.is_retired("kimi-code"), "memory must fail closed");
+            assert!(!s.standing_scope.grants.iter().any(|g| g.member == "kimi-code"));
+            assert!(s.standing_scope_dirty);
+            let chain = s.recent_chain(20);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retire_intent").count(), 1);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        }
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+        let scope: crate::server::standing_scope::StandingScopeStore = crate::vault::load_doc(
+            &reopened, "scope", "standing", "standing-scope.json",
+        ).unwrap();
+        assert!(!scope.grants.iter().any(|g| g.member == "kimi-code"));
+    }
+
+    #[tokio::test]
     async fn post_rename_reinstatement_error_reloads_committed_authority() {
         let (dir, state) = test_state().await;
         register_member(&state, "kimi-code").await;
