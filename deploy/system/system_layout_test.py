@@ -9,7 +9,7 @@ WHAT IS PINNED.
   * An entry on no list is REPORTED as unclassified, never moved and never silently dropped.
   * A REAL SHIM, launched with HESTIA_HOME naming the client tree, loads its projection and
     finds the engine there. This is the claim the layout rests on: no shim change is needed.
-  * The unit carries the same environment keys as the user unit, runs as its own account, and
+  * The unit carries the user unit's environment keys plus HESTIA_CLIENT_ROOT, runs as its own account, and
     serves the socket where the layout says it is.
   * Seat projections are not for every local account: seats/ is 2750.
   * TOMBSTONE (a cutover step, #1778 review): it refuses when the system layout is not built,
@@ -228,7 +228,10 @@ def main() -> int:
     text = UNIT.read_text()
     unit_sec, service_sec = text.split("[Service]")[0], text.split("[Service]")[1]
     env_keys = lambda t: set(re.findall(r"^Environment=([A-Z_]+)=", t, re.M))
-    check("same environment keys as the user unit", env_keys(text), env_keys(USER_UNIT.read_text()))
+    # Plus HESTIA_CLIENT_ROOT, which only a system host has: the gate-integrity check bounds the
+    # engine by that configured tree, never by where a link points (review of #1788).
+    check("the user unit's environment keys, plus HESTIA_CLIENT_ROOT", env_keys(text),
+          env_keys(USER_UNIT.read_text()) | {"HESTIA_CLIENT_ROOT"})
     check("runs as its own account", ("\nUser=hestia\n" in service_sec, "\nGroup=hestia\n" in service_sec),
           (True, True))
     check("systemd owns the state and runtime directories",

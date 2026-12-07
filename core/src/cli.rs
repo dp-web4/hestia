@@ -197,6 +197,24 @@ enum Command {
         key: PathBuf,
     },
 
+    /// Chain signing on a LEGACY (unsigned) witness chain (#339, #1322): `status` reports what
+    /// an activation would do and changes nothing; `activate` starts signing from the next
+    /// row, keeping the unsigned prefix as it is. Activation is IRREVERSIBLE and is signed per
+    /// act by the operator key(s), against the running daemon.
+    ChainSigning {
+        #[command(subcommand)]
+        cmd: ChainSigningCmd,
+
+        /// Daemon URL
+        #[arg(long, default_value = "http://127.0.0.1:7711", global = true)]
+        endpoint: String,
+
+        /// Operator credential file (JSON `{lct_id, secret_key_hex}`), as for `member`. Given
+        /// before the subcommand (`hestia chain-signing --key K status`) or via the environment.
+        #[arg(long, env = "HESTIA_OPERATOR_KEY")]
+        key: PathBuf,
+    },
+
     /// Channel sends (#1344, shadow): bind a member's channel, list the outbox, and mark a
     /// send answered. Operator-signed, like `member`.
     Channel {
@@ -229,9 +247,10 @@ enum Command {
     /// `hestia gate escalate <refusal_id> --as <member> --reason '...'` (dp, 2026-11-05: the
     /// gate opens none on its own); a scope refusal id is accepted too and goes to
     /// `hestia_scope_escalate`, or scope is asked for up front with `hestia_request_scope`.
-    /// Deciders rule with approve, deny and corroborate. This is a client over tools the
-    /// daemon already ships — it adds no authority and can only reach verdicts the daemon
-    /// would already permit.
+    /// Deciders rule with approve, deny and corroborate. Appeal a recorded policy deny with
+    /// `hestia gate appeal <deny_hash> --as <member> --reason '...'`. This is a client over
+    /// tools the daemon already ships — it adds no authority and can only reach verdicts the
+    /// daemon would already permit.
     Gate {
         #[command(subcommand)]
         cmd: GateCmd,
@@ -271,6 +290,17 @@ enum GateCmd {
         refusal_id: String,
         /// What you are doing, and why it needs this write. The decider has only this sentence
         /// and the refused act.
+        #[arg(long)]
+        reason: String,
+    },
+
+    /// Dispute ONE recorded policy deny through the witnessed appeal channel. The appeal is
+    /// filed as --as; the daemon refuses unless the deny was that member's. Identity is asserted
+    /// (see #63/#128). This is not a scope request.
+    Appeal {
+        /// The deny's chain hash, or an unambiguous hash prefix (not an escalation id)
+        deny_hash: String,
+        /// Why this refusal was wrong (at least 12 bytes after trimming outer whitespace)
         #[arg(long)]
         reason: String,
     },
@@ -361,6 +391,39 @@ enum GateCmd {
         /// evidence)
         #[arg(long)]
         argument: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ChainSigningCmd {
+    /// The dry run: the chain's signing state, the prefix length, the head hash, the witness
+    /// key, the quorum the law requires, and whether an activation would proceed. Read-only.
+    Status {
+        /// Print the daemon's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Activate chain signing: the next row appended is the activation row, the first signed
+    /// row, recording where the unsigned prefix ended. IRREVERSIBLE: there is no deactivation,
+    /// and from then on the daemon will not start without its witness key. The prefix stays
+    /// unsigned and is NOT authenticated by this act. Take a verified backup first.
+    Activate {
+        /// The chain id `status` reported (the chain you decided to activate).
+        #[arg(long)]
+        confirm_chain_id: String,
+        /// The chain length `status` reported. The chain may have grown; it must not be shorter.
+        #[arg(long)]
+        min_prefix_len: u64,
+        /// Why (recorded in the activation row).
+        #[arg(long)]
+        reason: String,
+        /// A further operator's credential file, once per co-signer, when the law's
+        /// irreversible quorum needs more than one distinct operator.
+        #[arg(long = "cosign-key", value_name = "FILE")]
+        cosign_key: Vec<PathBuf>,
+        /// You state that a backup of the hestia home exists and has been verified.
+        #[arg(long)]
+        backup_verified: bool,
     },
 }
 
@@ -1136,10 +1199,10 @@ enum ScopeCmd {
         /// Refuse it
         #[arg(long, group = "decision")]
         refuse: bool,
-        /// Grant at a directory ABOVE the asked path (needs --recursive; never the root)
+        /// Grant at the asked path (an ancestor is operator-only)
         #[arg(long)]
         grant_path: Option<String>,
-        /// Include everything below the granted path
+        /// Include everything below the asked path (requires a subtree deny)
         #[arg(long)]
         recursive: bool,
         /// What the grant lets the asker do: letters of r (read), w (write), e (execute),
@@ -1347,6 +1410,12 @@ pub fn run() -> AnyResult<()> {
                 GateCmd::Pending { json } => {
                     gate_cli::pending(&endpoint, asserted_id, &role, json)
                 }
+                GateCmd::Appeal { deny_hash, reason } => match asserted_id {
+                    Some(who) => gate_cli::gate_appeal(&endpoint, &who, &role, &deny_hash, &reason),
+                    None => anyhow::bail!(
+                        "hestia gate appeal needs --as <member>: the appeal is filed as that member, and the daemon checks that the deny matches it"
+                    ),
+                },
                 GateCmd::Appeals { json } => {
                     gate_cli::appeals(&endpoint, asserted_id, &role, json)
                 }
@@ -1376,6 +1445,22 @@ pub fn run() -> AnyResult<()> {
                 }
             }
         }
+        Command::ChainSigning { cmd, endpoint, key } => match cmd {
+            ChainSigningCmd::Status { json } => hestia::chain_signing_cli::status(&endpoint, &key, json),
+            ChainSigningCmd::Activate { confirm_chain_id, min_prefix_len, reason, cosign_key, backup_verified } => {
+                let answer = hestia::chain_signing_cli::activate(&hestia::chain_signing_cli::ActivateArgs {
+                    endpoint: &endpoint,
+                    key_path: &key,
+                    cosign_keys: &cosign_key,
+                    reason: &reason,
+                    confirm_chain_id: &confirm_chain_id,
+                    min_prefix_len,
+                    backup_verified,
+                })?;
+                hestia::chain_signing_cli::report(&answer);
+                Ok(())
+            }
+        },
         Command::Channel { cmd, endpoint, key } => match cmd {
             ChannelCmd::Answer { outbox_id } => hestia::member_cli::channel_answer(&endpoint, &key, outbox_id),
             ChannelCmd::Bind { member, channel_id, recipient_class, address, adapter, reason } => {
@@ -5329,7 +5414,7 @@ fn open_witnessed_chain(
             {
                 eprintln!(
                     "WARNING: witness chain is legacy unsigned; signing is not activated \
-                     (pending migration decision, #1322), rows from this pass will be UNSIGNED"
+                     (see `hestia chain-signing status`), rows from this pass will be UNSIGNED"
                 );
             }
         }
@@ -6908,6 +6993,7 @@ mod gate_help_tests {
         // Since dp 2026-11-05 the deny names a refusal id and the refused member's
         // remedy is `gate escalate`; approve is the decider's verb, and it exists.
         assert!(text.contains("hestia gate escalate <refusal_id>"), "{text}");
+        assert!(text.contains("hestia gate appeal <deny_hash>"), "{text}");
         assert!(!text.contains("never written"), "{text}");
     }
 

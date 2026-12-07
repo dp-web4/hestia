@@ -110,14 +110,52 @@ pub const ENGINE_PLUGIN_ID: &str = "_shared";
 /// A discovered shim with no readable engine record has unknown coverage, never a green verdict.
 pub fn with_deployed_engine(
     discovered: Result<Vec<(String, String)>, String>,
+    home: &Path,
 ) -> Result<Vec<(String, String)>, String> {
-    let path = std::env::var_os("HESTIA_CURRENT_BUILD_FILE").map(PathBuf::from);
-    with_deployed_engine_at(discovered, path.as_deref())
+    let path = super::dashboard::deployment_authority_path(home);
+    // A system host (#1763) keeps its state in /var/lib/hestia and the engine gates import in the
+    // client tree, /opt/hestia. The unit names that tree explicitly; it is never inferred from a
+    // link, so a repointed link cannot carry the trust boundary with it.
+    let client_root = std::env::var_os("HESTIA_CLIENT_ROOT").map(PathBuf::from);
+    with_deployed_engine_in(discovered, Some(&path), client_root.as_deref())
 }
 
 fn with_deployed_engine_at(
     discovered: Result<Vec<(String, String)>, String>,
     current_build: Option<&Path>,
+) -> Result<Vec<(String, String)>, String> {
+    with_deployed_engine_in(discovered, current_build, None)
+}
+
+/// The trusted build store under a configured client root: `<root>/shared.builds`, accepted only
+/// if the root is an absolute, real directory (not a link, and no link on its path), so that the
+/// bound is the configured tree itself and not wherever a link points today.
+fn client_engine_root(client_root: &Path) -> Result<PathBuf, String> {
+    if !client_root.is_absolute() {
+        return Err(format!("HESTIA_CLIENT_ROOT is not absolute: {}", client_root.display()));
+    }
+    let meta = std::fs::symlink_metadata(client_root)
+        .map_err(|e| format!("HESTIA_CLIENT_ROOT is unreadable: {}: {e}", client_root.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("HESTIA_CLIENT_ROOT is not a real directory: {}", client_root.display()));
+    }
+    let real = std::fs::canonicalize(client_root)
+        .map_err(|e| format!("HESTIA_CLIENT_ROOT is unreadable: {}: {e}", client_root.display()))?;
+    if real != client_root {
+        return Err(format!("HESTIA_CLIENT_ROOT has a link on its path: {} resolves to {}",
+                           client_root.display(), real.display()));
+    }
+    let builds = real.join("shared.builds");
+    match std::fs::symlink_metadata(&builds) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(builds),
+        _ => Err(format!("{} is not a real directory", builds.display())),
+    }
+}
+
+fn with_deployed_engine_in(
+    discovered: Result<Vec<(String, String)>, String>,
+    current_build: Option<&Path>,
+    client_root: Option<&Path>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut discovered = discovered?;
     if discovered.is_empty() {
@@ -125,6 +163,9 @@ fn with_deployed_engine_at(
     }
     let path = current_build
         .ok_or_else(|| "shared engine deployment record is not configured".to_string())?;
+    if let Some(error) = super::dashboard::deployment_authority_file_error(path) {
+        return Err(format!("shared engine {error}"));
+    }
     let bytes = std::fs::read(path)
         .map_err(|e| format!("shared engine deployment record is unreadable: {e}"))?;
     let document: Value = serde_json::from_slice(&bytes)
@@ -134,7 +175,10 @@ fn with_deployed_engine_at(
     // the link points, so a repointed link cannot carry the bound with it.
     let home = std::fs::canonicalize(path.parent().unwrap_or_else(|| Path::new("")))
         .map_err(|e| format!("shared engine root is unreadable: {e}"))?;
-    let shared_roots = [home.join("shared"), home.join("shared.builds")];
+    let mut shared_roots = vec![home.join("shared"), home.join("shared.builds")];
+    if let Some(root) = client_root {
+        shared_roots.push(client_engine_root(root)?);
+    }
     let engine = document
         .get("shared_engine")
         .and_then(Value::as_array)
@@ -586,7 +630,7 @@ pub fn rehydrate(chain: &crate::storage::chain::SqliteChainStore) -> HashMap<Str
 /// that lock (#1183: about 0.8 to 1.1 s of whole-daemon stall every 300 s).
 pub fn check(s: &mut super::state::ServerState, discovered: Result<Vec<(String, String)>, String>) -> Value {
     let configured = std::env::var_os("HESTIA_CURRENT_BUILD_FILE").is_some();
-    let deployed = super::http::deployed_gate_digests();
+    let deployed = super::http::deployed_gate_digests(&s.home);
     check_with_deployed(s, discovered, configured, deployed.as_ref())
 }
 
@@ -779,6 +823,33 @@ mod tests {
         assert_eq!(status_document(&seen, &HashMap::new(), 0, 0)["status"], "UNKNOWN");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn home_default_engine_authority_rejects_a_symlinked_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let shim = gate(home, "shim.py", "shim");
+        let shared = home.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let engine = gate(&shared, "engine.py", "engine");
+        let authority = home.join("current-build.json");
+        std::fs::write(&authority, serde_json::json!({
+            "shared_engine": [{"file": "engine.py", "path": engine.clone(), "sha256": "0".repeat(64)}]
+        }).to_string()).unwrap();
+        let discovered = || Ok(vec![("claude-code".to_string(), shim.clone())]);
+        let resolved = super::super::dashboard::deployment_authority_path_from(None, home);
+        assert_eq!(resolved, authority);
+
+        let regular = with_deployed_engine_at(discovered(), Some(&resolved)).unwrap();
+        assert_eq!(regular[1], (ENGINE_PLUGIN_ID.to_string(), engine));
+
+        let target = home.join("authority-target.json");
+        std::fs::rename(&authority, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &authority).unwrap();
+        let err = with_deployed_engine_at(discovered(), Some(&resolved)).unwrap_err();
+        assert!(err.contains("deployment authority must not be a symlink"), "{err}");
+    }
+
     #[test]
     #[cfg(unix)]
     fn shared_engine_paths_dedupe_realpaths_and_reject_external_targets() {
@@ -876,6 +947,55 @@ mod tests {
         let err = with_deployed_engine_at(
             Ok(vec![("claude-code".into(), shim.clone())]), Some(&manifest)).unwrap_err();
         assert!(err.contains("escapes the shared root"), "{err}");
+    }
+
+    /// #1763 split layout (Nova's review of #1788): the record lives in the daemon's state
+    /// directory and names the engine by its stable client-tree path. Without the configured client
+    /// root that path "escapes" (the regression); with it, it verifies; a client root that is itself
+    /// a link, or an engine link repointed outside the client build store, is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn split_layout_engine_verifies_under_the_configured_client_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let state = base.join("var/lib/hestia");
+        let client = base.join("opt/hestia");
+        let build = client.join("shared.builds/abc123");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("engine.py"), "engine").unwrap();
+        std::os::unix::fs::symlink("shared.builds/abc123", client.join("shared")).unwrap();
+        std::os::unix::fs::symlink(client.join("shared"), state.join("shared")).unwrap();
+        std::os::unix::fs::symlink(client.join("shared.builds"), state.join("shared.builds")).unwrap();
+        let shim = base.join("shim.py");
+        std::fs::write(&shim, "shim").unwrap();
+        let shim = shim.to_string_lossy().into_owned();
+        let stable = client.join("shared/engine.py").to_string_lossy().into_owned();
+        let manifest = state.join("current-build.json");
+        std::fs::write(&manifest, serde_json::json!({
+            "shared_engine": [{"file": "engine.py", "path": stable.clone(), "sha256": "0".repeat(64)}]
+        }).to_string()).unwrap();
+        let disc = || Ok(vec![("claude-code".to_string(), shim.clone())]);
+
+        let err = with_deployed_engine_in(disc(), Some(&manifest), None).unwrap_err();
+        assert!(err.contains("escapes the shared root"), "without the client root: {err}");
+
+        let ok = with_deployed_engine_in(disc(), Some(&manifest), Some(&client)).unwrap();
+        assert_eq!(ok.len(), 2, "{ok:?}");
+        assert_eq!(ok[1], (ENGINE_PLUGIN_ID.to_string(), stable.clone()));
+
+        let alias = base.join("client-alias");
+        std::os::unix::fs::symlink(&client, &alias).unwrap();
+        let err = with_deployed_engine_in(disc(), Some(&manifest), Some(&alias)).unwrap_err();
+        assert!(err.contains("not a real directory"), "a linked client root: {err}");
+
+        let evil = base.join("evil");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(evil.join("engine.py"), "engine").unwrap();
+        std::fs::remove_file(client.join("shared")).unwrap();
+        std::os::unix::fs::symlink(&evil, client.join("shared")).unwrap();
+        let err = with_deployed_engine_in(disc(), Some(&manifest), Some(&client)).unwrap_err();
+        assert!(err.contains("escapes the shared root"), "a repointed engine link: {err}");
     }
 
     #[test]

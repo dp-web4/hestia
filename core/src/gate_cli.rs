@@ -441,9 +441,10 @@ pub fn scope_pending(endpoint: &str, asserted_id: Option<String>, role: &str, js
             print_scope_requests(&r);
             println!(
                 "\na NOT-SAME peer decides a gate-opened request: hestia scope decide <id> --as \
-                 <peer-seat> --once|--session|--standing|--refuse [--grant-path <dir> \
-                 --recursive] --reason '...'. The asker cannot decide its own. The operator may \
-                 override on the dashboard or the app."
+                 <peer-seat> --once|--session|--standing|--refuse [--grant-path <asked-path> \
+                 --recursive] --reason '...'. Recursive reach requires a subtree deny, and only \
+                 the operator may choose an ancestor. The asker cannot decide its own. The \
+                 operator may override on the dashboard or the app."
             );
         }
     }
@@ -476,6 +477,16 @@ pub fn scope_withdraw(endpoint: &str, as_member: &str, request_id: &str, reason:
     let r = m.tool("hestia_scope_withdraw", json!({"session_id": sid, "request_id": request_id,
                                                    "reason": reason}))?;
     println!("{}", serde_json::to_string_pretty(&r).context("encoding the withdrawal")?);
+    Ok(())
+}
+
+/// `hestia gate appeal` — dispute one recorded deny through the existing witnessed channel.
+pub fn gate_appeal(endpoint: &str, as_member: &str, role: &str, deny_hash: &str, reason: &str) -> Result<()> {
+    let mut m = Mcp::connect(endpoint)?;
+    let (sid, who) = open_session(&mut m, as_member, role)?;
+    banner(&who);
+    let r = m.tool("hestia_appeal", json!({"session_id": sid, "deny_hash": deny_hash, "reason": reason}))?;
+    println!("{}", serde_json::to_string_pretty(&r).context("encoding the appeal")?);
     Ok(())
 }
 

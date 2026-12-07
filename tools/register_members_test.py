@@ -2794,6 +2794,47 @@ def test_hooks_root_must_be_absolute_and_unset_changes_nothing():
         assert _commands(cfg, "PreToolUse") == ["python3 " + str(legacy / "pre_tool_use.py")]
 
 
+def test_hooks_root_as_a_flipped_link_registers_the_stable_name_not_the_build():
+    # #1763 slice 2: the root install step makes /opt/hestia/hooks a link to hooks.builds/<build>
+    # and flips it per release. A registration that carried the resolved build directory would
+    # point at a pruned build after the next release.
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, cfg, root = _hooks_root_fixture(tmp)
+        root.rmdir()
+        build = tmp / "opt" / "hestia" / "hooks.builds" / "v0.4.0-rc.1"
+        _root_install(build, "claude-code", "pre_tool_use.py", "witness.py")
+        root.symlink_to("hooks.builds/v0.4.0-rc.1")
+        cfg.write_text("{}")
+        r = _run_rooted(tmp, plugins, root, "--member", "claude-code")
+        assert r.returncode == 0, r.stdout
+        assert _commands(cfg, "PreToolUse") == ["python3 " + str(root / "claude-code" / "pre_tool_use.py")], \
+            _commands(cfg, "PreToolUse")
+        assert "hooks.builds" not in cfg.read_text()
+
+
+def test_hooks_root_link_owned_by_the_account_or_a_writable_build_parent_is_unprotected():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        me, other = os.geteuid(), os.geteuid() + 12345
+        builds = tmp / "opt" / "hestia" / "hooks.builds"
+        dest_real = builds / "b1" / "claude-code"
+        dest_real.mkdir(parents=True)
+        gate_real = dest_real / "pre_tool_use.py"
+        gate_real.write_text("#\n")
+        root = tmp / "opt" / "hestia" / "hooks"
+        root.symlink_to("hooks.builds/b1")
+        for q in (tmp / "opt" / "hestia", builds, builds / "b1", dest_real):
+            os.chmod(q, 0o755)
+        os.chmod(gate_real, 0o644)
+        dest, gate = root / "claude-code", root / "claude-code" / "pre_tool_use.py"
+        # The link is ours (the test's uid): seen from that uid, the link itself is in reach.
+        assert str(root) in RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], me)
+        # From another account, nothing is in reach...
+        assert RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], other) == []
+        # ...until the directory the builds sit in is writable: a build can be renamed away.
+        os.chmod(builds, 0o777)
+        assert RM.hooks_root_unprotected(str(root), str(dest), [str(gate)], other) == [str(builds)]
 _ROOT_TPL_FAIL = {"hooks": {**_ROOT_TPL["hooks"],
                             "PostToolUseFailure": [{"matcher": ".*", "hooks": [{"type": "command",
               "command": "python3 @HESTIA_PLUGIN_ROOT@/claude-code/hooks/witness.py", "timeout": 10}]}]}}
@@ -2872,6 +2913,50 @@ def test_hooks_root_an_explicit_stale_target_list_still_refuses():
         assert r.returncode == 7, (r.returncode, r.stdout, r.stderr)
         assert json.loads(r.stdout)["status"] == "refused", r.stdout
         assert cfg.read_bytes() == before
+
+
+def _installer_json_reader(home: Path, expects: Path) -> list[str]:
+    """install-members.sh's OWN registration reader, run verbatim (the heredoc after `reg_out=`),
+    against a home: its `basename<TAB>path` lines."""
+    sh = (REPO / "deploy" / "install-members.sh").read_text()
+    start = sh.index("<<'PY'\n", sh.index('reg_out="$(python3 - "$expects"')) + len("<<'PY'\n")
+    src = sh[start:sh.index("\nPY\n", start)]
+    e = dict(os.environ, HOME=str(home))
+    r = subprocess.run([sys.executable, "-", str(expects)], input=src, capture_output=True, text=True, env=e)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def test_antigravity_witness_target_is_the_file_not_the_file_and_its_semicolon():
+    """#1815: antigravity's witness line is `.../witness.py; printf '%s' '{}'`. A whitespace split
+    read its target as `witness.py;`, so the plan named a file that never exists, install-members.sh
+    keyed it under a basename no member file has, and the witness stayed PENDING on every deploy
+    while the deploy summary said hooks=ok. Plan, register, and the installer's reader must all
+    name `witness.py`."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = _plugins(tmp, members=("antigravity",))
+        (tmp / ".gemini" / "config").mkdir(parents=True)
+        r = _run(tmp, plugins, "--member", "antigravity", "--plan")
+        assert r.returncode == 0, r.stdout + r.stderr
+        rows = [ln.split("\t") for ln in r.stdout.splitlines() if ln.strip() and "\t" in ln]
+        assert sorted(b for _, b, _ in rows) == ["pre_tool_use.py", "witness.py"], rows
+        assert not any(t.endswith((";", "&", "|")) for _, _, t in rows), rows
+        for _, b, t in rows:
+            assert os.path.basename(t) == b, rows
+            Path(t).parent.mkdir(parents=True, exist_ok=True)
+            Path(t).write_text(f"# installed {b}\n")
+        r = _run(tmp, plugins, "--member", "antigravity")
+        assert r.returncode == 0, (r.returncode, r.stdout)
+        assert "PENDING" not in r.stdout, r.stdout
+        cfg = json.loads((tmp / ".gemini" / "config" / "hooks.json").read_text())
+        post = [h["command"] for g in cfg["hooks"]["PostToolUse"] for h in g["hooks"]]
+        assert len(post) == 1 and "/witness.py;" in post[0], post
+        # the installer's reader, which refreshes a REGISTERED hook's file, must read the same name
+        seen = dict(ln.split("\t") for ln in _installer_json_reader(tmp, plugins / "antigravity" / "expects.json"))
+        assert set(seen) == {"pre_tool_use.py", "witness.py"}, seen
+        assert seen["witness.py"] == dict((b, t) for _, b, t in rows)["witness.py"], seen
+
 
 TESTS = [
     test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes,
@@ -2957,11 +3042,16 @@ TESTS = [
     test_hooks_root_leaves_a_foreign_gate_line_foreign,
     test_hooks_root_removal_takes_out_a_legacy_line_even_under_an_unprotected_root,
     test_hooks_root_must_be_absolute_and_unset_changes_nothing,
+    test_hooks_root_as_a_flipped_link_registers_the_stable_name_not_the_build,
+    test_hooks_root_link_owned_by_the_account_or_a_writable_build_parent_is_unprotected,
     test_hooks_root_first_migration_registers_every_required_witness,
     test_hooks_root_a_genuinely_foreign_witness_still_leaves_the_failure_gap_visible,
     test_hooks_root_default_removal_takes_the_registered_legacy_lines,
     test_hooks_root_an_explicit_stale_target_list_still_refuses,
+    test_antigravity_witness_target_is_the_file_not_the_file_and_its_semicolon,
 ]
+
+
 
 if __name__ == "__main__":
     # the explicit list is compared against what the module defines, so a test added and not listed is

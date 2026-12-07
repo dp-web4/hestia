@@ -190,7 +190,12 @@ def hooks_root_value(env=None):
         return None
     if not os.path.isabs(raw):
         raise Unrendered(f"HESTIA_HOOKS_ROOT is {raw!r}; it must be an absolute path")
-    path = os.path.realpath(raw)
+    # NOT realpath (#1763 slice 2): in the system layout the root is a link the root install step
+    # flips per release (/opt/hestia/hooks -> hooks.builds/<build>). Resolving it here would pin
+    # every registration to one build's directory, and the next release would leave them pointing
+    # at a pruned one. The stable name is what a registration carries; what it resolves to is
+    # still checked, in `hooks_root_unprotected`.
+    path = os.path.normpath(raw)
     if not _SAFE_PATH.match(path):
         raise Unrendered(f"HESTIA_HOOKS_ROOT resolves to {path!r}, which carries characters this "
                          "registrar will not write onto a shell command line (allowed: letters, "
@@ -202,6 +207,9 @@ def _account_can_modify(path: str, account_uid: int) -> bool:
     """Can the member's account change `path`? By ownership and mode bits: it owns it, or the path
     is group- or other-writable, or (when this process IS that account) the kernel says it may
     write. ACLs granted to OTHER accounts are not read here; the root-run install owns that."""
+    # A link the account owns is one it can repoint (#1763 slice 2: the root may be a link).
+    if os.path.islink(path) and os.lstat(path).st_uid == account_uid:
+        return True
     st = os.stat(path)
     if st.st_uid == account_uid or st.st_mode & 0o022:
         return True
@@ -214,7 +222,10 @@ def hooks_root_unprotected(root: str, dest: str, targets, account_uid: int) -> l
     write is one it can rename a gate out of, so each ancestor counts, not only the file.
     When a path does not exist yet, its nearest existing ancestor answers for it: whoever can
     write there can create it."""
-    want = [os.path.dirname(root), root, dest, *[t for t in targets if t]]
+    real = os.path.realpath(root)
+    # The root may be a link (slice 2 flips it per release): the link, the directory it holds and
+    # the directory THAT sits in all count, since writing any of them redirects every gate.
+    want = [os.path.dirname(root), root, os.path.dirname(real), real, dest, *[t for t in targets if t]]
     probe = []
     for p in want:
         q = p
@@ -274,19 +285,26 @@ def render_command(cmd: str, member: str, dest: str, env=None, *, default_role=N
     return cmd
 
 
+#: Shell separators that can be written flush against a path: `witness.py; printf '{}'`.
+#: A whitespace split leaves them ON the token (#1815): antigravity's witness line made the
+#: target `witness.py;`, a file that never exists, so the witness was planned under one name,
+#: installed under none, and PENDING on every deploy. install-members.sh's reader strips the
+#: same set; the two must agree or a registered hook's file is never refreshed.
+_SHELL_TAIL = ";&|"
+
+
 def target_basename(cmd: str) -> str | None:
     """The installer's rule: the target is the token that is an absolute path."""
-    for tok in cmd.split():
-        if tok.startswith("/"):
-            return os.path.basename(tok)
-    return None
+    p = target_path(cmd)
+    return os.path.basename(p) if p else None
 
 
 def target_path(cmd: str) -> str | None:
-    """The installer's rule, the whole path: the first token that is an absolute path."""
+    """The installer's rule, the whole path: the first token that is an absolute path, with any
+    shell separator written flush against it (`/x/witness.py;`) dropped."""
     for tok in cmd.split():
         if tok.startswith("/"):
-            return tok
+            return tok.rstrip(_SHELL_TAIL)
     return None
 
 

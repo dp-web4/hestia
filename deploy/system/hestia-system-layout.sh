@@ -164,6 +164,11 @@ step "mkdir $C/shared.builds" install -d -m 0755 "$C/shared.builds"
 if [ -d "$FROM/shared.builds" ]; then
   step "copy shared.builds" sh -c 'cp -a "$1/shared.builds/." "$2/shared.builds/"' sh "$FROM" "$C"
 fi
+# The copy carries the operator's modes (a 0775 store under umask 0002), and the root install step
+# refuses a store anyone but root can write (Nova's re-review of #1788). The copied engine trees
+# lose group/other write too, for the gates that read them until the first release replaces them.
+step "shared.builds/ is 0755, nothing in it group- or world-writable (the copy carries the old mode)" \
+  sh -c 'chmod 0755 "$1/shared.builds" && chmod -R go-w "$1/shared.builds"' sh "$C"
 if [ -L "$FROM/shared" ]; then
   # Keep the deploy's structure: `shared` is a link to one build. Re-point it inside the client
   # tree when it pointed inside the old home; otherwise copy what it resolves to.
@@ -238,7 +243,8 @@ NOT DONE by this script. The cutover, in order, is the operator's:
 The way back: stop the system unit, --untombstone, restore the vault's HESTIA_HOME, start the user unit.
 TWO SECRETS WERE COPIED and are now in two places until step h:
   .passphrase   the vault's unlock. Step h tombstones the old home's copy.
-  operator.key  the daemon verifies delegations against it; the operator's tools and the dashboard
+  operator.key  the daemon signs dashboard delegation grants with it (verifying needs only the
+                law's public keys since #1763 slice 4a); the operator's tools and the dashboard
                 sign-in read it from $FROM. It stays in both places after step h. No weaker than one
-                uid holding both, and not the end state (#1763, slice 4).
+                uid holding both, and not the end state (#1763, slice 4b).
 EOF

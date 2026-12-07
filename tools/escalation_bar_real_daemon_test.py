@@ -143,10 +143,14 @@ def test_every_seat_records_two_factors_for_its_own_entry_whatever_the_spelling(
             os.makedirs(dest, exist_ok=True)
             want = os.path.realpath(target)
             long_src = "/tmp/" + "s" * 230 + "/staged/x.py"
+            # sb.run launches in fx.repo. Antigravity requires the shell's initial directory
+            # in its event even when the command later changes it; keep the other harnesses'
+            # missing-event-cwd coverage. Ambiguous-directory refusals have separate tests.
+            shell_cwd = fx.repo if seat == "antigravity" else None
             forms = [
                 ("relative-write", "Write", {"file_path": base, "content": "x"}, dest),
-                ("cd-then-touch", "Bash", {"command": f"cd {dest} && touch {base}"}, None),
-                ("summary-cut", "Bash", {"command": f"cp {long_src} {dest}/{base}"}, None),
+                ("cd-then-touch", "Bash", {"command": f"cd {dest} && touch {base}"}, shell_cwd),
+                ("summary-cut", "Bash", {"command": f"cp {long_src} {dest}/{base}"}, shell_cwd),
             ]
             for n, (label, tool, ti, cwd) in enumerate(forms, start=60):
                 # The directory in each harness's OWN shape (sb.native): a top-level `cwd` for most,
