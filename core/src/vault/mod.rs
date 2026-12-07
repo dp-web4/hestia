@@ -183,7 +183,7 @@ impl Vault {
     }
 
     /// Replace or add SEVERAL entries in one vault-file replacement.
-    /// A failed save restores the in-memory entries; a post-rename failure can leave disk changed.
+    /// A failed save restores the in-memory entries; crash and ambiguous storage outcomes still require reconciliation.
     pub fn upsert_many(&mut self, entries: &[VaultEntry]) -> Result<()> {
         let snapshot = self.data.entries.clone();
         for entry in entries {
@@ -246,8 +246,8 @@ impl Vault {
         Ok(())
     }
 
-    /// Keep a rejected policy edit out of later saves. A save error can still
-    /// have an unknown disk outcome if storage failed after its rename.
+    /// Keep a rejected policy edit out of later saves. Crash and ambiguous
+    /// storage outcomes still require reconciliation.
     fn edit_policy<T>(&mut self, edit: impl FnOnce(&mut VaultPolicyState) -> T) -> Result<T> {
         let before = self.data.policy.clone();
         let value = edit(&mut self.data.policy);
@@ -443,8 +443,8 @@ impl Vault {
     ///
     /// The vault file is written whole, so staging every document and saving once avoids a
     /// partial document set. On an error the in-memory index is rolled back to its snapshot,
-    /// preventing a rejected mutation from riding on a later save. This does not prove disk
-    /// was unchanged: storage may report an error after rename, which requires reconciliation.
+    /// preventing a rejected mutation from riding on a later save. Crash and ambiguous
+    /// storage acknowledgements still require reconciliation.
     pub fn put_documents(&mut self, namespace: &str, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let snapshot = self.data.documents.clone();
         for (name, bytes) in entries {
@@ -462,8 +462,8 @@ impl Vault {
     }
 
     /// Remove SEVERAL documents as ONE commit — the inverse of [`put_documents`](Self::put_documents),
-    /// with the same in-memory rollback on a failed save. The disk outcome may still be unknown
-    /// if a failure follows rename. Absent names are no-ops. Used to undo a seed whose record failed.
+    /// with the same in-memory rollback on a failed save. Crash and ambiguous storage outcomes
+    /// still require reconciliation. Absent names are no-ops. Used to undo a seed whose record failed.
     pub fn remove_documents(&mut self, namespace: &str, names: &[String]) -> Result<()> {
         let snapshot = self.data.documents.clone();
         self.data

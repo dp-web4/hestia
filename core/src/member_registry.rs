@@ -304,8 +304,8 @@ fn registry_from_persisted(persisted: Vec<PersistedMember>) -> MemberRegistry {
 }
 
 /// Write a whole validated roster without retaining a failed pre-save mutation
-/// in the vault's in-memory document index. Errors after replacement remain
-/// ambiguous and require caller-side reconciliation.
+/// in the vault's in-memory document index. Crash and ambiguous storage outcomes
+/// require caller-side reconciliation.
 fn save_persisted_members(vault: &mut crate::vault::Vault, rows: &[PersistedMember]) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec_pretty(rows)?;
     vault.put_documents(MEMBERS_NAMESPACE, &[(MEMBERS_DOC.to_string(), bytes)])?;

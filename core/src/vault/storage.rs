@@ -45,6 +45,7 @@ pub(crate) fn fail_next_save_before_rename() {
     FAIL_BEFORE_RENAME.with(|flag| flag.set(true));
 }
 
+/// Simulate an acknowledgement whose publication outcome is uncertain.
 #[cfg(test)]
 pub(crate) fn fail_next_save_after_rename() {
     FAIL_AFTER_RENAME.with(|flag| flag.set(true));
