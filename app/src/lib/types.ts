@@ -159,8 +159,10 @@ export interface PendingScopeRequest {
   /** Caller-asserted, not authenticated — the same caveat as an escalation's asker. */
   claimed_by: string;
   role: string;
-  /** Exactly one path. Recursion is the operator's choice at decide time, never the asker's. */
+  /** One root path; `recursive` says whether the member asked for its subtree too. */
   path: string;
+  /** The requested reach. The decider may honor it or explicitly narrow it to exact. */
+  recursive?: boolean;
   /** The asker's own words. Shown whole: truncation is how a request gets ruled on its summary. */
   reason: string;
   requested_at: number;
@@ -222,6 +224,12 @@ export interface PendingEscalation {
    * on this string and it is not proof of who asked.
    */
   claimed_by: string;
+  /**
+   * The daemon's recorded attribution, not harness authentication. `session` means the ask
+   * resolved to a live session's member binding; `asserted` means no such binding was presented.
+   * Absent on older daemon rows, which the UI must render as unknown rather than infer either way.
+   */
+  asker_basis?: "session" | "asserted" | null;
   role: string;
   tool_name: string;
   marker: string;
@@ -433,6 +441,8 @@ export type GateVerdict = (
   | { status: "unratified"; path: string }
   | { status: "unreadable"; path: string; error: string }
 ) & {
+  /** Discovery fills this even when the verdict variant carries no expectation. */
+  plugin_id?: string;
   /** false = an expectation for a path no gate is wired at any more (offered for forget). */
   discovered?: boolean;
   /** Current bytes vs the deploy record. */

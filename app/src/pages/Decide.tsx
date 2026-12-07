@@ -36,6 +36,16 @@ function age(secs: number): string {
   return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
 }
 
+function AskerAttribution({ basis }: { basis?: "session" | "asserted" | null }) {
+  if (basis === "session") {
+    return <span className="muted">(session-attributed; harness identity not independently observed)</span>;
+  }
+  if (basis === "asserted") {
+    return <strong>(UNVERIFIED: caller-asserted; no live session attribution)</strong>;
+  }
+  return <strong>(UNVERIFIED: no asker attribution recorded)</strong>;
+}
+
 function EscalationCard({
   esc,
   signedIn,
@@ -81,9 +91,8 @@ function EscalationCard({
 
       <dl className="kv">
         <dt>asked by</dt>
-        {/* Caller-asserted, not authenticated (HST-005). Say so where it is read. */}
         <dd>
-          {esc.claimed_by} <span className="muted">(claimed, not proved)</span>
+          {esc.claimed_by} <AskerAttribution basis={esc.asker_basis} />
           {esc.role ? ` · ${esc.role}` : ""}
         </dd>
         <dt>stated reason</dt>
@@ -215,11 +224,11 @@ function ScopeRequestCard({
       <dl className="kv">
         <dt>asked by</dt>
         <dd>
-          {req.claimed_by} <span className="muted">(claimed, not proved)</span>
+          {req.claimed_by} <AskerAttribution basis={req.asker_basis} />
           {req.role ? ` · ${req.role}` : ""}
         </dd>
         <dt>path</dt>
-        {/* Exactly one path. The asker cannot request recursion; only the ruler can grant it.
+        {/* One root path. The member may ask for its subtree; the ruler honors or narrows that.
             An act the gate could not enumerate names no path (dp, 2026-10-10). */}
         {!scopeEnumerable(req) ? (
           <dd data-scope-once-only>
@@ -269,6 +278,12 @@ function ScopeRequestCard({
             <dt>their reason</dt>
             {/* Whole: truncating the asker's words is how a request gets ruled on its summary. */}
             <dd className="pre">{req.reason || <span className="muted">— none given —</span>}</dd>
+            {req.recursive && (
+              <>
+                <dt>reach</dt>
+                <dd>member asks for this path and below</dd>
+              </>
+            )}
           </>
         )}
       </dl>
