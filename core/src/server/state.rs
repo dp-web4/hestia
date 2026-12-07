@@ -2691,10 +2691,10 @@ impl ServerState {
         let journal: serde_json::Value = serde_json::from_slice(bytes)?;
         anyhow::ensure!(journal["journal_version"] == 1, "unsupported lifecycle journal version");
         anyhow::ensure!(journal["committed"] == true, "lifecycle journal is not committed");
-        anyhow::ensure!(journal["intentEntryHash"] == intent_hash, "lifecycle journal intent mismatch");
+        anyhow::ensure!(journal["intentEntryHash"] == intent_hash.as_str(), "lifecycle journal intent mismatch");
         anyhow::ensure!(journal["operation"] == operation, "lifecycle journal operation mismatch");
         let terminal = journal["terminal_record"].clone();
-        anyhow::ensure!(terminal["intent"] == intent_hash, "terminal record intent mismatch");
+        anyhow::ensure!(terminal["intent"] == intent_hash.as_str(), "terminal record intent mismatch");
         anyhow::ensure!(
             terminal["plugin_id"] == intent.event_data["plugin_id"],
             "terminal record member mismatch"
