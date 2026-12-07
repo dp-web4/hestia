@@ -146,7 +146,11 @@ function MemberLifecycle({
   const [confirm, setConfirm] = useState(false);
   const latestInventoryGeneration = useRef(inventoryGeneration);
   latestInventoryGeneration.current = inventoryGeneration;
-  const question = answer?.question ?? null;
+  const question = answer
+    && answer.retirementGeneration === retirementGeneration
+    && answer.standingGeneration === standingGeneration
+    ? answer.question
+    : null;
 
   const act = async () => {
     if (!inventoryFresh) return;

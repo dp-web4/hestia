@@ -402,14 +402,14 @@ describe("Agents", () => {
       expect(await screen.findByText(/Retired on this seat/)).toBeTruthy();
     });
 
-    it("keeps the rendered generations through confirmation and refresh", async () => {
+    it("keeps confirmation through refresh while the rendered generations are unchanged", async () => {
       operatorStatus.mockResolvedValue(signedIn);
       agentsInventory.mockResolvedValue(inventory([claude]));
       getDashboard.mockReset();
       getDashboard.mockResolvedValueOnce({
         retired: [], members: ["caude-code"], trust: [], retirement_generation: 7, standing_generation: 11,
       }).mockResolvedValue({
-        retired: [], members: ["caude-code"], trust: [], retirement_generation: 8, standing_generation: 12,
+        retired: [], members: ["caude-code"], trust: [], retirement_generation: 7, standing_generation: 11,
       });
       retireAgent.mockReset();
       retireAgent.mockResolvedValueOnce({
@@ -434,6 +434,40 @@ describe("Agents", () => {
         expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo", "issue 123", true, 7, 11),
       );
       expect(await screen.findByText(/Retired on this seat/)).toBeTruthy();
+    });
+
+    it("drops a ticked confirmation when refresh changes the rendered generations", async () => {
+      operatorStatus.mockResolvedValue(signedIn);
+      agentsInventory.mockResolvedValue(inventory([claude]));
+      getDashboard.mockReset();
+      getDashboard.mockResolvedValueOnce({
+        retired: [], members: ["caude-code"], trust: [], retirement_generation: 7, standing_generation: 11,
+      }).mockResolvedValue({
+        retired: [], members: ["caude-code"], trust: [], retirement_generation: 8, standing_generation: 12,
+      });
+      retireAgent.mockReset();
+      retireAgent.mockResolvedValueOnce({
+        outcome: "needs_confirmation", detail: "first live-member question", acts_recently: 12, unmeasurable: false, window_hours: 24,
+      }).mockResolvedValueOnce({
+        outcome: "needs_confirmation", detail: "fresh live-member question", acts_recently: 12, unmeasurable: false, window_hours: 24,
+      });
+      render(<Agents />);
+      const button = await screen.findByRole("button", { name: "Retire" }) as HTMLButtonElement;
+      const [reason, ref] = screen.getAllByRole("textbox") as HTMLInputElement[];
+      fireEvent.change(reason, { target: { value: "typo" } });
+      fireEvent.change(ref, { target: { value: "issue 123" } });
+      fireEvent.click(button);
+      fireEvent.click(await screen.findByRole("checkbox"));
+      expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo", "issue 123", false, 7, 11);
+      fireEvent.focus(window);
+      await waitFor(() => expect(getDashboard).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.queryByRole("checkbox")).toBeNull());
+      expect(reason.value).toBe("typo");
+      expect(ref.value).toBe("issue 123");
+      fireEvent.click(button);
+      expect(await screen.findByText("fresh live-member question")).toBeTruthy();
+      expect(retireAgent).toHaveBeenLastCalledWith("caude-code", "typo", "issue 123", false, 8, 12);
+      expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
     });
 
     it("ignores a live-member refusal returned after a refresh began", async () => {
