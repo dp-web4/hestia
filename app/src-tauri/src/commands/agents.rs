@@ -140,10 +140,14 @@ pub async fn retire_agent(
     if let Some(already) = already_retired(&snap, &id) {
         return Ok(already);
     }
+    let expected_retirement_generation = snap.get("retirement_generation").and_then(|v| v.as_u64());
+    let expected_standing_generation = snap.get("standing_generation").and_then(|v| v.as_u64());
     let body = serde_json::json!({
         "reason": reason,
         "ref": evidence_ref,
         "confirm_active": confirm_active.unwrap_or(false),
+        "expected_retirement_generation": expected_retirement_generation,
+        "expected_standing_generation": expected_standing_generation,
     });
     let (status, value) =
         daemon::request_status(&state, reqwest::Method::POST, &format!("/api/agents/{id}/retire-if-unretired"), Some(body))

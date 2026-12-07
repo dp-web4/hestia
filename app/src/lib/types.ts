@@ -143,6 +143,8 @@ export interface DashboardSnapshot {
    * make "show retired" impossible and would hide a retired id that is still acting.
    */
   retired?: string[];
+  /** The retirement store's generation; binds a conditional retirement to this view. */
+  retirement_generation?: number;
   /** Every member id this seat has recorded (the registry), acted or not (#1141). */
   members?: string[];
   /** MRH grants in force — BOTH lifetimes, each row saying which. */

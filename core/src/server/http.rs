@@ -8079,7 +8079,9 @@ async fn agent_retire(
 
 /// Conditional route for views which showed an unretired member. A distinct
 /// route makes an older daemon refuse the request instead of ignoring a new
-/// field and silently performing an unconditional retirement.
+/// field and silently performing an unconditional retirement. Optional
+/// expected_retirement_generation and expected_standing_generation bind that view:
+/// a generation mismatch is refused under the state lock before any intent is written.
 async fn agent_retire_if_unretired(
     State(state): State<SharedState>,
     gate: Option<axum::Extension<super::operator_auth::GateWitness>>,
@@ -8110,10 +8112,32 @@ async fn agent_retire_inner(
         );
     }
     let confirm_active = body.get("confirm_active").and_then(|v| v.as_bool()).unwrap_or(false);
+    let expected_retirement_generation = body.get("expected_retirement_generation").and_then(|v| v.as_u64());
+    let expected_standing_generation = body.get("expected_standing_generation").and_then(|v| v.as_u64());
     let mut s = state.lock().await;
 
     // Bind the precondition and the retirement commit under the same lock.
     // A conflict writes neither an intent nor a replacement tombstone.
+    if require_unretired {
+        if let Some(expected) = expected_retirement_generation {
+            if expected != s.retired_members.generation {
+                return (StatusCode::CONFLICT, Json(serde_json::json!({
+                    "error": "the retirement view changed since it was read; no retirement was written",
+                    "code": "stale_retirement_view",
+                    "current_retirement_generation": s.retired_members.generation,
+                })));
+            }
+        }
+        if let Some(expected) = expected_standing_generation {
+            if expected != s.standing_scope.generation {
+                return (StatusCode::CONFLICT, Json(serde_json::json!({
+                    "error": "the authority view changed since it was read; no retirement was written",
+                    "code": "stale_authority_view",
+                    "current_standing_generation": s.standing_scope.generation,
+                })));
+            }
+        }
+    }
     if require_unretired && s.retired_members.is_retired(&plugin_id) {
         return (StatusCode::CONFLICT, Json(serde_json::json!({
             "error": "the member was already retired; no retirement was written",
@@ -8148,6 +8172,8 @@ async fn agent_retire_inner(
         "acts_measurable": measured.is_ok(),
         "window_hours": RETIRE_ACTIVE_WINDOW_HOURS,
         "confirmed_active": confirm_active,
+        "expected_retirement_generation": expected_retirement_generation,
+        "expected_standing_generation": expected_standing_generation,
         "retired_by": retired_by,
         "scope": "this seat only — a retirement is not published to the hub and does not reach \
                   another seat's registry",
@@ -11613,6 +11639,71 @@ mod disposition_tests {
         let s = state.lock().await;
         assert_eq!(s.retired_members.get("old-id").unwrap(), &old_record);
         assert_eq!(s.retired_members.generation, old_generation);
+        assert_eq!(s.recent_chain(100).len(), old_chain, "conflict writes no intent");
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_accepts_an_unchanged_view() {
+        let (_dir, state) = test_state().await;
+        let (retirement_generation, standing_generation) = {
+            let s = state.lock().await;
+            (s.retired_members.generation, s.standing_scope.generation)
+        };
+        let (status, _) = retire_if_unretired(&state, "old-id", serde_json::json!({
+            "reason":"current", "ref":"r1", "expected_retirement_generation": retirement_generation,
+            "expected_standing_generation": standing_generation
+        })).await;
+        assert_eq!(status, StatusCode::OK, "the repair must not refuse every current view");
+        assert!(state.lock().await.retired_members.is_retired("old-id"));
+        let s = state.lock().await;
+        let intent = s.recent_chain(10).into_iter()
+            .find(|e| e.event_type == "member_retire_intent")
+            .expect("the accepted view is witnessed");
+        assert_eq!(intent.event_data["expected_retirement_generation"], retirement_generation);
+        assert_eq!(intent.event_data["expected_standing_generation"], standing_generation);
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_rejects_stale_view_after_retire_reinstate_aba() {
+        let (_dir, state) = test_state().await;
+        let observed_generation = state.lock().await.retired_members.generation;
+        let (status, _) = retire(&state, "old-id", serde_json::json!({"reason":"first", "ref":"r1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = reinstate(&state, "old-id", serde_json::json!({"reason":"reverse"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let old_chain = {
+            let s = state.lock().await;
+            assert!(!s.retired_members.is_retired("old-id"));
+            assert_ne!(s.retired_members.generation, observed_generation);
+            s.recent_chain(100).len()
+        };
+        let (status, body) = retire_if_unretired(&state, "old-id", serde_json::json!({
+            "reason":"stale", "ref":"r2", "expected_retirement_generation": observed_generation
+        })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a stale view must not retire after ABA");
+        assert_eq!(body["code"], "stale_retirement_view");
+        assert!(!state.lock().await.retired_members.is_retired("old-id"));
+        assert_eq!(state.lock().await.recent_chain(100).len(), old_chain, "conflict writes no intent");
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_rejects_stale_view_after_grant_change() {
+        let (_dir, state) = test_state().await;
+        let observed_generation = state.lock().await.standing_scope.generation;
+        seed_grant(&state, "old-id", "/fixture/reach", false).await;
+        let old_chain = {
+            let s = state.lock().await;
+            assert_ne!(s.standing_scope.generation, observed_generation);
+            s.recent_chain(100).len()
+        };
+        let (status, body) = retire_if_unretired(&state, "old-id", serde_json::json!({
+            "reason":"stale", "ref":"r2", "expected_standing_generation": observed_generation
+        })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "new authority must invalidate the view");
+        assert_eq!(body["code"], "stale_authority_view");
+        let s = state.lock().await;
+        assert!(!s.retired_members.is_retired("old-id"));
+        assert!(s.standing_scope.grants.iter().any(|g| g.member == "old-id" && g.path == "/fixture/reach"));
         assert_eq!(s.recent_chain(100).len(), old_chain, "conflict writes no intent");
     }
 
