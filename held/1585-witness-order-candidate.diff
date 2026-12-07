@@ -1,0 +1,74 @@
+--- a/plugins/_shared/hestia_single_gate.py
++++ b/plugins/_shared/hestia_single_gate.py
+@@ -1112,7 +1112,6 @@
+             "gate_self_access", marker, ev.tool, cv.rule, plugin_id=prof.member_id,
+             role=_role(inv), gate_path=prof.gate_path or "",
+             client_name=_client_name(prof), host_session_id=ev.session_id,
+-<<<<<<< HEAD
+             deadline=inv.phase_deadline)
+         if isinstance(receipt, str) and receipt:
+             deny_hash = receipt
+@@ -1142,7 +1141,7 @@
+                 # cut a filename out (or withhold the whole command); these are carried
+                 # independently of it. An unenumerable write set is said as such, and priced highest.
+                 resolved_targets=write_set[0], resolved_targets_complete=write_set[1],
+-                answers_deny=deny_hash)
++                answers_deny=deny_hash, refusal_rule=cv.rule)
+             if claimed is _LATE:
+                 # Unknown, not "nothing happened": the daemon may have opened or matched an
+                 # escalation after the bound (#1166). Re-issuing the identical act is safe.
+@@ -1151,29 +1150,6 @@
+             verdict, detail, esc_id, how = claimed
+         except Exception:  # noqa: BLE001 — every failure is a refusal
+             verdict, detail, esc_id, how = "unreachable", "no answer from the daemon — refused", None, None
+-=======
+-            invocation_key=inv.key,
+-            # THIS module stops a superseded invocation in every rollout mode (step 5), so it
+-            # may make the declaration that lets the daemon reclaim a lost answer (#1169).
+-            supersession=mechanism.SUPERSESSION_HARD_STOP,
+-            deadline=inv.phase_deadline,
+-            # THE ACT'S RESOLVED TARGETS (#810; recut of #812, kimi-code): EVERY write-position
+-            # path the closure resolved, not only the one `cv` reports — each with its other
+-            # spellings and the LOCATION it lands at (#1247). The daemon prices the bar over the marker, the act and all of
+-            # them, highest wins — `inv.attempted` is a bounded, self-censoring summary that can
+-            # cut a filename out (or withhold the whole command); these are carried
+-            # independently of it. An unenumerable write set is said as such, and priced highest.
+-            resolved_targets=write_set[0], resolved_targets_complete=write_set[1],
+-            refusal_rule=cv.rule)
+-        if claimed is _LATE:
+-            # Unknown, not "nothing happened": the daemon may have opened or matched an
+-            # escalation after the bound (#1166). Re-issuing the identical act is safe.
+-            claimed = ("unknown", "OUTCOME UNKNOWN — the claim did not answer inside the gate's "
+-                       "deadline; re-issuing this identical act is safe", None, None)
+-        verdict, detail, esc_id, how = claimed
+-    except Exception:  # noqa: BLE001 — every failure is a refusal
+-        verdict, detail, esc_id, how = "unreachable", "no answer from the daemon — refused", None, None
+->>>>>>> origin/main
+     if verdict == "approved":
+         # Approval lifts the closure bar for THIS call only; ordinary law still runs below.
+         inv.notices.append(f"hestia: gate write APPROVED — {detail}")
+--- a/plugins/_shared/hestia_gate_mechanism.py
++++ b/plugins/_shared/hestia_gate_mechanism.py
+@@ -1666,11 +1666,7 @@
+ def claim_self_write(marker, tool_name, attempted, *,
+                      plugin_id, role, client_name, host_session_id=None, invocation_key=None,
+                      supersession=None, deadline=None, resolved_targets=None,
+-<<<<<<< HEAD
+-                     resolved_targets_complete=True, answers_deny=None):
+-=======
+-                     resolved_targets_complete=True, refusal_rule=None):
+->>>>>>> origin/main
++                     resolved_targets_complete=True, refusal_rule=None, answers_deny=None):
+     """Ask ONCE whether a human has already approved this exact (member, marker) write.
+     Returns (verdict, detail, escalation_id, how_to_decide); only 'approved' permits.
+ 
+@@ -1693,7 +1689,8 @@
+     `resolved_targets_for_claim`). `resolved_targets_complete=False` says the gate could not
+     enumerate the write set; the daemon then prices the highest bar. Not part of the request
+     key: they are derived from the same act. Old daemons ignore the key; callers that omit
+-    it price exactly as before. `answers_deny` is the already-committed deny receipt (#537)."""
++    it price exactly as before. `answers_deny` is the committed gate_self_access receipt (#537);
++    `refusal_rule` names the classifier rule on the daemon's deliberate refusal record (#608)."""
+     claim_args = {
+         "plugin_id": plugin_id,
+         "role": role,
