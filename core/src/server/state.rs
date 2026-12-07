@@ -2527,7 +2527,7 @@ impl ServerState {
         &mut self,
         member: &str,
         retiring: bool,
-        scope: crate::server::standing_scope::StandingScopeStore,
+        mut scope: crate::server::standing_scope::StandingScopeStore,
         retired: crate::server::retirement::RetirementStore,
         reason: &str,
         error: anyhow::Error,
