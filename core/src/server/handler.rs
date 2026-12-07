@@ -502,7 +502,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_request_scope",
-            "Ask for read access to ONE path outside your granted MRH. Requires an absolute path and a stated reason — the decider has only that sentence to rule on. recursive=true asks for the subtree too; the decider may honor that or narrow it to exact only when exact reach would authorize the refused act. A member-filed ask goes to the operator. A dispatcher filing after a deny may also pass origin=dispatcher_after_deny and deny_witness=<chain hash>; the daemon promotes that ask to the NOT-SAME peer tier only when the live session, member, enforced mrh deny, recorded act and exact-or-parent path all check out, and advertises this as supports=[request_origin] on hestia_scope_status. A policy deny carries no complete-act authorization digest, so these asks accept session/standing grants or refusal, never an unspendable one-time approval. DIFFERENT CHANNEL FROM hestia_appeal, on purpose: an appeal asks whether a deny was WRONG and yields a verdict on conduct; this accepts the deny and asks for reach. An upheld appeal grants no access, and a granted request repairs no score. Any grant is MEMORY-ONLY and dies with the daemon — it never edits your identity file. Returns pending and permits nothing; no answer within the window is a refusal, not a retry",
+            "Ask for read access to ONE path outside your granted MRH. Requires an absolute path and a stated reason — the decider has only that sentence to rule on. recursive=true asks for the subtree too; the decider may honor that or narrow it to exact only when exact reach would authorize the refused act. A member-filed ask goes to the operator. A dispatcher filing after a deny may also pass origin=dispatcher_after_deny and deny_witness=<chain hash>; the daemon promotes that ask to the NOT-SAME peer tier only when the live session, member, enforced mrh deny, recorded act and path all check out (the exact target, or its parent for a glob deny), and advertises this as supports=[request_origin] on hestia_scope_status. A policy deny carries no complete-act authorization digest, so these asks accept session/standing grants or refusal, never an unspendable one-time approval. DIFFERENT CHANNEL FROM hestia_appeal, on purpose: an appeal asks whether a deny was WRONG and yields a verdict on conduct; this accepts the deny and asks for reach. An upheld appeal grants no access, and a granted request repairs no score. Any grant is MEMORY-ONLY and dies with the daemon — it never edits your identity file. Returns pending and permits nothing; no answer within the window is a refusal, not a retry",
         ),
         t(
             "hestia_scope_status",
@@ -31205,9 +31205,9 @@ fn dispatcher_origin(
         .parent()
         .map(|p| super::state::normalize_scope_path(&p.to_string_lossy()));
     // A home-root ask needs evidence that the root is the member's home, not merely an ancestor
-    // the caller named. Neither this request nor the deny row carries that fact, so only the two
-    // containment shapes that need no such inference are promoted here.
-    if path != target && parent.as_deref() != Some(path) {
+    // the caller named. An exact file ask is covered by its own deny; a parent ask is covered only
+    // when the deny was for the whole glob, since an exact parent grant cannot authorize a file.
+    if path != target && !(subtree && parent.as_deref() == Some(path)) {
         return None;
     }
     let tool = d.get("tool_name").and_then(Value::as_str).unwrap_or("unknown");
@@ -35926,7 +35926,7 @@ mod dispatcher_origin_tests {
     }
 
     #[tokio::test]
-    async fn a_proven_dispatcher_deny_is_peer_decidable_in_both_directions() {
+    async fn a_proven_dispatcher_deny_supports_an_exact_peer_grant() {
         let (_dir, state) = test_state().await;
         let asker = connect(&state, "kimi-code").await;
         let peer = connect(&state, "codex").await;
@@ -35991,32 +35991,6 @@ mod dispatcher_origin_tests {
             assert!(!allowed.contains(&"once"));
             assert!(allowed.contains(&"session") && allowed.contains(&"standing"));
         }
-
-        // The parent ask needs its own witnessed deny: the first one is spent (one deny backs
-        // one ask), and reusing it here would be a second, wider ruling on the same evidence.
-        let reused = request(&state, Some(&asker), &target,
-                             Some("dispatcher_after_deny"), Some(&deny.hash)).await;
-        assert_eq!(reused["origin"], "member_request", "{reused}");
-        let sibling_deny = deny_for(&state, "kimi-code", &sibling, "mrh.path").await;
-        let parent = request(&state, Some(&asker), &target,
-                             Some("dispatcher_after_deny"), Some(&sibling_deny.hash)).await;
-        assert_eq!(parent["origin"], "dispatcher_after_deny", "{parent}");
-        let parent_id = parent["request_id"].as_str().unwrap().to_string();
-        let unbound = tool_scope_peer_decide(&state, &json!({
-            "request_id": parent_id, "session_id": peer,
-            "decision": "once", "reason": "a display act is not an authorization digest",
-        }))
-        .await
-        .unwrap();
-        assert_eq!(unbound["_hestia_error"]["code"], "hestia.scope_peer_decide_refused", "{unbound}");
-        let refused = tool_scope_peer_decide(&state, &json!({
-            "request_id": parent_id, "session_id": peer,
-            "decision": "refuse", "reason": "the parent ask is not needed for this work",
-        }))
-        .await
-        .unwrap();
-        assert_eq!(refused["granted"], false, "{refused}");
-        assert_eq!(refused["decided_by"], "peer:codex", "{refused}");
     }
 
     #[tokio::test]
@@ -36091,6 +36065,51 @@ mod dispatcher_origin_tests {
         assert_eq!(granted["granted"], true, "{granted}");
         assert_eq!(granted["recursive"], false, "{granted}");
         assert_eq!(granted["grant_path"], path, "{granted}");
+    }
+
+    #[tokio::test]
+    async fn a_single_file_deny_cannot_back_a_parent_directory_peer_request() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let parent = std::path::Path::new(&path).parent().unwrap().to_string_lossy().into_owned();
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+
+        let parent_ask = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": parent,
+            "reason": "an exact parent grant would not authorize the refused file",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(parent_ask["origin"], "member_request", "{parent_ask}");
+        assert_eq!(parent_ask["invited_peers"], json!([]), "{parent_ask}");
+        let parent_id = parent_ask["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&parent_id].ext.gate.is_none());
+
+        let parent_decision = tool_scope_peer_decide(&state, &json!({
+            "request_id": parent_id, "session_id": peer, "decision": "session",
+            "recursive": false, "reason": "a single-file deny does not witness its parent",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            parent_decision["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed",
+            "{parent_decision}"
+        );
+
+        let exact = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "the same deny still covers the exact refused file",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(exact["origin"], "dispatcher_after_deny", "{exact}");
+        assert!(exact["invited_peers"].as_array().unwrap().contains(&json!("codex")), "{exact}");
     }
 
     #[tokio::test]
