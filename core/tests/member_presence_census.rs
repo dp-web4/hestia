@@ -972,13 +972,16 @@ const REGISTRY_CENSUS: &[(&str, &[&str])] = &[
     // and the authority it gates is bounded by the delegation's own scope. If this ever becomes
     // the only check on a consequential path, that reading must be redone.
     ("cli.rs::cmd_delegate_grant", &[
-        "let registry = hestia::member_registry::load_members(&vault);",
+        // #1467 makes an unreadable registry an explicit refusal rather than an empty map.
+        // An empty registry still permits an external key, as above; a corrupt one cannot
+        // hide a retired target. The reverse scan also refuses an ambiguous key match.
+        "let matches: Vec<_> = registry.iter_sorted().into_iter().filter(|(_, lct)| {",
+        "let registry = hestia::member_registry::load_members_checked(&vault)",
         // ADDED 2026-09-25 (#1110): a READ FOR A MESSAGE, feeding the refusal's "did you mean"
         // exactly as the HTTP door's does. The presence check itself (`registry.get(m)`) sits
         // in the next line and gates in the fail-closed direction -- an unreadable registry
         // refuses every member-bound action, never mints one.
         "let suggest: Vec<String> = registry.iter_sorted().into_iter().filter(|(id, _)| !registry.is_filler(id)).map(|(id, _)| id.clone()).collect();",
-        "let who = registry.iter_sorted().into_iter().find(|(_, lct)| {",
     ]),
     ("cli.rs::cmd_lct_publish", &[
         "let members = hestia::member_registry::load_members(&vault);",
@@ -1430,13 +1433,16 @@ const REGISTRY_CENSUS: &[(&str, &[&str])] = &[
         "crate::member_registry::ensure_member(",
     ]),
     ("server/state.rs::open", &[
-        "let mut member_registry = crate::member_registry::load_members(&vault);",
+        // #1467 validates member identity authority before opening writable stores.
+        // Unreadable authority refuses startup; it no longer reads as an empty registry.
+        "let mut member_registry = crate::member_registry::load_members_checked(&vault)",
     ]),
 ];
 
 const REGISTRY_SYMBOLS: &[&str] = &[
     ".member_registry",
     "load_members(",
+    "load_members_checked(",
     "ensure_member(",
     "attach_citizenship(",
     "MemberRegistry::",
@@ -1445,7 +1451,12 @@ const REGISTRY_SYMBOLS: &[&str] = &[
 
 /// Definition lines of the registry fns are excluded from the registry
 /// census — same rule that excludes `fn member_lct` from the naming census.
-const REGISTRY_DEF_FNS: &[&str] = &["load_members(", "ensure_member(", "attach_citizenship("];
+const REGISTRY_DEF_FNS: &[&str] = &[
+    "load_members(",
+    "load_members_checked(",
+    "ensure_member(",
+    "attach_citizenship(",
+];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in
