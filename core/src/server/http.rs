@@ -2060,6 +2060,7 @@ pub async fn serve_with_options(
 
     let lapse_state = state.clone();
     tokio::spawn(async move {
+        let server_home = lapse_state.lock().await.home.clone();
         let mut tick = tokio::time::interval(Duration::from_secs(
             super::handler::DISPOSITION_RECONCILE_INTERVAL_SECS,
         ));
@@ -2068,7 +2069,7 @@ pub async fn serve_with_options(
             let now = super::gate_escalation::now_secs();
             // The gate set, discovered BEFORE the lock below: the inventory child takes about a
             // second, and under the lock that second was a stall for every member (#1183).
-            let discovered = discovered_gate_paths_off_lock().await;
+            let discovered = discovered_gate_paths_off_lock(&server_home).await;
             // DURABLE READS: the pass runs in a durability scope (its outward writes also flush
             // the chain first: inbox barrier, lane, status file, vault barrier).
             let (lapsed, durable) = crate::storage::durability::durable_scope(async {
@@ -8853,9 +8854,9 @@ fn ungovern_ordered(
 /// the child takes about a second, and under the lock that second stalls every member's gate
 /// round-trip. Holding the lock does not freeze the filesystem, so discovering first gives up
 /// no guarantee. The hashes a verdict or a ratification rests on are still taken under the lock.
-pub(crate) async fn discovered_gate_paths_off_lock() -> Result<Vec<(String, String)>, String> {
+pub(crate) async fn discovered_gate_paths_off_lock(home: &std::path::Path) -> Result<Vec<(String, String)>, String> {
     let inv = crate::server::agents::inventory_off_thread().await.map_err(|e| e.to_string())?;
-    super::gate_watch::with_deployed_engine(discovered_gate_paths_from(&inv))
+    super::gate_watch::with_deployed_engine(discovered_gate_paths_from(&inv), home)
 }
 
 /// The discovered gates AND the ids of installed members that declare a gate role, from ONE
@@ -8863,9 +8864,9 @@ pub(crate) async fn discovered_gate_paths_off_lock() -> Result<Vec<(String, Stri
 /// gate (#1156): a member that still declares a gate but has none registered was bypassed or
 /// miswired, and its ratified expectation is the only record that a gate belongs there.
 /// Off the lock and off the async workers, as above.
-async fn gate_inventory_off_lock() -> Result<(Vec<(String, String)>, Vec<String>), String> {
+async fn gate_inventory_off_lock(home: &std::path::Path) -> Result<(Vec<(String, String)>, Vec<String>), String> {
     let inv = crate::server::agents::inventory_off_thread().await.map_err(|e| e.to_string())?;
-    let discovered = super::gate_watch::with_deployed_engine(discovered_gate_paths_from(&inv))?;
+    let discovered = super::gate_watch::with_deployed_engine(discovered_gate_paths_from(&inv), home)?;
     Ok((discovered, members_declaring_a_gate(&inv)))
 }
 
@@ -9442,8 +9443,10 @@ fn annotate_gate_verdicts(
 /// `GET /api/gates/verify` — hash every known gate and compare to the vault's ratified
 /// expectation. The DAEMON hashes the file; it never asks a gate about itself.
 async fn gates_verify(State(state): State<SharedState>) -> impl IntoResponse {
-    // Discovered before the lock (#1183); the hashes below are still taken under it.
-    let inventory = gate_inventory_off_lock().await;
+    // Clone the immutable home briefly, then discover before the evidence lock (#1183).
+    let home = state.lock().await.home.clone();
+    let inventory = gate_inventory_off_lock(&home).await;
+    // The hashes below are still taken under the evidence lock.
     let s = state.lock().await;
     let exp = s.vault.gate_expectations();
     // An unmeasurable denominator is UNKNOWN, never VERIFIED.
@@ -9548,9 +9551,11 @@ async fn gates_ratify(
     };
     // Ratify from the DISCOVERED set, for the same reason verify checks it: a hardcoded list
     // would bless whichever gates it happened to name and leave the rest unmentioned.
-    // Discovered before the lock (#1183). What gets recorded is still hashed under the lock
-    // and re-hashed just before the vault write, so a gate that changes in between is refused.
-    let discovered = discovered_gate_paths_off_lock().await;
+    // Clone the immutable home briefly, then discover before the evidence lock (#1183). What gets
+    // recorded is still hashed under that lock and re-hashed just before the vault write, so a
+    // gate that changes in between is refused.
+    let home = state.lock().await.home.clone();
+    let discovered = discovered_gate_paths_off_lock(&home).await;
     let mut s = state.lock().await;
     let discovered = match discovered {
         Ok(d) => d,
@@ -9607,7 +9612,8 @@ async fn gates_forget(
             }))).into_response()
         }
     };
-    let inventory = gate_inventory_off_lock().await; // before the lock (#1183)
+    let home = state.lock().await.home.clone();
+    let inventory = gate_inventory_off_lock(&home).await; // before the evidence lock (#1183)
     let mut s = state.lock().await;
     let (discovered, declaring) = match inventory {
         Ok((d, decl)) => (d, not_retired(decl, &s.retired_members)),
