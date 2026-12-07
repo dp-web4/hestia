@@ -4884,9 +4884,8 @@ mod tests {
     fn snapshot_source_removed_after_check_is_not_recreated() {
         let dir = TempDir::new().unwrap();
         let source_path = dir.path().join("source.db");
-        let snapshot_path = dir.path().join("existing.db");
+        let snapshot_path = dir.path().join("fresh.db");
         drop(SqliteChainStore::open(&source_path, TEST_KEY).unwrap());
-        std::fs::write(&snapshot_path, b"keep existing destination").unwrap();
 
         let result = SqliteChainStore::backup_encrypted_after_alias_check(
             &source_path, &snapshot_path, TEST_KEY,
@@ -4895,23 +4894,26 @@ mod tests {
 
         assert!(!source_path.exists(), "a removed source must not be recreated");
         assert!(result.is_err(), "a removed source cannot produce a snapshot");
-        assert_eq!(std::fs::read(&snapshot_path).unwrap(), b"keep existing destination");
+        assert!(!snapshot_path.exists(), "a removed source must not produce a destination");
     }
 
     #[test]
     fn snapshot_source_removed_after_check_preserves_destination() {
         let dir = TempDir::new().unwrap();
         let source_path = dir.path().join("source.db");
-        let snapshot_path = dir.path().join("existing.db");
+        let snapshot_path = dir.path().join("concurrent.db");
         drop(SqliteChainStore::open(&source_path, TEST_KEY).unwrap());
-        std::fs::write(&snapshot_path, b"keep existing destination").unwrap();
 
-        let _result = SqliteChainStore::backup_encrypted_after_alias_check(
+        let result = SqliteChainStore::backup_encrypted_after_alias_check(
             &source_path, &snapshot_path, TEST_KEY,
-            || std::fs::remove_file(&source_path).unwrap(),
+            || {
+                std::fs::remove_file(&source_path).unwrap();
+                std::fs::write(&snapshot_path, b"keep concurrent destination").unwrap();
+            },
         );
 
-        assert_eq!(std::fs::read(&snapshot_path).unwrap(), b"keep existing destination");
+        assert!(result.is_err(), "a removed source cannot produce a snapshot");
+        assert_eq!(std::fs::read(&snapshot_path).unwrap(), b"keep concurrent destination");
     }
 
     #[test]
