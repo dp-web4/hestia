@@ -2603,7 +2603,7 @@ impl ServerState {
         let mut unknown = HashSet::new();
         let mut cursor = 0;
         loop {
-            let batch = self.chain_store.read_from(cursor, 5_000)?;
+            let batch = self.chain_store.read_member_lifecycle_from(cursor, 5_000)?;
             if batch.is_empty() { break; }
             cursor = batch.last().unwrap().chain_position + 1;
             for entry in batch {
@@ -2639,6 +2639,7 @@ impl ServerState {
                     self.append_chain_once(
                         &format!("{terminal_type}:{intent_hash}"), terminal_type, terminal,
                     )?;
+                    completed.insert(intent_hash.clone());
                     appended += 1;
                 }
                 Ok(None) => {
@@ -2669,6 +2670,19 @@ impl ServerState {
                         appended += 1;
                     }
                 }
+            }
+        }
+        let existing: HashSet<String> = self.vault.document_index().into_iter()
+            .filter(|item| item.namespace == "members" && item.name.starts_with("lifecycle-"))
+            .map(|item| item.name)
+            .collect();
+        let prune: Vec<String> = completed.into_iter()
+            .map(|intent| format!("lifecycle-{intent}"))
+            .filter(|name| existing.contains(name))
+            .collect();
+        if !prune.is_empty() {
+            if let Err(error) = self.vault.remove_documents("members", &prune) {
+                eprintln!("[hestia] WARNING: lifecycle journal cleanup failed ({error:#}); retained for the next restart");
             }
         }
         Ok(appended)

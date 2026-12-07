@@ -8526,9 +8526,17 @@ async fn agent_retire_inner(
             "intentEntryHash": intent.hash,
         }))),
     };
+    let journal_pruned = match s.vault.remove_document("members", &format!("lifecycle-{}", intent.hash)) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[retirement] terminal witnessed, but lifecycle journal cleanup failed: {error:#}");
+            false
+        }
+    };
     let gen = s.retired_members.generation;
     (StatusCode::OK, Json(serde_json::json!({
         "ok": true, "plugin_id": plugin_id, "retired": true,
+        "lifecycle_journal_pruned": journal_pruned,
         "revoked_standing_paths": revoked.standing,
         "revoked_live_paths": revoked.live,
         "revoked_delegations": revoked.delegations,
@@ -8601,8 +8609,16 @@ async fn agent_reinstate(
             "intentEntryHash": intent.hash,
         }))),
     };
+    let journal_pruned = match s.vault.remove_document("members", &format!("lifecycle-{}", intent.hash)) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[reinstatement] terminal witnessed, but lifecycle journal cleanup failed: {error:#}");
+            false
+        }
+    };
     (StatusCode::OK, Json(serde_json::json!({
         "ok": true, "plugin_id": plugin_id, "retired": false,
+        "lifecycle_journal_pruned": journal_pruned,
         "generation": s.retired_members.generation,
         "grants_not_restored": existing.revoked_paths,
         "intentEntryHash": intent.hash,
@@ -13740,6 +13756,9 @@ mod disposition_tests {
         let terminals: Vec<_> = chain.iter().filter(|e| e.event_type == "member_retired").collect();
         assert_eq!(terminals.len(), 1, "restart must complete the committed witness once");
         assert_eq!(terminals[0].event_data["revoked_standing_paths"], serde_json::json!(["/fixture/reach"]));
+        let intent_hash = terminals[0].event_data["intent"].as_str().unwrap();
+        assert!(recovered.vault.get_document("members", &format!("lifecycle-{intent_hash}")).is_none(),
+                "a verified terminal lets startup prune the journal");
         drop(recovered);
 
         let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
@@ -13784,6 +13803,7 @@ mod disposition_tests {
         let (st, b) = retire(&state, "caude-code", serde_json::json!({
             "reason": "typo", "ref": "dp 2026-09-08"})).await;
         assert_eq!(st, StatusCode::OK, "{b}");
+        assert_eq!(b["lifecycle_journal_pruned"], true, "a witnessed journal is no longer needed");
         let s = state.lock().await;
         let chain = s.recent_chain(50);
         let pos = |t: &str| chain.iter().find(|e| e.event_type == t).map(|e| e.chain_position);
