@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: f0b0768037b5b22febb6d0e11c4d8bc36922646e52fd207db0229fd38c3d6d74  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 639da950091c7cc4ccb1747aeaa094daf2bcf77ec1bc3c454b707d058b68092f  (published ground truth; manifest: hooks-gt)
 """Hestia PreToolUse gate for Google Antigravity CLI (`agy`): the certified shim (#1746).
 
 This file is `plugins/_template/shim_template.py` with this harness's data and adapters. It
@@ -268,8 +268,10 @@ def to_event(gate, raw):
     tool = call.get("name")
     tool = tool if isinstance(tool, str) and tool else "?"
     # TWO VOCABULARIES. The CLI's is MEASURED (its own PreToolUse stdin, 2026-12-01): read_file,
-    # write_file and edit_file keyed `Path`. The IDE's is DOCUMENTED and was the only one here, so
-    # every CLI file act reached the law with no path and was allowed unjudged.
+    # write_file and edit_file keyed `Path`; lazy MCP calls dispatch through `call_mcp_tool`
+    # (`ServerName`, `ToolName`, `Arguments`), `list_resources` (`ServerName`), and `read_resource`
+    # (`ServerName`, `Uri`). The IDE's is DOCUMENTED and was the only one here, so every CLI file
+    # act reached the law with no path and was allowed unjudged.
     lineage_tool = {"run_command": "Shell",
                     "read_file": "Read", "write_file": "Write", "edit_file": "Edit",
                     "write_to_file": "Write",
@@ -301,8 +303,11 @@ def to_event(gate, raw):
         lineage_arg.pop("Target")
     reach = ("path", "paths", "file", "files", "dir", "directory", "directories", "folder",
              "destination", "dest", "source", "src", "target", "name", "location", "output")
+    mcp_wrapper_keys = {"call_mcp_tool": ("ServerName", "ToolName", "Arguments"),
+                        "list_resources": ("ServerName",),
+                        "read_resource": ("ServerName", "Uri")}.get(tool, ())
     unknown = sorted(k for k, v in args.items() if isinstance(k, str) and k[:1].isupper()
-                     and k not in lineage_arg and k != "Cwd"
+                     and k not in lineage_arg and k not in mcp_wrapper_keys and k != "Cwd"
                      and (k in ("To", "From", "Into", "Out") or k.lower().endswith(reach)
                           or (isinstance(v, str) and (os.path.isabs(v) or v.startswith("~")))))
     if unknown:
@@ -310,7 +315,67 @@ def to_event(gate, raw):
             f"{tool} carries {unknown[0]!r}, a path-like argument this shim has no translation "
             f"for: its reach cannot be read, so the act is refused (the shim's vocabulary tables "
             f"need this key; report it)")
-    ti = {lineage_arg.get(k, k): v for k, v in args.items()}
+    if mcp_wrapper_keys:
+        import re as _re
+        # Policy identity must be injective across (wrapper, ServerName, ToolName): refuse
+        # whitespace/punctuation/delimiters rather than normalizing, forbid `__` and leading or
+        # trailing `_` in both halves so `mcp__<server>__<tool>` always splits uniquely into 3
+        # segments, and place resource wrappers in the disjoint 4-segment namespace
+        # `mcp__<server>__resource__(list|read)` so they can never collide with a server tool
+        # named `list_resources` or `read_resource` (#1821 review).
+        mcp_id = _re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+        server = args.get("ServerName")
+        if not isinstance(server, str) or not mcp_id.fullmatch(server) or "__" in server:
+            raise ValueError(f"{tool} carries an invalid or ambiguous ServerName {server!r}")
+        if tool == "call_mcp_tool":
+            mcp_tool = args.get("ToolName")
+            if not isinstance(mcp_tool, str) or not mcp_id.fullmatch(mcp_tool) or "__" in mcp_tool:
+                raise ValueError(f"call_mcp_tool carries an invalid or ambiguous ToolName {mcp_tool!r}")
+            inner = args.get("Arguments")
+            if isinstance(inner, str):
+                inner = json.loads(inner) if inner.strip() else {}
+            if inner is None:
+                inner = {}
+            if not isinstance(inner, dict):
+                raise ValueError(f"call_mcp_tool.Arguments is a {type(inner).__name__}, not an object")
+            tool = f"mcp__{server}__{mcp_tool}"
+            ti = dict(inner)
+        elif tool == "list_resources":
+            tool = f"mcp__{server}__resource__list"
+            ti = {k: v for k, v in args.items() if k != "ServerName"}
+        else:
+            from urllib.parse import unquote as _unquote, urlparse as _urlparse
+            uri = args.get("Uri")
+            if (not isinstance(uri, str) or not uri or uri != uri.strip()
+                    or any(ord(c) < 32 for c in uri)):
+                raise ValueError(f"read_resource carries an invalid or ambiguous Uri {uri!r}")
+            tool = f"mcp__{server}__resource__read"
+            ti = {k: v for k, v in args.items() if k not in ("ServerName", "Uri")}
+            ti["uri"] = uri
+            ti["url"] = uri
+            parsed = _urlparse(uri)
+            if parsed.scheme.lower() == "file":
+                if not uri[:7].lower() == "file://":
+                    raise ValueError(f"read_resource refuses non-canonical file URI {uri!r}")
+                if parsed.netloc.lower() not in ("", "localhost"):
+                    raise ValueError(
+                        f"read_resource refuses file URI with nonlocal authority {parsed.netloc!r}")
+                if parsed.params or parsed.query or parsed.fragment:
+                    raise ValueError(
+                        f"read_resource refuses file URI with params/query/fragment {uri!r}")
+                raw_path = parsed.path
+                low_path = raw_path.lower()
+                if ("%2f" in low_path or "%5c" in low_path or "%00" in low_path
+                        or "\\" in raw_path or "\x00" in raw_path):
+                    raise ValueError(
+                        f"read_resource refuses file URI with encoded separator or NUL {uri!r}")
+                decoded = _unquote(raw_path)
+                if not decoded.startswith("/") or "\\" in decoded or "\x00" in decoded:
+                    raise ValueError(
+                        f"read_resource refuses file URI whose local path cannot be established {uri!r}")
+                ti["file_path"] = decoded
+    else:
+        ti = {lineage_arg.get(k, k): v for k, v in args.items()}
     cwd = args.get("Cwd") if isinstance(args.get("Cwd"), str) and args.get("Cwd") else None
     cwd_unresolved = False
     if cwd is None:
