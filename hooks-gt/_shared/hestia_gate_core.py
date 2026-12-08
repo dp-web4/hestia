@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: f299f3005f35a63aedfbe5e5a087f7b85dc1cd13b31ffcf04e1d8b3ac82a6f0f  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: dd6415b36a6322da580c60c62faa092708904d58a69477f8e7cde81d3441bac5  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -2338,12 +2338,20 @@ def _client_config_expansion(value: str) -> bool:
     return any(marker in value for marker in ("$", "`", _BRACE, _ANSI_C_MARK, _DQ_REF))
 
 
+_CLIENT_CONFIG_TRANSPARENT_HEADS = frozenset((
+    "builtin", "command", "{", _BRACE_OPEN + "{", "!", "time",
+    "if", "then", "elif", "else", "do", "while", "until", "function",
+))
+
+
 def _client_config_changed(toks, at: int) -> bool:
     prose = None
     command_head = None
     assigning_printf = False
+    after_transparent = skip_name = False
     for kind, word, _uglob in toks[:at]:
         if kind in ("sep", "mark"):
+            after_transparent = skip_name = False
             prose = None
             command_head = None
             assigning_printf = False
@@ -2351,8 +2359,18 @@ def _client_config_changed(toks, at: int) -> bool:
         if kind != "word":
             continue
         if prose is None:
+            if skip_name:
+                skip_name = False
+                continue
+            if word in _CLIENT_CONFIG_TRANSPARENT_HEADS:
+                after_transparent = True
+                skip_name = word == "function"
+                continue
+            if after_transparent and word.startswith("-"):
+                continue
+            after_transparent = False
             command_head = word
-            if word in (".", "source"):
+            if word in (".", "source", "eval"):
                 return True
             prose = word if word in ("echo", "printf") else ""
         attached_printf = _CLIENT_CONFIG_PRINTF_ATTACHED.search(word)
