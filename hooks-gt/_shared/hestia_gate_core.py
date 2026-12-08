@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 8a07fd89a628ac0c3009532e5f10409b0199113c31cb49c9af2a7691cbd72ea9  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 4875236cd417575dec1441f5bb8884499021aec73dde223fd54be7487de3c818  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -2304,9 +2304,12 @@ def _client_config_unknown(head: str, first_arg: Optional[str], prefix_unknown: 
     if head == "curl":
         if os.name != "posix":
             return True
-        homes = [os.environ.get("CURL_HOME"), os.environ.get("XDG_CONFIG_HOME"),
-                 os.path.expanduser("~")]
-        return any(h and os.path.isfile(os.path.join(h, ".curlrc")) for h in homes)
+        homes = [os.environ.get("CURL_HOME"), os.path.expanduser("~")]
+        if any(h and os.path.isfile(os.path.join(h, ".curlrc")) for h in homes):
+            return True
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        return bool(xdg and (os.path.isfile(os.path.join(xdg, "curlrc"))
+                             or os.path.isfile(os.path.join(xdg, ".curlrc"))))
     config = os.environ.get("HTTPIE_CONFIG_DIR")
     if config:
         return os.path.isfile(os.path.join(config, "config.json"))
@@ -2325,24 +2328,39 @@ _CLIENT_CONFIG_WORD = re.compile(
 _CLIENT_CONFIG_PRINTF_ATTACHED = re.compile(
     rf"(?<![A-Za-z0-9_])-v{_CLIENT_CONFIG_NAME_PATTERN}(?![A-Za-z0-9_])"
 )
+_CLIENT_CONFIG_MUTATOR_HEADS = frozenset((
+    "export", "declare", "local", "typeset", "readonly", "eval", "set", "builtin", "command",
+))
+
+
+def _client_config_expansion(value: str) -> bool:
+    return any(marker in value for marker in ("$", "`", _BRACE, _ANSI_C_MARK, _DQ_REF))
 
 
 def _client_config_changed(toks, at: int) -> bool:
     prose = None
+    command_head = None
     assigning_printf = False
     for kind, word, _uglob in toks[:at]:
         if kind in ("sep", "mark"):
             prose = None
+            command_head = None
             assigning_printf = False
             continue
         if kind != "word":
             continue
         if prose is None:
+            command_head = word
             prose = word if word in ("echo", "printf") else ""
         attached_printf = _CLIENT_CONFIG_PRINTF_ATTACHED.search(word)
         if prose == "printf" and (word == "-v" or attached_printf):
             assigning_printf = True
-        if not _CLIENT_CONFIG_WORD.search(word) and not attached_printf:
+        assignment_name, has_assignment, _value = word.partition("=")
+        expanded_name = has_assignment and _client_config_expansion(assignment_name)
+        expanded_mutation = _client_config_expansion(word) and (
+            assigning_printf or command_head in _CLIENT_CONFIG_MUTATOR_HEADS)
+        if (not _CLIENT_CONFIG_WORD.search(word) and not attached_printf
+                and not expanded_name and not expanded_mutation):
             continue
         if prose in ("echo", "printf") and not assigning_printf:
             continue
