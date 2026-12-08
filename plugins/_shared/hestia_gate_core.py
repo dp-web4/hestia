@@ -2304,7 +2304,8 @@ def _client_config_unknown(head: str, first_arg: Optional[str], prefix_unknown: 
         if os.name != "posix":
             return True
         homes = [os.environ.get("CURL_HOME"), os.path.expanduser("~")]
-        if any(h and os.path.isfile(os.path.join(h, ".curlrc")) for h in homes):
+        if any(h and (os.path.isfile(os.path.join(h, ".curlrc"))
+                      or os.path.isfile(os.path.join(h, ".config", "curlrc"))) for h in homes):
             return True
         xdg = os.environ.get("XDG_CONFIG_HOME")
         return bool(xdg and (os.path.isfile(os.path.join(xdg, "curlrc"))
@@ -2350,6 +2351,8 @@ def _client_config_changed(toks, at: int) -> bool:
             continue
         if prose is None:
             command_head = word
+            if word in (".", "source"):
+                return True
             prose = word if word in ("echo", "printf") else ""
         attached_printf = _CLIENT_CONFIG_PRINTF_ATTACHED.search(word)
         if prose == "printf" and (word == "-v" or attached_printf):

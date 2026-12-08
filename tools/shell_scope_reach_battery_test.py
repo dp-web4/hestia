@@ -820,6 +820,8 @@ def run(fx: Fixture) -> dict:
             ("1329-url-attached-printf-in-prose", f"cd {out_cwd} && echo 'printf -vCURL_HOME cfg' && curl -q -sS http://h/x"),
             ("1329-url-unrelated-cd-expansion", f"WORK={out_cwd}; cd \"$WORK\" && curl -q -sS http://h/x"),
             ("1329-url-config-name-in-prose-expansion", f"cd {out_cwd} && echo \"${{CURL_HOME}}\" && curl -q -sS http://h/x"),
+            ("1329-url-source-name-in-prose", f"cd {out_cwd} && echo source config.sh; curl -q -sS http://h/x"),
+            ("1329-url-ls-dot-is-not-source", f"cd {out_cwd} && ls .; curl -q -sS http://h/x"),
         ):
             r = fx.reach(cmd, scopes=cwd_exact, cwd=out_cwd)
             check(f"allow-outside-cwd:{name}", r[0] is True, f"{cmd!r} -> {r}")
@@ -860,6 +862,8 @@ def run(fx: Fixture) -> dict:
             ("1329-control-set-a-printf-v-attached", f"cd {out_cwd} && set -a; printf -vCURL_HOME cfg; curl -sS http://h/fresh.txt"),
             ("1329-control-eval-quoted-printf-v-attached", f"cd {out_cwd} && set -a; eval 'printf -vCURL_HOME cfg'; curl -sS http://h/fresh.txt"),
             ("1329-control-export-home", f"cd {out_cwd} && export HOME=cfg && curl -sS http://h/fresh.txt"),
+            ("1329-control-source-config", f"cd {out_cwd} && . {ws}/granted/config.sh; curl -sS http://h/fresh.txt"),
+            ("1329-control-source-builtin-config", f"cd {out_cwd} && source {ws}/granted/config.sh; curl -sS http://h/fresh.txt"),
             ("1329-control-brace-export-name", f"cd {out_cwd} && export {{CURL,X}}_HOME=cfg && curl -sS http://h/fresh.txt"),
             ("1329-control-brace-export-name-suffix", f"cd {out_cwd} && export C{{URL,}}_HOME=cfg && curl -sS http://h/fresh.txt"),
             ("1329-control-indirect-export-name", f"cd {out_cwd} && N=CURL_HOME; export ${{N}}=cfg && curl -sS http://h/fresh.txt"),
@@ -915,6 +919,26 @@ def run(fx: Fixture) -> dict:
                 os.environ.pop("XDG_CONFIG_HOME", None)
             else:
                 os.environ["XDG_CONFIG_HOME"] = previous_xdg
+        default_config = pathlib.Path(fx.base, ".config", "curlrc")
+        os.makedirs(default_config.parent)
+        default_config.write_text("remote-name\n")
+        previous_curl_home = os.environ.get("CURL_HOME")
+        try:
+            for curl_home in (None, str(fx.base)):
+                if curl_home is None:
+                    os.environ.pop("CURL_HOME", None)
+                else:
+                    os.environ["CURL_HOME"] = curl_home
+                r = fx.reach(f"cd {out_cwd} && curl -sS http://h/fresh.txt",
+                             scopes=cwd_exact, cwd=out_cwd)
+                check(f"deny-outside-cwd:1329-control-home-default-xdg-config:{curl_home}",
+                      r[0] is False, r)
+        finally:
+            if previous_curl_home is None:
+                os.environ.pop("CURL_HOME", None)
+            else:
+                os.environ["CURL_HOME"] = previous_curl_home
+            default_config.unlink()
         for config_dir in (".config/httpie", ".httpie"):
             config = pathlib.Path(fx.base, config_dir, "config.json")
             os.makedirs(config.parent, exist_ok=True)
@@ -1162,7 +1186,7 @@ def run_real_curl(fx: Fixture) -> None:
             scopes = (f"path:{fx.ws}/**", f"path:{granted}/**", f"path:{cwd}",
                       f"path:{cwd}/out#1")
 
-            def probe(name, args, allowed, written=(), absent=(), xdg_config=None):
+            def probe(name, args, allowed, written=(), absent=(), xdg_config=None, curl_home=None):
                 for filename in ("fresh.txt", "written.txt", "out1", "out2", "out#1"):
                     try:
                         os.unlink(f"{cwd}/{filename}")
@@ -1171,10 +1195,14 @@ def run_real_curl(fx: Fixture) -> None:
                 cmd = f"cd {shlex.quote(cwd)} && curl {shlex.join(args)}"
                 previous_home = os.environ.get("HOME")
                 previous_xdg = os.environ.get("XDG_CONFIG_HOME")
+                previous_curl_home = os.environ.get("CURL_HOME")
                 os.environ["HOME"] = home
                 os.environ.pop("XDG_CONFIG_HOME", None)
+                os.environ.pop("CURL_HOME", None)
                 if xdg_config is not None:
                     os.environ["XDG_CONFIG_HOME"] = xdg_config
+                if curl_home is not None:
+                    os.environ["CURL_HOME"] = curl_home
                 try:
                     verdict = fx.reach(cmd, scopes=scopes, cwd=cwd)
                 finally:
@@ -1186,11 +1214,17 @@ def run_real_curl(fx: Fixture) -> None:
                         os.environ.pop("XDG_CONFIG_HOME", None)
                     else:
                         os.environ["XDG_CONFIG_HOME"] = previous_xdg
+                    if previous_curl_home is None:
+                        os.environ.pop("CURL_HOME", None)
+                    else:
+                        os.environ["CURL_HOME"] = previous_curl_home
                 check(f"real-gate:{name}", verdict[0] is allowed,
                       f"{cmd!r} -> {verdict}")
                 run_env = dict(env)
                 if xdg_config is not None:
                     run_env["XDG_CONFIG_HOME"] = xdg_config
+                if curl_home is not None:
+                    run_env["CURL_HOME"] = curl_home
                 result = subprocess.run([curl, *args], cwd=cwd, env=run_env,
                                         capture_output=True, text=True, timeout=15)
                 check(f"real-exit:{name}", result.returncode == 0,
@@ -1244,6 +1278,14 @@ def run_real_curl(fx: Fixture) -> None:
                       result.stdout == "fresh.txt", result.stdout)
                 config.unlink()
             check("real-xdg-config-is-read", any(xdg_writes), xdg_writes)
+            default_config = pathlib.Path(home, ".config", "curlrc")
+            os.makedirs(default_config.parent)
+            default_config.write_text("remote-name\n")
+            probe("home-default-xdg-config", ["-sS", f"{url}/fresh.txt"], False,
+                  written=("fresh.txt",))
+            probe("curl-home-default-xdg-config", ["-sS", f"{url}/fresh.txt"], False,
+                  written=("fresh.txt",), curl_home=home)
+            default_config.unlink()
     finally:
         server.shutdown()
         server.server_close()
