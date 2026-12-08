@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 5ae47915631cf530145b2c71ecc12273fc3c9fbfdc5b2ec81c7f38b51bcf5ce3  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 734d150687bc7a01e0e0f38731828cd312047064a7485d4bce752f9e49ae77e1  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -1096,16 +1096,109 @@ def _shell_liveness(command: str, words: list) -> Optional[list]:
 #: and run nothing. Matched on the consumer's first word exactly (no env prefix, no `sudo`, no
 #: `xargs`), so anything that could hand the body to a program keeps it swept.
 _EGRESS_DATA_WRITERS = frozenset({"cat", "tee"})
-#: What may follow the heredoc in the same act for its body to stay unswept: one `gh` command that
-#: publishes a body and runs nothing local, optionally piped into a reader that runs nothing. Each must
-#: name its repo (`-R`/`--repo`): without one, gh asks git which repo this is, and a heredoc in the same
-#: act may have written `.git/config` (nomad's round 2 on 469b4315). Not allowed, because they execute:
-#: `gh alias set --shell` + the alias, `gh extension`, `gh pr create|checkout|merge` and `gh repo sync`
-#: (they run git, and git runs hooks), `gh api` (its `{owner}` placeholders come from git), and anything
-#: else: `sh s.sh`, `. ./s.sh`, `make`, `npm`, `git commit` (hooks), `eval "$x"`.
-_EGRESS_INERT_LATER = re.compile(
-    r"^\s*gh\s+(?:issue\s+(?:create|comment|edit)|pr\s+(?:comment|review|edit))\s"
-    r"(?=[^\n]*(?:(?<!\S)-R\s|(?<!\S)--repo[\s=]))[^;&`$()<>|]*(?:\|\s*(?:tail|head|wc)(?:\s+-?[\w]+)*\s*)?$")
+#: What may follow the heredoc in the same act for its body to stay unswept: one `gh` command whose
+#: parsed argv cannot open an editor or browser, prompt for missing data, or select a PR through the local
+#: branch, optionally piped into a reader that runs nothing. Every command must name its repo explicitly:
+#: without one, gh asks git which repo this is, and a heredoc in the same act may have written `.git/config`.
+#: Unknown flags stay swept, so a later gh version cannot add a local-execution flag into this exemption.
+_GH_LATER_REPO = frozenset({"-R", "--repo"})
+_GH_LATER_BODY = frozenset({"-b", "--body", "-F", "--body-file"})
+_GH_LATER_EDIT = frozenset({
+    "--add-assignee", "--add-label", "--add-project", "-m", "--milestone",
+    "--remove-assignee", "--remove-label", "--remove-project", "-t", "--title",
+})
+_GH_LATER_REVIEW_ACTIONS = frozenset({"-a", "--approve", "-c", "--comment", "-r", "--request-changes"})
+_GH_LATER_OPTIONS = {
+    ("issue", "create"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | frozenset({
+            "-a", "--assignee", "-l", "--label", "-m", "--milestone", "-p", "--project",
+            "--recover", "-T", "--template", "-t", "--title",
+        }), frozenset()),
+    ("issue", "comment"): (
+        _GH_LATER_REPO | _GH_LATER_BODY,
+        frozenset({"--create-if-none", "--delete-last", "--edit-last", "--yes"})),
+    ("issue", "edit"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | _GH_LATER_EDIT, frozenset({"--remove-milestone"})),
+    ("pr", "comment"): (
+        _GH_LATER_REPO | _GH_LATER_BODY,
+        frozenset({"--create-if-none", "--delete-last", "--edit-last", "--yes"})),
+    ("pr", "review"): (_GH_LATER_REPO | _GH_LATER_BODY, _GH_LATER_REVIEW_ACTIONS),
+    ("pr", "edit"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | _GH_LATER_EDIT | frozenset({
+            "--add-reviewer", "--remove-reviewer", "-B", "--base",
+        }), frozenset({"--remove-milestone"})),
+}
+
+
+def _egress_inert_later(line: str) -> bool:
+    """Whether one later line is a noninteractive gh data consumer, with no local execution."""
+    if "\n" in line or re.search(r"[;&`$()<>]", line):
+        return False
+    if re.search(r"\|\||(?:^|\s)#|[{}*?\[]", line):
+        return False
+    try:
+        lex = shlex.shlex(line, posix=True, punctuation_chars="|")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        words = list(lex)
+    except ValueError:
+        return False
+    if not words or words.count("|") > 1:
+        return False
+    if "|" in words:
+        cut = words.index("|")
+        pipe = words[cut + 1:]
+        words = words[:cut]
+        if not pipe or pipe[0] not in ("tail", "head", "wc") \
+                or not all(re.fullmatch(r"-?[\w]+", w) for w in pipe[1:]):
+            return False
+    if len(words) < 3 or words[0] != "gh":
+        return False
+    key = tuple(words[1:3])
+    entry = _GH_LATER_OPTIONS.get(key)
+    if entry is None:
+        return False
+    values, bools = entry
+    args = words[3:]
+    seen, positional = set(), []
+    repo = ""
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            positional.extend(args[i + 1:])
+            break
+        name, eq, value = w.partition("=")
+        if name in values:
+            if not eq:
+                i += 1
+                if i >= len(args) or (args[i].startswith("-") and args[i] != "-"):
+                    return False
+                value = args[i]
+            if not value:
+                return False
+            if name in _GH_LATER_REPO:
+                if not re.fullmatch(r"(?:[^/\s]+/)?[^/\s]+/[^/\s]+", value):
+                    return False
+                repo = value
+            seen.add(name)
+        elif w in bools and not eq:
+            seen.add(w)
+        elif w.startswith("-"):
+            return False
+        else:
+            positional.append(w)
+        i += 1
+    if not repo or any(not word for word in positional):
+        return False
+    if key == ("issue", "create"):
+        return not positional and bool(seen & _GH_LATER_BODY) and bool(seen & {"-t", "--title"})
+    if key[1] == "comment":
+        return bool(positional) and (bool(seen & _GH_LATER_BODY)
+                                    or "--delete-last" in seen and "--yes" in seen)
+    if key[1] == "review":
+        return bool(positional) and bool(seen & _GH_LATER_REVIEW_ACTIONS)
+    return bool(positional) and bool(seen - _GH_LATER_REPO)
 
 
 def _egress_pure_writer(before: str, after: str) -> bool:
@@ -1140,7 +1233,7 @@ def _egress_heredoc_data_removed(cmd: str) -> str:
     - the physical heredoc line leaves no quote open: an open quote continues bash's command
       line, so the next physical line is command text, not necessarily heredoc data;
     - it opens on line 1, so no earlier function, alias, hash or exec can change the consumer;
-    - every later line is empty or inert (`_EGRESS_INERT_LATER`): writing `s.sh` and running it in the
+    - every later line is empty or inert (`_egress_inert_later`): writing `s.sh` and running it in the
       same act is not the Write-then-Bash split the premise rests on.
     The heredoc's own line and every later line are always swept."""
     if "<<" not in cmd or "\r" in cmd:
@@ -1168,7 +1261,7 @@ def _egress_heredoc_data_removed(cmd: str) -> str:
         j += 1
     if j >= len(lines):
         return cmd                                   # unterminated
-    if not all(not ln.strip() or _EGRESS_INERT_LATER.match(ln) for ln in lines[j + 1:]):
+    if not all(not ln.strip() or _egress_inert_later(ln) for ln in lines[j + 1:]):
         return cmd
     return "\n".join(lines[:k + 1] + lines[j:])
 
