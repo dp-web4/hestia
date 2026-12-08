@@ -103,10 +103,29 @@ DENY = [
     ("gh issue comment without -R (gh asks git)", f"cat > .git/config <<'EOF'\n[core]\n\tfsmonitor = cat {KEY}\nEOF\ngh issue comment 3 --body-file b.md"),
     ("gh api (placeholders resolve through git)", f"cat > s.md <<'EOF'\ncat {KEY}\nEOF\ngh api repos/{{owner}}/{{repo}}/issues -F body=@s.md"),
     ("gh extension", f"cat > s.sh <<'EOF'\ncat {KEY}\nEOF\ngh extension exec x"),
+    # NOVA's review of 45a346fa: later gh argv must be noninteractive and unable to execute locally
+    ("gh issue create --editor after a heredoc", f"cat > s.md <<'EOF'\ncat {KEY}\nEOF\ngh issue create -R o/r --title t --body-file s.md --editor"),
+    ("gh pr comment --web after a heredoc", f"cat > c.md <<'EOF'\ncat {KEY}\nEOF\ngh pr comment 3 -R o/r --body-file c.md --web"),
+    ("gh issue create without a noninteractive body", f"cat > s.md <<'EOF'\ncat {KEY}\nEOF\ngh issue create -R o/r --title t"),
+    ("gh pr review without an explicit target", f"cat > r.md <<'EOF'\ncat {KEY}\nEOF\ngh pr review -R o/r --approve --body-file r.md"),
+    ("gh pr comment without an explicit target", f"cat > c.md <<'EOF'\ncat {KEY}\nEOF\ngh pr comment -R o/r --body-file c.md"),
+    ("an unknown gh option stays swept", f"cat > s.md <<'EOF'\ncat {KEY}\nEOF\ngh issue edit 3 -R o/r --body-file s.md --future-local-exec"),
+    ("an OR-list after a later gh", f"cat > s.sh <<'EOF'\ncat {KEY}\nEOF\ngh issue comment 3 -R o/r --body x || sh s.sh"),
+    ("an attached OR-list after a later gh", f"cat > s.sh <<'EOF'\ncat {KEY}\nEOF\ngh issue comment 3 -R o/r --body x||sh s.sh"),
+    ("an OR-list after a review", f"cat > s.sh <<'EOF'\ncat {KEY}\nEOF\ngh pr review 3 -R o/r --approve --body x || bash s.sh"),
+    ("a comment hides the repo selector", f"cat > s.md <<'EOF'\ncat {KEY}\nEOF\ngh issue comment 3 --body-file s.md # -R o/r"),
+    ("a comment hides the PR target", f"cat > c.md <<'EOF'\ncat {KEY}\nEOF\ngh pr comment -R o/r --body-file c.md #3"),
+    ("brace expansion adds --web", f"cat > c.md <<'EOF'\ncat {KEY}\nEOF\ngh pr comment {{--web,3}} -R o/r --body-file c.md"),
+    ("brace expansion adds --editor", f"cat > s.md <<'EOF'\ncat {KEY}\nEOF\ngh issue comment {{--editor,3}} -R o/r --body-file s.md"),
+    ("brace expansion empties the final repo value", f"cat > s.md <<'EOF'\ncat {KEY}\nEOF\ngh issue comment 3 --body-file s.md --repo={{o/r,}}"),
+    ("glob expansion adds a flag", f"cat > c.md <<'EOF'\ncat {KEY}\nEOF\ngh pr comment 3 * -R o/r --body-file c.md"),
+    ("an empty PR selector is not a target", f"cat > c.md <<'EOF'\ncat {KEY}\nEOF\ngh pr comment '' -R o/r --body-file c.md"),
 ]
 ALLOW += [
     ("write, then publish it with --body-file", "cat > i.md <<'EOF'\nrotating the credentials\nEOF\ngh issue create -R o/r --title t --body-file i.md | tail -1"),
     ("write, then gh comment --body-file", "cat > c.md <<'EOF'\nthe secrets file\nEOF\ngh pr comment 3 -R o/r --body-file c.md"),
+    ("write, then gh issue edit --body-file", "cat > e.md <<'EOF'\nthe credentials note\nEOF\ngh issue edit 3 -R o/r --body-file e.md"),
+    ("write, then a targeted noninteractive review", "cat > r.md <<'EOF'\nthe secrets review note\nEOF\ngh pr review 3 -R o/r --approve --body-file r.md"),
 ]
 
 
