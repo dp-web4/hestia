@@ -308,7 +308,200 @@ def test_duplicate_basenames_keep_every_registered_target():
               f"authority did not record both full targets: {rows}")
 
 
-def test_foreign_duplicate_basename_is_refused_before_any_write():
+def test_same_target_under_two_events_is_deduped():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        target = os.path.join(home, ".a", "hooks", "pre_tool_use.py")
+        hook = {"type": "command", "command": f"python3 {target}"}
+        root, home, env = build(
+            tmp,
+            expects={
+                "dest": "~/.a/hooks",
+                "registration": {"reader": "json-hook-commands",
+                                 "path": [".a", "settings.json"]},
+                "files": ["hooks/pre_tool_use.py"],
+            },
+            files=("pre_tool_use.py",),
+            reg_name=os.path.join(".a", "settings.json"),
+            registration=json.dumps({"hooks": {
+                "PreToolUse": [{"hooks": [hook]}],
+                "PostToolUse": [{"hooks": [hook]}],
+            }}),
+        )
+        os.makedirs(os.path.dirname(target))
+        with open(target, "w") as fh:
+            fh.write("original bytes\n")
+        rc, out = run(root, normal(env))
+        check(rc == 0, f"the same target under two events was refused: {out}")
+        with open(target) as fh:
+            check(fh.read() == "# fake hook\n", "deduped target was not installed")
+        with open(target + ".pre-install.bak") as fh:
+            check(fh.read() == "original bytes\n",
+                  "a duplicate install replaced the original backup with already-installed bytes")
+        with open(os.path.join(home, ".hestia", "current-build.json")) as fh:
+            authority = json.load(fh)
+        rows = [f for m in authority["members"] if m["member"] == "m" for f in m["files"]]
+        check([f["path"] for f in rows] == [target],
+              f"duplicate event rows produced duplicate authority entries: {rows}")
+
+
+def test_quoted_literal_semicolon_never_redirects_install_to_the_unsuffixed_path():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        registered = os.path.join(home, ".a", "hooks", "pre_tool_use.py;")
+        lookalike = os.path.join(home, ".a", "hooks", "pre_tool_use.py")
+        root, home, env = build(
+            tmp,
+            expects={
+                "dest": "~/.a/hooks",
+                "registration": {"reader": "json-hook-commands",
+                                 "path": [".a", "settings.json"]},
+                "files": ["hooks/pre_tool_use.py"],
+            },
+            files=("pre_tool_use.py",),
+            reg_name=os.path.join(".a", "settings.json"),
+            registration=json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+                {"type": "command", "command": f'python3 "{registered}"'},
+            ]}]}}),
+        )
+        for target, contents in ((registered, "registered original\n"),
+                                 (lookalike, "unsuffixed original\n")):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w") as fh:
+                fh.write(contents)
+        os.makedirs(os.path.join(home, ".hestia", "shared.builds", "old"))
+        os.symlink("shared.builds/old", os.path.join(home, ".hestia", "shared"))
+        rc, out = run(root, normal(env))
+        check(rc != 0, f"a literal-semicolon registration was redirected or installed: {out}")
+        check("unclassified commands" in out,
+              f"the unsafe registration did not name its refusal: {out}")
+        for target, expected in ((registered, "registered original\n"),
+                                 (lookalike, "unsuffixed original\n")):
+            with open(target) as fh:
+                check(fh.read() == expected, f"registered-target safety changed {target}")
+            check(not os.path.exists(target + ".pre-install.bak"),
+                  f"unsafe registration made a backup for {target}")
+        check(os.readlink(os.path.join(home, ".hestia", "shared")) == "shared.builds/old",
+              "unsafe registration moved the shared engine before refusal")
+        check(not os.path.exists(os.path.join(home, ".hestia", "current-build.json")),
+              "unsafe registration wrote an authority file")
+
+
+def test_glob_hook_path_refuses_before_touching_expansion_or_literal_directory():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        real = os.path.join(home, ".a", "hooks-real", "pre_tool_use.py")
+        literal = os.path.join(home, ".a", "hooks-*", "pre_tool_use.py")
+        pattern = os.path.join(home, ".a", "hooks-*", "pre_tool_use.py")
+        root, home, env = build(
+            tmp,
+            expects={
+                "dest": "~/.a/hooks-real",
+                "registration": {"reader": "json-hook-commands",
+                                 "path": [".a", "settings.json"]},
+                "files": ["hooks/pre_tool_use.py"],
+            },
+            files=("pre_tool_use.py",),
+            reg_name=os.path.join(".a", "settings.json"),
+            registration=json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+                {"type": "command", "command": f"python3 {pattern}"},
+            ]}]}}),
+        )
+        for target, contents in ((real, "real original\n"), (literal, "literal original\n")):
+            os.makedirs(os.path.dirname(target))
+            with open(target, "w") as fh:
+                fh.write(contents)
+        os.makedirs(os.path.join(home, ".hestia", "shared.builds", "old"))
+        os.symlink("shared.builds/old", os.path.join(home, ".hestia", "shared"))
+        rc, out = run(root, normal(env))
+        check(rc != 0, f"a glob hook path produced an install: {out}")
+        check("unparseable" in out, f"glob hook path did not name its refusal: {out}")
+        for target, expected in ((real, "real original\n"), (literal, "literal original\n")):
+            with open(target) as fh:
+                check(fh.read() == expected, f"glob registration changed {target}")
+            check(not os.path.exists(target + ".pre-install.bak"),
+                  f"glob registration made a backup for {target}")
+        check(os.readlink(os.path.join(home, ".hestia", "shared")) == "shared.builds/old",
+              "glob registration moved the shared engine before refusal")
+        check(not os.path.exists(os.path.join(home, ".hestia", "current-build.json")),
+              "glob registration wrote an authority file")
+
+
+def test_multiple_registered_commands_refuse_before_any_write():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        first = os.path.join(home, ".first", "hook.py")
+        second = os.path.join(home, ".second", "hook.py")
+        root, home, env = build(
+            tmp,
+            expects={
+                "dest": "~/.first",
+                "registration": {"reader": "json-hook-commands",
+                                 "path": [".a", "settings.json"]},
+                "files": ["hooks/hook.py"],
+            },
+            files=("hook.py",),
+            reg_name=os.path.join(".a", "settings.json"),
+            registration=json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+                {"type": "command", "command": f'python3 "{first}"; python3 "{second}"'},
+            ]}]}}),
+        )
+        for target, contents in ((first, "first original\n"), (second, "second original\n")):
+            os.makedirs(os.path.dirname(target))
+            with open(target, "w") as fh:
+                fh.write(contents)
+        os.makedirs(os.path.join(home, ".hestia", "shared.builds", "old"))
+        os.symlink("shared.builds/old", os.path.join(home, ".hestia", "shared"))
+        rc, out = run(root, normal(env))
+        check(rc != 0, f"a multi-command registration produced a partial install: {out}")
+        check("unparseable" in out,
+              f"multi-command registration did not name its refusal: {out}")
+        for target, expected in ((first, "first original\n"), (second, "second original\n")):
+            with open(target) as fh:
+                check(fh.read() == expected, f"multi-command registration changed {target}")
+            check(not os.path.exists(target + ".pre-install.bak"),
+                  f"multi-command registration made a backup for {target}")
+        check(os.readlink(os.path.join(home, ".hestia", "shared")) == "shared.builds/old",
+              "multi-command registration moved the shared engine before refusal")
+        check(not os.path.exists(os.path.join(home, ".hestia", "current-build.json")),
+              "multi-command registration wrote an authority file")
+
+
+def test_quoted_hook_path_with_space_and_terminator_installs():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        target = os.path.join(home, ".a", "hook dir", "pre_tool_use.py")
+        root, home, env = build(
+            tmp,
+            expects={
+                "dest": "~/.a/hooks",
+                "registration": {"reader": "json-hook-commands",
+                                 "path": [".a", "settings.json"]},
+                "files": ["hooks/pre_tool_use.py"],
+            },
+            files=("pre_tool_use.py",),
+            reg_name=os.path.join(".a", "settings.json"),
+            registration=json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+                {"type": "command", "command": f'python3 "{target}";'},
+            ]}]}}),
+        )
+        os.makedirs(os.path.dirname(target))
+        with open(target, "w") as fh:
+            fh.write("original bytes\n")
+        rc, out = run(root, normal(env))
+        check(rc == 0, f"a valid quoted hook path with spaces was refused: {out}")
+        with open(target) as fh:
+            check(fh.read() == "# fake hook\n", "quoted hook target was not installed")
+        with open(target + ".pre-install.bak") as fh:
+            check(fh.read() == "original bytes\n", "quoted hook backup was not preserved")
+        with open(os.path.join(home, ".hestia", "current-build.json")) as fh:
+            authority = json.load(fh)
+        rows = [f for m in authority["members"] if m["member"] == "m" for f in m["files"]]
+        check([f["path"] for f in rows] == [target],
+              f"quoted hook target produced the wrong authority rows: {rows}")
+
+
+def test_foreign_duplicate_basename_is_skipped_and_left_untouched():
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home")
         declared = os.path.join(home, ".a", "hooks", "pre_tool_use.py")
@@ -328,31 +521,119 @@ def test_foreign_duplicate_basename_is_refused_before_any_write():
                 {"type": "command", "command": f"python3 {foreign}"},
             ]}]}}),
         )
-        for label, target, contents in (
-            ("declared", declared, "operator hestia bytes\n"),
-            ("foreign", foreign, "foreign project bytes\n"),
-        ):
+        for target, contents in ((declared, "operator hestia bytes\n"),
+                                 (foreign, "foreign project bytes\n")):
             os.makedirs(os.path.dirname(target))
             with open(target, "w") as fh:
                 fh.write(contents)
+
+        for label, run_env in (("dry-run", env), ("normal", normal(env))):
+            rc, out = run(root, run_env)
+            check(rc == 0, f"{label}: an identifiable hestia target was refused: {out}")
+            check("skip  FOREIGN" in out and foreign in out,
+                  f"{label}: the foreign target was not reported as skipped: {out}")
+            with open(foreign) as fh:
+                check(fh.read() == "foreign project bytes\n",
+                      f"{label}: foreign target changed")
+            check(not os.path.exists(foreign + ".pre-install.bak"),
+                  f"{label}: foreign target was backed up as though installed")
+            with open(declared) as fh:
+                expected = "operator hestia bytes\n" if label == "dry-run" else "# fake hook\n"
+                check(fh.read() == expected, f"{label}: hestia target has wrong bytes")
+            if label == "normal":
+                with open(declared + ".pre-install.bak") as fh:
+                    check(fh.read() == "operator hestia bytes\n", "owned backup was not preserved")
+                with open(os.path.join(home, ".hestia", "current-build.json")) as fh:
+                    authority = json.load(fh)
+                rows = [f for m in authority["members"] if m["member"] == "m" for f in m["files"]]
+                check([f["path"] for f in rows] == [declared],
+                      f"authority recorded a foreign or missing target: {rows}")
+            else:
+                check(not os.path.exists(declared + ".pre-install.bak"),
+                      "dry run made an owned backup")
+                check(not os.path.exists(os.path.join(home, ".hestia", "current-build.json")),
+                      "dry run wrote an authority file")
+
+
+def test_source_bytes_prove_an_owned_target_outside_the_declared_dest():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        owned = os.path.join(home, ".plugins", "hestia", "hooks", "pre_tool_use.py")
+        foreign = os.path.join(home, ".plugins", "hardbound", "hooks", "pre_tool_use.py")
+        root, home, env = build(
+            tmp,
+            expects={
+                "dest": "~/.a/hooks",
+                "registration": {"reader": "json-hook-commands",
+                                 "path": [".a", "settings.json"]},
+                "files": ["hooks/pre_tool_use.py"],
+            },
+            files=("pre_tool_use.py",),
+            reg_name=os.path.join(".a", "settings.json"),
+            registration=json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+                {"type": "command", "command": f"python3 {owned}"},
+                {"type": "command", "command": f"python3 {foreign}"},
+            ]}]}}),
+        )
+        for target, contents in ((owned, "# fake hook\n"), (foreign, "foreign project bytes\n")):
+            os.makedirs(os.path.dirname(target))
+            with open(target, "w") as fh:
+                fh.write(contents)
+        rc, out = run(root, normal(env))
+        check(rc == 0, f"source-identical owned target outside dest was refused: {out}")
+        check("skip  FOREIGN" in out and foreign in out,
+              f"coexisting foreign hook was not reported: {out}")
+        with open(foreign) as fh:
+            check(fh.read() == "foreign project bytes\n", "coexisting foreign hook changed")
+        with open(os.path.join(home, ".hestia", "current-build.json")) as fh:
+            authority = json.load(fh)
+        rows = [f for m in authority["members"] if m["member"] == "m" for f in m["files"]]
+        check([f["path"] for f in rows] == [owned],
+              f"byte-proven owned target was not the sole recorded hook: {rows}")
+
+
+def test_unidentifiable_duplicate_basename_is_refused_before_any_write():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        first = os.path.join(home, ".first", "pre_tool_use.py")
+        second = os.path.join(home, ".second", "pre_tool_use.py")
+        root, home, env = build(
+            tmp,
+            expects={
+                "dest": "~/.a/hooks",
+                "registration": {"reader": "json-hook-commands",
+                                 "path": [".a", "settings.json"]},
+                "files": ["hooks/pre_tool_use.py"],
+            },
+            files=("pre_tool_use.py",),
+            reg_name=os.path.join(".a", "settings.json"),
+            registration=json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+                {"type": "command", "command": f"python3 {first}"},
+                {"type": "command", "command": f"python3 {second}"},
+            ]}]}}),
+        )
+        for label, target in (("first", first), ("second", second)):
+            os.makedirs(os.path.dirname(target))
+            with open(target, "w") as fh:
+                fh.write(f"foreign {label} bytes\n")
         os.makedirs(os.path.join(home, ".hestia", "shared.builds", "old"))
         os.symlink("shared.builds/old", os.path.join(home, ".hestia", "shared"))
 
         for label, run_env in (("dry-run", env), ("normal", normal(env))):
             rc, out = run(root, run_env)
-            check(rc != 0, f"{label}: foreign duplicate was accepted: {out}")
-            check("not proven hestia-owned" in out,
-                  f"{label}: ambiguous ownership was not named: {out}")
-            for target, expected in ((declared, "operator hestia bytes\n"),
-                                     (foreign, "foreign project bytes\n")):
+            check(rc != 0, f"{label}: duplicate with no owned target was accepted: {out}")
+            check("no registered target is proven hestia-owned" in out,
+                  f"{label}: missing ownership proof was not named: {out}")
+            for target_label, target in (("first", first), ("second", second)):
                 with open(target) as fh:
-                    check(fh.read() == expected, f"{label}: {target} changed before refusal")
+                    check(fh.read() == f"foreign {target_label} bytes\n",
+                          f"{label}: {target_label} changed before refusal")
                 check(not os.path.exists(target + ".pre-install.bak"),
-                      f"{label}: {target} was backed up before refusal")
+                      f"{label}: {target_label} was backed up before refusal")
             check(os.readlink(os.path.join(home, ".hestia", "shared")) == "shared.builds/old",
                   f"{label}: shared engine moved before refusal")
             check(not os.path.exists(os.path.join(home, ".hestia", "current-build.json")),
-                  f"{label}: ambiguous install was recorded as authoritative")
+                  f"{label}: refused install was recorded as authoritative")
 
 
 def test_unclassified_registration_blocks_a_partial_install():
@@ -529,7 +810,7 @@ printf '%s\\n' "$0" >> "$HOME/hydrated"
                   "both registered hydrate consumers did not execute successfully")
 
 
-def test_foreign_hydrate_duplicate_is_refused_before_any_write():
+def test_foreign_hydrate_duplicate_is_skipped_and_left_untouched():
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home")
         first = os.path.join(home, ".shared", "first-hooks", "hydrate.sh")
@@ -557,24 +838,29 @@ def test_foreign_hydrate_duplicate_is_refused_before_any_write():
         os.makedirs(seed_dir)
         with open(os.path.join(seed_dir, "identity.seed.json"), "w") as fh:
             fh.write('{"entity":"m"}\n')
-        os.makedirs(os.path.join(home, ".hestia", "shared.builds", "old"))
-        os.symlink("shared.builds/old", os.path.join(home, ".hestia", "shared"))
 
         for label, run_env in (("dry-run", env), ("normal", normal(env))):
             rc, out = run(root, run_env)
-            check(rc != 0, f"{label}: foreign hydrate duplicate was accepted: {out}")
-            check("not proven hestia-owned" in out,
-                  f"{label}: foreign hydrate ownership was not named: {out}")
+            check(rc == 0, f"{label}: fresh hestia hydrate was refused: {out}")
+            check("skip  FOREIGN" in out and foreign in out,
+                  f"{label}: foreign hydrate was not reported as skipped: {out}")
             with open(foreign) as fh:
                 check(fh.read() == "foreign project bytes\n",
                       f"{label}: foreign hydrate was overwritten")
             check(not os.path.exists(foreign + ".pre-install.bak"),
-                  f"{label}: foreign hydrate was backed up before refusal")
-            check(not os.path.exists(first), f"{label}: hestia hydrate was written before refusal")
-            check(os.readlink(os.path.join(home, ".hestia", "shared")) == "shared.builds/old",
-                  f"{label}: shared engine moved before refusal")
-            check(not os.path.exists(os.path.join(home, ".hestia", "current-build.json")),
-                  f"{label}: ambiguous hydrate install was recorded as authoritative")
+                  f"{label}: foreign hydrate was backed up as though installed")
+            if label == "dry-run":
+                check(not os.path.exists(first), "dry run wrote the hestia hydrate")
+                check(not os.path.exists(os.path.join(home, ".hestia", "current-build.json")),
+                      "dry run wrote an authority file")
+            else:
+                with open(first) as fh:
+                    check(fh.read() == "# fake hook\n", "fresh hestia hydrate was not installed")
+                with open(os.path.join(home, ".hestia", "current-build.json")) as fh:
+                    authority = json.load(fh)
+                rows = [f for m in authority["members"] if m["member"] == "m" for f in m["files"]]
+                check([f["path"] for f in rows] == [first],
+                      f"authority recorded a foreign hydrate target: {rows}")
 
 
 def test_later_member_failure_happens_before_any_member_write():
@@ -739,12 +1025,19 @@ TESTS = [
     test_unknown_reader_is_fatal_not_empty,
     test_governed_session_is_refused_but_dry_run_is_not,
     test_duplicate_basenames_keep_every_registered_target,
-    test_foreign_duplicate_basename_is_refused_before_any_write,
+    test_same_target_under_two_events_is_deduped,
+    test_quoted_literal_semicolon_never_redirects_install_to_the_unsuffixed_path,
+    test_glob_hook_path_refuses_before_touching_expansion_or_literal_directory,
+    test_multiple_registered_commands_refuse_before_any_write,
+    test_quoted_hook_path_with_space_and_terminator_installs,
+    test_foreign_duplicate_basename_is_skipped_and_left_untouched,
+    test_source_bytes_prove_an_owned_target_outside_the_declared_dest,
+    test_unidentifiable_duplicate_basename_is_refused_before_any_write,
     test_unclassified_registration_blocks_a_partial_install,
     test_unparseable_and_unreadable_registrations_are_fatal_without_writes,
     test_duplicate_hydrate_targets_with_distinct_seed_roots_are_fatal,
     test_duplicate_hydrate_targets_with_shared_seed_root_serve_both_consumers,
-    test_foreign_hydrate_duplicate_is_refused_before_any_write,
+    test_foreign_hydrate_duplicate_is_skipped_and_left_untouched,
     test_later_member_failure_happens_before_any_member_write,
     test_missing_resolver_is_fatal_not_an_empty_registration,
     test_resolver_crash_is_fatal_not_an_empty_registration,

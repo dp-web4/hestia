@@ -451,7 +451,6 @@ for target in result["targets"]:
   fi
 
   preflight_members["$member"]=1
-  resolved_registrations["$member"]="$reg_out"
   declare -A registered=()
   while IFS=$'\t' read -r reg_base reg_path; do
     [ -n "$reg_base" ] || continue
@@ -468,23 +467,26 @@ for target in result["targets"]:
       die "$member has hydrate.sh targets with distinct identity-seed roots: ${!hydrate_seed_roots[*]}; refusing to choose one consumer"
     fi
   fi
+  validated_reg_out=""
   for reg_base in "${!registered[@]}"; do
-    mapfile -t same_base_targets < <(printf '%s' "${registered[$reg_base]}")
-    [ "${#same_base_targets[@]}" -gt 1 ] || continue
-    ownership_err="$(python3 - "$AUTHORITY" "$expects" "$member" "$reg_base" "${same_base_targets[@]}" <<'PY'
+    mapfile -t same_base_targets < <(printf '%s' "${registered[$reg_base]}" | sort -u)
+    if [ "${#same_base_targets[@]}" -eq 1 ]; then
+      validated_reg_out+="$reg_base"$'\t'"${same_base_targets[0]}"$'\n'
+      continue
+    fi
+    ownership_out="$(python3 - "$AUTHORITY" "$expects" "$member" "$reg_base" "${same_base_targets[@]}" <<'PY'
 import filecmp
 import json
 import os
 import sys
 
 authority, expects, member, base, *targets = sys.argv[1:]
-targets = sorted(set(targets))
-if len(targets) < 2:
-    raise SystemExit(0)
 install = (json.load(open(expects, encoding="utf-8")).get("install") or {})
 sources = [os.path.join(os.path.dirname(expects), rel)
            for rel in install.get("files", []) if os.path.basename(rel) == base]
 if not sources:
+    for target in targets:
+        print(f"owned\t{target}")
     raise SystemExit(0)
 try:
     with open(authority, encoding="utf-8") as fh:
@@ -510,26 +512,39 @@ def matches_source(target):
             pass
     return False
 
-unproven = []
+owned_rows = []
+foreign = []
 for target in targets:
-    if target in owned:
-        continue
-    if base != "hydrate.sh":
-        unproven.append(target)
-    elif (os.path.lexists(target)
-          and os.path.normpath(target) != declared_target
-          and not matches_source(target)):
-        unproven.append(target)
-if unproven:
-    print(f"{member}/{base}: registered targets not proven hestia-owned: {', '.join(unproven)}. "
-          "Refusing to overwrite an ambiguous same-basename registration before any write. "
-          "On a fresh host, remove the non-hestia duplicate registration; if both targets are "
-          "hestia's, install one target first to establish current-build.json, then register "
-          "the other and rerun.")
+    is_owned = (target in owned
+                or os.path.normpath(target) == declared_target
+                or matches_source(target)
+                or (base == "hydrate.sh" and not os.path.lexists(target)))
+    (owned_rows if is_owned else foreign).append(target)
+if not owned_rows:
+    print(f"{member}/{base}: no registered target is proven hestia-owned: {', '.join(foreign)}. "
+          "Refusing the ambiguous same-basename registration before any write. "
+          "Register hestia's hook at its declared destination, establish a current-build.json "
+          "row, or leave an installed target whose bytes match this checkout.")
     raise SystemExit(1)
+for target in owned_rows:
+    print(f"owned\t{target}")
+for target in foreign:
+    print(f"foreign\t{target}")
 PY
-)" || die "$ownership_err"
+)" || die "$ownership_out"
+    while IFS=$'\t' read -r ownership target; do
+      [ -n "${target:-}" ] || continue
+      case "$ownership" in
+        owned) validated_reg_out+="$reg_base"$'\t'"$target"$'\n' ;;
+        foreign)
+          log "  skip  FOREIGN $member/$base -> $target (left untouched)"
+          any_skipped=1
+          ;;
+        *) die "$member/$base returned an unknown ownership classification: $ownership" ;;
+      esac
+    done <<< "$ownership_out"
   done
+  resolved_registrations["$member"]="$validated_reg_out"
 done
 
 for expects in "$REPO_ROOT"/plugins/*/expects.json; do
@@ -597,7 +612,11 @@ print(os.path.expanduser(p) if p else "")' "$expects")"
     src_hash="$(sha256sum "$src" | cut -d' ' -f1)"
     for target in "${targets[@]}"; do
       target_dir="$(dirname "$target")"
-      if [ ! -d "$target_dir" ]; then
+      target_is_rooted=""
+      if [ -n "$HOOKS_ROOT" ] && [ "${target#"$HOOKS_ROOT"/}" != "$target" ]; then
+        target_is_rooted=1
+      fi
+      if [ ! -d "$target_dir" ] && [ -z "$target_is_rooted" ]; then
         if [ -n "$is_planned" ]; then
           if [ "$DRY_RUN" = "1" ]; then
             log "  would create $target_dir"
@@ -616,7 +635,7 @@ print(os.path.expanduser(p) if p else "")' "$expects")"
       # A registered consumer exists on this host: the engine it imports must be active (and
       # re-verified) before its bytes are touched or confirmed current. Once per run, lazily.
       activate_shared_engine
-      if [ -n "$HOOKS_ROOT" ] && [ "${target#"$HOOKS_ROOT"/}" != "$target" ]; then
+      if [ -n "$target_is_rooted" ]; then
         # Under the root: the root step installed it. Verify; never write.
         if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
           log "  ok    $base (installed by the root step) -> $target_dir"

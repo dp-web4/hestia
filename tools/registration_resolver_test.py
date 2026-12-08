@@ -5,9 +5,11 @@ Run bare by tools/ci_discovery.py and under unittest/pytest alike.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -528,9 +530,23 @@ timeout = 15
         b = self.touch("hooks/b.js")
         r = self.reg_toml([".codex", "config.toml"],
             f'[[hooks.PreToolUse]]\ncommand = "bash {a}"\n'
-            f'[[hooks.PostToolUse]]\nargs = ["{b}"]\n',
+            f'[[hooks.PostToolUse]] # second event\nargs = ["{b}"]\n',
         )
         self.assertEqual(r["state"], "unparseable", r)
+
+    def test_toml_commented_table_allows_args_before_its_own_command(self):
+        a = self.touch("hooks/a.sh")
+        b = self.touch("hooks/b.js")
+        r = self.reg_toml([".codex", "config.toml"],
+            f'[[hooks.PreToolUse]]\ncommand = "bash {a}"\n'
+            f'[[hooks.PostToolUse]] # second event\nargs = ["{b}"]\ncommand = "node"\n',
+        )
+        self.assertEqual(r["state"], "ok", r)
+        self.assertTrue(r["complete"])
+        self.assertEqual(
+            [(t["event"], t["path"]) for t in r["targets"]],
+            [("PreToolUse", str(a)), ("PostToolUse", str(b))],
+        )
 
     def test_toml_duplicate_command_in_one_table_is_unparseable(self):
         a = self.touch("hooks/a.sh")
@@ -538,6 +554,147 @@ timeout = 15
             f'[[hooks.PreToolUse]]\ncommand = "bash {a}"\ncommand = "bash {a}"\n',
         )
         self.assertEqual(r["state"], "unparseable", r)
+
+    def test_shell_separator_after_hook_path_is_not_part_of_target(self):
+        hook = self.touch("hooks/witness.py")
+        for label, command in (
+            ("direct", f"{hook};"),
+            ("interpreter", f"python3 {hook};"),
+        ):
+            with self.subTest(label=label):
+                rel = [".claude", label + ".json"]
+                e = self.expects(path=rel)
+                self.reg_json(rel, [command])
+                r = rr.resolve_registration(e, self.home)
+                self.assertEqual(r["state"], "ok", r)
+                self.assertTrue(r["complete"], r)
+                self.assertEqual([t["path"] for t in r["targets"]], [str(hook)])
+
+    def test_literal_semicolon_in_hook_path_is_refused_not_redirected(self):
+        literal = self.touch("hooks/witness.py;")
+        self.touch("hooks/witness.py")
+        for label, command in (
+            ("direct-double-quoted", f'"{literal}"'),
+            ("direct-single-quoted", f"'{literal}'"),
+            ("direct-escaped", f"{str(literal)[:-1]}\\;"),
+            ("quoted-with-terminator", f'"{literal}";'),
+            ("interpreter-double-quoted", f'python3 "{literal}"'),
+        ):
+            with self.subTest(label=label):
+                rel = [".claude", label + ".json"]
+                e = self.expects(path=rel)
+                self.reg_json(rel, [command])
+                r = rr.resolve_registration(e, self.home)
+                self.assertIn(r["state"], ("ok", "unparseable"), r)
+                self.assertFalse(r.get("complete"), r)
+                self.assertEqual(r.get("targets") or [], [], r)
+                if r["state"] == "ok":
+                    self.assertIn("literal semicolon", r["unclassified_commands"][0]["reason"], r)
+
+    def test_terminal_shell_operators_after_hook_path_are_not_part_of_target(self):
+        hook = self.touch("hooks/witness.py")
+        for label, command in (
+            ("direct-background", f"{hook}&"),
+            ("interpreter-background", f"python3 {hook}&"),
+        ):
+            with self.subTest(label=label):
+                rel = [".claude", label + ".json"]
+                e = self.expects(path=rel)
+                self.reg_json(rel, [command])
+                r = rr.resolve_registration(e, self.home)
+                self.assertEqual(r["state"], "ok", r)
+                self.assertTrue(r["complete"], r)
+                self.assertEqual([t["path"] for t in r["targets"]], [str(hook)])
+
+    def test_output_only_printf_fallback_preserves_the_hook_target(self):
+        hook = self.touch("hooks/witness.py")
+        for label, command in (
+            ("direct-or", f"{hook} || printf '%s' '{{}}'"),
+            ("interpreter-or", f"python3 {hook} || printf '%s' '{{}}'"),
+            ("interpreter-sequence", f"python3 {hook}; printf '%s' '{{}}'"),
+            ("interpreter-and", f"python3 {hook} && printf '%s' '{{}}'"),
+        ):
+            with self.subTest(label=label):
+                rel = [".claude", label + ".json"]
+                e = self.expects(path=rel)
+                self.reg_json(rel, [command])
+                r = rr.resolve_registration(e, self.home)
+                self.assertEqual(r["state"], "ok", r)
+                self.assertTrue(r["complete"], r)
+                self.assertEqual([t["path"] for t in r["targets"]], [str(hook)])
+
+    def test_multiple_shell_commands_are_refused_not_partially_resolved(self):
+        hook = self.touch("hooks/witness.py")
+        other = self.touch("hooks/other.py")
+        for label, command in (
+            ("direct-sequence", f"{hook}; python3 {other}"),
+            ("interpreter-sequence", f"python3 {hook}; python3 {other}"),
+            ("pipeline", f"python3 {hook} | cat"),
+            ("and-list", f"python3 {hook} && python3 {other}"),
+            ("or-list", f"python3 {hook} || python3 {other}"),
+            ("newline", f"python3 {hook}\npython3 {other}"),
+            ("command-substitution", f"python3 {hook} $(python3 {other})"),
+            ("backtick-substitution", f"python3 {hook} `python3 {other}`"),
+            ("process-substitution", f"python3 {hook} <(python3 {other})"),
+            ("printf-then-hook", f"python3 {hook} || printf x; python3 {other}"),
+            ("redirected-printf", f"python3 {hook} || printf x > {other}"),
+            ("attached-redirected-printf", f"python3 {hook} || printf x>{other}"),
+            ("absolute-printf", f"python3 {hook} || /usr/bin/printf x"),
+        ):
+            with self.subTest(label=label):
+                rel = [".claude", label + ".json"]
+                e = self.expects(path=rel)
+                self.reg_json(rel, [command])
+                r = rr.resolve_registration(e, self.home)
+                self.assertEqual(r["state"], "unparseable", r)
+                self.assertFalse(r.get("complete"), r)
+                self.assertEqual(r.get("targets") or [], [], r)
+
+    def test_quoted_spans_preserve_valid_registration_targets(self):
+        hook = self.touch("home/hooks/witness.py")
+        home = str(self.home)
+        suffix = str(hook)[len(home):]
+        for label, command in (
+            ("expanded-prefix", f'python3 "$HOME"{suffix}'),
+            ("environment-assignment", f'FOO="a b" python3 {hook}'),
+            ("quoted-head-prefix", f'"{self.home}"/hooks/witness.py;'),
+            ("quoted-option", f'python3 {hook} --name="a b"'),
+        ):
+            with self.subTest(label=label):
+                rel = [".claude", label + ".json"]
+                e = self.expects(path=rel)
+                self.reg_json(rel, [command])
+                with mock.patch.dict(os.environ, {"HOME": home}):
+                    r = rr.resolve_registration(e, self.home)
+                self.assertEqual(r["state"], "ok", r)
+                self.assertTrue(r["complete"], r)
+                self.assertEqual([t["path"] for t in r["targets"]], [str(hook)])
+
+    def test_shell_expanded_hook_operands_are_refused_not_literalized(self):
+        real = self.touch("hooks-real/pre_tool_use.py")
+        for label, command in (
+            ("direct-glob", f"{self.root}/hooks-*/pre_tool_use.py"),
+            ("interpreter-glob", f"python3 {self.root}/hooks-*/pre_tool_use.py"),
+            ("brace-expansion", f"python3 {self.root}/hooks-{{real,other}}/pre_tool_use.py"),
+            ("single-quoted-home", "python3 '$HOME/hooks/witness.py'"),
+            ("special-variable", "python3 $$/hooks/witness.py"),
+            ("word-splitting-expansion", 'python3 "$HOOK"'),
+            ("unset-variable-suffix", "python3 $HOME$CODEX_UNSET_1556/hook.py"),
+            ("missing-home", "python3 $HOME/hook.py"),
+        ):
+            with self.subTest(label=label):
+                rel = [".claude", label + ".json"]
+                e = self.expects(path=rel)
+                self.reg_json(rel, [command])
+                with mock.patch.dict(os.environ, {"HOOK": str(real) + " with spaces",
+                                                   "HOME": str(self.home)}):
+                    os.environ.pop("CODEX_UNSET_1556", None)
+                    if label == "missing-home":
+                        os.environ.pop("HOME", None)
+                    r = rr.resolve_registration(e, self.home)
+                self.assertEqual(r["state"], "unparseable", r)
+                self.assertFalse(r.get("complete"), r)
+                self.assertEqual(r.get("targets") or [], [], r)
 
     def test_malformed_toml_command_assignment_is_unparseable(self):
         rel = [".codex", "config.toml"]

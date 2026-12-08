@@ -45,6 +45,39 @@ _STATE_RC = {
 
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.S)
 _TOML_COMMAND = re.compile(r"^\s*command\s*=\s*(['\"])(.*)\1\s*(?:#.*)?$")
+
+
+def _output_only_printf(tokens: list[str]) -> bool:
+    if not tokens or tokens[0] != "printf":
+        return False
+    return all(
+        not (token and all(char in ";&|" for char in token))
+        and "<" not in token and ">" not in token
+        for token in tokens[1:]
+    )
+
+
+def _command_tokens(command: str) -> list[str]:
+    """Decode one hook invocation, allowing only an output-only printf fallback after it."""
+    if "\n" in command or "\r" in command:
+        raise ValueError("registered command must be one line")
+    if any(marker in command for marker in ("$(", "`", "<(", ">(")):
+        raise ValueError("command or process substitution is not a classifiable single hook invocation")
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = list(lexer)
+    tokens = []
+    for index, token in enumerate(words):
+        if token and all(char in ";&|" for char in token):
+            remainder = words[index + 1:]
+            if token in {";", "&"} and not remainder:
+                break
+            if token in {";", "&&", "||"} and _output_only_printf(remainder):
+                break
+            raise ValueError("registered command must be one hook invocation with only a printf fallback")
+        tokens.append(token)
+    return tokens
 _INTERPRETERS = {
     "python", "python2", "python3", "python.exe", "python3.exe",
     "node", "node.exe", "bash", "sh", "zsh", "ruby", "perl",
@@ -161,7 +194,7 @@ def _commands_from_toml_text(text: str) -> list[tuple[str | None, str]]:
             # A standard `[table]` header also ends the previous table.
             flush()
             continue
-        table = re.match(r"^\s*\[\[([^\]]+)\]\]\s*$", raw)
+        table = re.match(r"^\s*\[\[([^\]]+)\]\]\s*(?:#.*)?$", raw)
         if table:
             flush()
             name = table.group(1)
@@ -291,10 +324,31 @@ def _interpreter_script(tokens: list[str]) -> str | None:
     return None
 
 
+def _expand_hook_operand(value: str, command: str) -> str:
+    """Expand only unambiguous HOME/tilde forms; never literalize shell glob or brace expansion."""
+    variable = re.compile(r"\$(?:HOME|\{HOME\})")
+    remainder = variable.sub("", value)
+    if "$" in remainder:
+        raise ValueError("only HOME-based shell expansion is a classifiable hook operand")
+    if "$" in value and not os.environ.get("HOME"):
+        raise ValueError("HOME-based expansion requires HOME to be set")
+    if any(char in remainder for char in "*?[]{}"):
+        raise ValueError("shell glob or brace expansion is not a classifiable hook operand")
+    expanding = "$" in value or value.startswith("~")
+    if expanding and "'" in command:
+        raise ValueError("single-quoted or mixed-quote expansion is not a classifiable hook operand")
+    expanded = os.path.expandvars(os.path.expanduser(value))
+    if expanding and any(char.isspace() for char in expanded):
+        raise ValueError("an expansion that changes shell word splitting is not a classifiable hook operand")
+    if any(char in expanded for char in "*?[]{}"):
+        raise ValueError("an expansion containing glob or brace syntax is not a classifiable hook operand")
+    return expanded
+
+
 def _command_target(command: str) -> tuple[str | None, str | None]:
     """Return `(target, reason_if_unclassified)` for one registered command."""
     try:
-        tokens = shlex.split(command, posix=True)
+        tokens = _command_tokens(command)
     except ValueError as e:
         raise ValueError(f"cannot tokenize registered command {command!r}: {e}") from e
 
@@ -316,17 +370,21 @@ def _command_target(command: str) -> tuple[str | None, str | None]:
             return None, "env has no command"
 
     head = tokens[0]
-    expanded_head = os.path.expandvars(os.path.expanduser(head))
+    expanded_head = _expand_hook_operand(head, command)
     if os.path.basename(expanded_head).lower() in _INTERPRETERS:
         script = _interpreter_script(tokens)
         if script is None:
             return None, "interpreter invocation has no safely classifiable script operand"
-        expanded = os.path.expandvars(os.path.expanduser(script))
+        expanded = _expand_hook_operand(script, command)
+        if expanded.endswith(";"):
+            return None, "literal semicolon in an interpreter script operand is not a classifiable hook artifact"
         if os.path.isabs(expanded):
             return _expand_path(expanded), None
         return None, "interpreter script operand is not absolute"
 
     if os.path.isabs(expanded_head):
+        if expanded_head.endswith(";"):
+            return None, "literal semicolon in a command artifact is not a classifiable hook artifact"
         return _expand_path(expanded_head), None
 
     # Do not scan arbitrary arguments for absolute paths. That was the CBP

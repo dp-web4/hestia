@@ -382,6 +382,33 @@ def test_system_mode_verifies_the_engine_in_the_client_tree_not_the_operator_hom
               "system mode wrote an engine link into the operator home")
 
 
+def test_system_mode_never_creates_a_planned_directory_under_the_hooks_root():
+    with tempfile.TemporaryDirectory() as tmp:
+        root, home, _hh, env = build(tmp)
+        client = os.path.join(tmp, "opt-hestia")
+        rc, out = run(root, dict(env, HESTIA_HOME=client))
+        check(rc == 0, f"client-tree engine install failed: {out[-400:]}")
+
+        hooks_root = os.path.join(client, "hooks")
+        target_dir = os.path.join(hooks_root, "missing")
+        target = os.path.join(target_dir, "hook.py")
+        os.remove(os.path.join(home, ".harness", "settings.json"))
+        with open(os.path.join(root, "deploy", "register-members.py"), "w") as fh:
+            fh.write("import sys\n"
+                     "if '--plan' in sys.argv:\n"
+                     f"    print('m\\thook.py\\t{target}')\n")
+        operator_home = os.path.join(tmp, "operator-home")
+        os.makedirs(operator_home)
+        sys_env = dict(env, HESTIA_HOME=operator_home, HESTIA_CLIENT_HOME=client,
+                       HESTIA_HOOKS_ROOT=hooks_root)
+        rc, out = run(root, sys_env)
+        check(rc != 0, f"missing root-owned hook was accepted: {out[-600:]}")
+        check("run the root install step" in out,
+              f"missing root-owned hook did not name the root install step: {out[-600:]}")
+        check(not os.path.exists(target_dir),
+              "member pass created a planned directory under the protected hooks root")
+
+
 def teardown_module(_module=None):
     """Deliver the accumulator to pytest as well as to the bare runner — see
     installer_derives_target_test.py, where a green-under-pytest that meant
@@ -399,6 +426,7 @@ if __name__ == "__main__":
     test_manifest_declares_exactly_what_the_runtime_imports()
     test_shared_engine_activation_precedes_member_entrypoints()
     test_system_mode_verifies_the_engine_in_the_client_tree_not_the_operator_home()
+    test_system_mode_never_creates_a_planned_directory_under_the_hooks_root()
     for f in FAILS:
         print("FAIL", f)
     print(f"{'FAILED' if FAILS else 'ok'}: {len(FAILS)} failure(s)")

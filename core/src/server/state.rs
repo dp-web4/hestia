@@ -235,9 +235,9 @@ pub struct ScopeRequest {
     pub decided_by: Option<String>,
     pub decided_at: Option<u64>,
     pub decision_reason: Option<String>,
-    /// Set by the OPERATOR at decide time, never by the asking member: a request names one
-    /// path (the doc comment above still holds), and whether the answer reaches the subtree
-    /// under it is the operator's explicit choice. Exact by default (dp, 2026-09-08).
+    /// Whether the member asked for the subtree under `path`, or only the path itself. Exact by
+    /// default (dp, 2026-09-08). The decider must explicitly honor that reach or narrow it to
+    /// exact; an omitted flag never infers a widening.
     #[serde(default)]
     pub recursive: bool,
     /// Set when the operator revokes a LIVE grant before it lapses (dp, 2026-09-15: "i want to
@@ -1426,8 +1426,9 @@ impl ServerState {
         // every row appended from here on is signed in its own insert transaction, and rows
         // appended "as the sovereign" name the real key-derived LCT (the anchor string above is
         // recorded as its alias). A LEGACY chain (unsigned rows, no signing evidence) is left
-        // unsigned: activating it is the separate migration decision (#1322 review), never a
-        // side effect of startup. A chain that is already signed and a key that cannot be
+        // unsigned: activating it is the separate, operator-signed act in
+        // `server::chain_activation` (#1322 review), never a side effect of startup. A chain
+        // that is already signed and a key that cannot be
         // recovered is a refusal to start: the alternative is a daemon whose every append
         // fails, or a silent downgrade.
         match crate::sovereign::Sovereign::chain_witness_signer(&vault) {
@@ -1438,7 +1439,9 @@ impl ServerState {
                     eprintln!(
                         "[hestia] WARNING: witness chain is LEGACY UNSIGNED ({} rows, no signing \
                          boundary); chain signing is NOT activated and rows this boot are \
-                         UNSIGNED. Activation is a pending migration decision (#339/#1322).",
+                         UNSIGNED. Activation is an explicit, irreversible operator act \
+                         (#339/#1322): `hestia chain-signing status` reports what it would do, \
+                         `hestia chain-signing activate` does it. Take a verified backup first.",
                         chain_store.len()?
                     );
                 }
@@ -2028,7 +2031,7 @@ impl ServerState {
             .values()
             .any(|r| r.plugin_id == plugin_id && r.grants_for(&want, now, needed))
             // A STANDING grant answers the same question — "is there a grant of record for
-            // exactly this path" — so a member re-asking for a path it durably holds hears
+            // this reach" — so a member re-asking for a path it durably holds hears
             // `already_granted` instead of filing an ask nobody needs to rule on.
             || self.standing_scope.has_live_for(plugin_id, &want, now, needed)
     }
@@ -3010,7 +3013,7 @@ impl ServerState {
 }
 
 impl ServerState {
-    fn build_publication(&self) -> crate::server::published::PolicyPublication {
+    pub(super) fn build_publication(&self) -> crate::server::published::PolicyPublication {
         use crate::server::published::PolicyPublication;
         PolicyPublication {
             version: self.publication_version,
