@@ -9,7 +9,15 @@ reviews (cbp, nomad, sprout) set what M1 checks.
 
 WHAT M1 IS. The service and its surface, with NOTHING published: the manager holds no GitHub credential yet,
 so `push` runs every mechanical check and answers what it WOULD publish (`published: false`). The law is an
-interface with no law behind it yet (`law: not consulted`); its refusal shape, `law.unavailable`, is fixed now.
+interface; its refusal shape, `law.unavailable`, is fixed.
+
+M2 PUTS HESTIA BEHIND IT (`serve --hestia-socket`, class HestiaLaw). The manager connects to hestia's unix socket
+as its own member and asks `hestia_gate_evaluate_member`: may this member do `git_publish` on
+`github:OWNER/REPO:branch:BRANCH`? hestia answers only an asker the kernel attributed (the operator maps the
+manager's uid in hestia's caller-uids.json). Allow needs a RULE: a default allow, with no rule naming the act, is
+a deny (`law_default`), because a society's default answers for acts nobody legislated. Anything that is not the
+law speaking about the requester (no socket, a daemon starting, the asker refused) is `law.unavailable`, never a
+deny. Still advisory: nothing is published. Without `--hestia-socket` it is M1, `law: not consulted`.
 
 THE SURFACE. A unix socket any local account may connect to. The caller is known by the kernel
 (SO_PEERCRED), never by what it says. The exception is an account the members file marks ASSERTING (today:
@@ -214,11 +222,15 @@ def git(repo: Path, *args: str, timeout: float = 120, check: bool = False) -> su
 
 # ── who is asking ───────────────────────────────────────────────────────────────────────────────────────────
 class Members:
-    def __init__(self, uids: dict, asserting_uids=(), assertable=(), emails: Optional[dict] = None):
+    def __init__(self, uids: dict, asserting_uids=(), assertable=(), emails: Optional[dict] = None,
+                 roles: Optional[dict] = None):
         self.uids = {int(k): v for k, v in uids.items()}
         self.asserting = {int(u) for u in asserting_uids}
         self.assertable = set(assertable)
         self.emails = dict(emails or {})
+        # The hestia constellation role each member is asked about in (M2). Operator-written, like the rest of
+        # this file: hestia keeps no record of the role a member that is not connected would declare.
+        self.roles = dict(roles or {})
         for name in [*self.uids.values(), *self.assertable]:
             if not MEMBER_RE.match(name):
                 raise ValueError(f"members file: {name!r} is not a member name")
@@ -230,7 +242,7 @@ class Members:
     def load(cls, path: Path) -> "Members":
         d = json.loads(path.read_text())
         return cls(d.get("uids") or {}, d.get("asserting_uids") or [], d.get("assertable") or [],
-                   d.get("emails") or {})
+                   d.get("emails") or {}, d.get("roles") or {})
 
     def resolve(self, uid: int, asserted) -> tuple:
         """(member, proof). The uid decides. An asserting account must name an ASSERTABLE member, and is recorded
@@ -272,6 +284,149 @@ class NoLaw:
 
     def decide(self, member: str, verb: str, target: str):
         return None
+
+
+LAW_VERB = {"push": "git_publish"}  # the PRD's category; a law rule names it in `tools`
+
+
+def law_resource(name: str, source: str) -> str:
+    """The law's name for a repository: `github:OWNER/REPO` when the source is GitHub, else `repo:NAME`. A rule
+    targets `github:dp-web4/SAGE:branch:legion-being/**`; the source URL, not the caller, decides the name."""
+    m = re.match(r"^(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$",
+                 source or "")
+    return f"github:{m.group(1)}" if m else f"repo:{name}"
+
+
+class HestiaLaw:
+    """M2: the law behind the interface. Asks hestia over its unix socket, as the manager's own member, with
+    `hestia_gate_evaluate_member`, which answers only an asker the kernel attributed (SO_PEERCRED and the
+    operator's caller-uids.json).
+
+    - **Allow needs a rule** (R6 default deny): the answer allows only when the verdict is `allow` AND a rule id
+      decided it. A default-allow society with nothing naming `git_publish` is a deny, `law_default`.
+    - **Unavailable is never a deny** (R6): a socket that will not connect, a daemon that does not answer, an
+      answer that is not a readable evaluation, or a refusal of the ASKER (unproven, unattributed) all raise
+      LawUnavailable. None of those is the law speaking about the requester.
+    - **Ready** means a policy query answered, not that a socket connected (sprout, r2): `ready()` asks one.
+    """
+
+    TOOL = "hestia_gate_evaluate_member"
+
+    def __init__(self, socket_path: str, member: str = "git-manager", roles: Optional[dict] = None,
+                 timeout: float = 10.0):
+        self.socket_path, self.member, self.roles, self.timeout = socket_path, member, dict(roles or {}), timeout
+        self._session: Optional[str] = None
+        self._mcp: Optional[str] = None
+        self._id = 0
+        self._guard = threading.Lock()
+
+    # -- transport: JSON-RPC over HTTP over the unix socket, stdlib only ------------------------------------------
+    def _post(self, body: dict, notify: bool = False) -> dict:
+        import http.client
+
+        class _Conn(http.client.HTTPConnection):
+            def connect(conn):  # noqa: N805
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(self.timeout)
+                s.connect(self.socket_path)
+                conn.sock = s
+
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if self._mcp:
+            headers["mcp-session-id"] = self._mcp
+        c = _Conn("localhost", timeout=self.timeout)
+        try:
+            c.request("POST", "/mcp", body=json.dumps(body).encode(), headers=headers)
+            r = c.getresponse()
+            self._mcp = self._mcp or r.getheader("mcp-session-id")
+            text = r.read().decode("utf-8", "replace").strip()
+            if r.status >= 400:
+                raise LawUnavailable(f"hestia answered HTTP {r.status}")
+        except (OSError, http.client.HTTPException) as e:
+            raise LawUnavailable(f"hestia's socket {self.socket_path}: {e}") from None
+        finally:
+            c.close()
+        if notify:
+            return {}
+        if not text.startswith("{"):  # an SSE stream: the last data line carries the reply
+            text = next((ln[5:].strip() for ln in reversed(text.splitlines()) if ln.startswith("data:")), "")
+        try:
+            return json.loads(text) if text else {}
+        except json.JSONDecodeError:
+            raise LawUnavailable("hestia's reply was not JSON") from None
+
+    def _call(self, name: str, arguments: dict) -> dict:
+        self._id += 1
+        rpc = self._post({"jsonrpc": "2.0", "id": self._id, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}})
+        result = rpc.get("result") or {}
+        if rpc.get("error") or result.get("isError"):
+            raise LawUnavailable(f"{name} failed: {json.dumps(rpc.get('error') or result)[:300]}")
+        if isinstance(result.get("structuredContent"), dict):
+            return result["structuredContent"]
+        for block in result.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "text":
+                try:
+                    return json.loads(block.get("text", ""))
+                except json.JSONDecodeError:
+                    pass
+        raise LawUnavailable(f"{name} gave no readable answer")
+
+    def _connect(self) -> str:
+        self._mcp, self._session = None, None
+        self._id += 1
+        init = self._post({"jsonrpc": "2.0", "id": self._id, "method": "initialize",
+                           "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                                      "clientInfo": {"name": "git-manager", "version": "m2"}}})
+        if "result" not in init:
+            raise LawUnavailable("hestia did not complete the MCP handshake (starting, or replaying its chain)")
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, notify=True)
+        out = self._call("hestia_connect", {"plugin_id": self.member, "host_agent": "git-manager"})
+        if not out.get("sessionId"):
+            err = (out.get("_hestia_error") or {}).get("code") or "no session"
+            raise LawUnavailable(f"hestia would not connect {self.member}: {err}")
+        if (out.get("caller") or {}).get("basis") not in (None, "peercred"):
+            raise LawUnavailable(f"hestia saw {self.member} as {out['caller'].get('basis')}, not peercred: the "
+                                 f"operator maps the manager's uid in caller-uids.json")
+        self._session = out["sessionId"]
+        return self._session
+
+    def _evaluate(self, subject: str, target: str, tool: str) -> dict:
+        args = {"subject": subject, "subject_role": self.roles.get(subject, ""), "tool_name": tool,
+                "target": target}
+        for attempt in (0, 1):  # one reconnect: a restarted daemon forgets the session
+            session = self._session or self._connect()
+            out = self._call(self.TOOL, {**args, "session_id": session})
+            code = (out.get("_hestia_error") or {}).get("code")
+            if code == "hestia.gate_evaluate_unattributed" and attempt == 0:
+                self._session = None
+                continue
+            if code:
+                raise LawUnavailable(f"hestia refused the manager's question ({code}): "
+                                     f"{(out['_hestia_error'].get('message') or '')[:200]}")
+            if "context" not in out or "verdict" not in out["context"]:
+                raise LawUnavailable("hestia's answer carried no verdict")
+            return out
+        raise LawUnavailable("hestia did not keep the manager's session")
+
+    # -- the interface Manager uses --------------------------------------------------------------------------------
+    def ready(self) -> bool:
+        with self._guard:
+            self._evaluate(self.member, "readiness:probe", "git_manager_ready")
+            return True
+
+    def decide(self, member: str, verb: str, target: str):
+        """(allowed, basis, answer). `basis` is the deciding rule id, or `law_default` when no rule decided."""
+        with self._guard:
+            out = self._evaluate(member, target, LAW_VERB.get(verb, f"git_{verb}"))
+        ctx = out["context"]
+        rule = ctx.get("rule")
+        allowed = ctx.get("verdict") == "allow" and bool(rule)
+        evidence = {"verdict": ctx.get("verdict"), "law_rule": rule, "law_reason": ctx.get("reason"),
+                    "role": out.get("subject", {}).get("role"),
+                    "role_normalized": out.get("subject", {}).get("role_normalized"),
+                    "law_generation": (out.get("r6") or {}).get("rules", {}).get("law_generation")}
+        return allowed, (rule or "law_default"), evidence
 
 
 def law_unavailable(why: str) -> Refusal:
@@ -414,17 +569,22 @@ class Manager:
         try:
             if not self.law.ready():
                 failed(law_unavailable("not ready"))
-            decision = self.law.decide(member, "push", f"{name}:branch:{branch}")
+            resource = f"{law_resource(name, self.repos.get(name, ''))}:branch:{branch}"
+            decision = self.law.decide(member, "push", resource)
         except LawUnavailable as e:
             failed(law_unavailable(str(e)))
         if decision is None:
             passed("law", "not consulted (M1)")
         elif not decision[0]:
-            failed(Refusal("law_denied", f"the law does not let {member} push {name}:{branch}.", predicate="law",
-                           to_satisfy="a rule that allows it", next_="none exists for the caller; ask the operator",
-                           detail={"rule": decision[1]}))
+            evidence = decision[2] if len(decision) > 2 else {}
+            why = ("no rule names this act, and allowing needs one" if decision[1] == "law_default"
+                   else f"rule {decision[1]} decides it")
+            failed(Refusal("law_denied", f"the law does not let {member} push {resource}: {why}.", predicate="law",
+                           to_satisfy=f"a law rule allowing git_publish on {resource}",
+                           next_="none exists for the caller; ask the operator",
+                           detail={**evidence, "rule": decision[1], "target": resource}))
         else:
-            passed("law", decision[1])
+            passed("law", f"{decision[1]} ({resource})")
         if bundle is None:
             failed(Refusal("bundle_missing", "a push carries its commits as a git bundle; none arrived.",
                            predicate="bundle", to_satisfy="bundle_bytes > 0, followed by the bundle",
@@ -737,6 +897,8 @@ def main(argv=None) -> int:
     sv.add_argument("--repo", action="append", default=[], help="NAME=SOURCE (a URL or a path)")
     sv.add_argument("--gate-core", help="hestia_gate_core.py, when not at ../plugins/_shared from this file")
     sv.add_argument("--mirror-filter", help="a partial-clone filter for the manager's copies, e.g. blob:none")
+    sv.add_argument("--hestia-socket", help="M2: ask hestia's law through this unix socket (else no law, M1)")
+    sv.add_argument("--hestia-member", default="git-manager", help="the member the manager connects to hestia as")
     for name in ("status", "push"):
         p = sub.add_parser(name)
         p.add_argument("--socket", required=True)
@@ -754,7 +916,9 @@ def main(argv=None) -> int:
             GATE_CORE = Path(args.gate_core)
         gate_core()  # fail at start, not on the first push, if the list it refuses by is missing
         repos = dict(r.split("=", 1) for r in args.repo)
-        mgr = Manager(Path(args.state), repos, Members.load(Path(args.members)), mirror_filter=args.mirror_filter)
+        members = Members.load(Path(args.members))
+        law = HestiaLaw(args.hestia_socket, args.hestia_member, members.roles) if args.hestia_socket else None
+        mgr = Manager(Path(args.state), repos, members, mirror_filter=args.mirror_filter, law=law)
         srv = make_server(args.socket, mgr)
         print(f"git-manager: {ADVISORY} Listening on {args.socket}; repos: {', '.join(sorted(repos)) or 'none'}",
               flush=True)

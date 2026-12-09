@@ -591,13 +591,160 @@ def test_a_law_deny_names_its_rule_and_an_allow_is_recorded():
     try:
         f.commit("a.txt", "a\n", "work\n\nSeat: tester")
         a = refused(f.push("tester/x"), "law_denied")
-        assert a["detail"] == {"rule": "rule-7"}
+        assert a["detail"] == {"rule": "rule-7", "target": "repo:r:branch:tester/x"}, a
         f.mgr.law = _Law(decision=(True, "rule-8"))
         assert f.push("tester/x")["ok"]
         e = [e for e in f.journal() if e.get("verb") == "push"][-1]
-        assert {"predicate": "law", "ok": True, "detail": "rule-8"} in e["checks"]
+        assert {"predicate": "law", "ok": True, "detail": "rule-8 (repo:r:branch:tester/x)"} in e["checks"]
     finally:
         f.close()
+
+
+# ── M2: the law is hestia's, asked over its unix socket ─────────────────────────────────────────────────────
+class _FakeHestia:
+    """hestia's MCP-over-HTTP on a unix socket, answering the wire shapes the real daemon does. `answer(args)`
+    returns the evaluate tool's payload; `connect` the hestia_connect payload."""
+
+    def __init__(self, answer, connect=None):
+        import http.server
+        import socketserver
+        self.td = tempfile.TemporaryDirectory()
+        self.path = str(Path(self.td.name) / "h.sock")
+        self.asked, self.connects = [], 0
+        fake = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def address_string(self):
+                return "unix"
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if body.get("method") == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                if body["method"] == "initialize":
+                    result = {"protocolVersion": "2025-03-26", "capabilities": {}}
+                else:
+                    name, args = body["params"]["name"], body["params"]["arguments"]
+                    if name == "hestia_connect":
+                        fake.connects += 1
+                        payload = connect or {"sessionId": f"s{fake.connects}",
+                                              "caller": {"basis": "peercred", "uid": ME}}
+                    else:
+                        fake.asked.append(args)
+                        payload = answer(args)
+                    result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+                # the daemon streams: reply as SSE, the harder of the two shapes
+                data = f"event: message\ndata: {json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': result})}\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("mcp-session-id", "m1")
+                self.end_headers()
+                self.wfile.write(data.encode())
+
+        class S(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        self.srv = S(self.path, H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.td.cleanup()
+
+
+def _evaluation(verdict, rule, role="role:constellation:member"):
+    return {"subject": {"type": "member", "id": "tester", "role": role, "role_normalized": False},
+            "context": {"verdict": verdict, "rule": rule, "reason": "r"},
+            "r6": {"rules": {"rule_id": rule, "law_generation": "policy:sha256:ab"}}, "permits": False}
+
+
+def test_law_resource_names_github_by_its_source_never_by_the_caller():
+    for src in ("git@github.com:dp-web4/SAGE.git", "https://github.com/dp-web4/SAGE", "ssh://git@github.com/dp-web4/SAGE.git"):
+        assert gm.law_resource("anything", src) == "github:dp-web4/SAGE", src
+    assert gm.law_resource("r", "file:///tmp/x.git") == "repo:r"
+    assert gm.law_resource("r", "https://github.com.evil/dp-web4/SAGE") == "repo:r"
+
+
+def test_hestia_allows_only_with_a_rule_and_the_default_is_a_deny():
+    h = _FakeHestia(lambda a: _evaluation("allow", "git-publish-tester" if a["target"].endswith("tester/x") else None))
+    try:
+        law = gm.HestiaLaw(h.path, "git-manager", {"tester": "role:constellation:member"})
+        assert law.ready() is True
+        ok, basis, ev = law.decide("tester", "push", "github:dp-web4/SAGE:branch:tester/x")
+        assert ok and basis == "git-publish-tester" and ev["law_generation"] == "policy:sha256:ab", ev
+        asked = h.asked[-1]
+        assert asked["subject"] == "tester" and asked["tool_name"] == "git_publish", asked
+        assert asked["subject_role"] == "role:constellation:member" and asked["session_id"] == "s1", asked
+        ok, basis, _ = law.decide("tester", "push", "github:dp-web4/SAGE:branch:tester/y")
+        assert not ok and basis == "law_default", "a default allow with no rule is not an allow"
+        h2 = _FakeHestia(lambda a: _evaluation("deny", "no-beings-publish"))
+        try:
+            ok, basis, _ = gm.HestiaLaw(h2.path).decide("tester", "push", "t")
+            assert not ok and basis == "no-beings-publish"
+        finally:
+            h2.close()
+    finally:
+        h.close()
+
+
+def test_hestia_that_cannot_answer_is_unavailable_never_a_deny():
+    missing = gm.HestiaLaw("/nonexistent/hestia.sock")
+    for call in (missing.ready, lambda: missing.decide("tester", "push", "t")):
+        try:
+            call()
+            raise AssertionError("an absent socket answered")
+        except gm.LawUnavailable as e:
+            assert "socket" in str(e), e
+    unproven = _FakeHestia(lambda a: {"_hestia_error": {"code": "hestia.gate_evaluate_member_unproven", "message": "m"}})
+    tcp_seen = _FakeHestia(lambda a: _evaluation("allow", "x"), connect={"sessionId": "s", "caller": {"basis": "asserted"}})
+    no_verdict = _FakeHestia(lambda a: {"subject": {}})
+    try:
+        for h, says in ((unproven, "unproven"), (tcp_seen, "not peercred"), (no_verdict, "no verdict")):
+            try:
+                gm.HestiaLaw(h.path).decide("tester", "push", "t")
+                raise AssertionError(f"{says}: answered")
+            except gm.LawUnavailable as e:
+                assert says in str(e), e
+    finally:
+        for h in (unproven, tcp_seen, no_verdict):
+            h.close()
+
+
+def test_a_daemon_that_forgot_the_session_is_asked_again_once():
+    state = {"n": 0}
+
+    def answer(a):
+        state["n"] += 1
+        if a["session_id"] == "s1":
+            return {"_hestia_error": {"code": "hestia.gate_evaluate_unattributed", "message": "restarted"}}
+        return _evaluation("allow", "rule-1")
+
+    h = _FakeHestia(answer)
+    try:
+        ok, basis, _ = gm.HestiaLaw(h.path).decide("tester", "push", "t")
+        assert ok and basis == "rule-1" and h.connects == 2, (h.connects, basis)
+    finally:
+        h.close()
+
+
+def test_a_push_asks_hestia_about_the_requester_by_the_sources_name():
+    h = _FakeHestia(lambda a: _evaluation("allow", None))
+    f = Fixture(law=gm.HestiaLaw(h.path))
+    try:
+        f.commit("a.txt", "a\n", "work\n\nSeat: tester")
+        a = refused(f.push("tester/x"), "law_denied")
+        assert a["detail"]["rule"] == "law_default" and a["detail"]["target"] == "repo:r:branch:tester/x", a
+        assert "no rule names this act" in a["reason"] and a["detail"]["law_rule"] is None, a
+        assert h.asked[-1]["subject"] == "tester" and h.asked[-1]["target"] == "repo:r:branch:tester/x"
+    finally:
+        f.close()
+        h.close()
 
 
 # ── the record ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -674,6 +821,11 @@ TESTS = [
     test_nothing_new_is_refused,
     test_an_unavailable_law_is_law_unavailable_never_a_deny,
     test_a_law_deny_names_its_rule_and_an_allow_is_recorded,
+    test_law_resource_names_github_by_its_source_never_by_the_caller,
+    test_hestia_allows_only_with_a_rule_and_the_default_is_a_deny,
+    test_hestia_that_cannot_answer_is_unavailable_never_a_deny,
+    test_a_daemon_that_forgot_the_session_is_asked_again_once,
+    test_a_push_asks_hestia_about_the_requester_by_the_sources_name,
     test_every_answer_is_journaled_refusals_included_and_status_shows_them,
     test_an_unreachable_manager_says_so_and_nothing_else_happens,
     test_a_malformed_header_is_a_refusal_not_a_dropped_connection,

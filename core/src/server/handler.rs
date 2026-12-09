@@ -135,6 +135,7 @@ impl ServerHandler for HestiaServer {
             "hestia_witness_decision" => tool_witness_decision(&self.state, &args).await,
             "hestia_cross_chain_checkpoint" => tool_cross_chain_checkpoint(&self.state, &args).await,
             "hestia_gate_evaluate" => tool_gate_evaluate(&self.state, &args).await,
+            "hestia_gate_evaluate_member" => tool_gate_evaluate_member(&self.state, &args).await,
             "hestia_query_policy" => tool_query_policy(&self.state, &args).await,
             "hestia_operating_law" => tool_operating_law(&self.state, &args).await,
             "hestia_vault_get" => tool_vault_get(&self.state, &args).await,
@@ -818,6 +819,25 @@ fn hestia_tools() -> Vec<Tool> {
                     "target": {"type": "string", "description": "Optional path or resource. Bash/Shell prefers command when both are present."},
                     "command": {"type": "string", "description": "Optional complete Bash/Shell command; never executed"},
                     "session_id": {"type": "string", "description": "Your live session id from hestia_connect"},
+                    "sessionId": {"type": "string", "description": "Alternate spelling; snake_case wins"}
+                }
+            }),
+        ),
+        t_args(
+            "hestia_gate_evaluate_member",
+            "The same side-effect-free SOCIETY-LAW evaluation as hestia_gate_evaluate, asked about ANOTHER member (subject, in subject_role). Only for an asker whose session was minted over hestia's unix socket by a uid the operator's caller-uids.json maps to it; any other session is refused hestia.gate_evaluate_member_unproven. Built for the git manager (a service asking whether the law lets a requester publish). The subject's role is your input and is echoed, with whether it was normalized. Never begins an action, writes the chain, charges trust or grants anything",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["subject", "tool_name"],
+                "anyOf": [{"required": ["session_id"]}, {"required": ["sessionId"]}],
+                "properties": {
+                    "subject": {"type": "string", "minLength": 1, "description": "The member (plugin_id) the question is about"},
+                    "subject_role": {"type": "string", "description": "The constellation role to evaluate the subject in; unknown roles normalize to the default, and the answer says so"},
+                    "tool_name": {"type": "string", "minLength": 1},
+                    "target": {"type": "string", "description": "Optional resource, e.g. github:dp-web4/SAGE:branch:legion-being/x"},
+                    "command": {"type": "string", "description": "Optional complete Bash/Shell command; never executed"},
+                    "session_id": {"type": "string", "description": "Your live session id from hestia_connect, over the unix socket"},
                     "sessionId": {"type": "string", "description": "Alternate spelling; snake_case wins"}
                 }
             }),
@@ -2322,18 +2342,37 @@ async fn tool_gate_evaluate(state: &SharedState, args: &Value) -> ToolResult {
             None,
         ));
     };
-    let command = optional_string(args, "command");
-    let target_arg = optional_string(args, "target");
-    let shell = matches!(tool_name.as_str(), "Bash" | "Shell");
+    Ok(society_law_evaluation(
+        &published,
+        &who.plugin_id,
+        &who.role_lct,
+        &tool_name,
+        optional_string(args, "command"),
+        optional_string(args, "target"),
+    ))
+}
+
+/// The side-effect-free society-law answer both evaluate tools return: one fold
+/// (`evaluate_read_only`), one shape. `hestia_gate_evaluate` asks it about the caller's own
+/// session; `hestia_gate_evaluate_member` about another member, for a uid-proven asker.
+fn society_law_evaluation(
+    published: &crate::server::published::PolicyPublication,
+    plugin_id: &str,
+    role: &str,
+    tool_name: &str,
+    command: Option<String>,
+    target_arg: Option<String>,
+) -> Value {
+    let shell = matches!(tool_name, "Bash" | "Shell");
     let target = if shell { command.as_deref().or(target_arg.as_deref()) } else { target_arg.as_deref() };
     let unevaluable = shell && target.is_none();
     let pa = crate::policy::PolicyAction {
-        tool_name: &tool_name,
-        category: crate::policy::classify(&tool_name),
+        tool_name,
+        category: crate::policy::classify(tool_name),
         target,
         full_command: command.as_deref(),
     };
-    let evaluation = published.evaluate_read_only(&who.plugin_id, &who.role_lct, &pa);
+    let evaluation = published.evaluate_read_only(plugin_id, role, &pa);
     let law_generation = published.policy_generation();
     let policy_version = published.version;
     let not_evaluated = ["local_mrh_scope", "governance_closure", "egress"];
@@ -2346,8 +2385,8 @@ async fn tool_gate_evaluate(state: &SharedState, args: &Value) -> ToolResult {
     } else {
         json!({"type": "path", "id": target_arg})
     };
-    Ok(json!({
-        "subject": {"type": "member", "id": who.plugin_id},
+    json!({
+        "subject": {"type": "member", "id": plugin_id, "role": role},
         "action": {"name": tool_name, "properties": {"command": command}},
         "resource": resource.clone(),
         "decision": decision,
@@ -2379,7 +2418,87 @@ async fn tool_gate_evaluate(state: &SharedState, args: &Value) -> ToolResult {
         },
         "policyVersion": policy_version,
         "permits": false,
-    }))
+    })
+}
+
+/// git-manager PRD R6 (M2): one member asks the law about ANOTHER. The manager has to know
+/// whether the law lets the requester publish before it acts for it, and the requester is not
+/// the one asking. `hestia_gate_evaluate` refuses a `plugin_id` for a good reason: over TCP a
+/// session's member is only claimed, so naming someone else would let any local process read
+/// any member's verdicts under no identity at all. This tool keeps that refusal for every
+/// asker except one whose session was minted over the unix socket by a uid the operator's map
+/// binds to it (`Acquisition::Peercred`): the kernel named the asker, so the answer is
+/// attributable. A daemon-uid session is NOT enough; on a shared-uid host it proves nothing
+/// finer than "a seat".
+///
+/// The subject's role is the asker's input, not looked up: hestia keeps no record of which role
+/// a member that is not connected would declare. The manager reads it from its own
+/// operator-written members file and the answer echoes it, so a wrong role is visible in the
+/// receipt. Same fold, same no-side-effect contract as `hestia_gate_evaluate`.
+async fn tool_gate_evaluate_member(state: &SharedState, args: &Value) -> ToolResult {
+    const KNOWN: [&str; 7] =
+        ["subject", "subject_role", "tool_name", "target", "command", "session_id", "sessionId"];
+    let mut unknown: Vec<&str> = args
+        .as_object()
+        .into_iter()
+        .flat_map(|obj| obj.keys())
+        .map(String::as_str)
+        .filter(|key| !KNOWN.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Ok(hestia_error_envelope(
+            "hestia.gate_evaluate_unknown_arg",
+            "unknown argument(s) refused rather than silently discarded",
+            Some(json!({"unknownKeys": unknown})),
+        ));
+    }
+    let subject = require_string(args, "subject")?;
+    let tool_name = require_string(args, "tool_name")?;
+    if subject.trim().is_empty() || tool_name.trim().is_empty() {
+        return Err(anyhow::anyhow!("subject and tool_name must not be empty"));
+    }
+    let declared_role = optional_string(args, "subject_role").unwrap_or_default();
+    let role = crate::reputation::normalize_constellation_role(&declared_role);
+    let published = state.published();
+    let Some(asker) = published.resolve(optional_session_id(args).as_deref()) else {
+        return Ok(hestia_error_envelope(
+            "hestia.gate_evaluate_unattributed",
+            "asking about another member requires your own live session_id from hestia_connect",
+            None,
+        ));
+    };
+    let acquired = published
+        .sessions
+        .get(&asker.session_uuid)
+        .map(|s| s.acquired.get())
+        .unwrap_or(crate::server::peer_cred::Acquisition::Asserted);
+    let crate::server::peer_cred::Acquisition::Peercred { uid } = acquired else {
+        return Ok(hestia_error_envelope(
+            "hestia.gate_evaluate_member_unproven",
+            "asking the law about another member needs a session the kernel attributed: connect \
+             over hestia's unix socket from an account the operator's caller-uids.json maps to \
+             your member. A TCP or daemon-uid session can still ask about itself with \
+             hestia_gate_evaluate.",
+            Some(json!({"basis": acquired.basis()})),
+        ));
+    };
+    let mut out = society_law_evaluation(
+        &published,
+        &subject,
+        role,
+        &tool_name,
+        optional_string(args, "command"),
+        optional_string(args, "target"),
+    );
+    out["subject"]["role_declared"] = json!(declared_role);
+    out["subject"]["role_normalized"] = json!(declared_role != role);
+    out["asker"] = json!({"type": "member", "id": asker.plugin_id, "basis": "peercred", "uid": uid});
+    out["context"]["assurance"] = json!(
+        "asker attributed by SO_PEERCRED at connect; the session id is a bearer token afterwards \
+         (#1773). The subject's role is the asker's input, echoed here."
+    );
+    Ok(out)
 }
 
 async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
@@ -44593,6 +44712,88 @@ mod session_acquisition_tests {
         assert!(ok["sessionId"].is_string(), "the socket is still admitted: {ok}");
         let own = connect_as(&state, "anyone", None, unix(daemon_uid())).await;
         assert!(own["sessionId"].is_string(), "the daemon's own uid over the socket too: {own}");
+    }
+
+    /// git-manager M2: only a kernel-attributed asker may ask the law about another member;
+    /// the answer is the same read-only fold, names the asker, echoes the role it used, and
+    /// writes nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_mapped_socket_session_may_ask_the_law_about_another_member() {
+        let (dir, state) = test_state();
+        map_uid_to(dir.path(), foreign(), "git-manager");
+        let ask = |session: String, target: &str| {
+            json!({"subject": "legion-being", "subject_role": "role:constellation:member",
+                   "tool_name": "git_publish", "target": target, "session_id": session})
+        };
+        let target = "github:dp-web4/SAGE:branch:legion-being/fix-x";
+
+        let tcp = sid(&connect_as(&state, "git-manager", None, TCP).await);
+        let daemon = sid(&connect_as(&state, "anyone", None, unix(daemon_uid())).await);
+        let mapped = sid(&connect_as(&state, "git-manager", None, unix(foreign())).await);
+        let before = state.lock().await.chain_store.len().unwrap();
+
+        for (who, session) in [("tcp", &tcp), ("daemon uid", &daemon)] {
+            let out = tool_gate_evaluate_member(&state, &ask(session.clone(), target)).await.unwrap();
+            assert_eq!(code(&out), "hestia.gate_evaluate_member_unproven", "{who}: {out}");
+            assert!(out["context"].is_null(), "{who} learned nothing: {out}");
+        }
+        let none = tool_gate_evaluate_member(&state, &json!({"subject": "legion-being", "tool_name": "git_publish"}))
+            .await
+            .unwrap();
+        assert_eq!(code(&none), "hestia.gate_evaluate_unattributed", "{none}");
+        let extra = tool_gate_evaluate_member(&state, &json!({
+            "subject": "legion-being", "tool_name": "git_publish", "session_id": mapped, "plugin_id": "x",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(code(&extra), "hestia.gate_evaluate_unknown_arg", "{extra}");
+
+        // No rule names git_publish yet: whatever the default says, no rule decided it.
+        let unruled = tool_gate_evaluate_member(&state, &ask(mapped.clone(), target)).await.unwrap();
+        assert!(unruled["context"]["rule"].is_null(), "{unruled}");
+        assert_eq!(unruled["asker"]["id"], "git-manager", "{unruled}");
+        assert_eq!(unruled["asker"]["basis"], "peercred", "{unruled}");
+        assert_eq!(unruled["asker"]["uid"], foreign(), "{unruled}");
+        assert_eq!(unruled["subject"]["id"], "legion-being", "{unruled}");
+        assert_eq!(unruled["subject"]["role"], "role:constellation:member", "{unruled}");
+        assert_eq!(unruled["subject"]["role_normalized"], false, "{unruled}");
+        assert_eq!(unruled["permits"], false, "{unruled}");
+
+        // An explicit rule over the member's own prefix decides it, by id.
+        {
+            let mut s = state.lock().await;
+            let rule: crate::policy::PolicyRule = serde_json::from_value(json!({
+                "id": "git-publish-legion-being", "name": "legion-being publishes its own branches",
+                "priority": 10, "decision": "allow",
+                "match": {"tools": ["git_publish"], "target_patterns": ["github:dp-web4/SAGE:branch:legion-being/**"]},
+            }))
+            .unwrap();
+            s.vault.upsert_custom_rule(rule).unwrap();
+            s.reload_policy();
+        }
+        let ruled = tool_gate_evaluate_member(&state, &ask(mapped.clone(), target)).await.unwrap();
+        assert_eq!(ruled["context"]["verdict"], "allow", "{ruled}");
+        assert_eq!(ruled["context"]["rule"], "git-publish-legion-being", "{ruled}");
+        assert_eq!(ruled["society_law_allows"], true, "{ruled}");
+        let elsewhere = tool_gate_evaluate_member(
+            &state, &ask(mapped.clone(), "github:dp-web4/SAGE:branch:legion-claude/fix-x"),
+        )
+        .await
+        .unwrap();
+        assert_ne!(elsewhere["context"]["rule"], "git-publish-legion-being", "{elsewhere}");
+
+        let odd = tool_gate_evaluate_member(&state, &json!({
+            "subject": "legion-being", "subject_role": "role:made-up", "tool_name": "git_publish",
+            "target": target, "session_id": mapped,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(odd["subject"]["role_declared"], "role:made-up", "{odd}");
+        assert_eq!(odd["subject"]["role_normalized"], true, "{odd}");
+        assert_ne!(odd["subject"]["role"], "role:made-up", "{odd}");
+
+        assert_eq!(state.lock().await.chain_store.len().unwrap(), before, "asking wrote nothing");
     }
 
     fn sid(out: &Value) -> String {
