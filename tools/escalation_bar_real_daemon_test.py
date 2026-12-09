@@ -100,6 +100,18 @@ ESC_ID = re.compile(r"Escalation ([0-9a-f]{8,}) is open")
 REFUSAL_ID = re.compile(r"\b(refusal-[0-9a-f]{8,})\b")
 
 
+def session_id(out):
+    result = (out or {}).get("result") or {}
+    structured = result.get("structuredContent") or {}
+    if structured.get("sessionId"):
+        return structured["sessionId"]
+    content = result.get("content") or []
+    try:
+        return json.loads(content[0]["text"]).get("sessionId")
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
 def escalate(url, member, refusal_id):
     """The member's deliberate act (dp, 2026-11-05): the gate records the refusal and opens
     nothing; the member escalates it with a reason. The escalation carries the gate's own act,
@@ -108,9 +120,17 @@ def escalate(url, member, refusal_id):
         "protocolVersion": "2024-11-05", "capabilities": {},
         "clientInfo": {"name": "escalation-bar-test", "version": "0"}}})
     _post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+    _, connected = _post(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "hestia_connect", "arguments": {
+            "plugin_id": member, "host_agent": member, "role": "role:constellation:member",
+            "instance_name": "escalation-bar-test"}}}, sid)
+    session = session_id(connected)
+    check(f"{member}-deliberate-escalation-session", session, connected)
+    if not session:
+        return {"_raw": connected}
     _, out = _post(url, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
         "name": "hestia_gate_escalation_escalate", "arguments": {
-            "plugin_id": member, "refusal_id": refusal_id,
+            "plugin_id": member, "refusal_id": refusal_id, "session_id": session,
             "reason": "escalation-bar test: price this refused write as the gate resolved it"}}}, sid)
     content = ((out or {}).get("result") or {}).get("content") or []
     try:

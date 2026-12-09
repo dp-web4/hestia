@@ -31,10 +31,16 @@ def test_egress_data_positions_distinguish_earned_narrowing_from_open_heredoc():
         return gate.evaluate(event, profile, workspace)
 
     heredoc = verdict("cat <<'EOF' > /tmp/x\na file name, not file contents: " + token + "\nEOF")
-    assert heredoc.blocks and heredoc.rule == "egress.secret", (
-        "PINNED OPEN from #1082: a quoted heredoc body still has no data position; "
-        "move this arm only with an earned narrowing and the existing secret red arms"
-    )
+    assert not heredoc.blocks, "#1330: a quoted heredoc consumed by bare cat is literal data"
+
+    for name, command in (
+        ("interpreter_heredoc", "bash <<'EOF'\ncat " + token + "\nEOF"),
+        ("expanding_heredoc", "cat <<EOF > /tmp/x\n$(cat " + token + ")\nEOF"),
+    ):
+        secret_read = verdict(command)
+        assert secret_read.blocks and secret_read.rule == "egress.secret", (
+            f"the earned heredoc narrowing lost the {name} secret-read refusal"
+        )
 
     for name, command in (
         ("longer_identifier", "python3 -c 'import os; print(os" + token + "iron)'"),
