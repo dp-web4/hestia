@@ -785,8 +785,23 @@ def test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529():
           v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
 
 
+def test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529():
+    for label, cmd in (
+        ("later-governed", "f () ( echo x > pre_tool_use.py ); cd /w/hestia/plugins/kimi/hooks; f"),
+        ("earlier-governed", "cd /w/hestia/plugins/kimi/hooks; f () ( echo x > pre_tool_use.py ); cd /tmp; f"),
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"function_call_after_cd_is_out_of_grammar:{label}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+    tgt = _closure_target()
+    v = cls("Bash", {"command": f"f () ( echo x > {tgt} ); f"})
+    check("same_directory_function_call_keeps_exact_analysis",
+          v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
+
+
 ALL = [
     test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529,
+    test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529,
     test_write_verdicts_reports_every_governed_target,
     test_fused_paren_no_longer_hides_write_onto_gate,
     test_fused_paren_no_longer_leaks_stdin_src_past_boundary,
