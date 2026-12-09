@@ -9,9 +9,15 @@ name: app-linux
 # arm64 Linux build (release.yml builds the Linux app for x86_64 only) and a build per pull
 # request rather than per release.
 #
-# Before the bundle is uploaded the built app is started once without a display server to
-# show it comes up at all (the window is created in code, so a mistake there would otherwise
-# only be found by the first person to run the download).
+# The built app is also RUN, twice, because a bundle that builds says nothing about whether it
+# works:
+#   1. started once with no display server, to show it comes up at all (the window is created
+#      in code, so a mistake there is a crash before the first frame);
+#   2. driven end to end in a real window (tools/app_shell_e2e.py, through WebDriver) against a
+#      daemon built from the same commit: connect, unlock, the daemon's dashboard appears and
+#      goes live signed in by the app, the dashboard page is refused every app command but its
+#      two, sign-out returns to the app. Screenshots are uploaded as `app-e2e-<platform>`.
+# The bundles are uploaded before step 2, so a failing end-to-end run still leaves them to try.
 
 on:
   pull_request:
@@ -20,6 +26,7 @@ on:
       - 'wire/**'
       - 'core/src/server/dashboard/**'
       - 'web4.pin'
+      - 'tools/app_shell_e2e.py'
       - '.github/workflows/app-linux.yml'
   workflow_dispatch:
 
@@ -34,7 +41,7 @@ jobs:
   bundle:
     name: bundle ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -81,7 +88,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: hestia/app/src-tauri -> target
+          workspaces: |
+            hestia/app/src-tauri -> target
+            hestia/core
           key: app-linux-${{ matrix.platform }}
 
       - name: Install Tauri Linux build dependencies
@@ -116,8 +125,8 @@ jobs:
           set -uo pipefail
           export HOME="$RUNNER_TEMP/app-home"
           mkdir -p "$HOME"
-          xvfb-run -a dbus-run-session -- timeout 20 hestia/app/src-tauri/target/release/hestia-app >app-start.log 2>&1
-          rc=$?
+          rc=0
+          xvfb-run -a dbus-run-session -- timeout 20 hestia/app/src-tauri/target/release/hestia-app >app-start.log 2>&1 || rc=$?
           cat app-start.log
           if [ "$rc" -ne 124 ]; then
             echo "::error::the app exited by itself with status $rc within 20 seconds"
@@ -165,3 +174,63 @@ jobs:
           path: dist/hestia-app-*
           if-no-files-found: error
           retention-days: 14
+
+      # ── end to end, in a real window, against a daemon from the same commit ────────────────
+      - name: Build the daemon
+        working-directory: hestia/core
+        run: cargo build --locked --bin hestia
+
+      - name: Install WebDriver for the system web view
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends webkit2gtk-driver
+          cargo install tauri-driver --locked
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/pylib" selenium
+
+      - name: Start an isolated daemon on :7797
+        run: |
+          set -euo pipefail
+          home="$(mktemp -d)"
+          echo "SBX_HOME=$home" >> "$GITHUB_ENV"
+          export HESTIA_HOME="$home" HESTIA_PASSPHRASE="ci-$GITHUB_RUN_ID"
+          bin="$GITHUB_WORKSPACE/hestia/core/target/debug/hestia"
+          "$bin" --home "$home" init --ai
+          nohup "$bin" --home "$home" serve --bind 127.0.0.1:7797 >"$home/serve.log" 2>&1 &
+          for _ in $(seq 1 120); do
+            if curl -fsS --max-time 5 http://127.0.0.1:7797/api/version 2>/dev/null | grep -q '"api_compat"' \
+               && [ -s "$home/operator.key" ]; then
+              curl -fsS http://127.0.0.1:7797/api/version; echo
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "daemon never answered /api/version"; cat "$home/serve.log"; exit 1
+
+      # The app imports the operator key from ~/.hestia/operator.key on first use, so the run
+      # gets a throwaway HOME holding a copy of the isolated daemon's key.
+      - name: Drive the built app against that daemon (real window, WebDriver)
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/e2e-out"; mkdir -p "$out"
+          export HOME="$RUNNER_TEMP/e2e-home"
+          mkdir -p "$HOME/.hestia"
+          install -m 600 "$SBX_HOME/operator.key" "$HOME/.hestia/operator.key"
+          export PYTHONPATH="$RUNNER_TEMP/pylib"
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- \
+            python3 hestia/tools/app_shell_e2e.py \
+              --app hestia/app/src-tauri/target/release/hestia-app \
+              --daemon http://127.0.0.1:7797 \
+              --shots "$out"
+
+      - name: Upload end-to-end screenshots and driver log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-e2e-${{ matrix.platform }}
+          path: e2e-out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Daemon log (on failure)
+        if: failure()
+        run: tail -100 "$SBX_HOME/serve.log" || true
