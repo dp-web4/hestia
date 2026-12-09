@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 0f5f6ac900a9ea6d4b09f6ad040e89c3299a8fcac836e322ab87647f37fefaa2  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 694ad20e71c5b3c7d9f7074b5a848f1a112ed821c3a569ed38b5386fabc9b697  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -3395,6 +3395,58 @@ def _recursive_search_words(words: list) -> bool:
     return i < len(args) and args[i] == "grep"
 
 
+def _ansi_c_word(body):
+    """Emit one shell word carrying the value bash gives a complete $'...' body."""
+    simple = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+              "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        e = body[i + 1]
+        if e in simple:
+            out.append(simple[e])
+            i += 2
+        elif e in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(chr(int(body[i + 1:j], 8) & 0xFF))
+            i = j
+        elif e in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[e]
+            j = i + 2
+            while j < n and j < i + 2 + width and body[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j == i + 2:
+                out.append(body[i:i + 2])
+            else:
+                value = int(body[i + 2:j], 16)
+                try:
+                    if 0xD800 <= value <= 0xDFFF:
+                        raise ValueError("surrogate")
+                    out.append(chr(value))
+                except (ValueError, OverflowError) as exc:
+                    raise _Unmodelled("invalid ANSI-C escape") from exc
+            i = j
+        elif e == "c" and i + 2 < n:
+            control = body[i + 2]
+            if not control.isascii():
+                raise _Unmodelled("non-ASCII ANSI-C control escape")
+            out.append(chr(ord(control.upper()) ^ 0x40) if control != "?" else "\x7f")
+            i += 3
+        else:
+            out.append(body[i:i + 2])
+            i += 2
+    value = "".join(out).split("\x00", 1)[0]
+    if _MARKER_BYTES.search(value):
+        raise _Unmodelled("ANSI-C value contains a lexer marker")
+    return shlex.quote(value)
+
+
 def _exact_grant_recursive_search(cmd: str, scopes, workspace: str, cwd: Optional[str] = None,
                                   home_markers=None) -> Optional[tuple]:
     """The first recursive-search operand admitted only by an EXACT directory grant (#1366).
@@ -3403,7 +3455,11 @@ def _exact_grant_recursive_search(cmd: str, scopes, workspace: str, cwd: Optiona
     it. Search operands come from the same grammar as the other scope passes, so pattern text is
     not mistaken for a path. Named repo grants, explicit recursive grants, exact FILE grants,
     temp roots and member homes keep their existing meaning. Only absolute operands are handled
-    here; relative candidates retain the existing relative-pass judgement.
+    here; relative candidates retain the existing relative-pass judgement. Command newlines are
+    explicit segment breaks, so shell-heredoc bodies retained by the caller's scan are judged too.
+    Continuations join before complete ANSI-C strings become their decoded shell words, so an
+    opener split across a backslash-newline is still decoded. Unterminated or unrepresentable
+    strings refuse as unenumerated.
     """
     roots = _scope_roots_with_reach(scopes, workspace)
     if not roots:
@@ -3412,7 +3468,108 @@ def _exact_grant_recursive_search(cmd: str, scopes, workspace: str, cwd: Optiona
     ws = os.path.realpath(os.path.expanduser(workspace)).replace("\\", "/").rstrip("/")
     profile = HarnessProfile(member_id="command-scope", identity_path="",
                              home_markers=tuple(home_markers or ()))
-    for seg in _reach_segments(cmd):
+    def join_continuations(text):
+        out, quote, comment = [], None, False
+        i = 0
+        while i < len(text):
+            if text[i] == "\\" and quote != "'" and not comment:
+                j = i
+                while j < len(text) and text[j] == "\\":
+                    j += 1
+                if j == len(text):
+                    out.append(text[i:j])
+                    i = j
+                    continue
+                pairs = (j - i) // 2 * 2
+                out.append(text[i:i + pairs])
+                if text[j] == "\n":
+                    i = j + 1 if (j - i) % 2 else j
+                    continue
+                if (j - i) % 2:
+                    out.append(text[j - 1:j + 1])
+                    i = j + 1
+                else:
+                    i = j
+                continue
+            c = text[i]
+            k = i + 1
+            while c == "$" and text[k:k + 2] == "\\\n":
+                k += 2
+            if c == "$" and text[k:k + 1] == "$" and quote != "'" and not comment:
+                out.append("$$")
+                i = k + 1
+                continue
+            if c == "$" and text[k:k + 1] == "'" and quote is None and not comment:
+                j = k + 1
+                while j < len(text) and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= len(text):
+                    out.append("$" + text[k:])
+                    break
+                out.append("$" + text[k:j + 1])
+                i = j + 1
+                continue
+            previous = out[-1][-1] if out and out[-1] else ""
+            if c == "#" and quote is None and not comment \
+                    and (not previous or previous.isspace() or previous in ";|&()"):
+                comment = True
+            elif c == "'" and quote != '"' and not comment:
+                quote = None if quote == "'" else "'" if quote is None else quote
+            elif c == '"' and quote != "'" and not comment:
+                quote = None if quote == '"' else '"' if quote is None else quote
+            elif c == "\n":
+                comment = False
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    def decode_ansi_c(text):
+        out, quote, comment = [], None, False
+        i = 0
+        while i < len(text):
+            c = text[i]
+            previous = out[-1][-1] if out and out[-1] else ""
+            if comment:
+                out.append(c)
+                comment = c != "\n"
+                i += 1
+                continue
+            if c == "#" and quote is None \
+                    and (not previous or previous.isspace() or previous in ";|&()"):
+                comment = True
+                out.append(c)
+                i += 1
+                continue
+            if c == "\\" and quote != "'" and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if quote != "'" and c == "$" and text[i + 1:i + 2] == "$":
+                out.append("$$")
+                i += 2
+                continue
+            if quote is None and c == "$" and text[i + 1:i + 2] == "'":
+                j = i + 2
+                while j < len(text) and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= len(text):
+                    raise _Unmodelled("unterminated $'")
+                out.append(_ansi_c_word(text[i + 2:j]))
+                i = j + 1
+                continue
+            if c == "'" and quote != '"':
+                quote = None if quote == "'" else "'"
+            elif c == '"' and quote != "'":
+                quote = None if quote == '"' else '"'
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    try:
+        cmd = decode_ansi_c(join_continuations(cmd))
+    except _Unmodelled:
+        return "$'", UNENUMERATED_TARGET
+    for seg in _reach_segments(cmd.replace("\n", "\n;")):
         words = [word for word, _quoted in seg]
         if not words or not _recursive_search_words(words):
             continue
@@ -3524,19 +3681,21 @@ def _command_scope_reach_one(cmd: str, scopes, workspace: str, cwd: Optional[str
     # (`cat <root>/lib/link/x`), because the exemption was lexical. A caller-controlled
     # environment must not become authority.
     patterns, judged_words = _grammar_patterns(cmd, cwd)
-    exact_search = _exact_grant_recursive_search(cmd, scopes, workspace, cwd, home_markers)
-    if exact_search is not None:
-        return False, exact_search[0], exact_search[1]
-    # THE TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every DATA heredoc
-    # body removed (`_strip_data_heredocs`). Before this they read the raw command, so prose in a
-    # quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a scope request for the
-    # workspace's parent. A body the shell runs, an interpreter's path literals and every `$( )` in
-    # an unquoted-delimiter body are kept by that function, so they stay judged. A heredoc it cannot
-    # read leaves the raw text here: pass 3 refuses that act as unenumerated anyway.
+    # THE EXACT-SEARCH AND TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every
+    # DATA heredoc body removed (`_strip_data_heredocs`). Before the text passes they read the raw
+    # command, so prose in a quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a
+    # scope request for the workspace's parent. A body the shell runs, an interpreter's path literals
+    # and every `$( )` in an unquoted-delimiter body are kept by that function, so they stay judged.
+    # The exact-grant search check uses this scan too: a shell heredoc cannot hide a recursive read,
+    # while the same search written as data prose is not a reach. An unreadable heredoc leaves the raw
+    # text here: pass 3 refuses that act as unenumerated anyway.
     try:
         scan = _strip_data_heredocs(cmd)
     except _Unmodelled:
         scan = cmd
+    exact_search = _exact_grant_recursive_search(scan, scopes, workspace, cwd, home_markers)
+    if exact_search is not None:
+        return False, exact_search[0], exact_search[1]
     for after in scan.split(workspace)[1:]:
         # Resolve the whole token before reading a segment off it (kimi #940 B7). Taking the
         # head lexically let `cat <ws>/repo-a/../repo-b/secret` pass on `repo-a` while
