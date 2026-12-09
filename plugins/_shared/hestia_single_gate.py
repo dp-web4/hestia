@@ -1163,7 +1163,7 @@ def _egress_precheck(inv: _Invocation, cprofile: core.HarnessProfile) -> Optiona
             continue  # only unsweepable declared egress, refused just above
         low = blob.lower()
         for token in forbidden:
-            if token in low:
+            if core.forbidden_hit(token, low):
                 return _verdict_deny(core._deny(
                     "egress.secret",
                     f"'{inv.event.tool}' carries a forbidden secret/credential token through an "

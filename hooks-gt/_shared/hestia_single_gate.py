@@ -1,4 +1,4 @@
-# hestia-gt-sha256: 8bb9f7ef87e22ef0bfddf20540aab53736b367020c3b2496731c96985cbf005d  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 1315e2d364070118f7b1242e47886cbb4581cda5e9ce1218196c18c65891fe5d  (published ground truth; manifest: hooks-gt)
 """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
 One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -1164,7 +1164,7 @@ def _egress_precheck(inv: _Invocation, cprofile: core.HarnessProfile) -> Optiona
             continue  # only unsweepable declared egress, refused just above
         low = blob.lower()
         for token in forbidden:
-            if token in low:
+            if core.forbidden_hit(token, low):
                 return _verdict_deny(core._deny(
                     "egress.secret",
                     f"'{inv.event.tool}' carries a forbidden secret/credential token through an "
