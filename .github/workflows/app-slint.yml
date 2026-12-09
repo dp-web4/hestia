@@ -297,6 +297,11 @@ jobs:
           # rustup keep theirs where they are.
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="$APP_HOME"
+          # The test refuses a vault outside the temporary directory. This is the app's
+          # default vault path under the throwaway home, so the first sign-in imports the
+          # throwaway daemon's credential into it, as on a real first run.
+          export XDG_DATA_HOME="$APP_HOME/.local/share"
+          export HESTIA_APP_VAULT="$XDG_DATA_HOME/com.web4.hestia/identity.vault"
           export HESTIA_APP_LIVE_PASSPHRASE="ci-passphrase-$GITHUB_RUN_ID"
           cargo test --locked --test live -- --ignored --nocapture
 
@@ -307,6 +312,8 @@ jobs:
           mkdir -p "$shots"
           echo "SHOTS=$shots" >> "$GITHUB_ENV"
           export HOME="$APP_HOME"
+          # The same throwaway vault the live test made.
+          export XDG_DATA_HOME="$APP_HOME/.local/share"
           export HESTIA_APP_LOG=1
           app="$GITHUB_WORKSPACE/hestia/app-slint/target/debug/hestia-app-slint"
 

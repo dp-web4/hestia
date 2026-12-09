@@ -93,36 +93,56 @@ pub fn save_daemon_url(url: &str) {
     }
 }
 
-/// Tidy and check a typed daemon address.
+/// Tidy and check a typed daemon address: `http(s)://host[:port]` and nothing else.
+///
+/// The address is parsed the way the request library parses it, and what comes back is that
+/// parse written out again, so the address the plain-http rule judges is the address the app
+/// connects to. Text that only looks like a local address (for example a backslash before an
+/// `@`, which the parser reads as the start of a path) is refused. Same rule as the Tauri
+/// app's `daemon_origin` (#1834): no user name or password, no path, query or fragment.
 pub fn normalize_url(raw: &str) -> Result<String, String> {
-    let url = raw.trim().trim_end_matches('/').to_string();
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Ok(url)
-    } else {
-        Err(format!("\"{url}\" is not a daemon address; expected http://host:port"))
+    let typed = raw.trim();
+    let bad = |why: &str| format!("\"{typed}\" is not a daemon address; expected http://host:port ({why})");
+    let url = reqwest::Url::parse(typed).map_err(|e| bad(&e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(bad("http:// or https:// only"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad("no user name or password"));
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(bad("no path, query or fragment"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(bad("no host"));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// Is this address this machine itself: a loopback IP (`127.0.0.0/8`, `::1`) or exactly the
+/// name `localhost`? Decided on the parsed host, so a lookalike name such as
+/// `127.0.0.1.example.org` is a name, not loopback. Same rule as #1834's
+/// `is_private_transport`.
+pub fn is_loopback(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
 }
 
 /// Is `url` plain http to a machine other than this one? Then the session token, and
 /// everything the screens show, crosses the network unencrypted, and the sign-in view says so.
 /// (The web dashboard and the desktop app have the same exposure; this app names it.)
+///
+/// Decided on the host the request library parses out of `url`, never on the text. An
+/// address that does not parse counts as exposed; it cannot be contacted anyway.
 pub fn plain_http_to_another_machine(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    !loopback
+    match reqwest::Url::parse(url.trim()) {
+        Ok(parsed) => parsed.scheme() != "https" && !is_loopback(&parsed),
+        Err(_) => true,
+    }
 }
 
 /// May anything at all be sent to `url`? Yes for https and for this machine. For plain http
@@ -253,8 +273,21 @@ mod tests {
     fn daemon_addresses_are_tidied_and_checked() {
         assert_eq!(normalize_url(" http://127.0.0.1:7711/ ").unwrap(), "http://127.0.0.1:7711");
         assert_eq!(normalize_url("https://box.example:7711").unwrap(), "https://box.example:7711");
-        assert!(normalize_url("127.0.0.1:7711").is_err());
-        assert!(normalize_url("").is_err());
+        assert_eq!(normalize_url("HTTP://LocalHost:7711").unwrap(), "http://localhost:7711");
+        assert_eq!(normalize_url("http://[::1]:7711").unwrap(), "http://[::1]:7711");
+        for bad in [
+            "127.0.0.1:7711",
+            "",
+            "ftp://box:7711",
+            "http://user@box:7711",
+            "http://box:7711/api",
+            "http://box:7711?x=1",
+            // The parser reads the backslash as the start of the path: the host is
+            // evil.example and "@127.0.0.1:7711" is path. Refused, not taken for loopback.
+            "http://evil.example\\@127.0.0.1:7711",
+        ] {
+            assert!(normalize_url(bad).is_err(), "{bad:?} was accepted as {:?}", normalize_url(bad));
+        }
     }
 
     #[test]
@@ -262,10 +295,29 @@ mod tests {
         for local in ["http://127.0.0.1:7711", "http://localhost:7711", "http://[::1]:7711", "http://127.8.9.10", "http://LOCALHOST/x"] {
             assert!(!plain_http_to_another_machine(local), "{local}");
         }
-        for remote in ["http://192.168.1.20:7711", "http://sprout:7711", "http://127.0.0.1.example.org", "http://user@box:7711/"] {
+        for remote in [
+            "http://192.168.1.20:7711",
+            "http://sprout:7711",
+            "http://127.0.0.1.example.org",
+            "http://localhost.example.org",
+            "http://user@box:7711/",
+            // Where the request really goes is evil.example, whatever follows the backslash.
+            "http://evil.example\\@127.0.0.1:7711",
+            "http://evil.example\\@localhost:7711",
+            "not a url",
+        ] {
             assert!(plain_http_to_another_machine(remote), "{remote}");
         }
         assert!(!plain_http_to_another_machine("https://box.example:7711"), "https is encrypted");
+    }
+
+    /// The backslash form is judged by where the request library would really connect.
+    #[test]
+    fn the_gate_reads_the_host_the_request_goes_to() {
+        let tricky = "http://evil.example\\@127.0.0.1:7711";
+        let parsed = reqwest::Url::parse(tricky).unwrap();
+        assert_eq!(parsed.host_str(), Some("evil.example"), "the parser requests are sent with");
+        assert!(may_contact(tricky, None).is_err(), "contacted without acceptance");
     }
 
     #[test]

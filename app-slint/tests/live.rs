@@ -5,10 +5,18 @@
 //!
 //! ```text
 //! HESTIA_APP_LIVE_DAEMON=http://127.0.0.1:7796 \
+//! HESTIA_APP_VAULT=/tmp/app-slint-live/identity.vault \
 //! HESTIA_APP_LIVE_PASSPHRASE=... \
 //! HESTIA_APP_LIVE_SCOPE_PATH=/tmp/app-slint-live/ask.txt \
 //!   cargo test --locked --test live -- --ignored --nocapture
 //! ```
+//!
+//! It changes daemon state and creates a vault, so it refuses to start unless both are
+//! throwaways: the daemon must be on this machine (a loopback address) and not on the
+//! default port 7711, and `HESTIA_APP_VAULT` must name a file under the temporary directory.
+//! If that vault does not exist yet and the app would create it by importing the daemon's
+//! operator credential from `$HOME/.hestia`, that credential must be under the temporary
+//! directory too (the workflow points `HOME` at the throwaway daemon's home).
 //!
 //! What it proves that the unit tests cannot: the sign-in the app ships works against this
 //! daemon; every screen the daemon describes is something this app can draw; and the actions
@@ -17,14 +25,58 @@
 //! builds a request by hand: method, path and body all come from the description.
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use hestia_app_slint::describe::{self, ActionSpec, FieldInput, FieldKind, Line, Op, View};
-use hestia_app_slint::{daemon, session, AppState};
+use hestia_app_slint::{daemon, operator, session, AppState};
 use reqwest::Method;
 use serde_json::Value;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set for the live test"))
+}
+
+/// Is `path` inside the temporary directory? Plain components only, so `..` cannot climb out.
+fn under_temp(path: &Path) -> bool {
+    let plain = path.is_absolute() && path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_) | Component::Prefix(_)));
+    let tmp = std::env::temp_dir();
+    let tmp_real = tmp.canonicalize().unwrap_or_else(|_| tmp.clone());
+    plain && path != tmp && path != tmp_real && (path.starts_with(&tmp) || path.starts_with(&tmp_real))
+}
+
+/// This test changes daemon state and creates a vault: refuse to run against anything but a
+/// throwaway daemon on this machine and a throwaway vault.
+fn refuse_unless_throwaway(daemon_url: &str) {
+    let parsed = reqwest::Url::parse(daemon_url)
+        .unwrap_or_else(|e| panic!("HESTIA_APP_LIVE_DAEMON {daemon_url:?} is not an address: {e}"));
+    assert!(
+        matches!(parsed.scheme(), "http" | "https") && session::is_loopback(&parsed),
+        "refusing {daemon_url}: the live test only runs against a daemon on this machine (a loopback address)"
+    );
+    assert_ne!(
+        parsed.port_or_known_default(),
+        Some(7711),
+        "refusing {daemon_url}: 7711 is the default daemon port; start a throwaway daemon on another"
+    );
+    let vault = std::env::var_os("HESTIA_APP_VAULT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .expect("HESTIA_APP_VAULT must name a throwaway vault file under the temporary directory");
+    assert!(
+        under_temp(&vault),
+        "refusing HESTIA_APP_VAULT={}: it must be under {}",
+        vault.display(),
+        std::env::temp_dir().display()
+    );
+    assert_eq!(session::vault_path().unwrap(), vault, "the app opens the vault named by HESTIA_APP_VAULT");
+    if session::vault_status().import_available {
+        let key = operator::default_legacy_key_path().expect("import_available names a credential");
+        assert!(
+            under_temp(&key),
+            "refusing: the new vault would be made by importing {}, which is not a throwaway credential",
+            key.display()
+        );
+    }
 }
 
 async fn screen(state: &AppState, id: &str, params: &[(&str, &str)]) -> View {
@@ -152,7 +204,7 @@ fn typed_inputs(action: &ActionSpec, typed: &[(&str, &str)]) -> Vec<FieldInput> 
 #[ignore = "needs a throwaway daemon; run by the app-slint workflow"]
 async fn sign_in_draw_every_screen_and_act_through_the_descriptions() {
     let url = env("HESTIA_APP_LIVE_DAEMON");
-    assert!(!url.contains(":7711"), "refusing :7711: this test changes daemon state");
+    refuse_unless_throwaway(&url);
     let passphrase = env("HESTIA_APP_LIVE_PASSPHRASE");
     let scope_path = env("HESTIA_APP_LIVE_SCOPE_PATH");
 

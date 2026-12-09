@@ -6,6 +6,7 @@
 //! daemon's descriptions, hands them to `describe`, and shows the lines that come back.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,10 @@ const MANIFEST_REFRESH: Duration = Duration::from_secs(10);
 
 /// An action whose dialog is open.
 struct Dialog {
+    /// Which dialog this is. A request's result touches the dialog only if this still matches
+    /// the dialog it was sent from: by then the operator may have cancelled it and opened
+    /// another, or the action may never have had a dialog.
+    id: u64,
     action: ActionSpec,
     inputs: Vec<FieldInput>,
     /// What the fields held when the dialog opened (after any prefill): questions such as
@@ -31,6 +36,21 @@ struct Dialog {
     /// Set once the inputs passed their checks: the questions still to put, and the body.
     talk: Option<describe::Conversation>,
     sending: bool,
+    /// A question (or the inputs, after a refusal) is on its way to the screen and not yet
+    /// drawn. Presses are ignored until it is, so each press answers only what the operator
+    /// was shown: a quick double press cannot step past a question nobody saw.
+    drawing: bool,
+}
+
+/// What became of the dialog an action was sent from, once the daemon answered.
+enum After {
+    /// The action had no dialog, or its dialog is gone (cancelled, or replaced by another).
+    /// Only the status line reports the outcome; whatever dialog is open is left alone.
+    Elsewhere,
+    /// Done: the dialog closes.
+    Closed,
+    /// Refused: the inputs as they were typed come back, with the reason.
+    Reopened(Vec<(describe::FieldSpec, FieldInput)>, String, String),
 }
 
 #[derive(Default)]
@@ -54,6 +74,101 @@ struct Inner {
     next_screen_refresh: Option<Instant>,
     next_manifest_refresh: Option<Instant>,
     dialog: Option<Dialog>,
+    /// Actions without a dialog that have been sent and not yet answered. Pressing the same
+    /// button again meanwhile sends nothing.
+    in_flight: Vec<ActionSpec>,
+}
+
+/// What a press of the dialog's button leads to.
+enum Next {
+    Refused(String),
+    /// Put this question in dialog `id`.
+    Ask(u64, String),
+    /// Send the request of dialog `id`.
+    Send(u64, ActionSpec, Value),
+}
+
+/// The dialog bookkeeping, apart from the window so it can be tested without a display.
+impl Inner {
+    /// The dialog's button was pressed. `None`: the press counts for nothing (no dialog, a
+    /// request in flight, or the question it would answer is not on screen yet). The first
+    /// press checks what was typed; then each question the description asks is put in turn;
+    /// then the request is sent.
+    fn press(&mut self) -> Option<Next> {
+        let d = self.dialog.as_mut()?;
+        if d.sending || d.drawing {
+            return None;
+        }
+        if d.talk.is_none() {
+            match describe::Conversation::start(&d.action, &d.inputs, &d.was) {
+                Ok(talk) => d.talk = Some(talk),
+                Err(e) => return Some(Next::Refused(e)),
+            }
+        }
+        let talk = d.talk.as_mut()?;
+        Some(match talk.next_question() {
+            Some(question) => {
+                d.drawing = true;
+                Next::Ask(d.id, question)
+            }
+            None => {
+                let body = talk.body().clone();
+                d.sending = true;
+                Next::Send(d.id, d.action.clone(), body)
+            }
+        })
+    }
+
+    /// What dialog `id` was waiting to show is on screen: presses count again.
+    fn mark_drawn(&mut self, id: u64) {
+        if let Some(d) = self.dialog.as_mut().filter(|d| d.id == id) {
+            d.drawing = false;
+        }
+    }
+
+    /// An action without a dialog is about to be sent. False if the same action is already
+    /// in flight: then nothing is sent.
+    fn start_dialogless(&mut self, action: &ActionSpec) -> bool {
+        if self.in_flight.contains(action) {
+            return false;
+        }
+        self.in_flight.push(action.clone());
+        true
+    }
+
+    /// The daemon answered the request of dialog `id`. If that dialog is still open and its
+    /// description has a follow-up question for this answer, the question (to be drawn).
+    fn follow_up(&mut self, id: u64, status: u16, answer: &Value) -> Option<String> {
+        let d = self.dialog.as_mut().filter(|d| d.id == id)?;
+        let question = d.talk.as_mut()?.after_answer(status, answer)?;
+        d.sending = false;
+        d.drawing = true;
+        Some(question)
+    }
+
+    /// The request of `action`, sent from dialog `dialog` (or from no dialog), is finished.
+    /// Only that dialog is touched: closed if the outcome settled it, otherwise given back
+    /// its inputs. Any other dialog open by now is left as it is.
+    fn settle(&mut self, action: &ActionSpec, dialog: Option<u64>, settled: bool) -> After {
+        if dialog.is_none() {
+            self.in_flight.retain(|a| a != action);
+        }
+        let mine = self.dialog.as_ref().is_some_and(|d| dialog == Some(d.id));
+        if !mine {
+            return After::Elsewhere;
+        }
+        if settled {
+            self.dialog = None;
+            return After::Closed;
+        }
+        let Some(d) = self.dialog.as_mut() else { return After::Elsewhere };
+        d.sending = false;
+        d.drawing = true;
+        d.talk = None;
+        let fields: Vec<(describe::FieldSpec, FieldInput)> =
+            d.action.fields.iter().cloned().zip(d.inputs.iter().cloned()).collect();
+        After::Reopened(fields, d.action.confirm.clone(), d.action.label.clone())
+    }
 }
 
 struct Core {
@@ -65,6 +180,9 @@ struct Core {
     /// The plain-http address to another machine the operator accepted in this run, if any.
     /// Never saved: every run asks again.
     http_accepted: Mutex<Option<String>>,
+    /// The last dialog id handed out. Kept outside `Inner`, which is reset at sign-in and
+    /// sign-out, so an id is never reused while the app runs.
+    dialog_ids: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -571,7 +689,11 @@ impl Core {
                     return;
                 }
                 if !action.needs_dialog() {
-                    self.send(action, Value::Null);
+                    // Already sent and not yet answered: a second press sends nothing.
+                    if !self.inner.lock().unwrap().start_dialogless(&action) {
+                        return;
+                    }
+                    self.send(action, Value::Null, None);
                     return;
                 }
                 let inputs: Vec<FieldInput> = action.fields.iter().map(describe::initial_input).collect();
@@ -586,12 +708,15 @@ impl Core {
                 // An editor that starts from current values opens "reading" and cannot be
                 // sent until they have arrived: saving defaults over real values would
                 // replace them.
+                let id = self.dialog_ids.fetch_add(1, Ordering::Relaxed) + 1;
                 self.inner.lock().unwrap().dialog = Some(Dialog {
+                    id,
                     action: action.clone(),
                     was: inputs.clone(),
                     inputs,
                     talk: None,
                     sending: reading,
+                    drawing: false,
                 });
                 self.on_ui(move |ui| {
                     ui.set_dialog_title(shared(&title));
@@ -610,7 +735,7 @@ impl Core {
                 });
                 if let Some(prefill) = prefill {
                     let core = Arc::clone(self);
-                    self.rt.spawn(async move { core.fill_dialog(action, prefill.path).await });
+                    self.rt.spawn(async move { core.fill_dialog(id, action, prefill.path).await });
                 }
             }
         }
@@ -618,7 +743,7 @@ impl Core {
 
     /// Read an editor's starting values from the route the action names, and show them.
     /// If they cannot be read the editor closes: it must not offer to save blanks.
-    async fn fill_dialog(self: &Arc<Self>, action: ActionSpec, path: String) {
+    async fn fill_dialog(self: &Arc<Self>, id: u64, action: ActionSpec, path: String) {
         let answer = daemon::request_status(&self.state, Method::GET, &path, None).await;
         let read = match answer {
             Ok((status, v)) if status.is_success() => Ok(v),
@@ -630,20 +755,25 @@ impl Core {
             Err(e) => Err(format!("{}: the current values could not be read. {e}", action.label)),
         };
         let mut inner = self.inner.lock().unwrap();
-        // Still the same dialog? The operator may have cancelled while the read was in flight.
-        let Some(d) = inner.dialog.as_mut().filter(|d| d.action == action) else { return };
+        // Still the same dialog? The operator may have cancelled while the read was in flight,
+        // and even opened the same editor again: that one reads its own values.
+        let Some(d) = inner.dialog.as_mut().filter(|d| d.id == id) else { return };
         match read {
             Ok(v) => {
                 d.inputs = describe::prefilled_inputs(&action, &v);
                 d.was = d.inputs.clone();
                 d.sending = false;
+                // Not sendable until the values read are the values shown.
+                d.drawing = true;
                 let fields: Vec<(describe::FieldSpec, FieldInput)> =
                     action.fields.iter().cloned().zip(d.inputs.iter().cloned()).collect();
                 drop(inner);
+                let core = Arc::clone(self);
                 self.on_ui(move |ui| {
                     ui.set_dialog_fields(model(fields.iter().map(|(f, i)| field_item(f, i)).collect()));
                     ui.set_dialog_wait(shared("Sending…"));
                     ui.set_dialog_busy(false);
+                    core.drawn(id);
                 });
             }
             Err(why) => {
@@ -669,65 +799,40 @@ impl Core {
         self.on_ui(|ui| ui.set_dialog_open(false));
     }
 
-    /// Put a question in the dialog: its text and a button to go on. The inputs are put
+    /// Put a question in dialog `id`: its text and a button to go on. The inputs are put
     /// away while it is asked; Cancel drops the whole action, as "no" does on the dashboard.
-    fn show_question(&self, text: String) {
+    /// The caller set the dialog's `drawing`; it is cleared here once the question is on
+    /// screen, and only then does a press answer it.
+    fn show_question(self: &Arc<Self>, id: u64, text: String) {
         self.log(&format!("question: {text}"));
+        let core = Arc::clone(self);
         self.on_ui(move |ui| {
             ui.set_dialog_fields(model(Vec::new()));
             ui.set_dialog_confirm(shared(&text));
             ui.set_dialog_error(SharedString::default());
             ui.set_dialog_ok(shared("Yes, continue"));
             ui.set_dialog_busy(false);
+            core.drawn(id);
         });
     }
 
-    /// The dialog's button. The first press checks what was typed; then each question the
-    /// description asks is put in turn; then the request is sent.
+    /// What dialog `id` was waiting to show is on screen: presses count again.
+    fn drawn(&self, id: u64) {
+        self.inner.lock().unwrap().mark_drawn(id);
+    }
+
+    /// The dialog's button: see `Inner::press`.
     fn dialog_ok(self: &Arc<Self>) {
-        enum Next {
-            Refused(String),
-            Ask(String),
-            Send(ActionSpec, Value),
-        }
-        let next = {
-            let mut inner = self.inner.lock().unwrap();
-            let Some(d) = inner.dialog.as_mut() else { return };
-            if d.sending {
-                return;
-            }
-            let started = if d.talk.is_some() {
-                Ok(())
-            } else {
-                match describe::Conversation::start(&d.action, &d.inputs, &d.was) {
-                    Ok(talk) => {
-                        d.talk = Some(talk);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            match started {
-                Err(e) => Next::Refused(e),
-                Ok(()) => match d.talk.as_mut().map(|talk| (talk.next_question(), talk.body().clone())) {
-                    Some((Some(question), _)) => Next::Ask(question),
-                    Some((None, body)) => {
-                        d.sending = true;
-                        Next::Send(d.action.clone(), body)
-                    }
-                    None => Next::Refused("this action could not be prepared".to_string()),
-                },
-            }
-        };
+        let Some(next) = self.inner.lock().unwrap().press() else { return };
         match next {
             Next::Refused(e) => self.on_ui(move |ui| ui.set_dialog_error(shared(&e))),
-            Next::Ask(question) => self.show_question(question),
-            Next::Send(action, body) => {
+            Next::Ask(id, question) => self.show_question(id, question),
+            Next::Send(id, action, body) => {
                 self.on_ui(|ui| {
                     ui.set_dialog_error(SharedString::default());
                     ui.set_dialog_busy(true);
                 });
-                self.send(action, body);
+                self.send(action, body, Some(id));
             }
         }
     }
@@ -758,7 +863,9 @@ impl Core {
     }
 
     /// Send one action to the route the daemon named, and report what the daemon said.
-    fn send(self: &Arc<Self>, action: ActionSpec, body: Value) {
+    /// `dialog` is the id of the dialog it was sent from (`None` for an action without one):
+    /// the answer touches that dialog only, never another one opened in the meantime.
+    fn send(self: &Arc<Self>, action: ActionSpec, body: Value, dialog: Option<u64>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
             let method = Method::from_bytes(action.method.as_bytes()).unwrap_or(Method::POST);
@@ -768,23 +875,10 @@ impl Core {
             } else {
                 let answer = daemon::request_status(&core.state, method, &action.path, body).await;
                 // A refusal the description has a question for: ask it; "yes" sends again.
-                if let Ok((status, v)) = &answer {
-                    let question = {
-                        let mut inner = core.inner.lock().unwrap();
-                        let question = inner
-                            .dialog
-                            .as_mut()
-                            .and_then(|d| d.talk.as_mut())
-                            .and_then(|talk| talk.after_answer(status.as_u16(), v));
-                        if question.is_some() {
-                            if let Some(d) = inner.dialog.as_mut() {
-                                d.sending = false;
-                            }
-                        }
-                        question
-                    };
+                if let (Ok((status, v)), Some(id)) = (&answer, dialog) {
+                    let question = core.inner.lock().unwrap().follow_up(id, status.as_u16(), v);
                     if let Some(question) = question {
-                        core.show_question(question);
+                        core.show_question(id, question);
                         return;
                     }
                 }
@@ -798,37 +892,31 @@ impl Core {
                 }
             };
             // Refused: back to the inputs as they were typed, with the reason shown there.
-            let reopened = {
-                let mut inner = core.inner.lock().unwrap();
-                if outcome.settled {
-                    inner.dialog = None;
-                    None
-                } else {
-                    inner.dialog.as_mut().map(|d| {
-                        d.sending = false;
-                        d.talk = None;
-                        let fields: Vec<(describe::FieldSpec, FieldInput)> =
-                            d.action.fields.iter().cloned().zip(d.inputs.iter().cloned()).collect();
-                        (fields, d.action.confirm.clone(), d.action.label.clone())
-                    })
-                }
-            };
-            let dialog_open = reopened.is_some();
+            let after = core.inner.lock().unwrap().settle(&action, dialog, outcome.settled);
             let (tone, text) = (outcome.tone, outcome.text);
-            core.on_ui(move |ui| {
-                ui.set_dialog_busy(false);
-                if let Some((fields, confirm, label)) = reopened {
-                    ui.set_dialog_fields(model(fields.iter().map(|(f, i)| field_item(f, i)).collect()));
-                    ui.set_dialog_confirm(shared(&confirm));
-                    ui.set_dialog_ok(shared(&label));
+            let ui_core = Arc::clone(&core);
+            core.on_ui(move |ui| match after {
+                After::Elsewhere => {
+                    // Whatever dialog is open now belongs to something else: leave it be.
+                    ui.set_status_tone(shared(tone));
+                    ui.set_status_text(shared(&text));
                 }
-                if dialog_open {
-                    // Refused: keep the dialog and what was typed, and say why right there.
-                    ui.set_dialog_error(shared(&text));
-                } else {
+                After::Closed => {
+                    ui.set_dialog_busy(false);
                     ui.set_dialog_open(false);
                     ui.set_status_tone(shared(tone));
                     ui.set_status_text(shared(&text));
+                }
+                After::Reopened(fields, confirm, label) => {
+                    // Refused: keep the dialog and what was typed, and say why right there.
+                    ui.set_dialog_busy(false);
+                    ui.set_dialog_fields(model(fields.iter().map(|(f, i)| field_item(f, i)).collect()));
+                    ui.set_dialog_confirm(shared(&confirm));
+                    ui.set_dialog_ok(shared(&label));
+                    ui.set_dialog_error(shared(&text));
+                    if let Some(id) = dialog {
+                        ui_core.drawn(id);
+                    }
                 }
             });
             // Re-read rather than patch: the daemon is the only source of what is true now.
@@ -960,6 +1048,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
         ui: ui.as_weak(),
         options,
         http_accepted: Mutex::new(None),
+        dialog_ids: AtomicU64::new(0),
         inner: Mutex::new(Inner::default()),
     });
 
@@ -1058,6 +1147,96 @@ mod tests {
 
     fn args(list: &[&str]) -> Result<Options, String> {
         parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    fn open(inner: &mut Inner, id: u64, action: &ActionSpec) {
+        let inputs: Vec<FieldInput> = action.fields.iter().map(describe::initial_input).collect();
+        inner.dialog = Some(Dialog {
+            id,
+            action: action.clone(),
+            was: inputs.clone(),
+            inputs,
+            talk: None,
+            sending: false,
+            drawing: false,
+        });
+    }
+
+    fn asked(next: Option<Next>) -> Option<String> {
+        match next {
+            Some(Next::Ask(_, q)) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// Two quick presses: the second comes before the first question is drawn, so it
+    /// answers nothing. Each question needs a press made after it was on screen.
+    #[test]
+    fn each_press_answers_only_the_question_that_was_shown() {
+        let loosen = describe::parse_action(&serde_json::json!({
+            "label": "Loosen", "method": "POST", "path": "/api/policy/preset",
+            "ask": [{"text": "This loosens every member. Continue?"}, {"text": "Really?"}],
+        }));
+        let mut inner = Inner::default();
+        open(&mut inner, 7, &loosen);
+        assert_eq!(asked(inner.press()).as_deref(), Some("This loosens every member. Continue?"));
+        assert!(inner.press().is_none(), "a press before the question was drawn stepped past it");
+        inner.mark_drawn(7);
+        assert_eq!(asked(inner.press()).as_deref(), Some("Really?"));
+        assert!(inner.press().is_none());
+        inner.mark_drawn(8);
+        assert!(inner.press().is_none(), "another dialog's draw does not release this one");
+        inner.mark_drawn(7);
+        assert!(matches!(inner.press(), Some(Next::Send(7, _, _))));
+        assert!(inner.press().is_none(), "sent twice");
+    }
+
+    /// An action without a dialog is answered while a different dialog is open: the answer
+    /// reports in the status line and leaves that dialog, and what was typed in it, alone.
+    #[test]
+    fn a_late_answer_touches_only_the_dialog_it_was_sent_from() {
+        let approve = describe::parse_action(&serde_json::json!({
+            "label": "Approve", "method": "POST", "path": "/api/scope/approve",
+        }));
+        let add = describe::parse_action(&serde_json::json!({
+            "label": "Add", "method": "POST", "path": "/api/vault", "body": {"name": {"$field": "name"}},
+            "fields": [{"name": "name", "type": "text", "required": true}],
+            "follow_up": [{"status": 409, "has": "exists", "resend": {"replace": true}, "text": "Replace it?"}],
+        }));
+        let mut inner = Inner::default();
+        assert!(inner.start_dialogless(&approve));
+        open(&mut inner, 3, &add);
+        inner.dialog.as_mut().unwrap().inputs = vec![FieldInput::Text("typed".into())];
+
+        assert!(inner.follow_up(2, 409, &serde_json::json!({"exists": true})).is_none());
+        assert!(matches!(inner.settle(&approve, None, true), After::Elsewhere));
+        assert!(matches!(inner.settle(&add, Some(2), false), After::Elsewhere));
+        let d = inner.dialog.as_ref().expect("the open dialog was closed by another action's answer");
+        assert_eq!(d.id, 3);
+        assert_eq!(d.inputs, vec![FieldInput::Text("typed".into())]);
+
+        // Its own answer does reach it.
+        assert!(matches!(inner.press(), Some(Next::Send(3, _, _))));
+        assert_eq!(
+            inner.follow_up(3, 409, &serde_json::json!({"exists": true})).as_deref(),
+            Some("Replace it?")
+        );
+        inner.mark_drawn(3);
+        assert!(matches!(inner.press(), Some(Next::Send(3, _, _))), "yes sends again");
+        assert!(matches!(inner.settle(&add, Some(3), true), After::Closed));
+        assert!(inner.dialog.is_none());
+    }
+
+    #[test]
+    fn an_action_without_a_dialog_is_not_sent_again_while_in_flight() {
+        let approve = describe::parse_action(&serde_json::json!({
+            "label": "Approve", "method": "POST", "path": "/api/scope/approve",
+        }));
+        let mut inner = Inner::default();
+        assert!(inner.start_dialogless(&approve));
+        assert!(!inner.start_dialogless(&approve), "a double press sent it twice");
+        assert!(matches!(inner.settle(&approve, None, false), After::Elsewhere));
+        assert!(inner.start_dialogless(&approve), "answered: it can be sent again");
     }
 
     #[test]

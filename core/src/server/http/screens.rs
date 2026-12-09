@@ -212,10 +212,17 @@ pub(super) async fn screen_describe(
             let range = param("range").unwrap_or("hour").to_string();
             let aliases = read_json(ui_alias_list(State(state.clone())).await).await.ok();
             let failures = read_json(failures_json(State(state.clone())).await).await;
+            // The operator's active gate bypasses: the `bypassed` map `GET /api/agents`
+            // (`agents_inventory`) adds beside the inventory, read here without running the
+            // whole inventory on every refresh of this screen.
+            let bypassed = {
+                let home = state.lock().await.home.clone();
+                bypassed_json(&home)
+            };
             match snapshot(&model, Some(range.as_str())).await {
                 Ok(v) => {
                     let evidence = more::trust_evidence(&state, &v, &member).await;
-                    agents_blocks(&v, &range, &member, aliases.as_ref(), failures, evidence)
+                    agents_blocks(&v, &range, &member, aliases.as_ref(), failures, evidence, &bypassed)
                 }
                 Err(e) => vec![e],
             }
@@ -1965,6 +1972,7 @@ fn agents_blocks(
     aliases: Option<&Value>,
     failures: Result<Value, Value>,
     evidence: Vec<Value>,
+    bypassed: &Value,
 ) -> Vec<Value> {
     let mut blocks = vec![heading("Agents"), more::member_choices(Some(snap), member)];
     blocks.push(choices(
@@ -2032,7 +2040,22 @@ fn agents_blocks(
             levels.sort();
             levels.dedup();
             let seg = segment(&id);
-            let mut actions = vec![
+            // As on the dashboard's agent list: a bypassed member says so in red and is offered
+            // Restore; any other member is offered Bypass. Never both.
+            let bypass = bypassed.get(&id).filter(|b| b.is_object());
+            let gate_action = if bypass.is_some() {
+                action(
+                    "Restore gate",
+                    "normal",
+                    "POST",
+                    format!("/api/agents/{seg}/restore"),
+                    json!({"reason": input("reason")}),
+                )
+                .fields(vec![reason_optional()])
+                .confirm(&format!(
+                    "Restore {id}'s gate? Its registration goes back exactly as it was before the bypass."
+                ))
+            } else {
                 action(
                     "Bypass gate",
                     "danger",
@@ -2048,21 +2071,23 @@ fn agents_blocks(
                      may keep its old hook until it restarts. The bypass is recorded on the chain, \
                      and the rest of hestia should now read this member as miswired; that is \
                      expected.\n\nRestore it as soon as the fix is in."
-                )),
-                action(
-                    "Restore gate",
-                    "normal",
-                    "POST",
-                    format!("/api/agents/{seg}/restore"),
-                    json!({"reason": input("reason")}),
-                )
-                .fields(vec![reason_optional()])
-                .confirm(&format!(
-                    "Restore {id}'s gate? Its registration goes back exactly as it was before the bypass."
-                )),
-                more::retire_action(&id),
-            ];
+                ))
+            };
+            let mut actions = vec![gate_action, more::retire_action(&id)];
             actions.extend(more::member_more_actions(o, &id, &alias));
+            let (tone, detail) = match bypass {
+                Some(b) => (
+                    "bad",
+                    format!(
+                        "BYPASSED: gate bypassed by the operator at {} ({}). This member acts \
+                         UNGOVERNED until restored.",
+                        text(b, "bypassed_at"),
+                        text(b, "reason"),
+                    ),
+                ),
+                None if flag(o, "connected") => ("ok", String::new()),
+                None => ("dim", String::new()),
+            };
             row(
                 vec![
                     shown,
@@ -2072,8 +2097,8 @@ fn agents_blocks(
                     levels.join(", "),
                     acts.to_string(),
                 ],
-                if flag(o, "connected") { "ok" } else { "dim" },
-                "",
+                tone,
+                &detail,
                 actions,
             )
         })
@@ -2921,5 +2946,43 @@ mod tests {
         assert_eq!(segment("*"), "%2A");
         assert_eq!(segment("a/b c"), "a%2Fb%20c");
         assert_eq!(segment("codex-1_x.y"), "codex-1_x.y");
+    }
+
+    /// As on the dashboard's agent list: a bypassed member is marked in red as acting
+    /// ungoverned and is offered Restore; any other member is offered Bypass. Never both.
+    #[test]
+    fn a_bypassed_member_says_so_and_is_offered_restore_not_bypass() {
+        let snap = json!({"orchestrators": [
+            {"id": "codex", "name": "codex", "connected": true},
+            {"id": "claude-code", "name": "claude-code", "connected": true},
+        ]});
+        let bypassed = json!({"codex": {
+            "bypassed_at": "2026-12-09T10:00:00Z", "reason": "locked out by its own gate",
+            "stub": "/x/stub", "configs": [],
+        }});
+        let blocks = agents_blocks(&snap, "hour", "", None, Ok(json!({})), vec![], &bypassed);
+        let screen = json!({"blocks": blocks});
+        let rows = table_named(&screen, "Members")["rows"].as_array().unwrap().clone();
+        let labels = |id: &str| -> (Value, Vec<String>) {
+            let r = rows.iter().find(|r| r["cells"][0] == id).unwrap_or_else(|| panic!("no row {id}"));
+            let labels = r["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["label"].as_str().unwrap_or("").to_string())
+                .collect();
+            (r.clone(), labels)
+        };
+        let (codex, codex_labels) = labels("codex");
+        assert_eq!(codex["tone"], "bad");
+        let detail = codex["detail"].as_str().unwrap();
+        assert!(detail.contains("BYPASSED") && detail.contains("UNGOVERNED") && detail.contains("locked out"), "{detail}");
+        assert!(codex_labels.contains(&"Restore gate".to_string()), "{codex_labels:?}");
+        assert!(!codex_labels.contains(&"Bypass gate".to_string()), "{codex_labels:?}");
+        let (other, other_labels) = labels("claude-code");
+        assert_eq!(other["tone"], "ok");
+        assert_eq!(other["detail"], "");
+        assert!(other_labels.contains(&"Bypass gate".to_string()), "{other_labels:?}");
+        assert!(!other_labels.contains(&"Restore gate".to_string()), "{other_labels:?}");
     }
 }

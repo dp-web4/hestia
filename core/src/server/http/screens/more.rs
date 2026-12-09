@@ -421,8 +421,14 @@ pub(super) fn delegations_blocks(
                 e if e.is_empty() => "no expiry".to_string(),
                 e => short_time(&e),
             };
+            // No roles and no actions is a scope with no limit: say "unrestricted", as the
+            // dashboard does, rather than show two empty cells that read as "nothing".
+            let (roles, acts) = match (text(&scope, "roles"), text(&scope, "actions")) {
+                (r, a) if r.is_empty() && a.is_empty() => ("unrestricted".to_string(), "unrestricted".to_string()),
+                pair => pair,
+            };
             row(
-                vec![short, text(&scope, "roles"), text(&scope, "actions"), expires, state.to_string()],
+                vec![short, roles, acts, expires, state.to_string()],
                 if active { "ok" } else { "dim" },
                 "",
                 actions,
@@ -1085,11 +1091,18 @@ mod tests {
                 "delegations": [
                     {"id": "11111111-aaaa", "scope": {"roles": ["auditor"], "actions": []}, "active": true, "revoked": false},
                     {"id": "22222222-bbbb", "scope": {"roles": [], "actions": ["scope.decide:codex:/w"]}, "active": false, "revoked": true},
+                    {"id": "33333333-cccc", "scope": {"roles": [], "actions": []}, "active": true, "revoked": false},
                 ],
             }))),
         );
         let table = blocks.iter().find(|b| b["kind"] == "table").unwrap();
         let rows = table["rows"].as_array().unwrap();
+        assert_eq!((&rows[0]["cells"][1], &rows[0]["cells"][2]), (&json!("auditor"), &json!("")));
+        assert_eq!(
+            (&rows[2]["cells"][1], &rows[2]["cells"][2]),
+            (&json!("unrestricted"), &json!("unrestricted")),
+            "a scope with no roles and no actions is unrestricted, not blank"
+        );
         assert_eq!(rows[0]["actions"][0]["path"], "/api/agents/codex/delegations/11111111-aaaa/revoke");
         assert_eq!(rows[0]["actions"][0]["fields"][0]["required"], true);
         assert!(rows[1]["actions"].as_array().unwrap().is_empty());
