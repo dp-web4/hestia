@@ -661,10 +661,10 @@ export component AppWindow inherits Window {
 
                 ListView {
                     vertical-stretch: 1;
-                    for item in root.nav: NavRow {
-                        item: item;
+                    for entry in root.nav: NavRow {
+                        item: entry;
                         picked => {
-                            Logic.select-screen(item.screen);
+                            Logic.select-screen(entry.screen);
                         }
                     }
                 }
@@ -815,8 +815,8 @@ export component AppWindow inherits Window {
 
             ListView {
                 vertical-stretch: 1;
-                for line in root.lines: LineView {
-                    line: line;
+                for entry in root.lines: LineView {
+                    line: entry;
                     op(n) => {
                         Logic.run-op(n);
                     }

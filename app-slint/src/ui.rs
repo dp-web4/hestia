@@ -200,8 +200,17 @@ impl Core {
         self.rt.spawn(async move {
             let h = session::connect(&core.state, &url).await;
             session::save_daemon_url(&url);
-            let tone = handshake_tone(&h);
-            let text = format!("{url}: {}", h.message);
+            let mut tone = handshake_tone(&h);
+            let mut text = format!("{url}: {}", h.message);
+            if session::plain_http_to_another_machine(&url) {
+                text.push_str(
+                    "\nThis address is plain http to another machine: the session and everything \
+                     shown travel unencrypted. Use https, or run the app on the daemon's machine.",
+                );
+                if tone == "ok" {
+                    tone = "warn";
+                }
+            }
             core.on_ui(move |ui| {
                 ui.set_connection_tone(shared(tone));
                 ui.set_connection_text(shared(&text));
@@ -520,6 +529,7 @@ impl Core {
                 let title = action.label.clone();
                 let confirm = action.confirm.clone();
                 let style = if action.style == "danger" { "danger" } else { "primary" };
+                self.log(&format!("dialog: {title}"));
                 self.inner.lock().unwrap().dialog = Some(Dialog { action, inputs, sending: false });
                 self.on_ui(move |ui| {
                     ui.set_dialog_title(shared(&title));
@@ -615,6 +625,12 @@ impl Core {
             // Re-read rather than patch: the daemon is the only source of what is true now.
             core.load_manifest().await;
             core.load_screen(false).await;
+            // Some screens are built from the daemon's cached snapshot, which catches up a
+            // moment after a change: look again soon instead of waiting a whole interval.
+            let soon = Instant::now() + Duration::from_secs(2);
+            let mut inner = core.inner.lock().unwrap();
+            inner.next_screen_refresh = Some(soon);
+            inner.next_manifest_refresh = Some(soon);
         });
     }
 

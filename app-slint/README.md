@@ -55,7 +55,9 @@ cd app-slint && cargo build --release --locked
 ## How it connects and signs in
 
 1. **Address.** The sign-in view shows the daemon address. It is remembered between runs in
-   `~/.config/hestia-app-slint/config.json`.
+   `~/.config/hestia-app-slint/config.json`. Plain `http://` to another machine is allowed,
+   as it is in the dashboard and the desktop app, but the view warns that the session then
+   travels unencrypted.
 2. **Version check.** Before anything else the app reads the daemon's `GET /api/version` and
    compares the API generation. A daemon that speaks another generation, or has no version
    route, is refused with a sentence saying which side to upgrade; nothing else is sent to it.
@@ -169,10 +171,16 @@ Nothing here was built on a developer machine; the `app-slint` workflow is the t
 - The daemon side (`core/src/server/http/screens.rs`) is tested with the daemon's tests: the
   shape of every screen, that both routes refuse a caller with no session, and one test per
   screen built from real handler output.
-- The workflow's `live` job builds the daemon from the same commit, starts it with a throwaway
-  home, runs this app under a virtual display, types the passphrase into the sign-in view,
-  and checks from the app's log that sign-in completed and that each described screen was
-  read and drawn. It uploads a screenshot of each.
+- The workflow's `live` job builds the daemon from the same commit and starts it with a
+  throwaway home. Then:
+  - `tests/live.rs` signs in with the app's own code, reads every described screen, and acts
+    through the descriptions: adds and deletes a vault entry (the value never comes back, a
+    mistyped confirmation is refused), changes and reverts a policy rule, and approves a
+    member's pending scope request with a reason and then revokes the grant. Method, path
+    and body always come from the description; the test builds no request by hand.
+  - the app itself runs under a virtual display, the passphrase is typed into the sign-in
+    view, and the app's log must show that sign-in completed and each described screen was
+    read and drawn. A screenshot of each is uploaded.
 
-Not tested: pressing action buttons in the running window (the request building is unit
-tested; the click-through is not), Wayland, and memory use on a real small machine.
+Not tested: mouse clicks on action buttons in the running window (everything behind the click
+is tested, the click itself is not), Wayland, and memory use on a real small machine.

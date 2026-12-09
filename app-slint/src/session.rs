@@ -103,6 +103,28 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Is `url` plain http to a machine other than this one? Then the session token, and
+/// everything the screens show, crosses the network unencrypted, and the sign-in view says so.
+/// (The web dashboard and the desktop app have the same exposure; this app names it.)
+pub fn plain_http_to_another_machine(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    !loopback
+}
+
 /// What the sign-in screen shows before anyone has signed in.
 #[derive(Debug, Clone, Default)]
 pub struct VaultStatus {
@@ -202,6 +224,17 @@ mod tests {
         assert_eq!(normalize_url("https://box.example:7711").unwrap(), "https://box.example:7711");
         assert!(normalize_url("127.0.0.1:7711").is_err());
         assert!(normalize_url("").is_err());
+    }
+
+    #[test]
+    fn plain_http_is_flagged_only_when_it_leaves_this_machine() {
+        for local in ["http://127.0.0.1:7711", "http://localhost:7711", "http://[::1]:7711", "http://127.8.9.10", "http://LOCALHOST/x"] {
+            assert!(!plain_http_to_another_machine(local), "{local}");
+        }
+        for remote in ["http://192.168.1.20:7711", "http://sprout:7711", "http://127.0.0.1.example.org", "http://user@box:7711/"] {
+            assert!(plain_http_to_another_machine(remote), "{remote}");
+        }
+        assert!(!plain_http_to_another_machine("https://box.example:7711"), "https is encrypted");
     }
 
     /// Signing in to a daemon that speaks another API generation stops at the version check:

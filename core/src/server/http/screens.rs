@@ -179,7 +179,7 @@ pub(super) async fn screen_describe(
         }
         "agents" => {
             let range = param("range").unwrap_or("hour").to_string();
-            match snapshot(&model, Some(&range)).await {
+            match snapshot(&model, Some(range.as_str())).await {
                 Ok(v) => agents_blocks(&v, &range),
                 Err(e) => vec![e],
             }
@@ -238,9 +238,12 @@ async fn read_json(resp: impl IntoResponse) -> Result<Value, Value> {
         None => format!("the daemon answered {status}"),
     };
     if let Some(steps) = value.get("recovery").and_then(Value::as_array) {
+        // Some handlers already put the first step in the error sentence; do not say it twice.
         for step in steps.iter().filter_map(Value::as_str) {
-            text.push('\n');
-            text.push_str(step);
+            if !text.contains(step) {
+                text.push('\n');
+                text.push_str(step);
+            }
         }
     }
     let severity = if status == StatusCode::SERVICE_UNAVAILABLE { "info" } else { "error" };
@@ -1047,7 +1050,7 @@ fn acts_blocks(chain: Result<Value, Value>, snap: Option<&Value>) -> Vec<Value> 
 }
 
 fn recent_columns() -> Vec<Value> {
-    vec![col("#", 2), col("When", 4), col("Agent", 3), col("Event", 4), col("Tool / target", 6), col("Result", 2), col("Hash", 3)]
+    vec![col("#", 2), col("When", 5), col("Agent", 4), col("Event", 7), col("Tool / target", 7), col("Result", 2), col("Hash", 4)]
 }
 
 fn chain_row(e: &Value) -> Value {
@@ -1400,7 +1403,15 @@ fn vault_blocks(v: &Value) -> Vec<Value> {
             let name = text(e, "name");
             let system = text(e, "system");
             let exposed = flag(e, "exposed");
-            let consumers = if exposed { "anyone".to_string() } else { text(e, "allowed_consumers") };
+            // A daemon-owned entry shows its role, as the dashboard does, not a reader list:
+            // "anyone" beside the daemon's signing key would read as an exposure.
+            let consumers = if !system.is_empty() {
+                "the daemon".to_string()
+            } else if exposed {
+                "anyone".to_string()
+            } else {
+                text(e, "allowed_consumers")
+            };
             let mut actions = Vec::new();
             let mut detail = String::new();
             if !system.is_empty() {
@@ -2374,6 +2385,7 @@ mod tests {
         assert!(by("ai_identity_secret")["actions"].as_array().unwrap().is_empty(), "daemon-owned: no delete");
         // An entry with no consumer list is readable by anyone, and the screen says so.
         assert_eq!(by("github-pat")["cells"][1], "anyone");
+        assert_eq!(by("ai_identity_secret")["cells"][1], "the daemon");
         let add = &blocks_of(&screen, "form")[0]["action"];
         assert_eq!((add["method"].as_str(), add["path"].as_str()), (Some("POST"), Some("/api/vault")));
         assert_eq!(add["fields"][1]["type"], "secret");
