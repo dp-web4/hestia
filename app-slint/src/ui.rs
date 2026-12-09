@@ -738,7 +738,13 @@ impl Core {
         let method = Method::from_bytes(action.method.as_bytes()).unwrap_or(Method::POST);
         let mut refused = Vec::new();
         for item in items {
-            let path = describe::each_path(&action.path, item);
+            let path = match describe::each_path(&action.path, item) {
+                Ok(path) => path,
+                Err(e) => {
+                    refused.push(format!("{item}: {e}"));
+                    continue;
+                }
+            };
             match daemon::request_status(&self.state, method.clone(), &path, body.clone()).await {
                 Ok((status, _)) if status.is_success() => {}
                 Ok((status, v)) => refused.push(format!(

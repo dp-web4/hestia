@@ -385,9 +385,15 @@ impl Conversation {
     }
 }
 
-/// The path for one item of an `each` action: `{item}` replaced, percent-encoded.
-pub fn each_path(path: &str, item: &str) -> String {
-    path.replace("{item}", &encode(item))
+/// The path for one item of an `each` action: `{item}` replaced, percent-encoded. The
+/// finished path is checked like any other: every path the app sends passes the same rule,
+/// and an item such as `..` must not make one that the rule would have refused.
+pub fn each_path(path: &str, item: &str) -> Result<String, String> {
+    let full = path.replace("{item}", &encode(item));
+    if item.is_empty() || !allowed_path(&full) {
+        return Err(format!("not sent: the daemon described a path outside its operator routes ({full})"));
+    }
+    Ok(full)
 }
 
 /// What to tell the operator after an `each` action: how many were done, and for each one
@@ -1476,8 +1482,12 @@ mod tests {
         }));
         assert!(check_request(&a).is_ok());
         let items = a.each.clone().unwrap();
-        let paths: Vec<String> = items.iter().map(|i| each_path(&a.path, i)).collect();
+        let paths: Vec<String> = items.iter().map(|i| each_path(&a.path, i).unwrap()).collect();
         assert_eq!(paths, ["/api/agents/codex-typo/retire", "/api/agents/a%2Fb/retire", "/api/agents/old%20one/retire"]);
+        // The finished path is checked too: an item cannot turn an allowed template into a
+        // path the rule refuses.
+        assert!(each_path(&a.path, "..").unwrap_err().contains("outside its operator routes"));
+        assert!(each_path(&a.path, "").is_err());
         let all = each_outcome(&a, 3, &[]);
         assert_eq!((all.tone, all.text.as_str()), ("ok", "Retire all 3 never-acted ids: 3 of 3 done."));
         let some = each_outcome(&a, 3, &["a/b: this id has taken 2 act(s)".to_string()]);

@@ -135,6 +135,55 @@ jobs:
           path: ${{ env.PKG_DIR }}
           if-no-files-found: error
 
+  # The daemon from this same commit, for arm64, as a download: a machine that may not build
+  # from source (a Jetson) can then run this branch's daemon on a spare port, beside its own,
+  # and point the app at it. Ubuntu 22.04 like the app: needs glibc 2.35 or newer.
+  daemon-arm64:
+    name: hestia daemon (arm64 artifact)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: hestia
+      - uses: actions/checkout@v4
+        with:
+          repository: dp-web4/web4
+          path: web4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hestia/core
+          key: daemon-arm64
+
+      - name: Build the daemon (release)
+        working-directory: hestia/core
+        run: cargo build --release --locked --bin hestia
+
+      - name: Package
+        working-directory: hestia
+        run: |
+          set -euo pipefail
+          bin=core/target/release/hestia
+          file "$bin"
+          "$bin" --version
+          echo "--- newest glibc symbol version it needs"
+          objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1
+          out="$RUNNER_TEMP/hestia-daemon-linux-arm64"
+          mkdir -p "$out"
+          cp "$bin" "$out/hestia"
+          cp LICENSE "$out/LICENSE"
+          (cd "$out" && sha256sum hestia > hestia.sha256)
+          echo "PKG_DIR=$out" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hestia-daemon-linux-arm64
+          path: ${{ env.PKG_DIR }}
+          if-no-files-found: error
+
   live:
     name: app-slint live (sign in, draw screens)
     runs-on: ubuntu-22.04
