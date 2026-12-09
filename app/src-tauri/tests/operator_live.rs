@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use hestia_app_lib::{handshake, identity_vault, operator};
+use hestia_app_lib::{handshake, identity_vault, operator, shell, AppState};
 
 /// The port the live host daemon listens on. Nothing here may reach it.
 const LIVE_PORT: u16 = 7711;
@@ -320,6 +320,63 @@ async fn the_daemon_handshake_matches_this_app() {
 }
 
 // ---- the refusals (NOT ignored: they run in every `cargo test`) ---------------------------------
+
+/// The whole path the app takes to show the dashboard, against the daemon built from this
+/// commit: the dashboard it serves carries the marker the app requires, the daemon accepts the
+/// vault's three-key sign-in, and the token handed to the dashboard page opens the gated API.
+/// Then the page asks again (as it does when its session stops working) and gets a different,
+/// equally valid session; and a page from any other origin gets nothing.
+#[tokio::test]
+#[ignore]
+async fn the_app_opens_this_daemons_dashboard_and_signs_its_page_in() {
+    let (daemon, path) = target(true);
+    let path = path.expect("target(true) returns a key");
+    let (_dir, vault) = test_vault_from_legacy(&path);
+
+    let state = AppState::new();
+    state.set_daemon_url(&daemon);
+    // What unlocking the vault on the app's screen leaves behind.
+    let session = operator::authenticate(&daemon, vault)
+        .await
+        .expect("sign-in against the isolated daemon");
+    assert!(state.set_operator_for(&state.endpoint(), session));
+
+    let app_page = tauri::Url::parse("tauri://localhost/").unwrap();
+    let shown = shell::prepare_dashboard(&state, &app_page, None)
+        .await
+        .expect("the daemon built from this commit serves a dashboard the app can show");
+    assert_eq!(shown.as_str(), format!("{daemon}/"));
+
+    let first = shell::session_for_page(&state, &shown)
+        .await
+        .expect("the dashboard page gets the session minted at unlock");
+    let second = shell::session_for_page(&state, &shown)
+        .await
+        .expect("asking again mints a fresh session from the vault");
+    assert_ne!(first, second, "a second request must be a new session");
+
+    let client = reqwest::Client::new();
+    for token in [&first, &second] {
+        let resp = client
+            .get(format!("{daemon}/api/dashboard"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("daemon unreachable");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "a bridge session did not open the gate");
+    }
+
+    let elsewhere = tauri::Url::parse("http://127.0.0.1:1/").unwrap();
+    assert_eq!(
+        shell::session_for_page(&state, &elsewhere).await.unwrap_err(),
+        shell::NOT_THE_DAEMON
+    );
+
+    // The dashboard's HTML is what the marker check read; make the pairing explicit.
+    let html = client.get(format!("{daemon}/")).send().await.unwrap().text().await.unwrap();
+    assert!(shell::dashboard_supports_shell(&html));
+    assert!(html.contains("dashboard_session"), "the served dashboard never asks the app for a session");
+}
 
 fn s(v: &str) -> Option<String> {
     Some(v.to_string())

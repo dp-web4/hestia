@@ -1,0 +1,167 @@
+name: app-linux
+
+# Builds the Hestia app for Linux on x86_64 and arm64 and uploads the bundles (AppImage + deb)
+# as WORKFLOW ARTIFACTS, so a machine like sprout (a Jetson: arm64 Linux, too small to build
+# the app itself) can download a build of any pull request that touches the app and run it.
+#
+# It publishes nothing: no release, no tag, no signing. The release bundles are still built by
+# release.yml, with the same build command and the same package checks. What this adds is the
+# arm64 Linux build (release.yml builds the Linux app for x86_64 only) and a build per pull
+# request rather than per release.
+#
+# Before the bundle is uploaded the built app is started once without a display server to
+# show it comes up at all (the window is created in code, so a mistake there would otherwise
+# only be found by the first person to run the download).
+
+on:
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'wire/**'
+      - 'core/src/server/dashboard/**'
+      - 'web4.pin'
+      - '.github/workflows/app-linux.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-linux-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    name: bundle ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-22.04 on both, as in release.yml: an AppImage runs only on glibc >= the
+          # build host's, and JetPack 6 (the Jetson system image) is Ubuntu 22.04.
+          - platform: x86_64-linux
+            os: ubuntu-22.04
+            deb_arch: amd64
+            elf: x86-64
+          - platform: aarch64-linux
+            os: ubuntu-22.04-arm
+            deb_arch: arm64
+            elf: aarch64
+    steps:
+      # app/src-tauri path-depends on ../../../web4/web4-core: the same sibling layout and the
+      # same web4.pin as release.yml, so this artifact is built from what a release would use.
+      - uses: actions/checkout@v4
+        with:
+          path: hestia
+
+      - name: Read pinned web4 rev
+        id: web4pin
+        run: |
+          set -euo pipefail
+          rev="$(grep -oiE '[0-9a-f]{40}' hestia/web4.pin | head -1)"
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: dp-web4/web4
+          ref: ${{ steps.web4pin.outputs.rev }}
+          path: web4
+
+      # react-router 8.3 needs Node >= 22.22; same pin as ci.yml.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: npm
+          cache-dependency-path: hestia/app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hestia/app/src-tauri -> target
+          key: app-linux-${{ matrix.platform }}
+
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libfuse2 \
+            patchelf \
+            file \
+            xvfb \
+            xauth \
+            dbus-x11
+
+      - name: npm ci
+        working-directory: hestia/app
+        run: npm ci
+
+      - name: tauri build
+        working-directory: hestia/app
+        run: npx tauri build --ci --bundles appimage,deb
+
+      # The window, its navigation rule and its menu are built in code at startup. A mistake
+      # there is a crash before the first frame. `timeout` killing the app after 20 seconds
+      # (exit 124) means it was still running; any other exit means it stopped by itself.
+      - name: The built app starts and stays up (no display server)
+        run: |
+          set -uo pipefail
+          export HOME="$RUNNER_TEMP/app-home"
+          mkdir -p "$HOME"
+          xvfb-run -a dbus-run-session -- timeout 20 hestia/app/src-tauri/target/release/hestia-app >app-start.log 2>&1
+          rc=$?
+          cat app-start.log
+          if [ "$rc" -ne 124 ]; then
+            echo "::error::the app exited by itself with status $rc within 20 seconds"
+            exit 1
+          fi
+          echo "the app was still running after 20 seconds"
+
+      - name: Stage bundles with versioned names
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          ELF: ${{ matrix.elf }}
+        run: |
+          set -euo pipefail
+          B=hestia/app/src-tauri/target/release/bundle
+          find "$B" -maxdepth 2
+          one() { # the single match of a glob, or fail loudly
+            local m=( $1 )
+            if [ "${#m[@]}" -ne 1 ] || [ ! -e "${m[0]}" ]; then
+              echo "::error::expected exactly one $1, found: ${m[*]}" >&2; return 1
+            fi
+            printf '%s\n' "${m[0]}"
+          }
+          version="$(tr -d '[:space:]' < hestia/VERSION)"
+          sha="$(git -C hestia rev-parse --short=9 HEAD)"
+          base="hestia-app-v${version}-${sha}-${PLATFORM}"
+          mkdir -p dist
+          cp "$(one "$B/appimage/*.AppImage")" "dist/${base}.AppImage"
+          chmod +x "dist/${base}.AppImage"
+          cp "$(one "$B/deb/*.deb")" "dist/${base}.deb"
+          dpkg-deb --info "dist/${base}.deb" | grep -E 'Package|Version|Architecture|Depends'
+          # Same package checks as release.yml, plus the architecture this job exists for.
+          test "$(dpkg-deb -f "dist/${base}.deb" Package)" = hestia-app
+          test "$(dpkg-deb -f "dist/${base}.deb" Architecture)" = "$DEB_ARCH"
+          dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/bin/hestia-app$'
+          file hestia/app/src-tauri/target/release/hestia-app | tee /dev/stderr | grep -q "$ELF"
+          cd dist
+          for f in hestia-app-*; do sha256sum "$f" > "$f.sha256"; done
+          ls -la
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hestia-app-${{ matrix.platform }}
+          path: dist/hestia-app-*
+          if-no-files-found: error
+          retention-days: 14

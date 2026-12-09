@@ -3,45 +3,20 @@ use tauri::State;
 
 use crate::AppState;
 
+/// Point the app at another daemon. Only the app's own page may call this.
+///
+/// A different address is a new selection: a session held for the old daemon is never sent
+/// to the new one, and the old daemon's page can no longer use the dashboard bridge (see
+/// `shell.rs`). The unlocked vault is kept, so the new daemon is signed in to without asking
+/// for the passphrase again.
 #[tauri::command]
-pub async fn get_config(state: State<'_, AppState>) -> Result<Value, String> {
-    Ok(serde_json::json!({
-        "mode": state.mode(),
-        "daemon_url": state.daemon_url(),
-        "remotes": state.remotes(),
-    }))
-}
-
-#[tauri::command]
-pub async fn set_mode(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    mode: String,
-) -> Result<Value, String> {
-    match mode.as_str() {
-        "sovereign" | "mirror" | "hybrid" => {
-            state.set_mode(&mode);
-            crate::persist_config(&app, &state);
-            Ok(serde_json::json!({ "mode": mode }))
-        }
-        _ => Err(format!(
-            "invalid mode: {mode}. expected sovereign|mirror|hybrid"
-        )),
-    }
-}
-
-#[tauri::command]
-pub async fn set_daemon_url(
-    app: tauri::AppHandle,
+pub async fn set_daemon_url<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     url: String,
 ) -> Result<Value, String> {
     let url = url.trim().trim_end_matches('/').to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(format!(
-            "invalid daemon url: {url}. expected http(s)://host:port"
-        ));
-    }
+    crate::shell::daemon_origin(&url)?;
     state.set_daemon_url(&url);
     crate::persist_config(&app, &state);
     Ok(serde_json::json!({ "daemon_url": url }))

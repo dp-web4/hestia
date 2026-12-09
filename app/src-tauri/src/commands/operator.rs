@@ -7,20 +7,20 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 use zeroize::Zeroizing;
 
 use crate::{identity_vault, operator, AppState};
 
-fn default_vault_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn default_vault_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map(|dir| dir.join("identity.vault"))
         .map_err(|e| format!("resolve app identity-vault directory: {e}"))
 }
 
-fn status_with_default_path(
-    app: &AppHandle,
+pub(crate) fn status_with_default_path<R: Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
 ) -> Result<operator::OperatorStatus, String> {
     let mut status = state.operator_status();
@@ -33,21 +33,12 @@ fn status_with_default_path(
     Ok(status)
 }
 
-/// Signed-in-ness + principal LCT + encrypted-vault/import availability.
-#[tauri::command]
-pub async fn operator_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<operator::OperatorStatus, String> {
-    status_with_default_path(&app, &state)
-}
-
 /// Unlock the encrypted identity vault and sign in. On first use only, a
 /// legacy `~/.hestia/operator.key` is migrated into the app-owned vault after
 /// the encrypted destination has been written, synced, and reopened.
 #[tauri::command]
-pub async fn operator_sign_in(
-    app: AppHandle,
+pub async fn operator_sign_in<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     passphrase: String,
     vault_path: Option<String>,
@@ -90,8 +81,8 @@ pub async fn operator_sign_in(
 }
 
 #[tauri::command]
-pub async fn operator_sign_out(
-    app: AppHandle,
+pub async fn operator_sign_out<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<operator::OperatorStatus, String> {
     state.clear_operator();

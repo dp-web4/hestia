@@ -1,10 +1,10 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicoverbruggen/tauri-vs-electron/refs/heads/main/capability-schema.json",
   "identifier": "default",
-  "description": "Default permissions for the Hestia app",
+  "description": "The app's own bundled page may call the five local-shell commands and nothing else. It applies to local pages only: the daemon's dashboard gets its two commands from a capability added at run time for the configured daemon's origin (src/commands/shell.rs).",
+  "local": true,
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "shell:allow-open"
+    "local-shell"
   ]
 }
