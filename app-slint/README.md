@@ -55,9 +55,12 @@ cd app-slint && cargo build --release --locked
 ## How it connects and signs in
 
 1. **Address.** The sign-in view shows the daemon address. It is remembered between runs in
-   `~/.config/hestia-app-slint/config.json`. Plain `http://` to another machine is allowed,
-   as it is in the dashboard and the desktop app, but the view warns that the session then
-   travels unencrypted.
+   `~/.config/hestia-app-slint/config.json`. For `https` and for this machine itself
+   (`localhost`, `127.x`, `::1`) nothing more is asked. For plain `http://` to another
+   machine, the session would travel unencrypted, so **nothing is sent to that address, not
+   even the version check, until you tick a box accepting it**. The acceptance is for that
+   exact address and for this run only; it is never saved. This is the same rule as the Tauri
+   app's (#1834).
 2. **Version check.** Before anything else the app reads the daemon's `GET /api/version` and
    compares the API generation. A daemon that speaks another generation, or has no version
    route, is refused with a sentence saying which side to upgrade; nothing else is sent to it.
@@ -101,13 +104,18 @@ ordered list of blocks). The format is in [`docs/SCREEN_DESCRIPTIONS.md`](../doc
 
 ## Which screens the daemon describes today
 
-Described: agents, hubs, channels, and the govern views: ledger (with the approve / deny
-decisions), grants, acts, policy, runtime config (read-only), vault, gates, discover.
+Every view of the web dashboard: agents (with display names, trust evidence and failures),
+hubs, channels, devices (which the dashboard itself marks "not yet implemented"), the
+deployment controls, and the govern views: ledger (with the approve / deny decisions and the
+reach of a grant), grants, delegations, acts, policy (including custom rules), runtime config
+(including editing), vault, gates, discover. The dashboard's member selector is a filter that
+follows you across screens.
 
-Not described yet: devices (the dashboard marks it "not yet implemented"), the member selector
-that scopes a whole govern view to one member, adding a custom policy rule, editing a seat's
-runtime config, delegations, member display names, and the deployment update controls. The
-table in `docs/SCREEN_DESCRIPTIONS.md` is the full list. For those, use the web dashboard.
+A test in the daemon reads the dashboard page and fails when a view or a route it uses has no
+description, so the two cannot drift apart silently. `docs/SCREEN_DESCRIPTIONS.md` has the
+full table, how the test works, and the few places where a description differs from the
+dashboard (for example: retiring a recently active member is one dialog with a tick box
+instead of a second question).
 
 ## Renderer: why software
 

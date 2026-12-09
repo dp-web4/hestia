@@ -40,14 +40,20 @@ struct ScreenDef {
     order: u32,
 }
 
-/// The screens, in the order of the dashboard's navigation. The dashboard's "devices" view is
-/// left out because the dashboard itself marks it "not yet implemented".
+mod more;
+
+/// The screens, in the order of the dashboard's navigation. `deployment` and
+/// `govern.delegations` are parts of the dashboard's header and agents view given a screen of
+/// their own. `more::tests` checks this list against the dashboard page.
 const SCREENS: &[ScreenDef] = &[
     ScreenDef { id: "agents", title: "Agents", group: "", order: 10 },
     ScreenDef { id: "hubs", title: "Hubs", group: "", order: 20 },
     ScreenDef { id: "channels", title: "Channels", group: "", order: 30 },
+    ScreenDef { id: "devices", title: "Devices", group: "", order: 34 },
+    ScreenDef { id: "deployment", title: "Deployment", group: "", order: 36 },
     ScreenDef { id: "govern.ledger", title: "Ledger", group: "Govern", order: 40 },
     ScreenDef { id: "govern.grants", title: "Grants", group: "Govern", order: 50 },
+    ScreenDef { id: "govern.delegations", title: "Delegations", group: "Govern", order: 55 },
     ScreenDef { id: "govern.acts", title: "Acts", group: "Govern", order: 60 },
     ScreenDef { id: "govern.policy", title: "Policy", group: "Govern", order: 70 },
     ScreenDef { id: "govern.config", title: "Runtime config", group: "Govern", order: 80 },
@@ -103,11 +109,14 @@ pub(super) async fn screen_describe(
             .into_response();
     };
     let param = |name: &str| params.get(name).map(String::as_str);
+    // The member filter, shared by every screen that has one. Empty means all members.
+    let member = param("member").unwrap_or("").to_string();
     let mut refresh = REFRESH_SECS;
     let blocks = match def.id {
         "govern.ledger" => {
             let status = param("status").unwrap_or("all").to_string();
             let range = param("range").unwrap_or("month").to_string();
+            let snap = snapshot(&model, None).await.ok();
             let read = read_json(
                 governance_ledger(
                     State(state),
@@ -122,12 +131,29 @@ pub(super) async fn screen_describe(
             )
             .await;
             match read {
-                Ok(v) => ledger_blocks(&v, &status, &range),
+                Ok(v) => ledger_blocks(&v, &status, &range, snap.as_ref(), &member),
                 Err(e) => vec![e],
             }
         }
         "govern.grants" => match snapshot(&model, None).await {
-            Ok(v) => grants_blocks(&v),
+            Ok(v) => grants_blocks(&v, &member),
+            Err(e) => vec![e],
+        },
+        "govern.delegations" => {
+            let snap = snapshot(&model, None).await.ok();
+            let read = if member.is_empty() {
+                None
+            } else {
+                Some(read_json(agent_delegations_list(State(state), Path(member.clone())).await).await)
+            };
+            more::delegations_blocks(snap.as_ref(), &member, read)
+        }
+        "devices" => match snapshot(&model, None).await {
+            Ok(v) => more::devices_blocks(&v),
+            Err(e) => vec![e],
+        },
+        "deployment" => match snapshot(&model, None).await {
+            Ok(v) => more::deployment_blocks(&v),
             Err(e) => vec![e],
         },
         "govern.acts" => {
@@ -151,7 +177,7 @@ pub(super) async fn screen_describe(
         "govern.policy" => {
             let snap = snapshot(&model, None).await.ok();
             match read_json(policy_get(State(state)).await).await {
-                Ok(v) => policy_blocks(&v, snap.as_ref()),
+                Ok(v) => policy_blocks(&v, snap.as_ref(), &member),
                 Err(e) => vec![e],
             }
         }
@@ -179,8 +205,13 @@ pub(super) async fn screen_describe(
         }
         "agents" => {
             let range = param("range").unwrap_or("hour").to_string();
+            let aliases = read_json(ui_alias_list(State(state.clone())).await).await.ok();
+            let failures = read_json(failures_json(State(state.clone())).await).await;
             match snapshot(&model, Some(range.as_str())).await {
-                Ok(v) => agents_blocks(&v, &range),
+                Ok(v) => {
+                    let evidence = more::trust_evidence(&state, &v, &member).await;
+                    agents_blocks(&v, &range, &member, aliases.as_ref(), failures, evidence)
+                }
                 Err(e) => vec![e],
             }
         }
@@ -543,8 +574,8 @@ fn attention_from(snap: &Value) -> Vec<Value> {
 const LEDGER_STATUSES: &[&str] =
     &["all", "open", "approved", "denied", "expired", "withdrawn", "recorded"];
 
-fn ledger_blocks(page: &Value, status: &str, range: &str) -> Vec<Value> {
-    let mut blocks = vec![heading("Governance ledger")];
+fn ledger_blocks(page: &Value, status: &str, range: &str, snap: Option<&Value>, member: &str) -> Vec<Value> {
+    let mut blocks = vec![heading("Governance ledger"), more::member_choices(snap, member)];
     let counts = page.get("counts").cloned().unwrap_or(Value::Null);
     blocks.push(choices(
         "status",
@@ -579,7 +610,16 @@ fn ledger_blocks(page: &Value, status: &str, range: &str) -> Vec<Value> {
             "Older entries exist beyond this page. Choose a shorter period to see everything in it.",
         ));
     }
-    let rows: Vec<Value> = list(page, "rows").iter().map(ledger_row).collect();
+    // With a member chosen: that member's rows, and rows that name no member (as the
+    // dashboard keeps them: an act of the operator's concerns every member).
+    let rows: Vec<Value> = list(page, "rows")
+        .iter()
+        .filter(|r| {
+            let who = text(r, "plugin_id");
+            member.is_empty() || who.is_empty() || who == member
+        })
+        .map(ledger_row)
+        .collect();
     blocks.push(table(
         &format!("{} entries scanned", text(page, "scanned")),
         vec![col("Kind", 2), col("Status", 2), col("What", 4), col("Who", 4), col("Opened", 4)],
@@ -685,6 +725,18 @@ fn ledger_row(r: &Value) -> Value {
                 .confirm("Approves this one act only."),
             );
         }
+        // How far the grant reaches is chosen at decide time, from the dashboard's own
+        // choices: the path, the path and below, or a directory above it (never the root).
+        let reach = more::reach_field(&text(r, "subject"));
+        let (recursive, grant_path) = match &reach {
+            Some(_) => (more::pick("reach", "recursive"), more::pick("reach", "grant_path")),
+            None => (json!(false), Value::Null),
+        };
+        let decide_fields = || {
+            let mut fields = vec![reason_required()];
+            fields.extend(reach.clone());
+            fields
+        };
         if allowed.contains(&"session") {
             actions.push(
                 action(
@@ -693,10 +745,10 @@ fn ledger_row(r: &Value) -> Value {
                     "POST",
                     decide.into(),
                     json!({"request_id": id, "granted": true, "reason": input("reason"),
-                           "standing": false, "recursive": false}),
+                           "standing": false, "recursive": recursive, "grant_path": grant_path}),
                 )
-                .fields(vec![reason_required()])
-                .confirm("Grants the exact path asked for, until it expires or the daemon restarts."),
+                .fields(decide_fields())
+                .confirm("The grant lasts until it expires or the daemon restarts."),
             );
         }
         if allowed.contains(&"standing") {
@@ -707,10 +759,10 @@ fn ledger_row(r: &Value) -> Value {
                     "POST",
                     decide.into(),
                     json!({"request_id": id, "granted": true, "reason": input("reason"),
-                           "standing": true, "recursive": false}),
+                           "standing": true, "recursive": recursive, "grant_path": grant_path}),
                 )
-                .fields(vec![reason_required()])
-                .confirm("Grants the exact path asked for. A standing grant survives restarts and lasts until it is revoked."),
+                .fields(decide_fields())
+                .confirm("A standing grant survives restarts and lasts until it is revoked."),
             );
         }
         actions.push(
@@ -753,9 +805,9 @@ fn modes_field(current: &str) -> Value {
         .default(if current.is_empty() { "rwed" } else { current })
 }
 
-fn grants_blocks(snap: &Value) -> Vec<Value> {
+fn grants_blocks(snap: &Value, member: &str) -> Vec<Value> {
     let generation = snap.get("standing_generation").cloned().unwrap_or(Value::Null);
-    let mut blocks = vec![heading("Grants")];
+    let mut blocks = vec![heading("Grants"), more::member_choices(Some(snap), member)];
 
     blocks.push(form(
         "Grant a path to a member",
@@ -769,20 +821,31 @@ fn grants_blocks(snap: &Value) -> Vec<Value> {
                 "plugin_id": input("plugin_id"), "path": input("path"), "reason": input("reason"),
                 "recursive": input("recursive"), "modes": input("modes"),
                 "expires_in_secs": input("expires_in_secs"),
+                "grant_ahead_of_connect": input("grant_ahead_of_connect"),
             }),
         )
         .fields(vec![
-            member_field(Some(snap), "plugin_id", "Member"),
+            // Typed, not picked: a grant may be made ahead of a member's first connect.
+            field("plugin_id", "Member", "text", true, &format!("Known members: {}.", more::member_ids(Some(snap)).join(", ")))
+                .default(member),
             field("path", "Path", "text", true, "An absolute path, starting with /."),
             field("recursive", "Include everything below", "bool", false, ""),
             modes_field(""),
             field("expires_in_secs", "Expires in (seconds)", "number", false, "Leave empty for the default term."),
+            field(
+                "grant_ahead_of_connect",
+                "Grant even if this member has never connected",
+                "bool",
+                false,
+                "Unticked, the daemon refuses a member id it does not know, which catches a typo.",
+            ),
             reason_required(),
         ]),
     ));
 
     let rows: Vec<Value> = list(snap, "scope_grants")
         .iter()
+        .filter(|g| member.is_empty() || text(g, "plugin_id") == member)
         .map(|g| grant_row(g, &generation))
         .collect();
     blocks.push(table(
@@ -916,6 +979,30 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
             .fields(vec![
                 field("to", "Move to member", "text", true, "The id of the member that should hold this grant."),
                 reason_required(),
+            ]),
+        );
+        // The dashboard's "duplicate": the same grant for another member; this one keeps it.
+        // A grant with a term is copied with what is left of that term.
+        let term = match g.get("secs_remaining").and_then(Value::as_u64) {
+            Some(secs) => json!(secs.max(1)),
+            None => Value::Null,
+        };
+        actions.push(
+            action(
+                "Copy to member",
+                "normal",
+                "POST",
+                "/api/scope/grant".into(),
+                json!({
+                    "plugin_id": input("to"), "path": path, "recursive": recursive,
+                    "modes": text(g, "modes"), "reason": input("reason"),
+                    "expected_existing": null, "expires_in_secs": term,
+                }),
+            )
+            .fields(vec![
+                field("to", "Copy to member", "text", true, "The id of the member that should also hold this grant."),
+                field("reason", "Reason", "text", true, "Recorded with the act. This widens that member's reach.")
+                    .default(&text(g, "reason")),
             ]),
         );
         actions.push(
@@ -1096,13 +1183,13 @@ fn chain_row(e: &Value) -> Value {
 // Govern: policy
 // ---------------------------------------------------------------------------------------
 
-fn policy_blocks(policy: &Value, snap: Option<&Value>) -> Vec<Value> {
+fn policy_blocks(policy: &Value, snap: Option<&Value>, member: &str) -> Vec<Value> {
     let presets: Vec<String> = list(policy, "presets")
         .iter()
         .map(|p| text(p, "name"))
         .filter(|n| !n.is_empty())
         .collect();
-    let mut blocks = vec![heading("Policy")];
+    let mut blocks = vec![heading("Policy"), more::member_choices(snap, member)];
     blocks.push(key_values(
         "Society policy",
         vec![
@@ -1115,24 +1202,47 @@ fn policy_blocks(policy: &Value, snap: Option<&Value>) -> Vec<Value> {
         .iter()
         .map(|p| format!("{}: {}", text(p, "name"), text(p, "description")))
         .collect();
-    blocks.push(form(
-        "Change the society preset",
-        &preset_help.join("\n"),
-        action(
-            "Change preset",
-            "normal",
-            "PUT",
-            "/api/policy/preset".into(),
-            json!({"preset": input("preset"), "reason": input("reason")}),
-        )
-        .fields(vec![
-            field("preset", "Preset", "select", true, "")
-                .option_values(presets.clone())
-                .default(&text(policy, "active_preset")),
-            field("reason", "Reason", "text", false, "Required when the change loosens the policy."),
-        ])
-        .confirm("This changes the policy for every member."),
-    ));
+    if member.is_empty() {
+        blocks.push(form(
+            "Change the society preset",
+            &preset_help.join("\n"),
+            action(
+                "Change preset",
+                "normal",
+                "PUT",
+                "/api/policy/preset".into(),
+                json!({"preset": input("preset"), "reason": input("reason")}),
+            )
+            .fields(vec![
+                field("preset", "Preset", "select", true, "")
+                    .option_values(presets.clone())
+                    .default(&text(policy, "active_preset")),
+                field("reason", "Reason", "text", false, "Required when the change loosens the policy."),
+            ])
+            .confirm("This changes the policy for every member."),
+        ));
+    } else {
+        // As on the dashboard: with a member chosen, the preset control scopes to that
+        // member (every role of it). Rules and overrides below stay society-wide.
+        blocks.push(form(
+            &format!("Change the preset for {member} only"),
+            &preset_help.join("\n"),
+            action(
+                "Change preset",
+                "normal",
+                "POST",
+                "/api/policy/instance".into(),
+                json!({"plugin_id": member, "role": "*", "preset": input("preset"), "reason": input("reason")}),
+            )
+            .fields(vec![
+                field("preset", "Preset", "select", true, "").option_values(presets.clone()),
+                reason_required(),
+            ])
+            .confirm(&format!(
+                "{member} gets this preset in place of the society policy. The rules and overrides below are society-wide and are not changed."
+            )),
+        ));
+    }
 
     let decisions: Vec<String> = list(policy, "decisions")
         .iter()
@@ -1227,10 +1337,7 @@ fn policy_blocks(policy: &Value, snap: Option<&Value>) -> Vec<Value> {
         custom_rows,
         "No custom rules.",
     ));
-    blocks.push(notice(
-        "info",
-        "Adding a custom rule is not offered here yet. Use the web dashboard's policy editor.",
-    ));
+    blocks.extend(more::custom_rule_forms(policy));
 
     let grant_rows: Vec<Value> = snap
         .map(|s| list(s, "instance_grants"))
@@ -1370,7 +1477,13 @@ fn config_blocks(v: &Value) -> Vec<Value> {
                 "unconfigured" | "configured" => "",
                 _ => "warn",
             };
-            row(vec![text(s, "member"), keys, verdict, live], tone, &lines.join("\n"), vec![])
+            let seat = text(s, "member");
+            let actions = if seat.is_empty() {
+                vec![]
+            } else {
+                vec![more::seat_edit_action(&seat, flag(s, "configured"))]
+            };
+            row(vec![seat, keys, verdict, live], tone, &lines.join("\n"), actions)
         })
         .collect();
     blocks.push(table(
@@ -1379,11 +1492,20 @@ fn config_blocks(v: &Value) -> Vec<Value> {
         rows,
         "No seat has config.",
     ));
+    blocks.push(actions_block(vec![{
+        let mut shared_edit = more::seat_edit_action("_shared", flag(&shared, "configured"));
+        shared_edit["label"] = json!(if flag(&shared, "configured") {
+            "Inspect and edit the shared set"
+        } else {
+            "Configure the shared set"
+        });
+        shared_edit
+    }]));
+    blocks.push(more::seat_new_form());
     blocks.push(notice(
         "info",
-        "This view lists key names and health only, never values. Changing a seat's config is \
-         not offered here: a change replaces the whole document, so it needs the current \
-         values, and reading those is a separately recorded act. Use the web dashboard.",
+        "This list shows key names and health only, never values. Opening an editor reads that \
+         seat's values, and the daemon records who looked.",
     ));
     blocks
 }
@@ -1737,8 +1859,15 @@ fn discover_blocks(v: &Value) -> Vec<Value> {
 // Agents
 // ---------------------------------------------------------------------------------------
 
-fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
-    let mut blocks = vec![heading("Agents")];
+fn agents_blocks(
+    snap: &Value,
+    range: &str,
+    member: &str,
+    aliases: Option<&Value>,
+    failures: Result<Value, Value>,
+    evidence: Vec<Value>,
+) -> Vec<Value> {
+    let mut blocks = vec![heading("Agents"), more::member_choices(Some(snap), member)];
     blocks.push(choices(
         "range",
         "Period",
@@ -1751,7 +1880,12 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
         ],
     ));
     let society = snap.get("society").cloned().unwrap_or(Value::Null);
-    let st = snap.get("stats").cloned().unwrap_or(Value::Null);
+    // With a member chosen the counts are that member's, as on the dashboard.
+    let st = if member.is_empty() {
+        snap.get("stats").cloned().unwrap_or(Value::Null)
+    } else {
+        snap.get("stats_by_plugin").and_then(|m| m.get(member)).cloned().unwrap_or(Value::Null)
+    };
     // A read that failed shows a dash, never a zero: zero would say "nothing happened".
     let stats_error = text(snap, "stats_unavailable");
     let n = |key: &str| if stats_error.is_empty() { text(&st, key) } else { "—".to_string() };
@@ -1784,14 +1918,22 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
         .map(|o| {
             let id = text(o, "id");
             let name = text(o, "name");
-            let shown = if name.is_empty() || name == id { id.clone() } else { format!("{name} ({id})") };
+            // A display name the operator gave wins over the registry's; the id is always shown.
+            let alias = more::alias_of(aliases, &id);
+            let shown = if !alias.is_empty() && alias != id {
+                format!("{alias} ({id})")
+            } else if name.is_empty() || name == id {
+                id.clone()
+            } else {
+                format!("{name} ({id})")
+            };
             let mine: Vec<&Value> = trust.iter().filter(|t| text(t, "plugin_id") == id).collect();
             let acts: u64 = mine.iter().filter_map(|t| t.get("action_count").and_then(Value::as_u64)).sum();
             let mut levels: Vec<String> = mine.iter().map(|t| text(t, "level")).filter(|l| !l.is_empty()).collect();
             levels.sort();
             levels.dedup();
             let seg = segment(&id);
-            let actions = vec![
+            let mut actions = vec![
                 action(
                     "Bypass gate",
                     "danger",
@@ -1800,7 +1942,14 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
                     json!({"reason": input("reason")}),
                 )
                 .fields(vec![reason_required()])
-                .confirm(&format!("Bypass the gate for {id}? Its acts are not checked while bypassed.")),
+                .confirm(&format!(
+                    "BYPASS the gate for \"{id}\"?\n\nIts gate is replaced by a stub that ALLOWS \
+                     every tool call. Until you restore it, {id} acts UNGOVERNED: no gate, no \
+                     scope, no safety preset, no escalations.\n\nA harness that is already running \
+                     may keep its old hook until it restarts. The bypass is recorded on the chain, \
+                     and the rest of hestia should now read this member as miswired; that is \
+                     expected.\n\nRestore it as soon as the fix is in."
+                )),
                 action(
                     "Restore gate",
                     "normal",
@@ -1808,7 +1957,10 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
                     format!("/api/agents/{seg}/restore"),
                     json!({"reason": input("reason")}),
                 )
-                .fields(vec![reason_optional()]),
+                .fields(vec![reason_optional()])
+                .confirm(&format!(
+                    "Restore {id}'s gate? Its registration goes back exactly as it was before the bypass."
+                )),
                 action(
                     "Retire",
                     "danger",
@@ -1822,8 +1974,13 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
                     field("ref", "Reference", "text", true, "What the retirement rests on: an issue, a decision."),
                     field("confirm_active", "Retire even if it acted recently", "bool", false, ""),
                 ])
-                .confirm(&format!("Retire {id}? Its standing grants are revoked.")),
+                .confirm(&format!(
+                    "Retire \"{id}\" on this seat?\n\nIts standing grants are revoked and the row \
+                     is hidden. Not deletion: the chain keeps every act it made, and this is \
+                     reversible. If it acted recently the daemon refuses unless the box below is ticked."
+                )),
             ];
+            actions.extend(more::member_more_actions(o, &id, &alias));
             row(
                 vec![
                     shown,
@@ -1861,7 +2018,11 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
                         format!("/api/agents/{}/reinstate", segment(id)),
                         json!({"reason": input("reason")}),
                     )
-                    .fields(vec![reason_required()])],
+                    .fields(vec![reason_required()])
+                    .confirm(&format!(
+                        "Reinstate \"{id}\"?\n\nThe standing grants revoked at retirement are NOT \
+                         restored. Grant again, deliberately, any that are still wanted."
+                    ))],
                 )
             })
             .collect();
@@ -1870,6 +2031,7 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
 
     let trust_rows: Vec<Value> = trust
         .iter()
+        .filter(|t| member.is_empty() || text(t, "plugin_id") == member)
         .map(|t| {
             let rate = t
                 .get("success_rate")
@@ -1897,8 +2059,17 @@ fn agents_blocks(snap: &Value, range: &str) -> Vec<Value> {
         "Nothing measured yet.",
     ));
 
-    let recent_rows: Vec<Value> = list(snap, "recent").iter().take(100).map(chain_row).collect();
+    // How the chosen member's trust is scored (the dashboard's "receipts").
+    blocks.extend(evidence);
+
+    let recent_rows: Vec<Value> = list(snap, "recent")
+        .iter()
+        .filter(|e| member.is_empty() || text(e, "plugin_id") == member)
+        .take(100)
+        .map(chain_row)
+        .collect();
     blocks.push(table("Recent activity", recent_columns(), recent_rows, "Nothing in this period."));
+    blocks.push(more::failures_table(failures));
     blocks
 }
 
@@ -2253,7 +2424,9 @@ mod tests {
         // Every placeholder in the body names a field the action declares.
         fn placeholders(v: &Value, out: &mut Vec<String>) {
             match v {
-                Value::Object(m) if m.len() == 1 && m.contains_key("$field") => {
+                Value::Object(m) if m.contains_key("$field") => {
+                    // A placeholder may carry only the properties the vocabulary names.
+                    assert!(m.keys().all(|k| ["$field", "as", "prefix", "key", "or"].contains(&k.as_str())), "{v}");
                     out.push(m["$field"].as_str().unwrap().to_string())
                 }
                 Value::Object(m) => m.values().for_each(|x| placeholders(x, out)),
@@ -2268,9 +2441,17 @@ mod tests {
         }
         for f in a["fields"].as_array().unwrap() {
             assert!(
-                ["text", "secret", "number", "bool", "select", "list"].contains(&f["type"].as_str().unwrap()),
+                ["text", "secret", "number", "bool", "select", "list", "map"].contains(&f["type"].as_str().unwrap()),
                 "{f}"
             );
+        }
+        // What an editor is filled from is a GET on the daemon's own routes, into declared fields.
+        if let Some(prefill) = a.get("prefill") {
+            assert!(prefill["path"].as_str().unwrap().starts_with("/api/"), "{a}");
+            for (name, pointer) in prefill["fields"].as_object().unwrap() {
+                assert!(names.contains(&name.as_str()), "prefill fills an undeclared field {name}: {a}");
+                assert!(pointer.as_str().unwrap().starts_with('/'), "{a}");
+            }
         }
     }
 
@@ -2413,14 +2594,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_screen_reads_the_list_and_offers_no_writes() {
+    async fn config_screen_lists_names_only_and_edits_through_the_existing_routes() {
         let (_dir, state) = test_state().await;
         let (_, screen) = describe(&state, "govern.config", &[]).await;
-        assert!(blocks_of(&screen, "form").is_empty() && blocks_of(&screen, "actions").is_empty());
-        let seats = table_named(&screen, "Seats");
-        for r in seats["rows"].as_array().unwrap() {
-            assert!(r["actions"].as_array().unwrap().is_empty());
+        check_shape(&screen);
+        // Describing the screen reads no values: the recorded inspect is not triggered.
+        let after = state.lock().await.recent_chain(50);
+        assert!(!after.iter().any(|e| e.event_type == "config_seat_inspected"));
+        let shared = &blocks_of(&screen, "actions")[0]["actions"][0];
+        assert_eq!((shared["method"].as_str(), shared["path"].as_str()), (Some("PUT"), Some("/api/config/seat")));
+        assert_eq!(shared["body"]["plugin_id"], "_shared");
+        for r in table_named(&screen, "Seats")["rows"].as_array().unwrap() {
+            let edit = &r["actions"][0];
+            assert_eq!(edit["path"], "/api/config/seat");
         }
+        let new_seat = &blocks_of(&screen, "form")[0]["action"];
+        assert_eq!(new_seat["fields"][1]["type"], "map");
+    }
+
+    #[tokio::test]
+    async fn the_member_filter_scopes_policy_to_that_member_and_delegations_need_one() {
+        let (_dir, state) = test_state().await;
+        let (_, society) = describe(&state, "govern.policy", &[]).await;
+        check_shape(&society);
+        assert!(blocks_of(&society, "form").iter().any(|f| f["action"]["path"] == "/api/policy/preset"));
+        assert!(blocks_of(&society, "form").iter().any(|f| f["action"]["path"] == "/api/policy/rule"));
+        let (_, scoped) = describe(&state, "govern.policy", &[("member", "codex")]).await;
+        check_shape(&scoped);
+        let filter = blocks_of(&scoped, "choices")[0];
+        assert_eq!((filter["param"].as_str(), filter["current"].as_str(), filter["shared"].as_bool()), (Some("member"), Some("codex"), Some(true)));
+        assert!(!blocks_of(&scoped, "form").iter().any(|f| f["action"]["path"] == "/api/policy/preset"),
+                "with a member chosen the preset control is that member's, not the society's");
+        let preset = blocks_of(&scoped, "form").into_iter()
+            .find(|f| f["action"]["path"] == "/api/policy/instance" && f["action"]["body"]["role"] == "*")
+            .expect("the member-scoped preset form");
+        assert_eq!(preset["action"]["body"]["plugin_id"], "codex");
+        assert_eq!(preset["action"]["fields"][1]["required"], true, "a member preset needs a reason");
+
+        let (_, none) = describe(&state, "govern.delegations", &[]).await;
+        check_shape(&none);
+        assert!(blocks_of(&none, "table").is_empty());
+        let (status, devices) = describe(&state, "devices", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(blocks_of(&devices, "notice")[0]["text"].as_str().unwrap().starts_with("Not yet implemented"));
+        let (_, deployment) = describe(&state, "deployment", &[]).await;
+        check_shape(&deployment);
+        assert!(!blocks_of(&deployment, "key_values").is_empty() || !blocks_of(&deployment, "notice").is_empty());
+        let (_, agents) = describe(&state, "agents", &[("member", "codex")]).await;
+        check_shape(&agents);
+        assert!(blocks_of(&agents, "table").iter().any(|t| t["title"] == "Failures"));
     }
 
     #[tokio::test]
@@ -2430,7 +2652,7 @@ mod tests {
         assert_eq!(table_named(&grants, "Grants in force")["rows"].as_array().unwrap().len(), 0);
         assert!(blocks_of(&grants, "form").iter().any(|f| f["action"]["path"] == "/api/scope/grant"));
         let (_, agents) = describe(&state, "agents", &[("range", "day")]).await;
-        let period = blocks_of(&agents, "choices")[0];
+        let period = blocks_of(&agents, "choices")[1];
         assert_eq!((period["param"].as_str(), period["current"].as_str()), (Some("range"), Some("day")));
         let chain_length = state.lock().await.dashboard_snapshot(1).society.chain_length;
         assert_eq!(blocks_of(&agents, "stats")[0]["items"][0]["value"], chain_length.to_string());
@@ -2454,9 +2676,10 @@ mod tests {
         let (_dir, state) = test_state().await;
         let (_, screen) = describe(&state, "govern.ledger", &[("status", "open"), ("range", "week")]).await;
         let filters = blocks_of(&screen, "choices");
-        assert_eq!(filters[0]["current"], "open");
-        assert_eq!(filters[1]["current"], "week");
-        assert_eq!(filters[0]["options"].as_array().unwrap().len(), LEDGER_STATUSES.len());
+        assert_eq!(filters[0]["param"], "member");
+        assert_eq!(filters[1]["current"], "open");
+        assert_eq!(filters[2]["current"], "week");
+        assert_eq!(filters[1]["options"].as_array().unwrap().len(), LEDGER_STATUSES.len());
         check_shape(&screen);
     }
 

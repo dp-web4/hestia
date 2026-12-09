@@ -20,8 +20,10 @@ on:
       # The sign-in modules app-slint compiles by path, and the constants both sides share.
       - 'app/src-tauri/src/*.rs'
       - 'wire/**'
-      # The daemon side of the screen descriptions.
+      # The daemon side of the screen descriptions, and the page they must keep up with.
       - 'core/src/server/http/screens.rs'
+      - 'core/src/server/http/screens/**'
+      - 'core/src/server/dashboard/index.html'
       - '.github/workflows/app-slint.yml'
   push:
     branches: [main]
@@ -30,6 +32,8 @@ on:
       - 'app/src-tauri/src/*.rs'
       - 'wire/**'
       - 'core/src/server/http/screens.rs'
+      - 'core/src/server/http/screens/**'
+      - 'core/src/server/dashboard/index.html'
       - '.github/workflows/app-slint.yml'
   workflow_dispatch:
 
@@ -272,7 +276,7 @@ jobs:
           wait "$pid" 2>/dev/null || true
 
           fail=0
-          for screen in govern.ledger govern.grants govern.acts govern.policy govern.config govern.vault govern.gates govern.discover agents hubs channels; do
+          for screen in govern.ledger govern.grants govern.delegations govern.acts govern.policy govern.config govern.vault govern.gates govern.discover agents hubs channels devices deployment; do
             log="$shots/$screen.log"
             "$app" --daemon http://127.0.0.1:7796 --screen "$screen" 2>"$log" &
             pid=$!

@@ -108,8 +108,19 @@ pub enum FieldKind {
     Bool,
     Select,
     List,
+    /// Several lines of `KEY=VALUE`, sent as an object.
+    Map,
     /// A type this app does not know. An action that needs one is refused, not guessed at.
     Unknown(String),
+}
+
+/// Where an editor's starting values come from: a GET on one of the daemon's own routes,
+/// made when the operator opens the editor (never before), and which fields it fills.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prefill {
+    pub path: String,
+    /// (field name, JSON pointer into the route's answer)
+    pub fields: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,8 +131,9 @@ pub struct FieldSpec {
     pub required: bool,
     pub help: String,
     pub default: String,
-    /// (value, label)
-    pub options: Vec<(String, String)>,
+    /// (value, label). A value is usually text; it may be any JSON, and the body can then
+    /// pick one member of it (`{"$field": name, "key": member}`).
+    pub options: Vec<(Value, String)>,
     pub must_equal: String,
 }
 
@@ -136,12 +148,13 @@ pub struct ActionSpec {
     pub confirm: String,
     pub success: String,
     pub show: Vec<String>,
+    pub prefill: Option<Prefill>,
 }
 
 impl ActionSpec {
     /// Does the operator have to see a dialog before this is sent?
     pub fn needs_dialog(&self) -> bool {
-        !self.fields.is_empty() || !self.confirm.is_empty()
+        !self.fields.is_empty() || !self.confirm.is_empty() || self.prefill.is_some()
     }
 }
 
@@ -153,6 +166,7 @@ fn parse_field(v: &Value) -> FieldSpec {
         "bool" => FieldKind::Bool,
         "select" => FieldKind::Select,
         "list" => FieldKind::List,
+        "map" => FieldKind::Map,
         other => FieldKind::Unknown(other.to_string()),
     };
     FieldSpec {
@@ -168,9 +182,9 @@ fn parse_field(v: &Value) -> FieldSpec {
         options: arr(v, "options")
             .iter()
             .map(|o| {
-                let value = s(o, "value");
+                let value = o.get("value").cloned().unwrap_or(Value::Null);
                 let label = match s(o, "label") {
-                    l if l.is_empty() => value.clone(),
+                    l if l.is_empty() => value_text(&value),
                     l => l,
                 };
                 (value, label)
@@ -178,6 +192,18 @@ fn parse_field(v: &Value) -> FieldSpec {
             .collect(),
         must_equal: s(v, "must_equal"),
     }
+}
+
+fn parse_prefill(v: &Value) -> Option<Prefill> {
+    let p = v.get("prefill").filter(|p| p.is_object())?;
+    Some(Prefill {
+        path: s(p, "path"),
+        fields: p
+            .get("fields")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().map(|(name, pointer)| (name.clone(), value_text(pointer))).collect())
+            .unwrap_or_default(),
+    })
 }
 
 pub fn parse_action(v: &Value) -> ActionSpec {
@@ -194,6 +220,7 @@ pub fn parse_action(v: &Value) -> ActionSpec {
         confirm: s(v, "confirm"),
         success: s(v, "success"),
         show: arr(v, "show").iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        prefill: parse_prefill(v),
     }
 }
 
@@ -211,7 +238,10 @@ pub fn initial_input(f: &FieldSpec) -> FieldInput {
     match f.kind {
         FieldKind::Bool => FieldInput::Bool(f.default == "true"),
         FieldKind::Select => FieldInput::Choice(
-            f.options.iter().position(|(value, _)| *value == f.default).unwrap_or(0),
+            f.options
+                .iter()
+                .position(|(value, _)| value.as_str() == Some(f.default.as_str()))
+                .unwrap_or(0),
         ),
         _ => FieldInput::Text(f.default.clone()),
     }
@@ -228,7 +258,7 @@ pub fn field_value(f: &FieldSpec, input: &FieldInput) -> Result<Value, String> {
         )),
         (FieldKind::Bool, FieldInput::Bool(b)) => Ok(Value::Bool(*b)),
         (FieldKind::Select, FieldInput::Choice(i)) => match f.options.get(*i) {
-            Some((value, _)) => Ok(Value::String(value.clone())),
+            Some((value, _)) => Ok(value.clone()),
             None if f.required => Err(missing()),
             None => Ok(Value::Null),
         },
@@ -242,9 +272,27 @@ pub fn field_value(f: &FieldSpec, input: &FieldInput) -> Result<Value, String> {
                 if f.required {
                     return Err(missing());
                 }
-                return Ok(if *kind == FieldKind::List { Value::Array(vec![]) } else { Value::Null });
+                return Ok(match kind {
+                    FieldKind::List => Value::Array(vec![]),
+                    FieldKind::Map => Value::Object(serde_json::Map::new()),
+                    _ => Value::Null,
+                });
             }
             match kind {
+                FieldKind::Map => {
+                    let mut out = serde_json::Map::new();
+                    for line in typed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        let Some((key, value)) = line.split_once('=') else {
+                            return Err(format!("\"{}\": each line must be KEY=VALUE, and this one is not: {line}", f.label));
+                        };
+                        let key = key.trim();
+                        if key.is_empty() {
+                            return Err(format!("\"{}\": a line has no key before the = sign: {line}", f.label));
+                        }
+                        out.insert(key.to_string(), Value::String(value.trim().to_string()));
+                    }
+                    Ok(Value::Object(out))
+                }
                 FieldKind::Number => {
                     if let Ok(n) = typed.parse::<i64>() {
                         Ok(Value::from(n))
@@ -289,12 +337,41 @@ pub fn collect_values(
 /// error, so a malformed description cannot send a half-filled request.
 pub fn fill_body(body: &Value, values: &HashMap<String, Value>) -> Result<Value, String> {
     match body {
-        Value::Object(m) if m.len() == 1 && m.contains_key("$field") => {
+        Value::Object(m) if m.contains_key("$field") => {
             let name = m["$field"].as_str().unwrap_or_default();
-            values
+            let mut value = values
                 .get(name)
                 .cloned()
-                .ok_or_else(|| format!("the daemon described an input \"{name}\" it did not declare"))
+                .ok_or_else(|| format!("the daemon described an input \"{name}\" it did not declare"))?;
+            // `key`: one member of the object a select chose.
+            if let Some(key) = m.get("key").and_then(Value::as_str) {
+                value = value.get(key).cloned().unwrap_or(Value::Null);
+            }
+            // `as`: the typed text in another form. Only "slug" exists.
+            match m.get("as").and_then(Value::as_str) {
+                None => {}
+                Some("slug") => value = Value::String(slug(&value_text(&value))),
+                Some(other) => {
+                    return Err(format!(
+                        "the daemon asked for \"{name}\" as \"{other}\", which this app cannot do; \
+                         use a newer app or the web dashboard"
+                    ))
+                }
+            }
+            let prefixed = match (m.get("prefix").and_then(Value::as_str), &value) {
+                (Some(prefix), Value::String(text)) => Some(format!("{prefix}{text}")),
+                _ => None,
+            };
+            if let Some(text) = prefixed {
+                value = Value::String(text);
+            }
+            // `or`: what to send when the input was left empty, instead of null.
+            if value.is_null() {
+                if let Some(otherwise) = m.get("or") {
+                    value = otherwise.clone();
+                }
+            }
+            Ok(value)
         }
         Value::Object(m) => {
             let mut out = serde_json::Map::new();
@@ -308,16 +385,70 @@ pub fn fill_body(body: &Value, values: &HashMap<String, Value>) -> Result<Value,
     }
 }
 
+/// Lowercase, with every run of other characters as one dash, and no dash at either end:
+/// "No curl, please" becomes "no-curl-please". The dashboard derives rule ids the same way.
+pub fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn allowed_path(path: &str) -> bool {
+    path.starts_with("/api/") && !path.contains("://") && !path.contains("..")
+}
+
 /// May this app send this request? Only the daemon's own operator routes, by the four
 /// methods the vocabulary names. A description cannot point the app anywhere else.
 pub fn check_request(action: &ActionSpec) -> Result<(), String> {
     if !["GET", "POST", "PUT", "DELETE"].contains(&action.method.as_str()) {
         return Err(format!("the daemon described a request method this app does not send: {}", action.method));
     }
-    if !action.path.starts_with("/api/") || action.path.contains("://") || action.path.contains("..") {
+    if !allowed_path(&action.path) {
         return Err(format!("the daemon described a path outside its operator routes: {}", action.path));
     }
+    if let Some(prefill) = &action.prefill {
+        if !allowed_path(&prefill.path) {
+            return Err(format!("the daemon described a path outside its operator routes: {}", prefill.path));
+        }
+    }
     Ok(())
+}
+
+/// The editor's starting inputs, from the answer of the action's `prefill` route. A field
+/// the answer has nothing for keeps its default.
+pub fn prefilled_inputs(action: &ActionSpec, answer: &Value) -> Vec<FieldInput> {
+    let pointers: HashMap<&str, &str> = action
+        .prefill
+        .iter()
+        .flat_map(|p| p.fields.iter().map(|(name, pointer)| (name.as_str(), pointer.as_str())))
+        .collect();
+    action
+        .fields
+        .iter()
+        .map(|f| {
+            let found = pointers.get(f.name.as_str()).and_then(|p| answer.pointer(p)).filter(|v| !v.is_null());
+            match (found, &f.kind) {
+                (None, _) => initial_input(f),
+                (Some(v), FieldKind::Bool) => FieldInput::Bool(v.as_bool().unwrap_or(false)),
+                (Some(v), FieldKind::Select) => {
+                    FieldInput::Choice(f.options.iter().position(|(value, _)| value == v).unwrap_or(0))
+                }
+                (Some(Value::Object(m)), FieldKind::Map) => FieldInput::Text(
+                    m.iter().map(|(k, v)| format!("{k}={}", value_text(v))).collect::<Vec<_>>().join("\n"),
+                ),
+                (Some(Value::Array(a)), FieldKind::List) => {
+                    FieldInput::Text(a.iter().map(value_text).collect::<Vec<_>>().join(", "))
+                }
+                (Some(v), _) => FieldInput::Text(value_text(v)),
+            }
+        })
+        .collect()
 }
 
 /// What to tell the operator after the daemon answered an action.
@@ -394,8 +525,9 @@ pub fn outcome(action: &ActionSpec, status: u16, body: &Value) -> Outcome {
 pub enum Op {
     /// Send an action (after its dialog, if it has one).
     Action(ActionSpec),
-    /// Re-read the screen with a filter set.
-    Param { name: String, value: String },
+    /// Re-read the screen with a filter set. A `shared` filter is kept for every screen
+    /// (the member filter: a member picked on one screen is the member on all).
+    Param { name: String, value: String, shared: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -532,6 +664,7 @@ fn add_block(view: &mut View, b: &Value) {
         "choices" => {
             let param = s(b, "param");
             let current = s(b, "current");
+            let shared = b.get("shared").and_then(Value::as_bool).unwrap_or(false);
             let buttons = arr(b, "options")
                 .iter()
                 .map(|o| {
@@ -544,7 +677,7 @@ fn add_block(view: &mut View, b: &Value) {
                         style: if value == current { "selected".into() } else { "normal".into() },
                         op: view.ops.len(),
                     };
-                    view.ops.push(Op::Param { name: param.clone(), value });
+                    view.ops.push(Op::Param { name: param.clone(), value, shared });
                     btn
                 })
                 .collect();
@@ -822,7 +955,7 @@ mod tests {
         assert_eq!(v.ops.len(), 5);
         let choices = &v.lines[5];
         assert_eq!(choices.buttons[1].style, "selected");
-        assert_eq!(v.ops[choices.buttons[0].op], Op::Param { name: "status".into(), value: "all".into() });
+        assert_eq!(v.ops[choices.buttons[0].op], Op::Param { name: "status".into(), value: "all".into(), shared: false });
         let row = &v.lines[8];
         assert_eq!(row.cells, ["github-pat", "anyone"]);
         assert_eq!(row.weights, [0.75f32, 0.25f32]);
@@ -840,7 +973,7 @@ mod tests {
     #[test]
     fn a_block_kind_this_app_does_not_know_is_shown_as_such_never_dropped() {
         let v = build_view(&json!({
-            "vocabulary": 2, "id": "x", "title": "X",
+            "vocabulary": VOCABULARY + 1, "id": "x", "title": "X",
             "blocks": [{"kind": "heading", "text": "X"}, {"kind": "chart", "series": []}, {"kind": "paragraph", "text": "after"}],
         }));
         let kinds: Vec<&str> = v.lines.iter().map(|l| l.kind).collect();
@@ -865,5 +998,85 @@ mod tests {
         p.insert("status".to_string(), "open".to_string());
         p.insert("range".to_string(), "last week".to_string());
         assert_eq!(screen_path("govern.ledger", &p), "/api/screens/govern.ledger?range=last%20week&status=open");
+    }
+
+    #[test]
+    fn a_rule_id_is_derived_from_its_name_and_an_empty_note_is_sent_as_text() {
+        assert_eq!(slug("  No curl, please!  "), "no-curl-please");
+        assert_eq!(slug("ALREADY-fine_1"), "already-fine-1");
+        let a = action(json!({
+            "label": "Add rule", "method": "PUT", "path": "/api/policy/rule",
+            "body": {"id": {"$field": "name", "as": "slug", "prefix": "custom-"}, "name": {"$field": "name"},
+                     "match": {"tools": [{"$field": "value"}]}, "note": {"$field": "note", "or": ""}},
+            "fields": [{"name": "name", "type": "text", "required": true},
+                       {"name": "value", "type": "text", "required": true},
+                       {"name": "note", "type": "text"}],
+        }));
+        let values = collect_values(
+            &a,
+            &[FieldInput::Text("No curl".into()), FieldInput::Text("Bash".into()), FieldInput::Text("".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            fill_body(&a.body, &values).unwrap(),
+            json!({"id": "custom-no-curl", "name": "No curl", "match": {"tools": ["Bash"]}, "note": ""})
+        );
+        let unknown = fill_body(&json!({"x": {"$field": "name", "as": "rot13"}}), &values).unwrap_err();
+        assert!(unknown.contains("rot13") && unknown.contains("cannot do"), "{unknown}");
+    }
+
+    #[test]
+    fn a_choice_can_carry_several_values_and_the_body_picks_them() {
+        let a = action(json!({
+            "label": "Approve", "method": "POST", "path": "/api/scope/decide",
+            "body": {"recursive": {"$field": "reach", "key": "recursive"},
+                     "grant_path": {"$field": "reach", "key": "grant_path"}},
+            "fields": [{"name": "reach", "type": "select", "required": true, "options": [
+                {"value": {"grant_path": null, "recursive": false}, "label": "exactly /w/x"},
+                {"value": {"grant_path": "/w", "recursive": true}, "label": "/w/**"}]}],
+        }));
+        let first = collect_values(&a, &[initial_input(&a.fields[0])]).unwrap();
+        assert_eq!(fill_body(&a.body, &first).unwrap(), json!({"recursive": false, "grant_path": null}));
+        let second = collect_values(&a, &[FieldInput::Choice(1)]).unwrap();
+        assert_eq!(fill_body(&a.body, &second).unwrap(), json!({"recursive": true, "grant_path": "/w"}));
+    }
+
+    #[test]
+    fn a_map_field_is_lines_of_key_value_and_an_editor_starts_from_the_route_it_names() {
+        let a = action(json!({
+            "label": "Inspect and edit", "method": "PUT", "path": "/api/config/seat",
+            "body": {"plugin_id": "codex", "config": {"env": {"$field": "env"}, "note": {"$field": "note", "or": ""}}},
+            "fields": [{"name": "env", "type": "map"}, {"name": "note", "type": "text"}],
+            "prefill": {"path": "/api/config/seat/codex", "fields": {"env": "/config/env", "note": "/config/note"}},
+        }));
+        assert!(a.needs_dialog() && check_request(&a).is_ok());
+        let answer = json!({"member": "codex", "config": {"env": {"HESTIA_ROLE": "builder", "X": "1"}, "note": "why"}});
+        let inputs = prefilled_inputs(&a, &answer);
+        assert_eq!(inputs, [FieldInput::Text("HESTIA_ROLE=builder\nX=1".into()), FieldInput::Text("why".into())]);
+        // Edited: one value changed, one line added, a blank line ignored.
+        let edited = [FieldInput::Text("HESTIA_ROLE=builder\n\nX = 2\nY=a=b".into()), inputs[1].clone()];
+        let values = collect_values(&a, &edited).unwrap();
+        assert_eq!(
+            fill_body(&a.body, &values).unwrap(),
+            json!({"plugin_id": "codex", "config": {"env": {"HESTIA_ROLE": "builder", "X": "2", "Y": "a=b"}, "note": "why"}})
+        );
+        let bad = collect_values(&a, &[FieldInput::Text("no equals sign".into()), inputs[1].clone()]).unwrap_err();
+        assert!(bad.contains("KEY=VALUE"), "{bad}");
+        // Left empty: an empty object and an empty note, never null.
+        let empty = collect_values(&a, &[FieldInput::Text("".into()), FieldInput::Text("".into())]).unwrap();
+        assert_eq!(fill_body(&a.body, &empty).unwrap()["config"], json!({"env": {}, "note": ""}));
+        // A prefill cannot point outside the daemon's operator routes either.
+        let mut elsewhere = a.clone();
+        elsewhere.prefill.as_mut().unwrap().path = "https://elsewhere.example/api/x".into();
+        assert!(check_request(&elsewhere).is_err());
+    }
+
+    #[test]
+    fn a_shared_filter_is_marked_so_the_choice_follows_the_operator_across_screens() {
+        let v = build_view(&json!({"vocabulary": VOCABULARY, "blocks": [
+            {"kind": "choices", "param": "member", "label": "Member", "current": "", "shared": true,
+             "options": [{"value": "", "label": "all members"}, {"value": "codex", "label": "codex"}]}]}));
+        assert_eq!(v.ops[1], Op::Param { name: "member".into(), value: "codex".into(), shared: true });
+        assert_eq!(v.lines[0].buttons[0].style, "selected", "the empty choice is the current one");
     }
 }

@@ -63,8 +63,10 @@ pub const OPERATOR_API_COMPAT: u32 = 1;
 /// Bump it when a block kind, field type or action property is added or changes meaning.
 /// Adding a screen, a table column or a row action does not bump it: those are data.
 ///
-/// History: 1 = the first vocabulary (hestia 0.4.0).
-pub const SCREEN_VOCABULARY: u32 = 1;
+/// History: 1 = the first vocabulary (hestia 0.4.0). 2 = a filter can be `shared` across
+/// screens; a `map` field type; select options whose value is an object, with `key` to pick a
+/// member; `as`/`prefix` and `or` on a placeholder; `prefill` on an action.
+pub const SCREEN_VOCABULARY: u32 = 2;
 
 /// Domain separator for the operator-session transcript.
 ///

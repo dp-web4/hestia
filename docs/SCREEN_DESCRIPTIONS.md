@@ -75,7 +75,7 @@ look like a screen with nothing there.
 | `notice` | `severity`, `text` | `severity` is `info`, `success`, `warning` or `error` |
 | `key_values` | `title`, `items: [{key, value}]` | a short list of facts |
 | `stats` | `items: [{label, value, tone}]` | a row of number cards |
-| `choices` | `param`, `label`, `current`, `options: [{value, label}]` | a filter: choosing an option re-reads the screen with `?param=value` |
+| `choices` | `param`, `label`, `current`, `options: [{value, label}]`, `shared`? | a filter: choosing an option re-reads the screen with `?param=value`. With `shared: true` the client sends the choice with every screen from then on (the member filter) |
 | `table` | `title`, `columns: [{title, weight}]`, `rows`, `empty`, `truncated`? | see below |
 | `form` | `title`, `help`, `action` | an action with an explanation; draw the action's fields |
 | `actions` | `actions: [action]` | a row of buttons |
@@ -115,7 +115,13 @@ its usual checks.
   already in it, percent-encoded. A client should refuse a `path` that does not start with
   `/api/`.
 - `body` is sent as JSON, as written, except that each `{"$field": "<name>"}` is replaced by
-  what the operator entered for that field. `null` means no body.
+  what the operator entered for that field. `null` means no body. A placeholder may carry:
+  - `"key": "<member>"`: the field's value is an object (a `select` option); use this member;
+  - `"as": "slug"`: the typed text lowercased, every run of other characters as one dash
+    (`"No curl"` becomes `no-curl`); `"prefix"` is put in front of the result;
+  - `"or": <value>`: what to send when the field was left empty, instead of `null`.
+
+  A client that meets an `as` it does not know must refuse the action.
 - `fields` are the inputs to ask for. `type` is one of:
 
   | `type` | Input | Value sent |
@@ -124,8 +130,9 @@ its usual checks.
   | `secret` | one line, hidden | string, exactly as typed |
   | `number` | one line | number; empty and not required: `null` |
   | `bool` | a tick box | `true` or `false` |
-  | `select` | one of `options` | the chosen option's `value` |
+  | `select` | one of `options` | the chosen option's `value` (text, or an object picked from with `key`) |
   | `list` | one line, comma separated | array of strings; empty: `[]` |
+  | `map` | several lines of `KEY=VALUE` | object of strings; empty: `{}` |
 
   `required` fields must be filled before the request is sent. A field named `reason` with
   `required: true` is how an action says it needs a typed reason. `default` is the starting
@@ -138,6 +145,13 @@ its usual checks.
 - `success`, when not empty, replaces the default "done" message. `show` lists keys of the
   route's answer worth showing after success (for example the hash of the record it wrote).
 - `refresh`: what to re-read afterwards. Always `"screen"` today.
+- `prefill`, when present, is `{path, fields: {<field name>: <JSON pointer>}}`: an editor that
+  starts from current values. When the operator opens it (not before), the client sends
+  `GET path` to the daemon and fills each named field from the answer. If that read fails the
+  editor must not open: saving defaults over real values would replace them. This is how a
+  seat's config is edited. Its values are revealed only by `GET /api/config/seat/:id`, a read
+  the daemon records; the description never contains them and never makes that read. The
+  client makes it, by that route, when the operator asks, exactly as the dashboard does.
 
 Answers follow the routes' existing meanings: `2xx` done; `202` recorded but waiting for more
 operator signatures; `409` already settled or changed by someone else (re-read, do not present
@@ -157,6 +171,10 @@ and the app.
 
 - A new screen, column, row action or filter does **not** change it: those are data.
 - A new block kind, field type or action property **does**.
+
+History: 1 was the first vocabulary. 2 added `shared` on a `choices` block, the `map` field
+type, object-valued `select` options with `key`, `as` / `prefix` / `or` on a placeholder, and
+`prefill` on an action.
 
 A client compares it with the version it was built for. If the daemon's is higher, the client
 says that this daemon describes screens in a newer format, and marks what it cannot draw.
@@ -216,29 +234,64 @@ says that this daemon describes screens in a newer format, and marks what it can
 
 | Screen id | Dashboard view | Built from | Actions offered |
 |---|---|---|---|
-| `agents` | agents | `GET /api/dashboard` | bypass / restore a member's gate, retire, reinstate |
+| `agents` | agents | `GET /api/dashboard`, `/api/failures`, `/api/ui/member-aliases`, `/api/trust/derivation` | bypass / restore a member's gate, retire, reinstate, connect, unwire, set / clear a display name |
 | `hubs` | hubs | `GET /api/hub/status`, `/memberships`, `/topics`, `/urls` | join, withdraw, make active, add / remove a hub, open a topic, reply |
 | `channels` | channels | `GET /api/channel/binding`, `/outbox` | mark an outbox message answered |
-| `govern.ledger` | govern, ledger | `GET /api/governance/ledger` | approve / deny an escalation; approve once, for now, standing, or refuse a scope request |
-| `govern.grants` | govern, grants | `GET /api/dashboard` | grant a path, make standing, widen / narrow, edit, move, revoke; add to / remove from the floor |
+| `devices` | devices | `GET /api/dashboard` | none: "not yet implemented" and the stored record, as on the dashboard |
+| `deployment` | the header's update controls | `GET /api/dashboard` | check for updates, update now, turn scheduled auto-update on / off |
+| `govern.ledger` | govern, ledger; the pending banners | `GET /api/governance/ledger` | approve / deny an escalation; approve once, for now, standing (each with the reach: the path, the path and below, or a directory above), or refuse a scope request |
+| `govern.grants` | govern, grants | `GET /api/dashboard` | grant a path, make standing, widen / narrow, edit, move, copy to another member, revoke; add to / remove from the floor |
+| `govern.delegations` | agents, delegations panel | `GET /api/agents/:id/delegations` | delegate roles / actions, revoke |
 | `govern.acts` | govern, acts | (forms), `GET /api/chain` | adjudicate, alias, amnesty |
-| `govern.policy` | govern, policy | `GET /api/policy`, `GET /api/dashboard` | change preset, set / disable / revert a rule, remove a custom rule, give / revoke a member preset |
-| `govern.config` | govern, runtime config | `GET /api/config/seat` | none (read-only) |
+| `govern.policy` | govern, policy | `GET /api/policy`, `GET /api/dashboard` | change the society preset, or one member's when a member is chosen; set / disable / revert a rule; add / remove a custom rule; give / revoke a member preset |
+| `govern.config` | govern, runtime config | `GET /api/config/seat` | inspect and edit a seat or the shared set (the values are read by the recorded route when the editor opens), configure a new seat |
 | `govern.vault` | govern, vault | `GET /api/vault` | add, delete |
 | `govern.gates` | govern, gates | `GET /api/gates/verify` | ratify one, ratify all, forget |
 | `govern.discover` | govern, discover | `GET /api/agents` | register a found harness |
 
-Not described yet:
+The member selector above the dashboard's views is the `member` filter (a `shared` choices
+block) on agents, ledger, grants, delegations and policy.
 
-- **devices**: the dashboard itself shows "not yet implemented".
-- **Picking one member to scope a whole screen.** The dashboard has a member selector above
-  the govern views; the descriptions show all members in one table with a member column.
-- **Adding a custom policy rule** and **editing a seat's runtime config.** Both need the
-  client to assemble a structured document; the screens say so and point to the dashboard.
-- **Scope-request breadth.** The dashboard's pending-request dialog can grant a parent path or
-  a whole subtree; the ledger screen offers the exact path asked for (once, for now, or
-  standing).
-- **Delegations, display names for members, grant duplication, the trust-derivation detail
-  and the deployment update controls.**
+## Keeping up with the dashboard
+
+`core/src/server/http/screens/more.rs` has a test that reads the dashboard page and fails
+when the page and the descriptions drift:
+
+- every view in the page's navigation (`data-view`, `data-gov`) must be a described screen;
+- every `/api/...` path the page uses must be in a table there (`DASHBOARD_ROUTES`) that says
+  how the descriptions carry it: a read handler a screen is built from, a described action,
+  or a reason it is not a screen. The table is kept by hand; the test extracts the paths
+  from the page by pattern and checks both directions, and checks that what each line points
+  at is really in the descriptions' source.
+
+So a route or view added to the dashboard turns the daemon's tests red until it is described
+or explained. What the test cannot see: a new button that reuses a route the page already
+calls, with a different body. That is caught by review, not by the test.
+
+## Where a description differs from the dashboard
+
+- **Sign-in** (`/api/operator/challenge`, `/api/operator/session`) is not a screen: the client
+  signs in itself, before any description can be read.
+- **Retiring a member that acted recently.** The dashboard asks, is refused with a count of
+  recent acts, shows that count and asks again. The description offers one dialog with a tick
+  box ("retire even if it acted recently"); left unticked, the daemon's refusal and its count
+  are shown and nothing is retired. The check stays in the daemon either way.
+- **Retiring several members that never acted, in one go** is one retire per member here.
+- **Changing a seat's capacity role.** The dashboard asks "change role from A to B?" when the
+  edit changes `HESTIA_ROLE`. A description cannot compare typed text with stored text, so the
+  editor's confirmation says, every time, that a role change needs a new note; the daemon
+  refuses a role change without one, as it does for the dashboard.
+- **Society preset.** The dashboard asks for a reason only when the change loosens; the
+  description always offers the reason field and the daemon requires it when loosening.
+- **Custom rule.** The dashboard has one form with a "what it matches" selector; the
+  descriptions have three forms, one per thing matched. Same route, same body.
+- **Granting ahead of a member's first connect.** After the daemon answers that it does not
+  know the member, the dashboard offers to resend with `grant_ahead_of_connect`. The
+  description puts that choice in the form as a tick box, off by default; unticked, the
+  daemon's refusal of an unknown member is shown.
+- **Update / check button.** The dashboard shows one button that is "check" or "update"
+  depending on what the last check found. The description offers both whenever this machine
+  can do them; the daemon decides.
+- **Device management** has no daemon routes yet. The screen says so.
 - On `govern.acts`, the table of latest chain entries is an addition: the dashboard shows its
   recent activity on the agents view only.

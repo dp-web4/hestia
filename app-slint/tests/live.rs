@@ -95,7 +95,7 @@ async fn perform(state: &AppState, action: &ActionSpec, typed: &[(&str, &str)]) 
                 FieldKind::Select => FieldInput::Choice(
                     f.options
                         .iter()
-                        .position(|(value, _)| value.as_str() == *v)
+                        .position(|(value, _)| value.as_str() == Some(*v))
                         .unwrap_or_else(|| panic!("\"{v}\" is not an option of {}", f.name)),
                 ),
                 _ => FieldInput::Text(v.to_string()),
@@ -238,6 +238,82 @@ async fn sign_in_draw_every_screen_and_act_through_the_descriptions() {
         gone.then_some(())
     })
     .await;
+
+    // ---- policy: add a custom rule (its id derived from its name), then remove it ----
+    let policy = screen(&state, "govern.policy", &[]).await;
+    perform(&state, form(&policy, "Add rule"), &[("name", "Live test rule"), ("value", "LiveTestTool"), ("decision", "warn")])
+        .await
+        .expect("adding a custom rule through the described form");
+    let policy = screen(&state, "govern.policy", &[]).await;
+    let custom = rows(&policy)
+        .find(|l| l.cells[0] == "Live test rule")
+        .unwrap_or_else(|| panic!("the custom rule is not listed: {:?}", policy.lines))
+        .clone();
+    assert!(custom.cells[1].contains("LiveTestTool"), "{custom:?}");
+    let remove = action(&policy, &custom, "Remove");
+    assert!(remove.path.ends_with("/custom-live-test-rule"), "the id is the slug of the name: {}", remove.path);
+    perform(&state, remove, &[]).await.expect("removing the custom rule");
+    let policy = screen(&state, "govern.policy", &[]).await;
+    assert!(rows(&policy).all(|l| l.cells[0] != "Live test rule"));
+
+    // ---- runtime config: create a seat's config, then edit it from its recorded values ----
+    let config = screen(&state, "govern.config", &[]).await;
+    perform(
+        &state,
+        form(&config, "Configure"),
+        &[("plugin_id", "live-test-seat"), ("env", "LIVE_TEST_KEY=live-value-7731"), ("note", "live test")],
+    )
+    .await
+    .expect("creating a seat config through the described form");
+    let config = screen(&state, "govern.config", &[]).await;
+    assert!(!format!("{config:?}").contains("live-value-7731"), "the description leaked a config value");
+    let seat = rows(&config)
+        .find(|l| l.cells[0] == "live-test-seat")
+        .unwrap_or_else(|| panic!("the new seat is not listed: {:?}", config.lines))
+        .clone();
+    assert!(seat.cells[1].contains("LIVE_TEST_KEY"), "key names are listed: {seat:?}");
+    let edit = action(&config, &seat, "Inspect and edit");
+    describe::check_request(edit).unwrap();
+    // What the app does when the editor opens: read the values by the route the action names.
+    let prefill = edit.prefill.as_ref().expect("an edit starts from the current values");
+    let current = daemon::get(&state, &prefill.path).await.expect("the recorded read of the seat's values");
+    let mut inputs = describe::prefilled_inputs(edit, &current);
+    assert_eq!(inputs[0], FieldInput::Text("LIVE_TEST_KEY=live-value-7731".into()));
+    assert_eq!(inputs[1], FieldInput::Text("live test".into()));
+    inputs[0] = FieldInput::Text("LIVE_TEST_KEY=live-value-7731\nSECOND_KEY=two".into());
+    let values = describe::collect_values(edit, &inputs).unwrap();
+    let body = describe::fill_body(&edit.body, &values).unwrap();
+    daemon::send(&state, Method::PUT, &edit.path, Some(body)).await.expect("saving the edited seat config");
+    let config = screen(&state, "govern.config", &[]).await;
+    let seat = rows(&config).find(|l| l.cells[0] == "live-test-seat").unwrap();
+    assert!(seat.cells[1].contains("LIVE_TEST_KEY") && seat.cells[1].contains("SECOND_KEY"), "{seat:?}");
+    // The read of the values is on the record, as it is when the dashboard makes it.
+    let acts = screen(&state, "govern.acts", &[]).await;
+    assert!(
+        rows(&acts).any(|l| l.cells[3] == "config_seat_inspected"),
+        "opening the editor must leave the daemon's record of who looked"
+    );
+
+    // ---- agents: a display name, set and cleared; the member filter follows across screens ----
+    let agents = screen(&state, "agents", &[]).await;
+    let row = rows(&agents)
+        .find(|l| l.cells[0].contains("claude-code"))
+        .unwrap_or_else(|| panic!("claude-code is not among the members: {:?}", agents.lines))
+        .clone();
+    perform(&state, action(&agents, &row, "Set display name"), &[("alias", "Live Claude")])
+        .await
+        .expect("setting a display name");
+    let agents = screen(&state, "agents", &[]).await;
+    let named = rows(&agents).find(|l| l.cells[0] == "Live Claude (claude-code)").expect("the display name is shown").clone();
+    perform(&state, action(&agents, &named, "Clear display name"), &[]).await.expect("clearing it");
+    let agents = screen(&state, "agents", &[]).await;
+    assert!(rows(&agents).all(|l| !l.cells[0].starts_with("Live Claude")));
+    let shared_filter = agents.ops.iter().any(|op| matches!(op, Op::Param { name, shared: true, .. } if name == "member"));
+    assert!(shared_filter, "the member filter is marked as shared across screens");
+    let mine = screen(&state, "govern.grants", &[("member", "claude-code")]).await;
+    assert!(mine.lines.iter().any(|l| l.kind == "choices" && l.buttons.iter().any(|b| b.label == "claude-code" && b.style == "selected")));
+    let delegations = screen(&state, "govern.delegations", &[("member", "claude-code")]).await;
+    assert!(delegations.lines.iter().all(|l| !(l.kind == "notice" && l.text.contains("cannot draw"))));
 
     // ---- sign out forgets the session ----
     session::sign_out(&state);

@@ -5,7 +5,7 @@
 // the Rust side builds from the daemon's screen descriptions. A new screen in the daemon
 // appears here without any change to this file.
 
-import { LineEdit, ComboBox, CheckBox, ListView, AboutSlint } from "std-widgets.slint";
+import { LineEdit, TextEdit, ComboBox, CheckBox, ListView, AboutSlint } from "std-widgets.slint";
 
 // One entry in the navigation list. A header is a group title and cannot be picked.
 export struct NavItem {
@@ -62,6 +62,7 @@ export struct AttnItem {
 // Everything the window asks the Rust side to do.
 export global Logic {
     callback connect(string);
+    callback accept-http(bool);
     callback sign-in(string);
     callback sign-out();
     callback select-screen(string);
@@ -486,6 +487,9 @@ export component AppWindow inherits Window {
     in-out property <string> daemon-url;
     in property <string> connection-text;
     in property <string> connection-tone;
+    // The address is plain http to another machine: nothing is sent until it is accepted.
+    in property <bool> http-risk;
+    in-out property <bool> http-accepted;
     in property <bool> busy;
     in property <bool> signed-in;
     in property <string> identity;
@@ -512,6 +516,8 @@ export component AppWindow inherits Window {
     in property <string> dialog-ok;
     in property <string> dialog-style;
     in property <bool> dialog-busy;
+    // What the send button says while busy: "Reading…" or "Sending…".
+    in property <string> dialog-wait: "Sending…";
 
     private property <bool> about-open: false;
 
@@ -578,6 +584,14 @@ export component AppWindow inherits Window {
                             : root.connection-tone == "warn" ? Theme.warning
                             : root.connection-tone == "bad" ? Theme.failure
                             : Theme.fg-faint;
+                    }
+
+                    if root.http-risk: CheckBox {
+                        text: "I accept an unencrypted connection to this address, for this run";
+                        checked <=> root.http-accepted;
+                        toggled => {
+                            Logic.accept-http(self.checked);
+                        }
                     }
 
                     Rectangle {
@@ -879,6 +893,14 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            if f.kind == "map": TextEdit {
+                                text: f.text;
+                                height: 150px;
+                                edited(t) => {
+                                    Logic.dialog-text(i, t);
+                                }
+                            }
+
                             if f.kind == "select": ComboBox {
                                 model: f.options;
                                 current-index: f.index;
@@ -921,7 +943,7 @@ export component AppWindow inherits Window {
                             }
 
                             Btn {
-                                text: root.dialog-busy ? "Sending…" : root.dialog-ok;
+                                text: root.dialog-busy ? root.dialog-wait : root.dialog-ok;
                                 kind: root.dialog-style;
                                 enabled: !root.dialog-busy;
                                 clicked => {

@@ -125,6 +125,23 @@ pub fn plain_http_to_another_machine(url: &str) -> bool {
     !loopback
 }
 
+/// May anything at all be sent to `url`? Yes for https and for this machine. For plain http
+/// to another machine, only when the operator accepted exactly that address (`accepted`) in
+/// this run. Acceptance is never saved, and accepting one address accepts no other. This is
+/// the same rule as the Tauri app's (#1834): until accepted, no version check, no sign-in,
+/// nothing.
+pub fn may_contact(url: &str, accepted: Option<&str>) -> Result<(), String> {
+    if !plain_http_to_another_machine(url) || accepted == Some(url) {
+        return Ok(());
+    }
+    Err(format!(
+        "Not contacted. {url} is plain http to another machine, so the session and everything \
+         shown would travel unencrypted, readable by anyone on the network path. Use https, or \
+         run the app on the daemon's machine. To go ahead anyway, tick the box to accept this \
+         for this address; the app asks again every time it starts."
+    ))
+}
+
 /// What the sign-in screen shows before anyone has signed in.
 #[derive(Debug, Clone, Default)]
 pub struct VaultStatus {
@@ -235,6 +252,20 @@ mod tests {
             assert!(plain_http_to_another_machine(remote), "{remote}");
         }
         assert!(!plain_http_to_another_machine("https://box.example:7711"), "https is encrypted");
+    }
+
+    #[test]
+    fn plain_http_to_another_machine_needs_acceptance_of_that_exact_address() {
+        let remote = "http://192.168.1.20:7711";
+        assert!(may_contact("http://127.0.0.1:7711", None).is_ok());
+        assert!(may_contact("https://box.example:7711", None).is_ok());
+        let refused = may_contact(remote, None).unwrap_err();
+        assert!(refused.contains("Not contacted") && refused.contains("unencrypted"), "{refused}");
+        assert!(may_contact(remote, Some(remote)).is_ok(), "accepted for this address");
+        assert!(
+            may_contact("http://192.168.1.21:7711", Some(remote)).is_err(),
+            "accepting one address does not accept another"
+        );
     }
 
     /// Signing in to a daemon that speaks another API generation stops at the version check:

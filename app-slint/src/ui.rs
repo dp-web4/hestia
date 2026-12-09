@@ -36,6 +36,8 @@ struct Inner {
     current: String,
     /// Filters chosen per screen, kept while the app runs.
     params: HashMap<String, HashMap<String, String>>,
+    /// Filters the daemon marks as shared: sent with every screen (the member filter).
+    shared_params: HashMap<String, String>,
     /// What the buttons of the shown screen do, by the number the window sends back.
     ops: Vec<Op>,
     /// The last description drawn, as text, so an unchanged screen is not redrawn.
@@ -55,6 +57,9 @@ struct Core {
     rt: tokio::runtime::Handle,
     ui: slint::Weak<AppWindow>,
     options: Options,
+    /// The plain-http address to another machine the operator accepted in this run, if any.
+    /// Never saved: every run asks again.
+    http_accepted: Mutex<Option<String>>,
     inner: Mutex<Inner>,
 }
 
@@ -123,6 +128,7 @@ fn field_item(f: &describe::FieldSpec, input: &FieldInput) -> FieldItem {
         FieldKind::Bool => "bool",
         FieldKind::Select => "select",
         FieldKind::Secret => "secret",
+        FieldKind::Map => "map",
         // Numbers and lists are typed as text and checked when the action is sent. An
         // unknown type is drawn as text too, and refused at send with a plain message.
         _ => "text",
@@ -179,6 +185,20 @@ impl Core {
 
     // ---- connect and sign in -----------------------------------------------------------
 
+    /// May anything be sent to `url`? See `session::may_contact`.
+    fn may_contact(&self, url: &str) -> Result<(), String> {
+        session::may_contact(url, self.http_accepted.lock().unwrap().as_deref())
+    }
+
+    /// The acceptance box was ticked or cleared, for the address now in the address box.
+    fn accept_http(self: &Arc<Self>, raw_url: String, accepted: bool) {
+        let url = session::normalize_url(&raw_url).ok();
+        *self.http_accepted.lock().unwrap() = if accepted { url.clone() } else { None };
+        if let (true, Some(url)) = (accepted, url) {
+            self.connect(url);
+        }
+    }
+
     fn connect(self: &Arc<Self>, raw: String) {
         let url = match session::normalize_url(&raw) {
             Ok(url) => url,
@@ -191,8 +211,22 @@ impl Core {
             }
         };
         let shown = url.clone();
+        let risky = session::plain_http_to_another_machine(&url);
+        // Plain http to another machine: nothing is sent, not even the version check, until
+        // the operator accepts it for this address in this run.
+        if let Err(why) = self.may_contact(&url) {
+            self.on_ui(move |ui| {
+                ui.set_daemon_url(shared(&shown));
+                ui.set_http_risk(true);
+                ui.set_http_accepted(false);
+                ui.set_connection_tone(shared("warn"));
+                ui.set_connection_text(shared(&why));
+            });
+            return;
+        }
         self.on_ui(move |ui| {
             ui.set_daemon_url(shared(&shown));
+            ui.set_http_risk(risky);
             ui.set_connection_tone(shared(""));
             ui.set_connection_text(shared("checking…"));
         });
@@ -202,11 +236,8 @@ impl Core {
             session::save_daemon_url(&url);
             let mut tone = handshake_tone(&h);
             let mut text = format!("{url}: {}", h.message);
-            if session::plain_http_to_another_machine(&url) {
-                text.push_str(
-                    "\nThis address is plain http to another machine: the session and everything \
-                     shown travel unencrypted. Use https, or run the app on the daemon's machine.",
-                );
+            if risky {
+                text.push_str("\nAccepted for this run: plain http to another machine, unencrypted.");
                 if tone == "ok" {
                     tone = "warn";
                 }
@@ -228,6 +259,14 @@ impl Core {
                 return;
             }
         };
+        if let Err(why) = self.may_contact(&url) {
+            self.on_ui(move |ui| {
+                ui.set_http_risk(true);
+                ui.set_http_accepted(false);
+                ui.set_login_error(shared(&why));
+            });
+            return;
+        }
         self.on_ui(|ui| {
             ui.set_busy(true);
             ui.set_login_error(SharedString::default());
@@ -361,7 +400,9 @@ impl Core {
             }
             inner.seq += 1;
             inner.fetching = true;
-            let params = inner.params.get(&inner.current).cloned().unwrap_or_default();
+            // Shared filters go with every screen; a screen's own filters win on a clash.
+            let mut params = inner.shared_params.clone();
+            params.extend(inner.params.get(&inner.current).cloned().unwrap_or_default());
             (inner.seq, inner.current.clone(), describe::screen_path(&inner.current, &params))
         };
         self.on_ui(|ui| ui.set_loading(true));
@@ -504,11 +545,16 @@ impl Core {
         };
         match op {
             None => {}
-            Some(Op::Param { name, value }) => {
+            Some(Op::Param { name, value, shared: across_screens }) => {
                 {
                     let mut inner = self.inner.lock().unwrap();
-                    let current = inner.current.clone();
-                    inner.params.entry(current).or_default().insert(name, value);
+                    if across_screens {
+                        // The daemon's member filter: one choice for every screen.
+                        inner.shared_params.insert(name, value);
+                    } else {
+                        let current = inner.current.clone();
+                        inner.params.entry(current).or_default().insert(name, value);
+                    }
                     inner.drawn.clear();
                 }
                 let core = Arc::clone(self);
@@ -530,17 +576,70 @@ impl Core {
                 let confirm = action.confirm.clone();
                 let style = if action.style == "danger" { "danger" } else { "primary" };
                 self.log(&format!("dialog: {title}"));
-                self.inner.lock().unwrap().dialog = Some(Dialog { action, inputs, sending: false });
+                let prefill = action.prefill.clone();
+                let reading = prefill.is_some();
+                // An editor that starts from current values opens "reading" and cannot be
+                // sent until they have arrived: saving defaults over real values would
+                // replace them.
+                self.inner.lock().unwrap().dialog =
+                    Some(Dialog { action: action.clone(), inputs, sending: reading });
                 self.on_ui(move |ui| {
                     ui.set_dialog_title(shared(&title));
                     ui.set_dialog_confirm(shared(&confirm));
-                    ui.set_dialog_fields(model(fields.iter().map(|(f, i)| field_item(f, i)).collect()));
+                    ui.set_dialog_fields(model(if reading {
+                        Vec::new()
+                    } else {
+                        fields.iter().map(|(f, i)| field_item(f, i)).collect()
+                    }));
                     ui.set_dialog_error(SharedString::default());
                     ui.set_dialog_ok(shared(&title));
                     ui.set_dialog_style(shared(style));
-                    ui.set_dialog_busy(false);
+                    ui.set_dialog_wait(shared(if reading { "Reading…" } else { "Sending…" }));
+                    ui.set_dialog_busy(reading);
                     ui.set_dialog_open(true);
                 });
+                if let Some(prefill) = prefill {
+                    let core = Arc::clone(self);
+                    self.rt.spawn(async move { core.fill_dialog(action, prefill.path).await });
+                }
+            }
+        }
+    }
+
+    /// Read an editor's starting values from the route the action names, and show them.
+    /// If they cannot be read the editor closes: it must not offer to save blanks.
+    async fn fill_dialog(self: &Arc<Self>, action: ActionSpec, path: String) {
+        let answer = daemon::request_status(&self.state, Method::GET, &path, None).await;
+        let read = match answer {
+            Ok((status, v)) if status.is_success() => Ok(v),
+            Ok((status, v)) => Err(format!(
+                "{}: the current values could not be read ({status}). {}",
+                action.label,
+                v.get("error").and_then(Value::as_str).unwrap_or_default()
+            )),
+            Err(e) => Err(format!("{}: the current values could not be read. {e}", action.label)),
+        };
+        let mut inner = self.inner.lock().unwrap();
+        // Still the same dialog? The operator may have cancelled while the read was in flight.
+        let Some(d) = inner.dialog.as_mut().filter(|d| d.action == action) else { return };
+        match read {
+            Ok(v) => {
+                d.inputs = describe::prefilled_inputs(&action, &v);
+                d.sending = false;
+                let fields: Vec<(describe::FieldSpec, FieldInput)> =
+                    action.fields.iter().cloned().zip(d.inputs.iter().cloned()).collect();
+                drop(inner);
+                self.on_ui(move |ui| {
+                    ui.set_dialog_fields(model(fields.iter().map(|(f, i)| field_item(f, i)).collect()));
+                    ui.set_dialog_wait(shared("Sending…"));
+                    ui.set_dialog_busy(false);
+                });
+            }
+            Err(why) => {
+                inner.dialog = None;
+                drop(inner);
+                self.on_ui(|ui| ui.set_dialog_open(false));
+                self.status("bad", why);
             }
         }
     }
@@ -750,6 +849,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
         rt: rt.handle().clone(),
         ui: ui.as_weak(),
         options,
+        http_accepted: Mutex::new(None),
         inner: Mutex::new(Inner::default()),
     });
 
@@ -764,6 +864,14 @@ pub fn run(mut options: Options) -> Result<(), String> {
         logic.on_sign_in(move |passphrase| {
             let url = weak.upgrade().map(|ui| ui.get_daemon_url().to_string()).unwrap_or_default();
             core.sign_in(url, passphrase.to_string());
+        });
+    }
+    {
+        let core = Arc::clone(&core);
+        let weak = ui.as_weak();
+        logic.on_accept_http(move |accepted| {
+            let url = weak.upgrade().map(|ui| ui.get_daemon_url().to_string()).unwrap_or_default();
+            core.accept_http(url, accepted);
         });
     }
     {
