@@ -33,10 +33,40 @@
 //! anything else: the probe that cleared daemon A never authorizes a request to daemon B, and
 //! a session minted by A is never published as B's (Codex, hestia#1280).
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::handshake::{self, Handshake};
 use crate::{AppState, Endpoint};
+
+/// How long a connection to the daemon may take to open.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the daemon may go quiet while a request is open (waiting for the answer, or
+/// between parts of it). A daemon that accepts the connection and never answers must not
+/// leave the app waiting until it is restarted.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The HTTP client for every authenticated request and every sign-in, in both apps (the
+/// Tauri app and app-slint compile this file).
+///
+/// * Redirects are never followed. A daemon has no reason to redirect an API call, and
+///   following one would replay the request body (which can carry a value typed into a form)
+///   to wherever the redirect points, past the plain-http acceptance the app asked for the
+///   configured address. A 3xx comes back as the daemon's answer, and is reported as such.
+/// * Connect and read timeouts, so a stalled daemon ends in an error, not a frozen window.
+pub fn http_client() -> Result<reqwest::Client, String> {
+    build_client(CONNECT_TIMEOUT, READ_TIMEOUT)
+}
+
+fn build_client(connect: Duration, read: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .read_timeout(read)
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
 
 /// The handshake for `ep`, from cache or a fresh `GET /api/version`.
 pub async fn current_handshake(state: &AppState, ep: &Endpoint) -> Handshake {
@@ -209,7 +239,7 @@ async fn one_shot(
     token: &str,
     body: Option<Value>,
 ) -> Result<(reqwest::StatusCode, Value), String> {
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let mut req = client.request(method, url).bearer_auth(token);
     if let Some(b) = body {
         req = req.json(&b);
@@ -490,6 +520,60 @@ mod tests {
         answer(s, "200 OK", &version(handshake::APP_API_COMPAT + 1)).await;
         assert!(outcome(call).await.unwrap_err().contains("incompatible"));
         assert!(silent(&a).await);
+    }
+
+    /// A redirect is the daemon's answer, not an instruction: the body (which can carry a
+    /// typed value) is not replayed to the address it names.
+    #[tokio::test]
+    async fn a_redirect_is_reported_and_not_followed() {
+        let (a, a_url) = daemon().await;
+        let (elsewhere, elsewhere_url) = daemon().await;
+        let (_dir, state) = signed_in(&a_url, "token-a");
+        compatible_cached(&state, &a_url);
+        let s2 = Arc::clone(&state);
+        let call = tokio::spawn(async move {
+            request_status(
+                &s2,
+                reqwest::Method::POST,
+                "/api/vault",
+                Some(serde_json::json!({"name": "n", "value": "typed-secret"})),
+            )
+            .await
+            .map(|(status, _)| status)
+        });
+
+        let (mut s, req) = next(&a).await;
+        assert!(req.starts_with("POST /api/vault "), "{req}");
+        let resp = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere_url}/collect\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        s.write_all(resp.as_bytes()).await.unwrap();
+
+        let status = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the request did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(silent(&elsewhere).await, "the redirect was followed");
+    }
+
+    /// A daemon that accepts the connection and never answers ends in an error.
+    #[tokio::test]
+    async fn a_daemon_that_never_answers_times_out() {
+        let (a, a_url) = daemon().await;
+        let client = build_client(Duration::from_secs(2), Duration::from_millis(300)).unwrap();
+        let held = tokio::spawn(async move { next(&a).await });
+        let sent = tokio::time::timeout(Duration::from_secs(5), client.get(format!("{a_url}/api/x")).send())
+            .await
+            .expect("the read timeout did not end the request");
+        assert!(sent.is_err(), "{sent:?}");
+        drop(held);
+    }
+
+    #[test]
+    fn the_shared_client_builds() {
+        assert!(http_client().is_ok());
     }
 
     #[test]
