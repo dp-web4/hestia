@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<!-- Tells the Hestia app that this page can take its session from the app (see "Running inside
+     the Hestia app" in the sign-in script). The app refuses to show a dashboard without it. -->
+<meta name="hestia-shell-bridge" content="1" />
 <title>Hestia</title>
 <style>
   :root {
@@ -1148,6 +1151,8 @@
       <button class="deployment-auto" id="deployment-auto" type="button" hidden aria-pressed="false">auto-update off</button>
       <span class="dot"></span>
       <span id="live-status">connecting…</span>
+      <!-- Shown only inside the Hestia app: back to the app's own sign-in screen. -->
+      <button class="deployment-auto" id="shell-leave" type="button" hidden title="Sign out and return to the app's connection screen">sign out</button>
     </div>
   </header>
 
@@ -2095,6 +2100,39 @@
         };
       });
     }
+    // ---- Running inside the Hestia app (#1833) ---------------------------------
+    // The app's window shows this same page. The app keeps the identity in an encrypted
+    // vault and signs the daemon's challenge itself, so here the page asks the app for a
+    // session and never sees a key: no key file, no paste box, nothing in localStorage.
+    // The app sets `__HESTIA_SHELL__` before any page script runs and allows this origin
+    // exactly two calls: `dashboard_session` (no arguments, returns a session token for
+    // this daemon) and `dashboard_leave` (sign out, back to the app's own screen).
+    // In an ordinary browser neither global exists and nothing below changes.
+    const shell = (window.__HESTIA_SHELL__ === true && window.__TAURI_INTERNALS__
+        && typeof window.__TAURI_INTERNALS__.invoke === 'function')
+      ? (cmd) => window.__TAURI_INTERNALS__.invoke(cmd) : null;
+    async function shellSignIn() {
+      const t = await shell('dashboard_session');
+      if (typeof t !== 'string' || !t) throw new Error('the Hestia app returned no session');
+      token = t;
+      sessionStorage.setItem('hestia_op_token', token);
+    }
+    if (shell) {
+      // Inside the app, the app is the only source of a session. A token saved by an earlier
+      // load may belong to a sign-in the app has since ended (its menu's Sign out locks the
+      // vault without this page running), so it is never reused: the first call asks the app.
+      token = null;
+      sessionStorage.removeItem('hestia_op_token');
+      const leave = document.getElementById('shell-leave');
+      if (leave) {
+        leave.hidden = false;
+        leave.onclick = () => {
+          token = null;
+          sessionStorage.removeItem('hestia_op_token');
+          shell('dashboard_leave').catch(() => {});
+        };
+      }
+    }
     // Single-flight sign-in. Many /api/* calls (and every refresh tick) can 401
     // at once; without a guard each spawns its own full-screen overlay and they
     // stack, burying the one the operator is filling in — the "no file chosen"
@@ -2103,6 +2141,10 @@
     let signInFlight = null;
     function ensureSignedIn() {
       if (token) return Promise.resolve();
+      if (shell) {
+        if (!signInFlight) signInFlight = shellSignIn().finally(() => { signInFlight = null; });
+        return signInFlight;
+      }
       if (!window.isSecureContext || !crypto.subtle) {
         return Promise.reject(new Error(
           'Operator sign-in needs a secure context (WebCrypto Ed25519). Open the '
