@@ -1,0 +1,284 @@
+name: app-slint
+
+# The Hestia app without a web engine (app-slint/, #1833).
+#
+# 1. `build`: tests the crate and builds it in release mode on Linux x86_64 and arm64, and
+#    uploads each binary as a workflow artifact, so a small machine (a Jetson, say) can
+#    download and run it without compiling anything.
+# 2. `live`: builds the daemon from this same commit, starts it with a throwaway home, runs
+#    the app under a virtual display, signs in through the app's own sign-in view and checks
+#    that the daemon's screen descriptions were read and drawn. Screenshots are uploaded.
+#
+# It publishes nothing and has no tag trigger.
+
+on:
+  pull_request:
+    paths:
+      - 'app-slint/**'
+      # The sign-in modules app-slint compiles by path, and the constants both sides share.
+      - 'app/src-tauri/src/*.rs'
+      - 'wire/**'
+      # The daemon side of the screen descriptions.
+      - 'core/src/server/http/screens.rs'
+      - '.github/workflows/app-slint.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'app-slint/**'
+      - 'app/src-tauri/src/*.rs'
+      - 'wire/**'
+      - 'core/src/server/http/screens.rs'
+      - '.github/workflows/app-slint.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: app-slint-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: app-slint build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 on purpose: the binary then needs glibc 2.35 or newer, which covers
+          # Ubuntu 22.04-based systems (JetPack 6 on a Jetson) as well as newer ones.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      # Same sibling layout as ci.yml: <workspace>/hestia and <workspace>/web4, because the
+      # crate depends on ../../web4/web4-core by path.
+      - uses: actions/checkout@v4
+        with:
+          path: hestia
+      - uses: actions/checkout@v4
+        with:
+          repository: dp-web4/web4
+          path: web4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hestia/app-slint -> target
+          key: ${{ matrix.arch }}
+
+      # Build-time needs of the window toolkit with the software renderer: font lookup and
+      # keyboard handling. No OpenGL, no WebKit, no GTK.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Test
+        working-directory: hestia/app-slint
+        run: cargo test --locked
+
+      - name: Build (release)
+        working-directory: hestia/app-slint
+        run: cargo build --release --locked
+
+      - name: What was built
+        working-directory: hestia/app-slint
+        run: |
+          set -euo pipefail
+          bin=target/release/hestia-app-slint
+          ls -l "$bin"
+          file "$bin"
+          "$bin" --version
+          echo "--- shared libraries it loads at start"
+          ldd "$bin"
+          echo "--- newest glibc symbol version it needs"
+          objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1
+          {
+            echo "### hestia-app-slint, linux ${{ matrix.arch }}"
+            echo ""
+            echo "- size: $(stat -c %s "$bin") bytes"
+            echo "- newest glibc symbol: $(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
+            echo "- version: $("$bin" --version)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package
+        working-directory: hestia
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hestia-app-slint-linux-${{ matrix.arch }}"
+          mkdir -p "$out"
+          cp app-slint/target/release/hestia-app-slint "$out/"
+          cp app-slint/README.md "$out/README.md"
+          cp LICENSE "$out/LICENSE"
+          (cd "$out" && sha256sum hestia-app-slint > hestia-app-slint.sha256)
+          echo "PKG_DIR=$out" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hestia-app-slint-linux-${{ matrix.arch }}
+          path: ${{ env.PKG_DIR }}
+          if-no-files-found: error
+
+  live:
+    name: app-slint live (sign in, draw screens)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: hestia
+      - uses: actions/checkout@v4
+        with:
+          repository: dp-web4/web4
+          path: web4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            hestia/core
+            hestia/app-slint -> target
+          key: live
+
+      - name: Install build dependencies and a virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libx11-xcb1 libxcursor1 libxi6 libxrandr2 \
+            fonts-dejavu-core \
+            xvfb openbox xdotool imagemagick
+
+      - name: Build the daemon
+        working-directory: hestia/core
+        run: cargo build --locked --bin hestia
+
+      - name: Build the app
+        working-directory: hestia/app-slint
+        run: cargo build --locked
+
+      # A throwaway home on :7796 (never :7711). The daemon's home is <app home>/.hestia, so
+      # the app finds the operator credential the daemon minted exactly where it would on a
+      # real machine, and imports it into a new vault on first sign-in.
+      - name: Start an isolated daemon on :7796
+        run: |
+          set -euo pipefail
+          apphome="$(mktemp -d)"
+          home="$apphome/.hestia"
+          mkdir -p "$home"
+          echo "APP_HOME=$apphome" >> "$GITHUB_ENV"
+          echo "SBX_HOME=$home" >> "$GITHUB_ENV"
+          export HESTIA_HOME="$home" HESTIA_PASSPHRASE="ci-$GITHUB_RUN_ID"
+          bin="$GITHUB_WORKSPACE/hestia/core/target/debug/hestia"
+          "$bin" --home "$home" init --ai
+          nohup "$bin" --home "$home" serve --bind 127.0.0.1:7796 >"$home/serve.log" 2>&1 &
+          for _ in $(seq 1 120); do
+            if curl -fsS --max-time 5 http://127.0.0.1:7796/api/version 2>/dev/null | grep -q '"api_compat"' \
+               && [ -s "$home/operator.key" ]; then
+              curl -fsS http://127.0.0.1:7796/api/version; echo
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "daemon never answered /api/version"; cat "$home/serve.log"; exit 1
+
+      # One real witnessed member action, so the screens have something to show.
+      - name: Seed one witnessed member action
+        working-directory: hestia
+        run: python3 tools/app_contract_seed.py --endpoint http://127.0.0.1:7796/mcp
+
+      - name: The description routes refuse a caller with no session
+        run: |
+          set -euo pipefail
+          for path in /api/screens /api/screens/govern.ledger; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:7796$path")"
+            echo "$path -> $code"
+            [ "$code" = "401" ]
+          done
+
+      - name: Sign in through the app and draw every screen
+        run: |
+          set -euo pipefail
+          shots="$RUNNER_TEMP/shots"
+          mkdir -p "$shots"
+          echo "SHOTS=$shots" >> "$GITHUB_ENV"
+          export HOME="$APP_HOME"
+          export HESTIA_APP_LOG=1
+          app="$GITHUB_WORKSPACE/hestia/app-slint/target/debug/hestia-app-slint"
+
+          Xvfb :99 -screen 0 1280x860x24 >/dev/null 2>&1 &
+          export DISPLAY=:99
+          sleep 2
+          openbox >/dev/null 2>&1 &
+          sleep 1
+
+          # The sign-in view first, as a person meets it.
+          "$app" --daemon http://127.0.0.1:7796 2>"$shots/login.log" &
+          pid=$!
+          sleep 6
+          import -window root "$shots/00-sign-in.png"
+          kill "$pid" || true
+          wait "$pid" 2>/dev/null || true
+
+          fail=0
+          for screen in govern.ledger govern.grants govern.acts govern.policy govern.config govern.vault govern.gates govern.discover agents hubs channels; do
+            log="$shots/$screen.log"
+            "$app" --daemon http://127.0.0.1:7796 --screen "$screen" 2>"$log" &
+            pid=$!
+            # Wait for the window, give it the keyboard, then: Tab to the address box, Tab to
+            # the passphrase box, type, Enter. Exactly what a person at the keyboard does.
+            for _ in $(seq 1 40); do
+              win="$(xdotool search --onlyvisible --name '^Hestia$' 2>/dev/null | head -1 || true)"
+              [ -n "$win" ] && break
+              sleep 0.5
+            done
+            if [ -z "${win:-}" ]; then echo "$screen: the window never appeared"; fail=1; kill "$pid" || true; continue; fi
+            xdotool windowactivate --sync "$win" || true
+            xdotool windowfocus --sync "$win" || true
+            sleep 1
+            xdotool key Tab
+            xdotool key Tab
+            xdotool type --delay 20 "ci-passphrase-$GITHUB_RUN_ID"
+            xdotool key Return
+            # The first sign-in creates the vault (a deliberately slow key derivation).
+            for _ in $(seq 1 120); do
+              grep -q "drew screen $screen" "$log" 2>/dev/null && break
+              grep -q "sign-in failed" "$log" 2>/dev/null && break
+              sleep 0.5
+            done
+            sleep 2
+            import -window root "$shots/$screen.png"
+            kill "$pid" || true
+            wait "$pid" 2>/dev/null || true
+            echo "--- $screen"
+            cat "$log"
+            if ! grep -q "signed in as " "$log"; then echo "$screen: sign-in did not complete"; fail=1; fi
+            if ! grep -q "drew screen $screen: " "$log"; then echo "$screen: the screen was not drawn"; fail=1; fi
+          done
+          exit "$fail"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hestia-app-slint-screenshots
+          path: ${{ env.SHOTS }}
+          if-no-files-found: warn
+
+      - name: Daemon log (on failure)
+        if: failure()
+        run: tail -100 "$SBX_HOME/serve.log" || true

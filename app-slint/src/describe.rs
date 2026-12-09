@@ -1,0 +1,869 @@
+//! Turning a screen description from the daemon into things to draw, and a filled-in
+//! action into a request. No window code and no network code: plain data in, plain data out,
+//! so it can be tested without a display.
+//!
+//! The format is documented in `docs/SCREEN_DESCRIPTIONS.md`. Two rules from it matter here:
+//!
+//! * A block kind this app does not know becomes a visible "cannot draw" line. It is never
+//!   skipped, because a screen with a missing part looks like a screen with nothing there.
+//! * An action is sent exactly as the daemon described it. The only thing this app adds is
+//!   what the operator typed, placed where the description says (`{"$field": "<name>"}`).
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+/// The vocabulary version this app draws. Compiled from the same constant as the daemon.
+pub const VOCABULARY: u32 = hestia_wire::SCREEN_VOCABULARY;
+
+/// One entry of the navigation list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenEntry {
+    pub id: String,
+    pub title: String,
+    pub group: String,
+    pub order: u64,
+}
+
+/// Something waiting on the operator, shown on every screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attention {
+    pub severity: String,
+    pub text: String,
+    pub screen: String,
+    pub params: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Manifest {
+    pub vocabulary: u64,
+    pub screens: Vec<ScreenEntry>,
+    pub attention: Vec<Attention>,
+}
+
+fn s(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        Some(Value::String(x)) => x.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+pub fn parse_manifest(v: &Value) -> Manifest {
+    let mut screens: Vec<ScreenEntry> = arr(v, "screens")
+        .iter()
+        .filter(|x| !s(x, "id").is_empty())
+        .map(|x| ScreenEntry {
+            id: s(x, "id"),
+            title: match s(x, "title") {
+                t if t.is_empty() => s(x, "id"),
+                t => t,
+            },
+            group: s(x, "group"),
+            order: x.get("order").and_then(Value::as_u64).unwrap_or(u64::MAX),
+        })
+        .collect();
+    // Stable: screens with the same order keep the daemon's sequence.
+    screens.sort_by_key(|e| e.order);
+    let attention = arr(v, "attention")
+        .iter()
+        .map(|a| Attention {
+            severity: s(a, "severity"),
+            text: s(a, "text"),
+            screen: s(a, "screen"),
+            params: a
+                .get("params")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), value_text(v))).collect())
+                .unwrap_or_default(),
+        })
+        .collect();
+    Manifest {
+        vocabulary: v.get("vocabulary").and_then(Value::as_u64).unwrap_or(0),
+        screens,
+        attention,
+    }
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(x) => x.clone(),
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldKind {
+    Text,
+    Secret,
+    Number,
+    Bool,
+    Select,
+    List,
+    /// A type this app does not know. An action that needs one is refused, not guessed at.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldSpec {
+    pub name: String,
+    pub label: String,
+    pub kind: FieldKind,
+    pub required: bool,
+    pub help: String,
+    pub default: String,
+    /// (value, label)
+    pub options: Vec<(String, String)>,
+    pub must_equal: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSpec {
+    pub label: String,
+    pub style: String,
+    pub method: String,
+    pub path: String,
+    pub body: Value,
+    pub fields: Vec<FieldSpec>,
+    pub confirm: String,
+    pub success: String,
+    pub show: Vec<String>,
+}
+
+impl ActionSpec {
+    /// Does the operator have to see a dialog before this is sent?
+    pub fn needs_dialog(&self) -> bool {
+        !self.fields.is_empty() || !self.confirm.is_empty()
+    }
+}
+
+fn parse_field(v: &Value) -> FieldSpec {
+    let kind = match s(v, "type").as_str() {
+        "text" | "" => FieldKind::Text,
+        "secret" => FieldKind::Secret,
+        "number" => FieldKind::Number,
+        "bool" => FieldKind::Bool,
+        "select" => FieldKind::Select,
+        "list" => FieldKind::List,
+        other => FieldKind::Unknown(other.to_string()),
+    };
+    FieldSpec {
+        name: s(v, "name"),
+        label: match s(v, "label") {
+            l if l.is_empty() => s(v, "name"),
+            l => l,
+        },
+        kind,
+        required: v.get("required").and_then(Value::as_bool).unwrap_or(false),
+        help: s(v, "help"),
+        default: s(v, "default"),
+        options: arr(v, "options")
+            .iter()
+            .map(|o| {
+                let value = s(o, "value");
+                let label = match s(o, "label") {
+                    l if l.is_empty() => value.clone(),
+                    l => l,
+                };
+                (value, label)
+            })
+            .collect(),
+        must_equal: s(v, "must_equal"),
+    }
+}
+
+pub fn parse_action(v: &Value) -> ActionSpec {
+    ActionSpec {
+        label: match s(v, "label") {
+            l if l.is_empty() => "Do it".to_string(),
+            l => l,
+        },
+        style: s(v, "style"),
+        method: s(v, "method").to_ascii_uppercase(),
+        path: s(v, "path"),
+        body: v.get("body").cloned().unwrap_or(Value::Null),
+        fields: arr(v, "fields").iter().map(parse_field).collect(),
+        confirm: s(v, "confirm"),
+        success: s(v, "success"),
+        show: arr(v, "show").iter().filter_map(Value::as_str).map(str::to_string).collect(),
+    }
+}
+
+/// What the operator entered for one field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldInput {
+    Text(String),
+    Bool(bool),
+    /// Index into the field's options.
+    Choice(usize),
+}
+
+/// The starting input for a field: its default, or empty.
+pub fn initial_input(f: &FieldSpec) -> FieldInput {
+    match f.kind {
+        FieldKind::Bool => FieldInput::Bool(f.default == "true"),
+        FieldKind::Select => FieldInput::Choice(
+            f.options.iter().position(|(value, _)| *value == f.default).unwrap_or(0),
+        ),
+        _ => FieldInput::Text(f.default.clone()),
+    }
+}
+
+/// Check one input against its field and turn it into the JSON value the body gets.
+/// An empty optional input becomes `null` (or an empty list), as the web dashboard sends it.
+pub fn field_value(f: &FieldSpec, input: &FieldInput) -> Result<Value, String> {
+    let missing = || format!("\"{}\" is required", f.label);
+    match (&f.kind, input) {
+        (FieldKind::Unknown(kind), _) => Err(format!(
+            "this action needs an input of type \"{kind}\", which this app cannot draw; \
+             use a newer app or the web dashboard"
+        )),
+        (FieldKind::Bool, FieldInput::Bool(b)) => Ok(Value::Bool(*b)),
+        (FieldKind::Select, FieldInput::Choice(i)) => match f.options.get(*i) {
+            Some((value, _)) => Ok(Value::String(value.clone())),
+            None if f.required => Err(missing()),
+            None => Ok(Value::Null),
+        },
+        (kind, FieldInput::Text(raw)) => {
+            // A secret is sent exactly as typed; everything else is trimmed.
+            let typed = if *kind == FieldKind::Secret { raw.as_str() } else { raw.trim() };
+            if !f.must_equal.is_empty() && typed != f.must_equal {
+                return Err(format!("\"{}\" must be exactly: {}", f.label, f.must_equal));
+            }
+            if typed.is_empty() {
+                if f.required {
+                    return Err(missing());
+                }
+                return Ok(if *kind == FieldKind::List { Value::Array(vec![]) } else { Value::Null });
+            }
+            match kind {
+                FieldKind::Number => {
+                    if let Ok(n) = typed.parse::<i64>() {
+                        Ok(Value::from(n))
+                    } else if let Ok(x) = typed.parse::<f64>() {
+                        serde_json::Number::from_f64(x)
+                            .map(Value::Number)
+                            .ok_or_else(|| format!("\"{}\" must be a number", f.label))
+                    } else {
+                        Err(format!("\"{}\" must be a number", f.label))
+                    }
+                }
+                FieldKind::List => Ok(Value::Array(
+                    typed
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(|x| Value::String(x.to_string()))
+                        .collect(),
+                )),
+                _ => Ok(Value::String(typed.to_string())),
+            }
+        }
+        _ => Err(format!("\"{}\" has an input this app did not expect", f.label)),
+    }
+}
+
+/// Check every input and collect the values by field name.
+pub fn collect_values(
+    action: &ActionSpec,
+    inputs: &[FieldInput],
+) -> Result<HashMap<String, Value>, String> {
+    let mut out = HashMap::new();
+    for (i, f) in action.fields.iter().enumerate() {
+        let input = inputs.get(i).cloned().unwrap_or_else(|| initial_input(f));
+        out.insert(f.name.clone(), field_value(f, &input)?);
+    }
+    Ok(out)
+}
+
+/// The body to send: the description's body with each `{"$field": "<name>"}` replaced by the
+/// value entered for that field. A placeholder naming a field the action never declared is an
+/// error, so a malformed description cannot send a half-filled request.
+pub fn fill_body(body: &Value, values: &HashMap<String, Value>) -> Result<Value, String> {
+    match body {
+        Value::Object(m) if m.len() == 1 && m.contains_key("$field") => {
+            let name = m["$field"].as_str().unwrap_or_default();
+            values
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("the daemon described an input \"{name}\" it did not declare"))
+        }
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in m {
+                out.insert(k.clone(), fill_body(v, values)?);
+            }
+            Ok(Value::Object(out))
+        }
+        Value::Array(a) => a.iter().map(|v| fill_body(v, values)).collect::<Result<Vec<_>, _>>().map(Value::Array),
+        other => Ok(other.clone()),
+    }
+}
+
+/// May this app send this request? Only the daemon's own operator routes, by the four
+/// methods the vocabulary names. A description cannot point the app anywhere else.
+pub fn check_request(action: &ActionSpec) -> Result<(), String> {
+    if !["GET", "POST", "PUT", "DELETE"].contains(&action.method.as_str()) {
+        return Err(format!("the daemon described a request method this app does not send: {}", action.method));
+    }
+    if !action.path.starts_with("/api/") || action.path.contains("://") || action.path.contains("..") {
+        return Err(format!("the daemon described a path outside its operator routes: {}", action.path));
+    }
+    Ok(())
+}
+
+/// What to tell the operator after the daemon answered an action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    /// ok | warn | bad
+    pub tone: &'static str,
+    pub text: String,
+    /// Did the act happen (or was it already settled)? Then the dialog can close.
+    pub settled: bool,
+}
+
+pub fn outcome(action: &ActionSpec, status: u16, body: &Value) -> Outcome {
+    let said = s(body, "error");
+    match status {
+        // 202: the daemon recorded the request but needs more operator signatures first.
+        202 => Outcome {
+            tone: "warn",
+            text: format!(
+                "{}: not done yet. {} (have {}, need {})",
+                action.label,
+                match s(body, "escalate") {
+                    e if e.is_empty() => "The daemon needs more operator signatures.".to_string(),
+                    e => e,
+                },
+                s(body, "have"),
+                s(body, "need"),
+            ),
+            settled: true,
+        },
+        200..=299 => {
+            let mut text = if action.success.is_empty() {
+                format!("{}: done.", action.label)
+            } else {
+                action.success.clone()
+            };
+            for key in &action.show {
+                let v = s(body, key);
+                if !v.is_empty() {
+                    text.push_str(&format!(" {key}: {v}"));
+                }
+            }
+            Outcome { tone: "ok", text, settled: true }
+        }
+        // 409: the daemon says the world moved. Often another view already did this, so it is
+        // reported as that, not as a failure of the operator's click.
+        409 => Outcome {
+            tone: "warn",
+            text: format!(
+                "{}: already settled or changed elsewhere. {}",
+                action.label,
+                if said.is_empty() { "The screen has been re-read.".to_string() } else { said }
+            ),
+            settled: true,
+        },
+        _ => Outcome {
+            tone: "bad",
+            text: format!(
+                "{}: refused. {}",
+                action.label,
+                if said.is_empty() { format!("The daemon answered {status}.") } else { said }
+            ),
+            settled: false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Screens
+// ---------------------------------------------------------------------------------------
+
+/// What a button does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    /// Send an action (after its dialog, if it has one).
+    Action(ActionSpec),
+    /// Re-read the screen with a filter set.
+    Param { name: String, value: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Button {
+    pub label: String,
+    /// primary | normal | danger | selected
+    pub style: String,
+    /// Index into [`View::ops`].
+    pub op: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Stat {
+    pub label: String,
+    pub value: String,
+    pub tone: String,
+}
+
+/// One drawable line. A screen is a flat list of these, so a long screen scrolls as one list
+/// and only the visible lines cost anything.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Line {
+    /// heading | title | paragraph | notice | kv | stats | choices | thead | trow | empty |
+    /// form | buttons
+    pub kind: &'static str,
+    pub text: String,
+    pub sub: String,
+    /// "" | ok | warn | bad | dim | info
+    pub tone: String,
+    pub cells: Vec<String>,
+    /// One per cell, summing to 1.
+    pub weights: Vec<f32>,
+    pub buttons: Vec<Button>,
+    pub stats: Vec<Stat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct View {
+    pub id: String,
+    pub title: String,
+    pub refresh_secs: u64,
+    pub lines: Vec<Line>,
+    pub ops: Vec<Op>,
+}
+
+fn line(kind: &'static str, text: impl Into<String>) -> Line {
+    Line { kind, text: text.into(), ..Line::default() }
+}
+
+fn notice_line(tone: &str, text: impl Into<String>) -> Line {
+    Line { tone: tone.to_string(), ..line("notice", text) }
+}
+
+fn severity_tone(severity: &str) -> &'static str {
+    match severity {
+        "success" => "ok",
+        "warning" => "warn",
+        "error" => "bad",
+        _ => "info",
+    }
+}
+
+fn button(ops: &mut Vec<Op>, action: &Value) -> Button {
+    let spec = parse_action(action);
+    let b = Button {
+        label: spec.label.clone(),
+        style: match spec.style.as_str() {
+            "primary" => "primary".to_string(),
+            "danger" => "danger".to_string(),
+            _ => "normal".to_string(),
+        },
+        op: ops.len(),
+    };
+    ops.push(Op::Action(spec));
+    b
+}
+
+fn weights(columns: &[Value]) -> Vec<f32> {
+    let raw: Vec<f32> = columns
+        .iter()
+        .map(|c| c.get("weight").and_then(Value::as_f64).filter(|w| *w > 0.0).unwrap_or(1.0) as f32)
+        .collect();
+    let total: f32 = raw.iter().sum();
+    raw.iter().map(|w| w / total).collect()
+}
+
+/// Flatten a screen description into lines and the operations its buttons perform.
+pub fn build_view(screen: &Value) -> View {
+    let mut view = View {
+        id: s(screen, "id"),
+        title: s(screen, "title"),
+        refresh_secs: screen.get("refresh_secs").and_then(Value::as_u64).unwrap_or(15).max(2),
+        ..View::default()
+    };
+    let described = screen.get("vocabulary").and_then(Value::as_u64).unwrap_or(0);
+    if described > u64::from(VOCABULARY) {
+        view.lines.push(notice_line(
+            "warn",
+            format!(
+                "This daemon describes screens in a newer format (version {described}) than this \
+                 app draws (version {VOCABULARY}). Parts it cannot draw are marked below. Update \
+                 the app to see everything."
+            ),
+        ));
+    }
+    for block in arr(screen, "blocks") {
+        add_block(&mut view, block);
+    }
+    view
+}
+
+fn add_block(view: &mut View, b: &Value) {
+    let kind = s(b, "kind");
+    match kind.as_str() {
+        "heading" => view.lines.push(line("heading", s(b, "text"))),
+        "paragraph" => view.lines.push(line("paragraph", s(b, "text"))),
+        "notice" => view.lines.push(notice_line(severity_tone(&s(b, "severity")), s(b, "text"))),
+        "key_values" => {
+            let title = s(b, "title");
+            if !title.is_empty() {
+                view.lines.push(line("title", title));
+            }
+            for item in arr(b, "items") {
+                view.lines.push(Line { sub: s(item, "value"), ..line("kv", s(item, "key")) });
+            }
+        }
+        "stats" => {
+            let stats = arr(b, "items")
+                .iter()
+                .map(|i| Stat { label: s(i, "label"), value: s(i, "value"), tone: s(i, "tone") })
+                .collect();
+            view.lines.push(Line { stats, ..line("stats", "") });
+        }
+        "choices" => {
+            let param = s(b, "param");
+            let current = s(b, "current");
+            let buttons = arr(b, "options")
+                .iter()
+                .map(|o| {
+                    let value = s(o, "value");
+                    let btn = Button {
+                        label: match s(o, "label") {
+                            l if l.is_empty() => value.clone(),
+                            l => l,
+                        },
+                        style: if value == current { "selected".into() } else { "normal".into() },
+                        op: view.ops.len(),
+                    };
+                    view.ops.push(Op::Param { name: param.clone(), value });
+                    btn
+                })
+                .collect();
+            view.lines.push(Line { buttons, ..line("choices", s(b, "label")) });
+        }
+        "table" => {
+            let title = s(b, "title");
+            if !title.is_empty() {
+                view.lines.push(line("title", title));
+            }
+            let columns = arr(b, "columns");
+            let w = weights(columns);
+            let rows = arr(b, "rows");
+            if rows.is_empty() {
+                let empty = s(b, "empty");
+                view.lines.push(line("empty", if empty.is_empty() { "Nothing here.".to_string() } else { empty }));
+            } else {
+                view.lines.push(Line {
+                    cells: columns.iter().map(|c| s(c, "title")).collect(),
+                    weights: w.clone(),
+                    ..line("thead", "")
+                });
+                for r in rows {
+                    let mut cells: Vec<String> = arr(r, "cells").iter().map(value_text).collect();
+                    // A row narrower or wider than the header still lines up with it.
+                    cells.resize(columns.len(), String::new());
+                    let buttons = arr(r, "actions").iter().map(|a| button(&mut view.ops, a)).collect();
+                    view.lines.push(Line {
+                        cells,
+                        weights: w.clone(),
+                        sub: s(r, "detail"),
+                        tone: s(r, "tone"),
+                        buttons,
+                        ..line("trow", "")
+                    });
+                }
+            }
+            let truncated = s(b, "truncated");
+            if !truncated.is_empty() {
+                view.lines.push(line("empty", truncated));
+            }
+        }
+        "form" => {
+            let buttons = match b.get("action") {
+                Some(a) => vec![button(&mut view.ops, a)],
+                None => vec![],
+            };
+            view.lines.push(Line { sub: s(b, "help"), buttons, ..line("form", s(b, "title")) });
+        }
+        "actions" => {
+            let buttons = arr(b, "actions").iter().map(|a| button(&mut view.ops, a)).collect();
+            view.lines.push(Line { buttons, ..line("buttons", "") });
+        }
+        other => view.lines.push(notice_line(
+            "warn",
+            format!(
+                "This app cannot draw a part of this screen (a block of kind \"{other}\"). \
+                 Update the app, or open the web dashboard to see it."
+            ),
+        )),
+    }
+}
+
+/// The request path for a screen with its filters, percent-encoded.
+pub fn screen_path(id: &str, params: &HashMap<String, String>) -> String {
+    let mut path = format!("/api/screens/{}", encode(id));
+    let mut names: Vec<&String> = params.keys().collect();
+    names.sort();
+    for (i, name) in names.into_iter().enumerate() {
+        path.push(if i == 0 { '?' } else { '&' });
+        path.push_str(&encode(name));
+        path.push('=');
+        path.push_str(&encode(&params[name]));
+    }
+    path
+}
+
+fn encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn action(v: Value) -> ActionSpec {
+        parse_action(&v)
+    }
+
+    #[test]
+    fn the_manifest_is_ordered_and_keeps_attention() {
+        let m = parse_manifest(&json!({
+            "vocabulary": 1,
+            "screens": [
+                {"id": "govern.vault", "title": "Vault", "group": "Govern", "order": 90},
+                {"id": "agents", "title": "Agents", "group": "", "order": 10},
+                {"id": "", "title": "nameless"},
+            ],
+            "attention": [{"severity": "warning", "text": "2 waiting", "screen": "govern.ledger",
+                           "params": {"status": "open"}}],
+        }));
+        assert_eq!(m.screens.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["agents", "govern.vault"]);
+        assert_eq!(m.attention[0].params["status"], "open");
+    }
+
+    #[test]
+    fn typed_values_go_where_the_description_says_and_nowhere_else() {
+        let a = action(json!({
+            "label": "Approve", "method": "post", "path": "/api/operator/gate-escalation",
+            "body": {"id": "esc-1", "approve": true, "reason": {"$field": "reason"},
+                     "nested": [{"$field": "reason"}, "kept"]},
+            "fields": [{"name": "reason", "label": "Reason", "type": "text", "required": true}],
+        }));
+        assert_eq!(a.method, "POST");
+        let values = collect_values(&a, &[FieldInput::Text("  looks right ".into())]).unwrap();
+        assert_eq!(
+            fill_body(&a.body, &values).unwrap(),
+            json!({"id": "esc-1", "approve": true, "reason": "looks right", "nested": ["looks right", "kept"]})
+        );
+    }
+
+    #[test]
+    fn a_required_reason_left_empty_is_refused_before_anything_is_sent() {
+        let a = action(json!({
+            "label": "Approve", "method": "POST", "path": "/api/x", "body": {"reason": {"$field": "reason"}},
+            "fields": [{"name": "reason", "label": "Reason", "type": "text", "required": true}],
+        }));
+        let err = collect_values(&a, &[FieldInput::Text("   ".into())]).unwrap_err();
+        assert!(err.contains("Reason") && err.contains("required"), "{err}");
+        // With no input at all the default (empty) applies, and it is refused the same way.
+        assert!(collect_values(&a, &[]).is_err());
+    }
+
+    #[test]
+    fn an_optional_field_left_empty_is_sent_as_null_and_an_empty_list_as_a_list() {
+        let a = action(json!({
+            "label": "Add", "method": "POST", "path": "/api/vault",
+            "body": {"reason": {"$field": "reason"}, "tags": {"$field": "tags"}, "who": {"$field": "who"}},
+            "fields": [
+                {"name": "reason", "type": "text", "required": false},
+                {"name": "tags", "type": "list", "required": false},
+                {"name": "who", "type": "list", "required": false},
+            ],
+        }));
+        let values = collect_values(
+            &a,
+            &[FieldInput::Text("".into()), FieldInput::Text("".into()), FieldInput::Text("codex, kimi ,,".into())],
+        )
+        .unwrap();
+        assert_eq!(fill_body(&a.body, &values).unwrap(), json!({"reason": null, "tags": [], "who": ["codex", "kimi"]}));
+    }
+
+    #[test]
+    fn numbers_booleans_and_choices_keep_their_types() {
+        let a = action(json!({
+            "label": "Grant", "method": "POST", "path": "/api/scope/grant",
+            "body": {"n": {"$field": "n"}, "deep": {"$field": "deep"}, "preset": {"$field": "preset"}},
+            "fields": [
+                {"name": "n", "type": "number", "required": true},
+                {"name": "deep", "type": "bool", "default": "true"},
+                {"name": "preset", "type": "select", "default": "strict",
+                 "options": [{"value": "safety", "label": "Safety"}, {"value": "strict", "label": "Strict"}]},
+            ],
+        }));
+        let defaults: Vec<FieldInput> = a.fields.iter().map(initial_input).collect();
+        assert_eq!(defaults[1], FieldInput::Bool(true));
+        assert_eq!(defaults[2], FieldInput::Choice(1), "the default option is preselected");
+        let values = collect_values(&a, &[FieldInput::Text("3600".into()), defaults[1].clone(), defaults[2].clone()]).unwrap();
+        assert_eq!(fill_body(&a.body, &values).unwrap(), json!({"n": 3600, "deep": true, "preset": "strict"}));
+        assert!(collect_values(&a, &[FieldInput::Text("soon".into())]).unwrap_err().contains("number"));
+    }
+
+    #[test]
+    fn type_the_name_to_confirm_must_match_exactly() {
+        let a = action(json!({
+            "label": "Delete", "method": "DELETE", "path": "/api/vault/github-pat", "body": null,
+            "fields": [{"name": "confirm_name", "label": "Type the name", "type": "text",
+                        "required": true, "must_equal": "github-pat"}],
+        }));
+        assert!(collect_values(&a, &[FieldInput::Text("github".into())]).is_err());
+        assert!(collect_values(&a, &[FieldInput::Text("github-pat".into())]).is_ok());
+        assert_eq!(fill_body(&a.body, &HashMap::new()).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn an_input_type_this_app_does_not_know_refuses_the_action() {
+        let a = action(json!({
+            "label": "Pick", "method": "POST", "path": "/api/x", "body": {},
+            "fields": [{"name": "when", "type": "date"}],
+        }));
+        let err = collect_values(&a, &[FieldInput::Text("2026-12-09".into())]).unwrap_err();
+        assert!(err.contains("date") && err.contains("cannot draw"), "{err}");
+    }
+
+    #[test]
+    fn a_placeholder_for_an_undeclared_field_is_an_error_not_a_hole() {
+        let err = fill_body(&json!({"reason": {"$field": "reason"}}), &HashMap::new()).unwrap_err();
+        assert!(err.contains("reason"), "{err}");
+    }
+
+    #[test]
+    fn only_the_daemons_operator_routes_can_be_called() {
+        let ok = action(json!({"label": "x", "method": "PUT", "path": "/api/policy/preset"}));
+        assert!(check_request(&ok).is_ok());
+        for (method, path) in [
+            ("POST", "https://elsewhere.example/api/x"),
+            ("POST", "/mcp"),
+            ("POST", "/api/../callback"),
+            ("PATCH", "/api/x"),
+        ] {
+            let bad = action(json!({"label": "x", "method": method, "path": path}));
+            assert!(check_request(&bad).is_err(), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn outcomes_tell_done_from_settled_elsewhere_from_refused() {
+        let a = action(json!({"label": "Approve", "method": "POST", "path": "/api/x", "show": ["witnessEntryHash"]}));
+        let done = outcome(&a, 200, &json!({"witnessEntryHash": "abc123"}));
+        assert_eq!((done.tone, done.settled), ("ok", true));
+        assert!(done.text.contains("abc123"));
+        let conflict = outcome(&a, 409, &json!({"error": "already decided"}));
+        assert_eq!((conflict.tone, conflict.settled), ("warn", true));
+        assert!(conflict.text.contains("already decided"));
+        let quorum = outcome(&a, 202, &json!({"escalate": "needs a quorum", "have": 1, "need": 2}));
+        assert!(quorum.text.contains("have 1, need 2"), "{}", quorum.text);
+        let refused = outcome(&a, 400, &json!({"error": "reason required"}));
+        assert_eq!((refused.tone, refused.settled), ("bad", false));
+        assert!(outcome(&a, 500, &Value::Null).text.contains("500"));
+    }
+
+    fn sample_screen() -> Value {
+        json!({
+            "vocabulary": 1, "id": "govern.vault", "title": "Vault", "refresh_secs": 10,
+            "blocks": [
+                {"kind": "heading", "text": "Vault"},
+                {"kind": "notice", "severity": "warning", "text": "careful"},
+                {"kind": "key_values", "title": "Facts", "items": [{"key": "a", "value": "1"}]},
+                {"kind": "stats", "items": [{"label": "Entries", "value": "2", "tone": ""}]},
+                {"kind": "choices", "param": "status", "label": "Status", "current": "open",
+                 "options": [{"value": "all", "label": "all (3)"}, {"value": "open", "label": "open (1)"}]},
+                {"kind": "table", "title": "Entries", "empty": "none",
+                 "columns": [{"title": "Name", "weight": 3}, {"title": "Who", "weight": 1}],
+                 "rows": [{"cells": ["github-pat", "anyone"], "tone": "warn", "detail": "exposed",
+                           "actions": [{"label": "Delete", "style": "danger", "method": "DELETE",
+                                        "path": "/api/vault/github-pat", "body": null,
+                                        "fields": [], "confirm": "Delete?"}]}]},
+                {"kind": "table", "title": "Empty one", "empty": "none", "columns": [{"title": "A"}], "rows": []},
+                {"kind": "form", "title": "Add", "help": "adds one",
+                 "action": {"label": "Add", "method": "POST", "path": "/api/vault", "body": {}}},
+                {"kind": "actions", "actions": [{"label": "Ratify all", "method": "POST", "path": "/api/gates/ratify"}]},
+            ],
+        })
+    }
+
+    #[test]
+    fn every_block_kind_becomes_lines_and_every_button_an_operation() {
+        let v = build_view(&sample_screen());
+        let kinds: Vec<&str> = v.lines.iter().map(|l| l.kind).collect();
+        assert_eq!(
+            kinds,
+            ["heading", "notice", "title", "kv", "stats", "choices", "title", "thead", "trow",
+             "title", "empty", "form", "buttons"]
+        );
+        assert_eq!(v.refresh_secs, 10);
+        // The two filter options, the row's Delete, the form's Add, the Ratify all button.
+        assert_eq!(v.ops.len(), 5);
+        let choices = &v.lines[5];
+        assert_eq!(choices.buttons[1].style, "selected");
+        assert_eq!(v.ops[choices.buttons[0].op], Op::Param { name: "status".into(), value: "all".into() });
+        let row = &v.lines[8];
+        assert_eq!(row.cells, ["github-pat", "anyone"]);
+        assert_eq!(row.weights, [0.75f32, 0.25f32]);
+        assert_eq!((row.tone.as_str(), row.sub.as_str()), ("warn", "exposed"));
+        match &v.ops[row.buttons[0].op] {
+            Op::Action(a) => {
+                assert_eq!((a.method.as_str(), a.path.as_str()), ("DELETE", "/api/vault/github-pat"));
+                assert!(a.needs_dialog(), "a confirmation text means a dialog first");
+            }
+            other => panic!("expected an action, got {other:?}"),
+        }
+        assert_eq!(v.lines[10].text, "none");
+    }
+
+    #[test]
+    fn a_block_kind_this_app_does_not_know_is_shown_as_such_never_dropped() {
+        let v = build_view(&json!({
+            "vocabulary": 2, "id": "x", "title": "X",
+            "blocks": [{"kind": "heading", "text": "X"}, {"kind": "chart", "series": []}, {"kind": "paragraph", "text": "after"}],
+        }));
+        let kinds: Vec<&str> = v.lines.iter().map(|l| l.kind).collect();
+        assert_eq!(kinds, ["notice", "heading", "notice", "paragraph"]);
+        assert!(v.lines[0].text.contains("newer format"), "{}", v.lines[0].text);
+        assert!(v.lines[2].text.contains("chart") && v.lines[2].text.contains("cannot draw"));
+        assert_eq!(v.lines[2].tone, "warn");
+    }
+
+    #[test]
+    fn a_ragged_row_still_lines_up_with_its_header() {
+        let v = build_view(&json!({"vocabulary": 1, "blocks": [{"kind": "table", "title": "",
+            "columns": [{"title": "A"}, {"title": "B"}, {"title": "C"}],
+            "rows": [{"cells": ["only one"]}, {"cells": ["1", "2", "3", "4"]}]}]}));
+        assert!(v.lines.iter().filter(|l| l.kind == "trow").all(|l| l.cells.len() == 3 && l.weights.len() == 3));
+    }
+
+    #[test]
+    fn screen_paths_carry_filters_encoded() {
+        let mut p = HashMap::new();
+        assert_eq!(screen_path("govern.ledger", &p), "/api/screens/govern.ledger");
+        p.insert("status".to_string(), "open".to_string());
+        p.insert("range".to_string(), "last week".to_string());
+        assert_eq!(screen_path("govern.ledger", &p), "/api/screens/govern.ledger?range=last%20week&status=open");
+    }
+}

@@ -1,0 +1,863 @@
+//! The window: wiring between `ui/app.slint`, the sign-in code and the daemon.
+//!
+//! Threads: the window runs on the main thread. Everything that talks to the daemon or
+//! unlocks the vault runs on a small tokio runtime, and hands its result back to the window
+//! with `upgrade_in_event_loop`. Nothing here knows any particular screen: it fetches the
+//! daemon's descriptions, hands them to `describe`, and shows the lines that come back.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use reqwest::Method;
+use serde_json::Value;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+
+use crate::describe::{self, ActionSpec, FieldInput, FieldKind, Manifest, Op, View};
+use crate::{daemon, handshake, session, AppState};
+
+slint::include_modules!();
+
+/// How often the list of screens (and what is waiting on the operator) is re-read.
+const MANIFEST_REFRESH: Duration = Duration::from_secs(10);
+
+/// An action whose dialog is open.
+struct Dialog {
+    action: ActionSpec,
+    inputs: Vec<FieldInput>,
+    sending: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    signed_in: bool,
+    manifest: Manifest,
+    /// The screen being shown.
+    current: String,
+    /// Filters chosen per screen, kept while the app runs.
+    params: HashMap<String, HashMap<String, String>>,
+    /// What the buttons of the shown screen do, by the number the window sends back.
+    ops: Vec<Op>,
+    /// The last description drawn, as text, so an unchanged screen is not redrawn.
+    drawn: String,
+    /// Bumped on every fetch; an answer to an older fetch is dropped.
+    seq: u64,
+    fetching: bool,
+    refresh_every: Duration,
+    next_screen_refresh: Option<Instant>,
+    next_manifest_refresh: Option<Instant>,
+    dialog: Option<Dialog>,
+}
+
+struct Core {
+    state: Arc<AppState>,
+    /// The runtime itself is owned by `run`, which shuts it down after the window closes.
+    rt: tokio::runtime::Handle,
+    ui: slint::Weak<AppWindow>,
+    options: Options,
+    inner: Mutex<Inner>,
+}
+
+fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
+}
+
+fn shared(text: &str) -> SharedString {
+    SharedString::from(text)
+}
+
+fn line_item(l: &describe::Line) -> LineItem {
+    LineItem {
+        kind: shared(l.kind),
+        text: shared(&l.text),
+        sub: shared(&l.sub),
+        tone: shared(&l.tone),
+        cells: model(l.cells.iter().map(|c| shared(c)).collect()),
+        weights: model(l.weights.clone()),
+        buttons: model(
+            l.buttons
+                .iter()
+                .map(|b| BtnItem { label: shared(&b.label), style: shared(&b.style), op: b.op as i32 })
+                .collect(),
+        ),
+        stats: model(
+            l.stats
+                .iter()
+                .map(|s| StatItem { label: shared(&s.label), value: shared(&s.value), tone: shared(&s.tone) })
+                .collect(),
+        ),
+    }
+}
+
+/// The navigation list: screens in the daemon's order, with a header line where the group
+/// changes.
+fn nav_items(manifest: &Manifest, current: &str) -> Vec<NavItem> {
+    let mut out = Vec::new();
+    let mut group = String::new();
+    for s in &manifest.screens {
+        if s.group != group {
+            group = s.group.clone();
+            if !group.is_empty() {
+                out.push(NavItem {
+                    screen: SharedString::default(),
+                    title: shared(&group.to_uppercase()),
+                    header: true,
+                    selected: false,
+                    indent: false,
+                });
+            }
+        }
+        out.push(NavItem {
+            screen: shared(&s.id),
+            title: shared(&s.title),
+            header: false,
+            selected: s.id == current,
+            indent: !s.group.is_empty(),
+        });
+    }
+    out
+}
+
+fn field_item(f: &describe::FieldSpec, input: &FieldInput) -> FieldItem {
+    let kind = match f.kind {
+        FieldKind::Bool => "bool",
+        FieldKind::Select => "select",
+        FieldKind::Secret => "secret",
+        // Numbers and lists are typed as text and checked when the action is sent. An
+        // unknown type is drawn as text too, and refused at send with a plain message.
+        _ => "text",
+    };
+    let mut help = f.help.clone();
+    if let FieldKind::Unknown(t) = &f.kind {
+        help = format!("This app cannot draw an input of type \"{t}\"; the action will be refused.");
+    }
+    FieldItem {
+        label: shared(&f.label),
+        help: shared(&help),
+        kind: shared(kind),
+        text: match input {
+            FieldInput::Text(t) => shared(t),
+            _ => SharedString::default(),
+        },
+        checked: matches!(input, FieldInput::Bool(true)),
+        options: model(f.options.iter().map(|(_, label)| shared(label)).collect()),
+        index: match input {
+            FieldInput::Choice(i) => *i as i32,
+            _ => 0,
+        },
+        required: f.required,
+    }
+}
+
+fn handshake_tone(h: &handshake::Handshake) -> &'static str {
+    match h.state {
+        handshake::CompatState::Compatible => "ok",
+        handshake::CompatState::Skew => "warn",
+        _ => "bad",
+    }
+}
+
+impl Core {
+    /// Run `f` on the window's thread with the window, if it still exists.
+    fn on_ui(&self, f: impl FnOnce(AppWindow) + Send + 'static) {
+        let _ = self.ui.upgrade_in_event_loop(f);
+    }
+
+    fn log(&self, text: &str) {
+        if self.options.log {
+            eprintln!("hestia-app-slint: {text}");
+        }
+    }
+
+    fn status(&self, tone: &'static str, text: String) {
+        self.log(&format!("status ({tone}): {text}"));
+        self.on_ui(move |ui| {
+            ui.set_status_tone(shared(tone));
+            ui.set_status_text(shared(&text));
+        });
+    }
+
+    // ---- connect and sign in -----------------------------------------------------------
+
+    fn connect(self: &Arc<Self>, raw: String) {
+        let url = match session::normalize_url(&raw) {
+            Ok(url) => url,
+            Err(e) => {
+                self.on_ui(move |ui| {
+                    ui.set_connection_tone(shared("bad"));
+                    ui.set_connection_text(shared(&e));
+                });
+                return;
+            }
+        };
+        let shown = url.clone();
+        self.on_ui(move |ui| {
+            ui.set_daemon_url(shared(&shown));
+            ui.set_connection_tone(shared(""));
+            ui.set_connection_text(shared("checking…"));
+        });
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let h = session::connect(&core.state, &url).await;
+            session::save_daemon_url(&url);
+            let tone = handshake_tone(&h);
+            let text = format!("{url}: {}", h.message);
+            core.on_ui(move |ui| {
+                ui.set_connection_tone(shared(tone));
+                ui.set_connection_text(shared(&text));
+            });
+        });
+    }
+
+    /// Sign in to the address in the address box (which may have been edited since the last
+    /// check) with the typed passphrase.
+    fn sign_in(self: &Arc<Self>, raw_url: String, passphrase: String) {
+        let url = match session::normalize_url(&raw_url) {
+            Ok(url) => url,
+            Err(e) => {
+                self.on_ui(move |ui| ui.set_login_error(shared(&e)));
+                return;
+            }
+        };
+        self.on_ui(|ui| {
+            ui.set_busy(true);
+            ui.set_login_error(SharedString::default());
+        });
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            // A changed address is a new selection: its version is checked before sign-in.
+            if core.state.daemon_url() != url {
+                core.state.set_daemon_url(&url);
+            }
+            session::save_daemon_url(&url);
+            match session::sign_in(&core.state, passphrase).await {
+                Ok(who) => {
+                    core.log(&format!("signed in as {who}"));
+                    {
+                        let mut inner = core.inner.lock().unwrap();
+                        *inner = Inner {
+                            signed_in: true,
+                            current: core.options.screen.clone().unwrap_or_default(),
+                            ..Inner::default()
+                        };
+                    }
+                    core.on_ui(move |ui| {
+                        ui.set_busy(false);
+                        ui.set_identity(shared(&who));
+                        ui.set_status_text(SharedString::default());
+                        ui.set_screen_title(SharedString::default());
+                        ui.set_lines(model(Vec::new()));
+                        ui.set_nav(model(Vec::new()));
+                        ui.set_attention(model(Vec::new()));
+                        ui.set_signed_in(true);
+                    });
+                    core.load_manifest().await;
+                }
+                Err(e) => {
+                    core.log(&format!("sign-in failed: {e}"));
+                    core.on_ui(move |ui| {
+                        ui.set_busy(false);
+                        ui.set_login_error(shared(&e));
+                    })
+                }
+            }
+        });
+    }
+
+    /// Forget the session and the unlocked vault, and go back to the sign-in view.
+    fn sign_out(&self, why: Option<String>) {
+        session::sign_out(&self.state);
+        *self.inner.lock().unwrap() = Inner::default();
+        let vault = vault_text();
+        self.on_ui(move |ui| {
+            ui.set_signed_in(false);
+            ui.set_dialog_open(false);
+            ui.set_identity(SharedString::default());
+            ui.set_lines(model(Vec::new()));
+            ui.set_nav(model(Vec::new()));
+            ui.set_attention(model(Vec::new()));
+            ui.set_vault_text(shared(&vault));
+            ui.set_login_error(shared(&why.unwrap_or_default()));
+        });
+    }
+
+    // ---- the daemon's descriptions -----------------------------------------------------
+
+    /// Read the list of screens, then the current screen.
+    async fn load_manifest(self: &Arc<Self>) {
+        let answer = daemon::request_status(&self.state, Method::GET, "/api/screens", None).await;
+        let manifest = match answer {
+            Ok((status, v)) if status.is_success() => describe::parse_manifest(&v),
+            Ok((status, _)) if status == reqwest::StatusCode::NOT_FOUND => {
+                self.status(
+                    "bad",
+                    "This daemon does not describe its screens: it is older than this app. \
+                     Update the daemon, or use its web dashboard."
+                        .to_string(),
+                );
+                return;
+            }
+            Ok((status, v)) => {
+                let said = v.get("error").and_then(Value::as_str).unwrap_or_default().to_string();
+                self.status("bad", format!("The daemon refused the list of screens ({status}). {said}"));
+                return;
+            }
+            Err(e) => {
+                self.failed(e);
+                return;
+            }
+        };
+        let (nav, attention, need_screen) = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.signed_in {
+                return;
+            }
+            inner.next_manifest_refresh = Some(Instant::now() + MANIFEST_REFRESH);
+            let known = manifest.screens.iter().any(|s| s.id == inner.current);
+            let need_screen = !known || inner.drawn.is_empty();
+            if !known {
+                inner.current = manifest.screens.first().map(|s| s.id.clone()).unwrap_or_default();
+            }
+            inner.manifest = manifest;
+            (
+                nav_items(&inner.manifest, &inner.current),
+                inner.manifest.attention.clone(),
+                need_screen,
+            )
+        };
+        self.on_ui(move |ui| {
+            ui.set_nav(model(nav));
+            ui.set_attention(model(
+                attention
+                    .iter()
+                    .map(|a| AttnItem {
+                        text: shared(&a.text),
+                        tone: shared(if a.severity == "error" { "bad" } else { "warn" }),
+                    })
+                    .collect(),
+            ));
+        });
+        if need_screen {
+            self.load_screen(true).await;
+        }
+    }
+
+    /// Read and draw the current screen. `reset` scrolls back to the top (a different
+    /// screen or filter); a timed refresh keeps the place.
+    async fn load_screen(self: &Arc<Self>, reset: bool) {
+        let (seq, id, path) = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.signed_in || inner.current.is_empty() {
+                return;
+            }
+            inner.seq += 1;
+            inner.fetching = true;
+            let params = inner.params.get(&inner.current).cloned().unwrap_or_default();
+            (inner.seq, inner.current.clone(), describe::screen_path(&inner.current, &params))
+        };
+        self.on_ui(|ui| ui.set_loading(true));
+        let answer = daemon::request_status(&self.state, Method::GET, &path, None).await;
+
+        let mut inner = self.inner.lock().unwrap();
+        if inner.seq != seq || inner.current != id || !inner.signed_in {
+            // The operator moved on while this was in flight; a newer read is on its way.
+            return;
+        }
+        inner.fetching = false;
+        match answer {
+            Ok((status, v)) if status.is_success() => {
+                let view: View = describe::build_view(&v);
+                inner.refresh_every = Duration::from_secs(view.refresh_secs);
+                inner.next_screen_refresh = Some(Instant::now() + inner.refresh_every);
+                let text = v.to_string();
+                let unchanged = !reset && text == inner.drawn;
+                inner.drawn = text;
+                inner.ops = view.ops;
+                drop(inner);
+                let title = view.title;
+                let lines = view.lines;
+                self.log(&format!("drew screen {id}: {} lines", lines.len()));
+                self.on_ui(move |ui| {
+                    ui.set_loading(false);
+                    ui.set_updated_text(shared("up to date"));
+                    ui.set_screen_title(shared(&title));
+                    if unchanged {
+                        return;
+                    }
+                    let items: Vec<LineItem> = lines.iter().map(line_item).collect();
+                    // Refill the existing list in place on a refresh, so the operator's
+                    // place in a long screen is kept; start a new list on a new screen.
+                    let existing = ui.get_lines();
+                    match existing.as_any().downcast_ref::<VecModel<LineItem>>() {
+                        Some(list) if !reset => list.set_vec(items),
+                        _ => ui.set_lines(model(items)),
+                    }
+                });
+            }
+            Ok((status, v)) => {
+                inner.next_screen_refresh = Some(Instant::now() + Duration::from_secs(15));
+                drop(inner);
+                let said = v.get("error").and_then(Value::as_str).unwrap_or_default().to_string();
+                self.on_ui(|ui| ui.set_loading(false));
+                self.status("bad", format!("The daemon refused this screen ({status}). {said}"));
+            }
+            Err(e) => {
+                inner.next_screen_refresh = Some(Instant::now() + Duration::from_secs(15));
+                drop(inner);
+                self.on_ui(|ui| ui.set_loading(false));
+                self.failed(e);
+            }
+        }
+    }
+
+    /// A request could not be made at all. If the session is gone, say so on the sign-in
+    /// view; otherwise show the reason and keep what is on screen.
+    fn failed(&self, why: String) {
+        if self.state.operator_vault().is_none() {
+            self.sign_out(Some(why));
+        } else {
+            self.status("bad", why);
+        }
+    }
+
+    fn select_screen(self: &Arc<Self>, id: String, params: Option<HashMap<String, String>>) {
+        let nav = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.manifest.screens.iter().any(|s| s.id == id) {
+                return;
+            }
+            if let Some(p) = params {
+                inner.params.insert(id.clone(), p);
+            }
+            inner.current = id;
+            inner.ops.clear();
+            inner.drawn.clear();
+            nav_items(&inner.manifest, &inner.current)
+        };
+        self.on_ui(move |ui| {
+            ui.set_nav(model(nav));
+            ui.set_lines(model(Vec::new()));
+            ui.set_screen_title(SharedString::default());
+        });
+        let core = Arc::clone(self);
+        self.rt.spawn(async move { core.load_screen(true).await });
+    }
+
+    fn refresh(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            core.load_manifest().await;
+            core.load_screen(false).await;
+        });
+    }
+
+    /// Called every second on the window's thread: re-read what is due. Nothing is re-read
+    /// while a dialog is open, so the screen does not change under the operator's hands.
+    fn tick(self: &Arc<Self>) {
+        let now = Instant::now();
+        let (manifest_due, screen_due) = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.signed_in || inner.dialog.is_some() || inner.fetching {
+                return;
+            }
+            let manifest_due = inner.next_manifest_refresh.is_some_and(|t| now >= t);
+            let screen_due = inner.next_screen_refresh.is_some_and(|t| now >= t);
+            // Push the deadlines out now, so a slow daemon is not asked twice.
+            if manifest_due {
+                inner.next_manifest_refresh = Some(now + MANIFEST_REFRESH);
+            }
+            if screen_due {
+                inner.next_screen_refresh = Some(now + inner.refresh_every.max(Duration::from_secs(2)));
+            }
+            (manifest_due, screen_due)
+        };
+        if !manifest_due && !screen_due {
+            return;
+        }
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            if manifest_due {
+                core.load_manifest().await;
+            }
+            if screen_due {
+                core.load_screen(false).await;
+            }
+        });
+    }
+
+    // ---- actions -----------------------------------------------------------------------
+
+    /// A button was pressed.
+    fn run_op(self: &Arc<Self>, index: i32) {
+        let op = {
+            let inner = self.inner.lock().unwrap();
+            usize::try_from(index).ok().and_then(|i| inner.ops.get(i).cloned())
+        };
+        match op {
+            None => {}
+            Some(Op::Param { name, value }) => {
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    let current = inner.current.clone();
+                    inner.params.entry(current).or_default().insert(name, value);
+                    inner.drawn.clear();
+                }
+                let core = Arc::clone(self);
+                self.rt.spawn(async move { core.load_screen(true).await });
+            }
+            Some(Op::Action(action)) => {
+                if let Err(e) = describe::check_request(&action) {
+                    self.status("bad", e);
+                    return;
+                }
+                if !action.needs_dialog() {
+                    self.send(action, Value::Null);
+                    return;
+                }
+                let inputs: Vec<FieldInput> = action.fields.iter().map(describe::initial_input).collect();
+                let fields: Vec<(describe::FieldSpec, FieldInput)> =
+                    action.fields.iter().cloned().zip(inputs.iter().cloned()).collect();
+                let title = action.label.clone();
+                let confirm = action.confirm.clone();
+                let style = if action.style == "danger" { "danger" } else { "primary" };
+                self.inner.lock().unwrap().dialog = Some(Dialog { action, inputs, sending: false });
+                self.on_ui(move |ui| {
+                    ui.set_dialog_title(shared(&title));
+                    ui.set_dialog_confirm(shared(&confirm));
+                    ui.set_dialog_fields(model(fields.iter().map(|(f, i)| field_item(f, i)).collect()));
+                    ui.set_dialog_error(SharedString::default());
+                    ui.set_dialog_ok(shared(&title));
+                    ui.set_dialog_style(shared(style));
+                    ui.set_dialog_busy(false);
+                    ui.set_dialog_open(true);
+                });
+            }
+        }
+    }
+
+    fn dialog_input(&self, index: i32, input: FieldInput) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(d) = inner.dialog.as_mut() {
+            if let Some(slot) = usize::try_from(index).ok().and_then(|i| d.inputs.get_mut(i)) {
+                *slot = input;
+            }
+        }
+    }
+
+    fn dialog_cancel(&self) {
+        self.inner.lock().unwrap().dialog = None;
+        self.on_ui(|ui| ui.set_dialog_open(false));
+    }
+
+    /// The dialog's send button: check what was typed, fill the body, send.
+    fn dialog_ok(self: &Arc<Self>) {
+        let prepared = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(d) = inner.dialog.as_mut() else { return };
+            if d.sending {
+                return;
+            }
+            let body = describe::collect_values(&d.action, &d.inputs)
+                .and_then(|values| describe::fill_body(&d.action.body, &values));
+            if body.is_ok() {
+                d.sending = true;
+            }
+            body.map(|b| (d.action.clone(), b))
+        };
+        match prepared {
+            Err(e) => self.on_ui(move |ui| ui.set_dialog_error(shared(&e))),
+            Ok((action, body)) => {
+                self.on_ui(|ui| {
+                    ui.set_dialog_error(SharedString::default());
+                    ui.set_dialog_busy(true);
+                });
+                self.send(action, body);
+            }
+        }
+    }
+
+    /// Send one action to the route the daemon named, and report what the daemon said.
+    fn send(self: &Arc<Self>, action: ActionSpec, body: Value) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let method = Method::from_bytes(action.method.as_bytes()).unwrap_or(Method::POST);
+            let body = if body.is_null() { None } else { Some(body) };
+            let answer = daemon::request_status(&core.state, method, &action.path, body).await;
+            let outcome = match answer {
+                Ok((status, v)) => describe::outcome(&action, status.as_u16(), &v),
+                Err(e) => describe::Outcome {
+                    tone: "bad",
+                    text: format!("{}: not sent. {e}", action.label),
+                    settled: false,
+                },
+            };
+            let dialog_open = {
+                let mut inner = core.inner.lock().unwrap();
+                if outcome.settled {
+                    inner.dialog = None;
+                } else if let Some(d) = inner.dialog.as_mut() {
+                    d.sending = false;
+                }
+                inner.dialog.is_some()
+            };
+            let (tone, text) = (outcome.tone, outcome.text);
+            core.on_ui(move |ui| {
+                ui.set_dialog_busy(false);
+                if dialog_open {
+                    // Refused: keep the dialog and what was typed, and say why right there.
+                    ui.set_dialog_error(shared(&text));
+                } else {
+                    ui.set_dialog_open(false);
+                    ui.set_status_tone(shared(tone));
+                    ui.set_status_text(shared(&text));
+                }
+            });
+            // Re-read rather than patch: the daemon is the only source of what is true now.
+            core.load_manifest().await;
+            core.load_screen(false).await;
+        });
+    }
+
+    fn attention(self: &Arc<Self>, index: i32) {
+        let target = {
+            let inner = self.inner.lock().unwrap();
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| inner.manifest.attention.get(i).cloned())
+        };
+        if let Some(a) = target {
+            self.select_screen(a.screen, Some(a.params));
+        }
+    }
+}
+
+fn vault_text() -> String {
+    let v = session::vault_status();
+    if v.exists {
+        format!("Vault: {}", v.path)
+    } else if v.import_available {
+        format!(
+            "No vault yet at {}. The daemon's operator credential on this machine will be \
+             imported into a new vault, protected by the passphrase you enter now.",
+            v.path
+        )
+    } else {
+        format!(
+            "No vault at {}. Create one with the Hestia desktop app, or set HESTIA_APP_VAULT \
+             to an existing vault file.",
+            v.path
+        )
+    }
+}
+
+/// What the command line and environment asked for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Options {
+    /// `--daemon <url>` or `HESTIA_APP_DAEMON`: the daemon address, instead of the remembered one.
+    pub daemon: Option<String>,
+    /// `--screen <id>`: the screen to open after sign-in, instead of the first.
+    pub screen: Option<String>,
+    /// `HESTIA_APP_LOG=1`: one line on stderr per sign-in and per screen drawn. Never a secret.
+    pub log: bool,
+}
+
+pub const USAGE: &str = "\
+hestia-app-slint: the Hestia app without a web engine
+
+Usage: hestia-app-slint [--daemon <url>] [--screen <id>]
+
+  --daemon <url>   daemon address (default: the last one used, else http://127.0.0.1:7711)
+  --screen <id>    screen to open after sign-in (for example govern.ledger)
+  --version        print the version
+  --help           print this text
+
+Environment:
+  HESTIA_APP_DAEMON   same as --daemon
+  HESTIA_APP_VAULT    identity vault file (default: the Hestia desktop app's vault)
+  HESTIA_APP_LOG=1    log sign-in and screen reads to stderr
+";
+
+/// Read the command line. `Err` carries text to print: the usage, the version, or what was
+/// wrong.
+pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
+    let mut options = Options::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--daemon" => options.daemon = Some(args.next().ok_or("--daemon needs an address")?),
+            "--screen" => options.screen = Some(args.next().ok_or("--screen needs a screen id")?),
+            "--version" | "-V" => return Err(format!("hestia-app-slint {}", handshake::APP_VERSION)),
+            "--help" | "-h" => return Err(USAGE.to_string()),
+            other => return Err(format!("unknown argument: {other}\n\n{USAGE}")),
+        }
+    }
+    Ok(options)
+}
+
+/// Open the window and run until it is closed.
+pub fn run(mut options: Options) -> Result<(), String> {
+    if options.daemon.is_none() {
+        options.daemon = std::env::var("HESTIA_APP_DAEMON").ok().filter(|u| !u.is_empty());
+    }
+    options.log = std::env::var("HESTIA_APP_LOG").is_ok_and(|v| !v.is_empty() && v != "0");
+
+    // The software renderer is the only one compiled in; select it by name so a stray
+    // SLINT_BACKEND in the environment cannot ask for one that is not there.
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select()
+        .map_err(|e| format!("cannot start the window system: {e}"))?;
+
+    let ui = AppWindow::new().map_err(|e| format!("cannot create the window: {e}"))?;
+    // One worker is plenty: the app makes a handful of small requests.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the network runtime: {e}"))?;
+
+    let state = Arc::new(AppState::new());
+    let url = options
+        .daemon
+        .clone()
+        .or_else(session::load_daemon_url)
+        .unwrap_or_else(|| crate::state::DEFAULT_DAEMON_URL.to_string());
+
+    ui.set_app_version(shared(handshake::APP_VERSION));
+    ui.set_daemon_url(shared(&url));
+    ui.set_vault_text(shared(&vault_text()));
+
+    let core = Arc::new(Core {
+        state,
+        rt: rt.handle().clone(),
+        ui: ui.as_weak(),
+        options,
+        inner: Mutex::new(Inner::default()),
+    });
+
+    let logic = ui.global::<Logic>();
+    {
+        let core = Arc::clone(&core);
+        logic.on_connect(move |url| core.connect(url.to_string()));
+    }
+    {
+        let core = Arc::clone(&core);
+        let weak = ui.as_weak();
+        logic.on_sign_in(move |passphrase| {
+            let url = weak.upgrade().map(|ui| ui.get_daemon_url().to_string()).unwrap_or_default();
+            core.sign_in(url, passphrase.to_string());
+        });
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_sign_out(move || core.sign_out(None));
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_select_screen(move |id| core.select_screen(id.to_string(), None));
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_run_op(move |index| core.run_op(index));
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_refresh(move || core.refresh());
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_attention(move |index| core.attention(index));
+    }
+    {
+        let weak = ui.as_weak();
+        logic.on_dismiss_status(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_status_text(SharedString::default());
+            }
+        });
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_dialog_text(move |index, text| core.dialog_input(index, FieldInput::Text(text.to_string())));
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_dialog_bool(move |index, on| core.dialog_input(index, FieldInput::Bool(on)));
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_dialog_select(move |index, choice| {
+            core.dialog_input(index, FieldInput::Choice(usize::try_from(choice).unwrap_or(0)))
+        });
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_dialog_ok(move || core.dialog_ok());
+    }
+    {
+        let core = Arc::clone(&core);
+        logic.on_dialog_cancel(move || core.dialog_cancel());
+    }
+
+    // Check the remembered daemon straight away, so the sign-in view opens with an answer.
+    core.connect(url);
+
+    let timer = slint::Timer::default();
+    {
+        let core = Arc::clone(&core);
+        timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || core.tick());
+    }
+
+    let result = ui.run();
+    // Requests still in flight are abandoned: the window is gone and nobody would read them.
+    rt.shutdown_background();
+    result.map_err(|e| format!("the window stopped with an error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Only what can run without a display: the window itself is exercised by the workflow's
+    //! live job, which signs in to a real daemon under a virtual display.
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Options, String> {
+        parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn the_command_line_names_a_daemon_and_a_screen() {
+        assert_eq!(args(&[]).unwrap(), Options::default());
+        let o = args(&["--daemon", "http://box:7711", "--screen", "govern.ledger"]).unwrap();
+        assert_eq!(o.daemon.as_deref(), Some("http://box:7711"));
+        assert_eq!(o.screen.as_deref(), Some("govern.ledger"));
+        assert!(args(&["--daemon"]).unwrap_err().contains("needs an address"));
+        assert!(args(&["--frobnicate"]).unwrap_err().contains("unknown argument"));
+        assert!(args(&["--version"]).unwrap_err().starts_with("hestia-app-slint "));
+    }
+
+    #[test]
+    fn navigation_groups_screens_under_a_header_and_marks_the_current_one() {
+        let manifest = describe::parse_manifest(&serde_json::json!({
+            "vocabulary": 1,
+            "screens": [
+                {"id": "agents", "title": "Agents", "group": "", "order": 10},
+                {"id": "govern.ledger", "title": "Ledger", "group": "Govern", "order": 40},
+                {"id": "govern.vault", "title": "Vault", "group": "Govern", "order": 90},
+            ],
+        }));
+        let nav = nav_items(&manifest, "govern.vault");
+        let shape: Vec<(String, bool, bool)> =
+            nav.iter().map(|n| (n.title.to_string(), n.header, n.selected)).collect();
+        assert_eq!(
+            shape,
+            [
+                ("Agents".to_string(), false, false),
+                ("GOVERN".to_string(), true, false),
+                ("Ledger".to_string(), false, false),
+                ("Vault".to_string(), false, true),
+            ]
+        );
+    }
+}
