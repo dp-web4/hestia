@@ -77,7 +77,9 @@ works when the daemon has gone away and the page is an error.
   it, and that enrolment step is not designed.
 - **A raw chain browser.** The app's old Chain page went with the other pages; the dashboard
   has the governance ledger but no raw chain view.
-- **Android** builds from the same code but this arrangement has not been tried there.
+- **Android** shares the code, but this arrangement has not been built or tried there since
+  the change (no pull-request build exists for Android). **macOS** is built by the release
+  workflow and not driven by any test.
 - Links in the dashboard that open another site (the GitHub link) do nothing in the app.
 
 ## Layout
@@ -107,5 +109,9 @@ cd src-tauri && cargo test    # vault, sign-in, bridge rules, access control
 ```
 
 CI: `ci.yml` runs the tests, including the sign-in and the bridge against a daemon built from
-the same commit; `app-linux.yml` builds the x86_64 and arm64 Linux bundles for each pull request
-that touches the app and uploads them as artifacts; `release.yml` builds the released bundles.
+the same commit. `app-linux.yml` builds the x86_64 and arm64 Linux bundles for each pull request
+that touches the app, uploads them as artifacts, and then drives the built app in a real window
+against a daemon from the same commit (`tools/app_shell_e2e.py`, through WebDriver): connect,
+unlock, the dashboard goes live signed in by the app, the dashboard page is refused every app
+command except its two, sign out. Its screenshots are uploaded too. `release.yml` builds the
+released bundles.

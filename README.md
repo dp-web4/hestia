@@ -66,8 +66,9 @@ with no browser to run. You choose the daemon, unlock an encrypted identity vaul
 passphrase, and the window shows the same dashboard the daemon serves, signed in from the vault
 (the key never reaches the page). See [app/README.md](app/README.md). Releases carry the app for
 Linux x86_64, macOS arm64 and Android; Linux arm64 bundles are built per pull request as workflow
-artifacts, not yet released. The app in this shape has not been exercised on a real desktop yet.
-The CLI and the web dashboard in a browser are the currently exercised surfaces:
+artifacts, not yet released. CI drives the built app end to end in a real window on both Linux
+architectures; nobody has used it by hand on a real desktop yet. The CLI and the web dashboard in
+a browser are the currently exercised surfaces:
 
 - `hestia init` → encrypted vault + Web4 LCT identity on your machine
 - `hestia vault add` → store API keys, tokens, secrets (ChaCha20-Poly1305 + Argon2id)
@@ -207,7 +208,7 @@ uptime.
 
 | Component | Status | What is untested |
 |-----------|--------|------------------|
-| **Cross-platform app (Tauri 2)** | Plumbed | A window onto the daemon's dashboard, with its own identity vault and sign-in (#1833). CI runs its sign-in and its dashboard bridge against a daemon built from the same commit, checks who may call the bridge, and starts the built app without a display. **Nobody has used the window on a real desktop yet**, and on Android it is unverified. In practice the web dashboard in a browser is what gets used. |
+| **Cross-platform app (Tauri 2)** | Plumbed | A window onto the daemon's dashboard, with its own identity vault and sign-in (#1833). CI runs its sign-in and its dashboard bridge against a daemon built from the same commit, checks who may call the bridge, and drives the built app in a real window on Linux x86_64 and arm64 (connect, unlock, dashboard live, sign out). **Nobody has used it by hand on a real desktop yet**, macOS is built but not driven, and on Android it is unverified. In practice the web dashboard in a browser is what gets used. |
 | **Device constellation** | Plumbed | 1,183 lines, 21 unit tests, wired into the hub handshake as multi-device proof. **Zero constellation events in the live chain window** — the path has never been driven on a real second device. |
 | **Credential issuance (OID4VCI / SD-JWT-VC)** | Plumbed | Endpoints exist and are gated; no wallet has completed a round trip here. |
 | **Member↔member sealed channels + durable inbox** | Plumbed | Exercised in tests and in fleet mesh traffic; not under adversarial or multi-hub conditions. |

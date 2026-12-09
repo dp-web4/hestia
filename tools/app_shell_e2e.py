@@ -197,10 +197,13 @@ def main() -> int:
         wait.until(lambda d: not d.current_url.startswith(daemon))
         wait.until(lambda d: d.find_elements(By.CSS_SELECTOR, 'input[type="password"]'))
         say(f"sign out returned the window to the app's page, locked: {driver.current_url}")
+        # The window refuses this navigation, so the page never "finishes loading": without a
+        # short limit WebDriver waits out its five-minute default before giving up.
+        driver.set_page_load_timeout(15)
         try:
             driver.get(daemon + "/")
         except Exception as e:
-            print(f"   (navigating to the dashboard while locked raised: {str(e)[:100]})")
+            print(f"   (navigating to the dashboard while locked did not load: {type(e).__name__})")
         time.sleep(2)
         assert not driver.current_url.startswith(daemon), (
             f"the dashboard was reachable after sign-out: {driver.current_url}")

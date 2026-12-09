@@ -209,6 +209,7 @@ jobs:
       # The app imports the operator key from ~/.hestia/operator.key on first use, so the run
       # gets a throwaway HOME holding a copy of the isolated daemon's key.
       - name: Drive the built app against that daemon (real window, WebDriver)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           out="$GITHUB_WORKSPACE/e2e-out"; mkdir -p "$out"
