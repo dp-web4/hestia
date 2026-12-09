@@ -85,8 +85,8 @@ pub(super) fn pick(name: &str, key: &str) -> Value {
 // Govern: policy, custom rules
 // ---------------------------------------------------------------------------------------
 
-/// The dashboard's "add a rule" form, as three forms: one per thing a rule can match. The
-/// rule id is derived from the name (`custom-<slug>`), as the dashboard derives it.
+/// The dashboard's "add a rule" form. The rule id is derived from the name
+/// (`custom-<slug>`), as the dashboard derives it.
 pub(super) fn custom_rule_forms(policy: &Value) -> Vec<Value> {
     let decisions: Vec<String> = list(policy, "decisions")
         .iter()
@@ -98,52 +98,44 @@ pub(super) fn custom_rule_forms(policy: &Value) -> Vec<Value> {
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
-    let rule_form = |title: &str, help: &str, key: &str, value_field: Value| {
-        let mut matches = serde_json::Map::new();
-        matches.insert(key.to_string(), json!([input("value")]));
-        form(
-            title,
-            help,
-            action(
-                "Add rule",
-                "normal",
-                "PUT",
-                "/api/policy/rule".into(),
-                json!({
-                    "id": {"$field": "name", "as": "slug", "prefix": "custom-"},
-                    "name": input("name"),
-                    "priority": 50,
-                    "decision": input("decision"),
-                    "match": matches,
-                }),
-            )
-            .fields(vec![
-                field("name", "Rule name", "text", true, "Its id becomes custom-<name>."),
-                value_field,
-                field("decision", "Decision", "select", true, "").option_values(decisions.clone()),
-            ]),
+    // One form, as on the dashboard: what the rule matches is a choice, and the choice
+    // decides the shape of `match` (the option's value is that piece of the body, filled
+    // from the "value" field).
+    let mut kind = field("kind", "Matches", "select", true, "");
+    kind["options"] = json!([
+        {"value": {"categories": [input("value")]}, "label": "a category"},
+        {"value": {"tools": [input("value")]}, "label": "a tool"},
+        {"value": {"command_patterns": [input("value")]}, "label": "a command pattern"},
+    ]);
+    vec![form(
+        "Add a custom rule",
+        "A rule of your own, for every member, on top of the preset's.",
+        action(
+            "Add rule",
+            "normal",
+            "PUT",
+            "/api/policy/rule".into(),
+            json!({
+                "id": {"$field": "name", "as": "slug", "prefix": "custom-"},
+                "name": input("name"),
+                "priority": 50,
+                "decision": input("decision"),
+                "match": {"$field": "kind", "nested": true},
+            }),
         )
-    };
-    vec![
-        rule_form(
-            "Add a rule for a tool",
-            "A custom rule that applies to one tool, for every member.",
-            "tools",
-            field("value", "Tool", "text", true, "The tool's name, for example Bash."),
-        ),
-        rule_form(
-            "Add a rule for a category",
-            "A custom rule that applies to one category of tools, for every member.",
-            "categories",
-            field("value", "Category", "select", true, "").option_values(categories),
-        ),
-        rule_form(
-            "Add a rule for a command",
-            "A custom rule that applies to commands matching a pattern, for every member.",
-            "command_patterns",
-            field("value", "Command pattern", "text", true, ""),
-        ),
-    ]
+        .fields(vec![
+            field("name", "Rule name", "text", true, "Its id becomes custom-<name>."),
+            kind,
+            field(
+                "value",
+                "Value",
+                "text",
+                true,
+                &format!("A tool's name, a command pattern, or one of the categories: {}.", categories.join(", ")),
+            ),
+            field("decision", "Decision", "select", true, "").option_values(decisions),
+        ]),
+    )]
 }
 
 // ---------------------------------------------------------------------------------------
@@ -167,15 +159,23 @@ pub(super) fn seat_edit_action(member: &str, configured: bool) -> Value {
     )
     .fields(vec![
         field("env", "Settings", "map", false, "One KEY=VALUE per line. Saving replaces the whole set."),
-        field("note", "Note", "text", false, "Why this config is what it is."),
+        field("note", "Note", "text", false, "Why this config is what it is. A new note is required to change a capacity role (HESTIA_ROLE)."),
     ])
     .confirm(if configured {
         "Opening this editor read this seat's current values; the daemon recorded that read. \
-         Saving replaces the seat's whole config. If you change HESTIA_ROLE (the seat's \
-         capacity role), change the note too: the daemon refuses a role change without a new note."
+         Saving replaces the seat's whole config."
     } else {
         "Saving creates this seat's config."
-    });
+    })
+    // The dashboard's question, in its words, when the capacity role is being changed. The
+    // role it was comes from the values the editor opened with, not from this description.
+    .ask(
+        json!({"changed": "env.HESTIA_ROLE"}),
+        &format!(
+            "Change capacity role for {member} from {{was:env.HESTIA_ROLE|member}} to \
+             {{field:env.HESTIA_ROLE|member}}?"
+        ),
+    );
     if configured {
         a["prefill"] = json!({
             "path": format!("/api/config/seat/{}", segment(member)),
@@ -204,8 +204,159 @@ pub(super) fn seat_new_form() -> Value {
             field("env", "Settings", "map", false, "One KEY=VALUE per line."),
             field("note", "Note", "text", false, "Why this config is what it is."),
         ])
-        .confirm("Saving replaces that seat's whole config if it already has one."),
+        .confirm("Saving replaces that seat's whole config if it already has one.")
+        .ask(
+            json!({"changed": "env.HESTIA_ROLE"}),
+            "Change capacity role for {field:plugin_id} from {was:env.HESTIA_ROLE|member} to \
+             {field:env.HESTIA_ROLE|member}?",
+        ),
     )
+}
+
+// ---------------------------------------------------------------------------------------
+// Retiring members
+// ---------------------------------------------------------------------------------------
+
+fn retire_fields(reason_label: &str) -> Vec<Value> {
+    vec![
+        field("reason", reason_label, "text", true, "Recorded with the act."),
+        field("ref", "Evidence pointer", "text", true, "Evidence pointer (required): where the reason is recorded."),
+    ]
+}
+
+/// Retire one member, as the dashboard does it: a reason and an evidence pointer, sent
+/// WITHOUT any override. If the daemon refuses because the member acted recently, or because
+/// it could not count, its answer becomes a second question in the dashboard's words, and
+/// only a "yes" to that sends again with `confirm_active`.
+pub(super) fn retire_action(id: &str) -> Value {
+    action(
+        "Retire",
+        "danger",
+        "POST",
+        format!("/api/agents/{}/retire", segment(id)),
+        json!({"reason": input("reason"), "ref": input("ref")}),
+    )
+    .fields(retire_fields("Why?"))
+    .confirm(&format!(
+        "Retire \"{id}\" on this seat?\n\nIts standing grants are revoked and the row is hidden. \
+         Not deletion: the chain keeps every act it made, and this is reversible."
+    ))
+    .follow_up(
+        409,
+        "acts_recently",
+        &format!(
+            "\"{id}\" has taken {{answer:acts_recently}} act(s) in the last {{answer:window_hours}}h — \
+             this is a LIVE member, not a phantom.\n\nRetiring it revokes its standing grants. Continue?"
+        ),
+        json!({"confirm_active": true}),
+    )
+    .follow_up(
+        409,
+        "unmeasurable",
+        &format!(
+            "hestia could not count \"{id}\"'s recent acts, so whether it is live is unknown:\n\n\
+             {{answer:error}}\n\nRetire it anyway? Only if you have checked yourself that it is not a live seat."
+        ),
+        json!({"confirm_active": true}),
+    )
+}
+
+/// The dashboard's "retire all N never-acted ids": one reason and one evidence pointer, then
+/// the same retire route once per id, never with an override. An id that has acted is
+/// refused by the daemon and reported, not overridden.
+pub(super) fn retire_never_acted_action(ids: Vec<String>) -> Value {
+    let n = ids.len();
+    action(
+        &format!("Retire all {n} never-acted ids"),
+        "danger",
+        "POST",
+        "/api/agents/{item}/retire".into(),
+        json!({"reason": input("reason"), "ref": input("ref")}),
+    )
+    .fields(retire_fields(&format!("One reason for all {n} (recorded on each)")))
+    .confirm(&format!(
+        "Retire these {n} ids on this seat?\n\n  {}\n\nEach has never acted here. Each one's \
+         standing, live and delegated authority is revoked. Not deletion; each is reversible.",
+        ids.join("\n  ")
+    ))
+    .each(ids)
+}
+
+/// Hestia's own tools connect as members; they are not agents and are never "unaccounted".
+const HESTIA_OWN_CLIENTS: &[&str] = &["hestia-cli", "agent-inventory"];
+
+/// Members the registry has recorded and nothing on this machine accounts for: the
+/// dashboard's "unaccounted" group, built the same way, from the inventory report and the
+/// snapshot's members. Each row can be retired; two or more that never acted can be retired
+/// in one go.
+pub(super) fn unaccounted_blocks(report: &Value, snap: Option<&Value>) -> Vec<Value> {
+    let Some(snap) = snap else { return Vec::new() };
+    let mut accounted: Vec<String> = Vec::new();
+    for d in list(report, "detail") {
+        for key in ["member", "plugin"] {
+            let id = text(d, key);
+            if !id.is_empty() {
+                accounted.push(id);
+            }
+        }
+    }
+    let retired: Vec<&str> = list(snap, "retired").iter().filter_map(Value::as_str).collect();
+    let acts = |id: &str| -> u64 {
+        list(snap, "trust")
+            .iter()
+            .filter(|t| text(t, "plugin_id") == id)
+            .filter_map(|t| t.get("action_count").and_then(Value::as_u64))
+            .sum()
+    };
+    let mut ids: Vec<String> = list(snap, "trust").iter().map(|t| text(t, "plugin_id")).collect();
+    ids.extend(list(snap, "members").iter().filter_map(Value::as_str).map(str::to_string));
+    ids.sort();
+    ids.dedup();
+    let orphans: Vec<(String, u64)> = ids
+        .into_iter()
+        .filter(|id| {
+            !id.is_empty()
+                && !accounted.contains(id)
+                && !HESTIA_OWN_CLIENTS.contains(&id.as_str())
+                && !retired.contains(&id.as_str())
+        })
+        .map(|id| {
+            let n = acts(&id);
+            (id, n)
+        })
+        .collect();
+    if orphans.is_empty() {
+        return Vec::new();
+    }
+    let never_acted: Vec<String> = orphans.iter().filter(|(_, n)| *n == 0).map(|(id, _)| id.clone()).collect();
+    let rows: Vec<Value> = orphans
+        .iter()
+        .map(|(id, n)| {
+            row(
+                vec![id.clone(), if *n == 0 { "never acted".to_string() } else { format!("{n} act(s)") }],
+                "warn",
+                "",
+                vec![retire_action(id)],
+            )
+        })
+        .collect();
+    let mut blocks = vec![
+        table(
+            "Recorded as a member here, and nothing on this machine accounts for it",
+            vec![col("Member", 8), col("Acts", 4)],
+            rows,
+            "",
+        ),
+        paragraph(
+            "A member id hestia has recorded, with no harness on disk behind it. A grant made \
+             before the agent first connected looks like this, and so does a typo. Retiring \
+             revokes its standing, live and delegated authority.",
+        ),
+    ];
+    if never_acted.len() > 1 {
+        blocks.push(actions_block(vec![retire_never_acted_action(never_acted)]));
+    }
+    blocks
 }
 
 // ---------------------------------------------------------------------------------------
@@ -341,7 +492,7 @@ pub(super) fn member_more_actions(o: &Value, id: &str, alias: &str) -> Vec<Value
             format!("/api/agents/{seg}/ungovern"),
             json!({"reason": input("reason")}),
         )
-        .fields(vec![reason_required()])
+        .fields(vec![field("reason", "Reason", "text", true, "Why remove its governance wiring? Recorded on the chain.")])
         .confirm(&format!(
             "UNWIRE \"{id}\"?\n\nThis removes its seat authority and every Hestia-owned hook, and \
              quarantines its rendered projection, as one recorded operator act. It is not atomic: \
@@ -460,6 +611,58 @@ fn evidence_table(role: &str, d: &Value) -> Value {
 // Deployment (the dashboard's update controls)
 // ---------------------------------------------------------------------------------------
 
+/// What the deployment is doing and the one thing the operator can ask for now: the same
+/// decision, in the same order, as the dashboard's `renderDeployment`. Returns the status
+/// line, a notice severity, and the control as (label, "check" | "update"), if any.
+fn deployment_view(dep: &Value) -> (String, &'static str, Option<(&'static str, &'static str)>) {
+    let state = text(dep, "state");
+    let update_state = text(dep, "update_state");
+    let updating = ["requested", "held", "running"].contains(&update_state.as_str());
+    let failed = update_state == "failed";
+    let check_capable = flag(dep, "check_capable");
+    // Only a check can say whether a newer build exists; "up to date" is said only when a
+    // check said so, with the time it said it.
+    let check = if check_capable { dep.get("check").filter(|c| c.is_object()) } else { None };
+    let check_state = match check {
+        Some(c) => text(c, "state"),
+        None if check_capable => "never".to_string(),
+        None => "none".to_string(),
+    };
+    let checked = check
+        .map(|c| text(c, "at"))
+        .filter(|at| !at.is_empty())
+        .map(|at| format!(" (checked {at})"))
+        .unwrap_or_default();
+    if state != "current" && state != "stale" {
+        return ("Update status unknown.".into(), "info", None);
+    }
+    if updating {
+        let what = if update_state == "held" { "Update held." } else { "Updating…" };
+        return (what.into(), "info", None);
+    }
+    if update_state == "staged" {
+        return ("Release staged: waiting for the root install step.".into(), "info", None);
+    }
+    if state == "stale" {
+        // The running build is not the one this box last installed: an install did not finish.
+        return ("Install incomplete.".into(), "warning", Some((if failed { "Retry update" } else { "Update" }, "update")));
+    }
+    if failed {
+        return ("The last update failed.".into(), "error", Some(("Retry update", "update")));
+    }
+    match check_state.as_str() {
+        "requested" | "checking" => ("Checking for updates…".into(), "info", None),
+        "available" => (format!("Update available{checked}."), "warning", Some(("Update", "update"))),
+        "up-to-date" => (format!("Up to date{checked}."), "success", Some(("Check for updates", "check"))),
+        "failed" => (format!("The update check failed{checked}."), "error", Some(("Retry check", "check"))),
+        "unchecked" => ("Not checked since this build.".into(), "info", Some(("Check for updates", "check"))),
+        "never" => ("Not checked yet.".into(), "info", Some(("Check for updates", "check"))),
+        // No check on this box: nothing here can see whether a newer build exists, so say
+        // that, and offer the one action there is.
+        _ => ("Update status unknown.".into(), "info", Some(("Update", "update"))),
+    }
+}
+
 pub(super) fn deployment_blocks(snap: &Value) -> Vec<Value> {
     let mut blocks = vec![heading("Deployment")];
     let Some(dep) = snap.get("deployment").filter(|d| d.is_object()) else {
@@ -495,23 +698,23 @@ pub(super) fn deployment_blocks(snap: &Value) -> Vec<Value> {
     }
     blocks.push(key_values("This machine's deployment", items));
 
+    // ONE control, whichever applies now: the dashboard's single button is "check" or
+    // "update" (or absent) depending on what the supervisor last reported, and so is this.
+    let (status, tone, control) = deployment_view(dep);
+    blocks.push(notice(tone, &status));
     let mut actions = Vec::new();
-    if flag(dep, "check_capable") {
-        actions.push(
-            action("Check for updates", "normal", "POST", "/api/operator/deployment/check".into(), Value::Null)
-                .confirm("Asks the deploy supervisor whether a newer build exists. Nothing is installed.")
-                .show(&["request_id"]),
-        );
-    }
     if flag(dep, "update_capable") {
-        actions.push(
-            action("Update now", "primary", "POST", "/api/operator/deployment/update".into(), Value::Null)
-                .confirm(
-                    "Asks the deploy supervisor to bring this machine's deployment current. The \
-                     daemon restarts when a new build is installed, and this app signs in again.",
-                )
-                .show(&["request_id"]),
-        );
+        match control {
+            Some((label, "check")) => actions.push(
+                action(label, "normal", "POST", "/api/operator/deployment/check".into(), Value::Null)
+                    .show(&["request_id"]),
+            ),
+            Some((label, _)) => actions.push(
+                action(label, "primary", "POST", "/api/operator/deployment/update".into(), Value::Null)
+                    .show(&["request_id"]),
+            ),
+            None => {}
+        }
     }
     match text(dep, "auto_update").as_str() {
         "off" => actions.push(
@@ -544,9 +747,10 @@ pub(super) fn deployment_blocks(snap: &Value) -> Vec<Value> {
             "Scheduled auto-update cannot be switched from here on this machine ({other})."
         ))),
     }
-    if actions.is_empty() {
+    if !flag(dep, "update_capable") {
         blocks.push(paragraph("This machine has no deploy supervisor the daemon can ask."));
-    } else {
+    }
+    if !actions.is_empty() {
         blocks.push(actions_block(actions));
     }
     blocks
@@ -563,15 +767,18 @@ pub(super) fn devices_blocks(snap: &Value) -> Vec<Value> {
         heading("Devices"),
         notice(
             "info",
-            "Not yet implemented. Managing this identity's devices has no screen in the daemon \
-             yet; the record the daemon holds is shown below as stored.",
+            "Not yet implemented. Device / constellation management is a reserved slot, not a \
+             finished screen. The daemon carries the real mechanism (paired device identities, \
+             capabilities, liveness) and this view does not yet render or drive it. What \
+             follows is the raw constellation field from the dashboard snapshot, shown so this \
+             screen cannot imply your constellation is empty when it is only unrendered.",
         ),
     ];
     match snap.get("constellation").filter(|c| !c.is_null()) {
         Some(c) => blocks.push(paragraph(
             &serde_json::to_string_pretty(c).unwrap_or_else(|_| c.to_string()),
         )),
-        None => blocks.push(paragraph("The daemon's snapshot carries no device record.")),
+        None => blocks.push(paragraph("The snapshot loaded and carries no constellation field.")),
     }
     blocks
 }
@@ -631,7 +838,7 @@ mod tests {
         ("/api/agents/register", Action("\"/api/agents/register\"")),
         ("/api/agents/:x/bypass", Action("/api/agents/{seg}/bypass")),
         ("/api/agents/:x/restore", Action("/api/agents/{seg}/restore")),
-        ("/api/agents/:x/retire", Action("/api/agents/{seg}/retire")),
+        ("/api/agents/:x/retire", Action("/api/agents/{}/retire")),
         ("/api/agents/:x/reinstate", Action("/api/agents/{}/reinstate")),
         ("/api/agents/:x/ungovern", Action("/api/agents/{seg}/ungovern")),
         ("/api/agents/:x/delegations/:x/revoke", Action("/api/agents/{seg}/delegations/{}/revoke")),
@@ -672,10 +879,86 @@ mod tests {
     ];
 
     /// The source of the descriptions, without their tests (a route named only in a test
-    /// would not be a described route).
+    /// would not be a described route), and with string continuations joined, so a sentence
+    /// broken across source lines still reads as one.
     fn screens_source() -> String {
         let cut = |src: &str| src.split("\n#[cfg(test)]").next().unwrap_or("").to_string();
-        cut(include_str!("../screens.rs")) + &cut(include_str!("more.rs"))
+        let both = cut(include_str!("../screens.rs")) + &cut(include_str!("more.rs"));
+        regex::Regex::new(r"\\\r?\n\s*").unwrap().replace_all(&both, "").to_string()
+    }
+
+    /// THE QUESTIONS TABLE. Every `confirm(` and `prompt(` in the dashboard page is a question
+    /// the dashboard puts to the operator before it acts: a part of its text, and the text in
+    /// the descriptions that asks the same thing (a confirmation, a follow-up question, or the
+    /// help of the field that asks for the reason). Kept by hand, checked by machine, like the
+    /// routes table: a question added to the page fails the test until it is described.
+    const DASHBOARD_QUESTIONS: &[(&str, &str)] = &[
+        ("Revoke delegation", "Revoke delegation {short} from {member}?"),
+        ("Its standing grants are revoked and the row is hidden", "Its standing grants are revoked and the row is hidden"),
+        ("Evidence pointer for retiring", "Evidence pointer (required): where the reason is recorded."),
+        ("this is a LIVE member, not a phantom", "this is a LIVE member, not a phantom"),
+        ("could not count", "hestia could not count"),
+        ("Retire these", "Retire these {n} ids on this seat?"),
+        ("One reason for all", "One reason for all {n} (recorded on each)"),
+        ("Evidence pointer (required", "Evidence pointer (required)"),
+        ("NOT restored", "are NOT restored"),
+        ("Turn on scheduled auto-update?", "Turn on scheduled auto-update?"),
+        ("Mark outbox #", "this frees the member's budget. Once only."),
+        ("only (not the society)", "only (not the society)"),
+        ("Change SOCIETY policy from", "Change SOCIETY policy from"),
+        ("this loosening is recorded in the witness chain", "this loosening is recorded in the witness chain"),
+        ("as a member of this society?", "as a member of this society?"),
+        ("UNWIRE", "UNWIRE"),
+        ("governance wiring?", "Why remove its governance wiring?"),
+        ("BYPASS the gate for", "BYPASS the gate for"),
+        ("act ungoverned?", "Why may it act ungoverned?"),
+        ("Its registration goes back exactly as it was before the bypass", "Its registration goes back exactly as it was before the bypass"),
+        ("Its value cannot be recovered", "Its value cannot be recovered"),
+        ("has no allowed consumers, so ANY member could read it", "has no allowed consumers, so ANY member could read it"),
+        ("Ratify ${what}", "Ratify this gate's installed bytes"),
+        ("Forget the ratified expectation for", "Forget the ratified expectation for"),
+        ("Change capacity role for", "Change capacity role for"),
+        ("This WIDENS what the member may reach or do", "WIDENS what the member may reach or do"),
+        ("This only narrows. Reason (optional)", "optional when it only narrows"),
+        ("Save this change to the society floor, for EVERY member?", "Save this change to the society floor, for EVERY member?"),
+        ("from the society floor?", "This narrows EVERY member at once."),
+        ("Add to the society floor, for EVERY member without a grant of its own there?", "Add to the society floor, for EVERY member without a grant of its own there?"),
+        ("Make this grant STANDING for", "Make this grant STANDING for"),
+        ("Make this grant RECURSIVE for", "Make this grant RECURSIVE for"),
+        ("Narrow this grant back to EXACTLY", "Narrow this grant back to EXACTLY"),
+        ("MOVE this", "MOVE this"),
+        ("this widens ${dest}'s reach", "this widens that member's reach"),
+        ("DUPLICATE this grant for another member", "DUPLICATE this grant for another member"),
+        ("Revoke live scope for", "Revoke live scope for"),
+        ("Revoke standing scope for", "Revoke standing scope for"),
+        ("This ends your membership now. Re-joining is a new application, not an undo.", "This ends your membership now. Re-joining is a new application, not an undo."),
+        ("recorded by the hub", "recorded by the hub"),
+    ];
+
+    #[test]
+    fn every_question_the_dashboard_asks_before_acting_is_asked_by_a_description() {
+        let lines: Vec<&str> = DASHBOARD_HTML.lines().collect();
+        let mut asked = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("//") || !(line.contains("confirm(") || line.contains("prompt(")) {
+                continue;
+            }
+            asked += 1;
+            // A question's text may start on the line after the call.
+            let window = lines[i..lines.len().min(i + 3)].join("\n");
+            assert!(
+                DASHBOARD_QUESTIONS.iter().any(|(fragment, _)| window.contains(fragment)),
+                "the dashboard page asks a question (line {}) that no line of DASHBOARD_QUESTIONS accounts for: {}",
+                i + 1,
+                line.trim()
+            );
+        }
+        assert!(asked >= 40, "the page's confirm()/prompt() calls were not found ({asked}): the pattern needs updating");
+        let source = screens_source();
+        for (fragment, needle) in DASHBOARD_QUESTIONS {
+            assert!(DASHBOARD_HTML.contains(fragment), "DASHBOARD_QUESTIONS has a question the page no longer asks: {fragment}");
+            assert!(source.contains(needle), "`{fragment}` is listed as asked, but `{needle}` is not in the screens source");
+        }
     }
 
     /// Every `/api/...` path in the page, with `${...}` template parts as `:x`.
@@ -761,13 +1044,20 @@ mod tests {
     #[test]
     fn a_custom_rule_gets_its_id_from_its_name_and_matches_one_thing() {
         let forms = custom_rule_forms(&json!({"decisions": ["allow", "warn", "deny"], "categories": ["network"]}));
-        assert_eq!(forms.len(), 3);
-        let tool = &forms[0]["action"];
-        assert_eq!((tool["method"].as_str(), tool["path"].as_str()), (Some("PUT"), Some("/api/policy/rule")));
-        assert_eq!(tool["body"]["id"], json!({"$field": "name", "as": "slug", "prefix": "custom-"}));
-        assert_eq!(tool["body"]["match"], json!({"tools": [{"$field": "value"}]}));
-        assert_eq!(forms[1]["action"]["body"]["match"], json!({"categories": [{"$field": "value"}]}));
-        assert_eq!(forms[2]["action"]["body"]["match"], json!({"command_patterns": [{"$field": "value"}]}));
+        assert_eq!(forms.len(), 1, "one form, as on the dashboard");
+        let add = &forms[0]["action"];
+        assert_eq!((add["method"].as_str(), add["path"].as_str()), (Some("PUT"), Some("/api/policy/rule")));
+        assert_eq!(add["body"]["id"], json!({"$field": "name", "as": "slug", "prefix": "custom-"}));
+        assert_eq!(add["body"]["match"], json!({"$field": "kind", "nested": true}));
+        let kinds: Vec<&Value> = add["fields"][1]["options"].as_array().unwrap().iter().map(|o| &o["value"]).collect();
+        assert_eq!(
+            kinds,
+            [
+                &json!({"categories": [{"$field": "value"}]}),
+                &json!({"tools": [{"$field": "value"}]}),
+                &json!({"command_patterns": [{"$field": "value"}]}),
+            ]
+        );
     }
 
     #[test]
@@ -816,14 +1106,85 @@ mod tests {
             "state": "unknown", "running_build": "abc", "update_capable": false, "check_capable": false,
             "update_state": "unavailable", "auto_update": "absent"}}));
         assert!(none.iter().all(|b| b["kind"] != "actions"));
-        let all = deployment_blocks(&json!({"deployment": {
-            "state": "stale", "running_build": "abc", "current_build": "def", "note": "",
-            "update_capable": true, "check_capable": true, "update_state": "idle", "auto_update": "off"}}));
-        let actions = all.iter().find(|b| b["kind"] == "actions").unwrap()["actions"].as_array().unwrap();
-        let labels: Vec<&str> = actions.iter().map(|a| a["label"].as_str().unwrap()).collect();
-        assert_eq!(labels, ["Check for updates", "Update now", "Turn auto-update on"]);
-        assert_eq!(actions[2]["body"], json!({"enabled": true}));
-        assert!(actions.iter().all(|a| !a["confirm"].as_str().unwrap().is_empty()), "each asks first");
+        // One update control, whichever applies: the dashboard's single adaptive button.
+        let control = |deployment: Value| -> Vec<(String, String)> {
+            deployment_blocks(&json!({ "deployment": deployment }))
+                .iter()
+                .filter(|b| b["kind"] == "actions")
+                .flat_map(|b| b["actions"].as_array().unwrap().clone())
+                .filter(|a| a["path"] != "/api/operator/deployment/auto-update")
+                .map(|a| (a["label"].as_str().unwrap().to_string(), a["path"].as_str().unwrap().to_string()))
+                .collect()
+        };
+        let base = |check: Value, state: &str, update_state: &str| {
+            json!({"state": state, "running_build": "abc", "update_capable": true, "check_capable": true,
+                   "update_state": update_state, "auto_update": "absent", "check": check})
+        };
+        let check = "/api/operator/deployment/check".to_string();
+        let update = "/api/operator/deployment/update".to_string();
+        assert_eq!(control(base(json!({"state": "up-to-date", "at": "t"}), "current", "idle")), [("Check for updates".to_string(), check.clone())]);
+        assert_eq!(control(base(json!({"state": "available", "at": "t"}), "current", "idle")), [("Update".to_string(), update.clone())]);
+        assert_eq!(control(base(json!({"state": "failed", "at": "t"}), "current", "idle")), [("Retry check".to_string(), check.clone())]);
+        assert_eq!(control(base(Value::Null, "current", "idle")), [("Check for updates".to_string(), check)], "never checked");
+        assert_eq!(control(base(json!({"state": "up-to-date"}), "stale", "failed")), [("Retry update".to_string(), update.clone())]);
+        assert_eq!(control(base(json!({"state": "up-to-date"}), "current", "failed")), [("Retry update".to_string(), update)]);
+        assert!(control(base(json!({"state": "available"}), "current", "running")).is_empty(), "nothing to press while it runs");
+        assert!(control(base(json!({"state": "checking"}), "current", "idle")).is_empty());
+        assert!(control(base(json!({"state": "available"}), "unknown", "idle")).is_empty(), "unknown state offers nothing");
+        // Auto-update: a toggle, with the dashboard's question before turning it on.
+        let on = deployment_blocks(&json!({"deployment": {"state": "current", "update_capable": true,
+            "check_capable": true, "update_state": "idle", "auto_update": "off"}}));
+        let toggle = on.iter().filter(|b| b["kind"] == "actions").flat_map(|b| b["actions"].as_array().unwrap().clone())
+            .find(|a| a["path"] == "/api/operator/deployment/auto-update").unwrap();
+        assert_eq!(toggle["body"], json!({"enabled": true}));
+        assert!(toggle["confirm"].as_str().unwrap().starts_with("Turn on scheduled auto-update?"));
+    }
+
+    #[test]
+    fn retire_asks_again_only_when_the_daemon_says_the_member_is_live() {
+        let a = retire_action("codex");
+        assert_eq!(a["body"], json!({"reason": {"$field": "reason"}, "ref": {"$field": "ref"}}), "no override on the first send");
+        let follow = a["follow_up"].as_array().unwrap();
+        assert_eq!(follow.len(), 2);
+        assert_eq!((follow[0]["status"].as_u64(), follow[0]["has"].as_str()), (Some(409), Some("acts_recently")));
+        assert_eq!(follow[0]["resend"], json!({"confirm_active": true}));
+        assert!(follow[0]["text"].as_str().unwrap().contains("{answer:acts_recently} act(s) in the last {answer:window_hours}h"));
+        assert_eq!(follow[1]["has"], "unmeasurable");
+        assert!(follow[1]["text"].as_str().unwrap().contains("{answer:error}"));
+    }
+
+    #[test]
+    fn members_nothing_accounts_for_can_be_retired_one_by_one_or_all_that_never_acted_at_once() {
+        let report = json!({"status": "OK", "detail": [{"agent": "claude", "member": "claude-code", "plugin": "claude-code"}]});
+        let snap = json!({
+            "members": ["claude-code", "codex-typo", "old-seat", "hestia-cli", "gone"],
+            "retired": ["gone"],
+            "trust": [{"plugin_id": "busy-orphan", "action_count": 3}, {"plugin_id": "claude-code", "action_count": 9}],
+        });
+        let blocks = unaccounted_blocks(&report, Some(&snap));
+        let rows = blocks[0]["rows"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r["cells"][0].as_str().unwrap()).collect();
+        assert_eq!(ids, ["busy-orphan", "codex-typo", "old-seat"], "not the accounted, the retired, or hestia's own tools");
+        assert_eq!(rows[0]["actions"][0]["path"], "/api/agents/busy-orphan/retire");
+        let bulk = &blocks.iter().find(|b| b["kind"] == "actions").unwrap()["actions"][0];
+        assert_eq!(bulk["each"], json!({"items": ["codex-typo", "old-seat"]}), "only the ones that never acted");
+        assert_eq!(bulk["path"], "/api/agents/{item}/retire");
+        assert!(bulk.get("follow_up").is_none(), "a bulk act never overrides the live-member check");
+        assert!(bulk["confirm"].as_str().unwrap().starts_with("Retire these 2 ids on this seat?"));
+        // One never-acted id: its own button is enough, as on the dashboard.
+        let one = unaccounted_blocks(&report, Some(&json!({"members": ["claude-code", "codex-typo"], "trust": []})));
+        assert!(one.iter().all(|b| b["kind"] != "actions"));
+        assert!(unaccounted_blocks(&report, None).is_empty());
+    }
+
+    #[test]
+    fn a_seat_edit_asks_the_dashboards_role_question_from_values_the_editor_opened_with() {
+        let edit = seat_edit_action("codex", true);
+        assert_eq!(edit["ask"][0]["when"], json!({"changed": "env.HESTIA_ROLE"}));
+        assert_eq!(
+            edit["ask"][0]["text"],
+            "Change capacity role for codex from {was:env.HESTIA_ROLE|member} to {field:env.HESTIA_ROLE|member}?"
+        );
     }
 
     #[test]

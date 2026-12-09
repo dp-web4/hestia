@@ -149,13 +149,257 @@ pub struct ActionSpec {
     pub success: String,
     pub show: Vec<String>,
     pub prefill: Option<Prefill>,
+    /// Questions put to the operator after they press send and before anything is sent.
+    pub ask: Vec<Ask>,
+    /// Questions put after the daemon answered in a particular way; "yes" sends again.
+    pub follow_up: Vec<FollowUp>,
+    /// Send once per item, with `{item}` in the path replaced by the item.
+    pub each: Option<Vec<String>>,
 }
 
 impl ActionSpec {
     /// Does the operator have to see a dialog before this is sent?
     pub fn needs_dialog(&self) -> bool {
-        !self.fields.is_empty() || !self.confirm.is_empty() || self.prefill.is_some()
+        !self.fields.is_empty()
+            || !self.confirm.is_empty()
+            || self.prefill.is_some()
+            || !self.ask.is_empty()
+            || !self.follow_up.is_empty()
+            || self.each.is_some()
     }
+}
+
+/// When a question is asked. A field is named `name`, or `name.KEY` for one entry of a
+/// `map` field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum When {
+    Always,
+    /// The field's value differs from what it was when the dialog opened.
+    Changed(String),
+    /// The field was left empty.
+    Empty(String),
+    /// The field's value is one of these.
+    OneOf { field: String, values: Vec<String> },
+    /// A condition this app does not know: the action is refused, not sent unasked.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ask {
+    pub when: When,
+    pub text: String,
+}
+
+/// "If the daemon answers `status` and its answer has `has`, ask `text`; on yes, send the
+/// same request again with `resend` added to the body."
+#[derive(Debug, Clone, PartialEq)]
+pub struct FollowUp {
+    pub status: u16,
+    pub has: String,
+    pub text: String,
+    pub resend: Value,
+}
+
+fn parse_when(v: Option<&Value>) -> When {
+    let Some(m) = v.and_then(Value::as_object).filter(|m| !m.is_empty()) else {
+        return When::Always;
+    };
+    if let Some(field) = m.get("changed").and_then(Value::as_str) {
+        return When::Changed(field.to_string());
+    }
+    if let Some(field) = m.get("empty").and_then(Value::as_str) {
+        return When::Empty(field.to_string());
+    }
+    if let Some(field) = m.get("field").and_then(Value::as_str) {
+        if let Some(values) = m.get("one_of").and_then(Value::as_array) {
+            return When::OneOf { field: field.to_string(), values: values.iter().map(value_text).collect() };
+        }
+    }
+    When::Unknown(Value::Object(m.clone()).to_string())
+}
+
+fn parse_ask(v: &Value) -> Vec<Ask> {
+    arr(v, "ask").iter().map(|a| Ask { when: parse_when(a.get("when")), text: s(a, "text") }).collect()
+}
+
+fn parse_follow_up(v: &Value) -> Vec<FollowUp> {
+    arr(v, "follow_up")
+        .iter()
+        .map(|f| FollowUp {
+            status: f.get("status").and_then(Value::as_u64).unwrap_or(0) as u16,
+            has: s(f, "has"),
+            text: s(f, "text"),
+            resend: f.get("resend").cloned().unwrap_or(Value::Null),
+        })
+        .collect()
+}
+
+/// Field values by name, as they go into a body.
+pub type Values = HashMap<String, Value>;
+
+/// The values of every field, without refusing anything: a field that does not pass its
+/// checks counts as empty. For "what it was" and for wording questions, not for sending.
+pub fn lenient_values(action: &ActionSpec, inputs: &[FieldInput]) -> Values {
+    action
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let input = inputs.get(i).cloned().unwrap_or_else(|| initial_input(f));
+            (f.name.clone(), field_value(f, &input).unwrap_or(Value::Null))
+        })
+        .collect()
+}
+
+/// The text of `name` or `name.KEY` in `values`; empty when there is none.
+fn lookup(values: &Values, reference: &str) -> String {
+    let (name, key) = match reference.split_once('.') {
+        Some((name, key)) => (name, Some(key)),
+        None => (reference, None),
+    };
+    let value = match (values.get(name), key) {
+        (Some(v), Some(key)) => v.get(key).cloned().unwrap_or(Value::Null),
+        (Some(v), None) => v.clone(),
+        (None, _) => Value::Null,
+    };
+    match value {
+        Value::Null => String::new(),
+        Value::Array(a) => a.iter().map(value_text).collect::<Vec<_>>().join(", "),
+        other => value_text(&other),
+    }
+}
+
+/// Fill a question's text. `{field:REF}` is what the operator entered, `{was:REF}` what the
+/// field held when the dialog opened, `{answer:KEY}` a member of the daemon's answer; each
+/// may end `|fallback`, used when the value is empty. Anything else in braces is left alone.
+pub fn render_text(template: &str, now: &Values, was: &Values, answer: &Value) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let inner = &after[..close];
+        let (reference, fallback) = match inner.split_once('|') {
+            Some((r, f)) => (r, f),
+            None => (inner, ""),
+        };
+        let found = if let Some(r) = reference.strip_prefix("field:") {
+            Some(lookup(now, r))
+        } else if let Some(r) = reference.strip_prefix("was:") {
+            Some(lookup(was, r))
+        } else if let Some(key) = reference.strip_prefix("answer:") {
+            Some(match answer.get(key) {
+                Some(Value::Null) | None => String::new(),
+                Some(v) => value_text(v),
+            })
+        } else {
+            None
+        };
+        match found {
+            Some(text) if text.is_empty() => out.push_str(fallback),
+            Some(text) => out.push_str(&text),
+            None => {
+                out.push('{');
+                out.push_str(inner);
+                out.push('}');
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One use of an action: what was entered, the questions still to put, and the body to send.
+/// The window only shows what this hands it; the order of questions and sends is decided here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversation {
+    now: Values,
+    was: Values,
+    body: Value,
+    questions: Vec<String>,
+    follow_ups: Vec<FollowUp>,
+}
+
+impl Conversation {
+    /// Check what was entered and work out the body and the questions. `was` is what the
+    /// fields held when the dialog opened (after any prefill).
+    pub fn start(action: &ActionSpec, inputs: &[FieldInput], was: &[FieldInput]) -> Result<Self, String> {
+        let now = collect_values(action, inputs)?;
+        let body = fill_body(&action.body, &now)?;
+        let was = lenient_values(action, was);
+        let mut questions = Vec::new();
+        for ask in &action.ask {
+            let asked = match &ask.when {
+                When::Always => true,
+                When::Changed(field) => lookup(&now, field) != lookup(&was, field),
+                When::Empty(field) => lookup(&now, field).is_empty(),
+                When::OneOf { field, values } => values.contains(&lookup(&now, field)),
+                When::Unknown(what) => {
+                    return Err(format!(
+                        "this action asks a question under a condition this app does not know ({what}); \
+                         use a newer app or the web dashboard"
+                    ))
+                }
+            };
+            if asked {
+                questions.push(render_text(&ask.text, &now, &was, &Value::Null));
+            }
+        }
+        // Asked in the order described.
+        questions.reverse();
+        Ok(Self { now, was, body, questions, follow_ups: action.follow_up.clone() })
+    }
+
+    /// The next question to put before sending; `None` when it is time to send.
+    pub fn next_question(&mut self) -> Option<String> {
+        self.questions.pop()
+    }
+
+    pub fn body(&self) -> &Value {
+        &self.body
+    }
+
+    /// The daemon answered. If the description has a follow-up for this answer, the body is
+    /// changed for the resend and the question to put first is returned. Each follow-up is
+    /// used at most once, so a daemon that keeps refusing cannot loop the operator.
+    pub fn after_answer(&mut self, status: u16, answer: &Value) -> Option<String> {
+        let truthy = |v: Option<&Value>| match v {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+            Some(Value::String(text)) => !text.is_empty(),
+            Some(_) => true,
+        };
+        let index = self.follow_ups.iter().position(|f| f.status == status && truthy(answer.get(&f.has)))?;
+        let follow = self.follow_ups.remove(index);
+        if let (Value::Object(body), Value::Object(more)) = (&mut self.body, &follow.resend) {
+            for (k, v) in more {
+                body.insert(k.clone(), v.clone());
+            }
+        }
+        Some(render_text(&follow.text, &self.now, &self.was, answer))
+    }
+}
+
+/// The path for one item of an `each` action: `{item}` replaced, percent-encoded.
+pub fn each_path(path: &str, item: &str) -> String {
+    path.replace("{item}", &encode(item))
+}
+
+/// What to tell the operator after an `each` action: how many were done, and for each one
+/// that was not, the daemon's own words.
+pub fn each_outcome(action: &ActionSpec, total: usize, refused: &[String]) -> Outcome {
+    let done = total - refused.len();
+    let mut text = format!("{}: {done} of {total} done.", action.label);
+    if !refused.is_empty() {
+        text.push_str("\nNot done:\n");
+        text.push_str(&refused.join("\n"));
+    }
+    Outcome { tone: if refused.is_empty() { "ok" } else { "warn" }, text, settled: true }
 }
 
 fn parse_field(v: &Value) -> FieldSpec {
@@ -221,6 +465,13 @@ pub fn parse_action(v: &Value) -> ActionSpec {
         success: s(v, "success"),
         show: arr(v, "show").iter().filter_map(Value::as_str).map(str::to_string).collect(),
         prefill: parse_prefill(v),
+        ask: parse_ask(v),
+        follow_up: parse_follow_up(v),
+        each: v
+            .get("each")
+            .and_then(|e| e.get("items"))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(value_text).collect()),
     }
 }
 
@@ -336,6 +587,10 @@ pub fn collect_values(
 /// value entered for that field. A placeholder naming a field the action never declared is an
 /// error, so a malformed description cannot send a half-filled request.
 pub fn fill_body(body: &Value, values: &HashMap<String, Value>) -> Result<Value, String> {
+    fill(body, values, 0)
+}
+
+fn fill(body: &Value, values: &HashMap<String, Value>, depth: u8) -> Result<Value, String> {
     match body {
         Value::Object(m) if m.contains_key("$field") => {
             let name = m["$field"].as_str().unwrap_or_default();
@@ -346,6 +601,14 @@ pub fn fill_body(body: &Value, values: &HashMap<String, Value>) -> Result<Value,
             // `key`: one member of the object a select chose.
             if let Some(key) = m.get("key").and_then(Value::as_str) {
                 value = value.get(key).cloned().unwrap_or(Value::Null);
+            }
+            // `nested`: the value a select chose is itself a piece of body with placeholders
+            // (the choice decides the shape, another field supplies the content).
+            if m.get("nested").and_then(Value::as_bool).unwrap_or(false) {
+                if depth >= 3 {
+                    return Err(format!("the daemon described inputs that refer to each other (\"{name}\")"));
+                }
+                value = fill(&value, values, depth + 1)?;
             }
             // `as`: the typed text in another form. Only "slug" exists.
             match m.get("as").and_then(Value::as_str) {
@@ -376,11 +639,11 @@ pub fn fill_body(body: &Value, values: &HashMap<String, Value>) -> Result<Value,
         Value::Object(m) => {
             let mut out = serde_json::Map::new();
             for (k, v) in m {
-                out.insert(k.clone(), fill_body(v, values)?);
+                out.insert(k.clone(), fill(v, values, depth)?);
             }
             Ok(Value::Object(out))
         }
-        Value::Array(a) => a.iter().map(|v| fill_body(v, values)).collect::<Result<Vec<_>, _>>().map(Value::Array),
+        Value::Array(a) => a.iter().map(|v| fill(v, values, depth)).collect::<Result<Vec<_>, _>>().map(Value::Array),
         other => Ok(other.clone()),
     }
 }
@@ -1069,6 +1332,157 @@ mod tests {
         let mut elsewhere = a.clone();
         elsewhere.prefill.as_mut().unwrap().path = "https://elsewhere.example/api/x".into();
         assert!(check_request(&elsewhere).is_err());
+    }
+
+    fn seat_edit() -> ActionSpec {
+        action(json!({
+            "label": "Inspect and edit", "method": "PUT", "path": "/api/config/seat",
+            "body": {"plugin_id": "codex", "config": {"env": {"$field": "env"}, "note": {"$field": "note", "or": ""}}},
+            "fields": [{"name": "env", "type": "map"}, {"name": "note", "type": "text"}],
+            "ask": [{"when": {"changed": "env.HESTIA_ROLE"},
+                     "text": "Change capacity role for codex from {was:env.HESTIA_ROLE|member} to {field:env.HESTIA_ROLE|member}?"}],
+        }))
+    }
+
+    #[test]
+    fn a_role_change_is_asked_about_in_the_dashboards_words_and_only_when_the_role_changes() {
+        let a = seat_edit();
+        let was = [FieldInput::Text("HESTIA_ROLE=builder\nX=1".into()), FieldInput::Text("why".into())];
+        // Another key changed, the role did not: no question, straight to sending.
+        let other = [FieldInput::Text("HESTIA_ROLE=builder\nX=2".into()), was[1].clone()];
+        let mut talk = Conversation::start(&a, &other, &was).unwrap();
+        assert_eq!(talk.next_question(), None);
+        assert_eq!(talk.body()["config"]["env"]["X"], "2");
+        // The role changed: one question, naming both roles; then it is time to send.
+        let changed = [FieldInput::Text("HESTIA_ROLE=reviewer\nX=1".into()), FieldInput::Text("new duties".into())];
+        let mut talk = Conversation::start(&a, &changed, &was).unwrap();
+        assert_eq!(talk.next_question().as_deref(), Some("Change capacity role for codex from builder to reviewer?"));
+        assert_eq!(talk.next_question(), None);
+        // Removed, or set where there was none: the dashboard's word for no role is "member".
+        let removed = [FieldInput::Text("X=1".into()), was[1].clone()];
+        let mut talk = Conversation::start(&a, &removed, &was).unwrap();
+        assert_eq!(talk.next_question().as_deref(), Some("Change capacity role for codex from builder to member?"));
+        let fresh = [FieldInput::Text("".into()), FieldInput::Text("".into())];
+        let mut talk = Conversation::start(&a, &changed, &fresh).unwrap();
+        assert_eq!(talk.next_question().as_deref(), Some("Change capacity role for codex from member to reviewer?"));
+    }
+
+    fn retire() -> ActionSpec {
+        action(json!({
+            "label": "Retire", "method": "POST", "path": "/api/agents/codex/retire",
+            "body": {"reason": {"$field": "reason"}, "ref": {"$field": "ref"}},
+            "fields": [{"name": "reason", "type": "text", "required": true}, {"name": "ref", "type": "text", "required": true}],
+            "follow_up": [
+                {"status": 409, "has": "acts_recently", "resend": {"confirm_active": true},
+                 "text": "\"codex\" has taken {answer:acts_recently} act(s) in the last {answer:window_hours}h. Continue?"},
+                {"status": 409, "has": "unmeasurable", "resend": {"confirm_active": true},
+                 "text": "hestia could not count its recent acts:\n\n{answer:error}\n\nRetire it anyway?"},
+            ],
+        }))
+    }
+
+    #[test]
+    fn a_refusal_the_description_names_becomes_a_second_question_and_yes_sends_again() {
+        let a = retire();
+        assert!(a.needs_dialog());
+        let inputs = [FieldInput::Text("gone".into()), FieldInput::Text("issue 7".into())];
+        let mut talk = Conversation::start(&a, &inputs, &inputs).unwrap();
+        assert_eq!(talk.next_question(), None, "nothing to ask before the first send");
+        assert_eq!(talk.body(), &json!({"reason": "gone", "ref": "issue 7"}), "the first send does not override");
+        // The daemon refuses a live member, with its count.
+        let question = talk.after_answer(409, &json!({"error": "live", "acts_recently": 4, "window_hours": 24}));
+        assert_eq!(question.as_deref(), Some("\"codex\" has taken 4 act(s) in the last 24h. Continue?"));
+        assert_eq!(talk.body(), &json!({"reason": "gone", "ref": "issue 7", "confirm_active": true}));
+        // Asked once: a second identical refusal is a refusal, not a loop.
+        assert_eq!(talk.after_answer(409, &json!({"acts_recently": 4, "window_hours": 24})), None);
+        // The other refusal has its own question, with the daemon's reason in full.
+        let mut talk = Conversation::start(&a, &inputs, &inputs).unwrap();
+        let question = talk.after_answer(409, &json!({"error": "chain unreadable", "acts_recently": null, "unmeasurable": true}));
+        assert!(question.unwrap().contains("chain unreadable"));
+        // Any other refusal, or a 409 without the named member, asks nothing.
+        let mut talk = Conversation::start(&a, &inputs, &inputs).unwrap();
+        assert_eq!(talk.after_answer(409, &json!({"error": "already retired"})), None);
+        assert_eq!(talk.after_answer(400, &json!({"acts_recently": 4})), None);
+        assert_eq!(talk.body(), &json!({"reason": "gone", "ref": "issue 7"}), "and the body is untouched");
+    }
+
+    #[test]
+    fn questions_can_depend_on_an_empty_field_or_on_a_chosen_value_and_unknown_conditions_refuse() {
+        let a = action(json!({
+            "label": "Add", "method": "POST", "path": "/api/vault", "body": {"name": {"$field": "name"}},
+            "fields": [{"name": "name", "type": "text", "required": true}, {"name": "who", "type": "list"},
+                       {"name": "preset", "type": "select", "options": [{"value": "strict"}, {"value": "permissive"}]}],
+            "ask": [
+                {"when": {"empty": "who"}, "text": "'{field:name}' has no allowed consumers. Add it anyway?"},
+                {"when": {"field": "preset", "one_of": ["permissive"]}, "text": "Change to {field:preset}. This loosens. Continue?"},
+                {"text": "Sure?"},
+            ],
+        }));
+        let was = [FieldInput::Text("".into()), FieldInput::Text("".into()), FieldInput::Choice(0)];
+        let mut talk = Conversation::start(
+            &a,
+            &[FieldInput::Text("pat".into()), FieldInput::Text("".into()), FieldInput::Choice(1)],
+            &was,
+        )
+        .unwrap();
+        assert_eq!(talk.next_question().as_deref(), Some("'pat' has no allowed consumers. Add it anyway?"));
+        assert_eq!(talk.next_question().as_deref(), Some("Change to permissive. This loosens. Continue?"));
+        assert_eq!(talk.next_question().as_deref(), Some("Sure?"));
+        assert_eq!(talk.next_question(), None);
+        let mut talk = Conversation::start(
+            &a,
+            &[FieldInput::Text("pat".into()), FieldInput::Text("codex".into()), FieldInput::Choice(0)],
+            &was,
+        )
+        .unwrap();
+        assert_eq!(talk.next_question().as_deref(), Some("Sure?"), "only the unconditional question remains");
+        let odd = action(json!({"label": "x", "method": "POST", "path": "/api/x", "ask": [{"when": {"moon": "full"}, "text": "?"}]}));
+        assert!(Conversation::start(&odd, &[], &[]).unwrap_err().contains("does not know"));
+        // Braces that are not one of the three forms are text.
+        assert_eq!(render_text("{a} {field:x|none} {answer:n}", &Values::new(), &Values::new(), &json!({"n": 3})), "{a} none 3");
+    }
+
+    #[test]
+    fn a_choice_can_decide_the_shape_of_the_body_and_another_field_its_content() {
+        let a = action(json!({
+            "label": "Add rule", "method": "PUT", "path": "/api/policy/rule",
+            "body": {"match": {"$field": "kind", "nested": true}},
+            "fields": [
+                {"name": "kind", "type": "select", "required": true, "options": [
+                    {"value": {"categories": [{"$field": "value"}]}, "label": "a category"},
+                    {"value": {"tools": [{"$field": "value"}]}, "label": "a tool"}]},
+                {"name": "value", "type": "text", "required": true},
+            ],
+        }));
+        let tool = collect_values(&a, &[FieldInput::Choice(1), FieldInput::Text("Bash".into())]).unwrap();
+        assert_eq!(fill_body(&a.body, &tool).unwrap(), json!({"match": {"tools": ["Bash"]}}));
+        let category = collect_values(&a, &[FieldInput::Choice(0), FieldInput::Text("network".into())]).unwrap();
+        assert_eq!(fill_body(&a.body, &category).unwrap(), json!({"match": {"categories": ["network"]}}));
+        // Without `nested`, what a field holds is sent as it is: typed text cannot become a placeholder.
+        let plain = fill_body(&json!({"m": {"$field": "kind"}}), &tool).unwrap();
+        assert_eq!(plain, json!({"m": {"tools": [{"$field": "value"}]}}));
+        // A choice that refers to itself is refused, not followed forever.
+        let mut loops = Values::new();
+        loops.insert("kind".into(), json!({"again": {"$field": "kind", "nested": true}}));
+        assert!(fill_body(&json!({"$field": "kind", "nested": true}), &loops).unwrap_err().contains("refer to each other"));
+    }
+
+    #[test]
+    fn an_each_action_sends_one_request_per_item_and_reports_every_refusal() {
+        let a = action(json!({
+            "label": "Retire all 3 never-acted ids", "method": "POST", "path": "/api/agents/{item}/retire",
+            "body": {"reason": {"$field": "reason"}}, "fields": [{"name": "reason", "type": "text", "required": true}],
+            "each": {"items": ["codex-typo", "a/b", "old one"]},
+        }));
+        assert!(check_request(&a).is_ok());
+        let items = a.each.clone().unwrap();
+        let paths: Vec<String> = items.iter().map(|i| each_path(&a.path, i)).collect();
+        assert_eq!(paths, ["/api/agents/codex-typo/retire", "/api/agents/a%2Fb/retire", "/api/agents/old%20one/retire"]);
+        let all = each_outcome(&a, 3, &[]);
+        assert_eq!((all.tone, all.text.as_str()), ("ok", "Retire all 3 never-acted ids: 3 of 3 done."));
+        let some = each_outcome(&a, 3, &["a/b: this id has taken 2 act(s)".to_string()]);
+        assert_eq!(some.tone, "warn");
+        assert!(some.text.contains("2 of 3 done") && some.text.contains("a/b: this id has taken 2 act(s)"));
     }
 
     #[test]

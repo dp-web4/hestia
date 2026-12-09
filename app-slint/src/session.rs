@@ -226,6 +226,20 @@ fn open_vault(
     identity_vault::open_or_import(path, legacy, passphrase)
 }
 
+/// One signed-in request, with the daemon's status and answer both kept: a refusal's body
+/// can carry what a follow-up question is worded from. Same transport as every other
+/// request (version check, bearer, one re-sign-in on 401).
+pub async fn request(
+    state: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    daemon::request_status(state, method, path, body)
+        .await
+        .map(|(status, answer)| (status.as_u16(), answer))
+}
+
 /// Forget the session and the unlocked vault. The next sign-in needs the passphrase again.
 pub fn sign_out(state: &AppState) {
     state.clear_operator();

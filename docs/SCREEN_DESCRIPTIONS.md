@@ -119,7 +119,9 @@ its usual checks.
   - `"key": "<member>"`: the field's value is an object (a `select` option); use this member;
   - `"as": "slug"`: the typed text lowercased, every run of other characters as one dash
     (`"No curl"` becomes `no-curl`); `"prefix"` is put in front of the result;
-  - `"or": <value>`: what to send when the field was left empty, instead of `null`.
+  - `"or": <value>`: what to send when the field was left empty, instead of `null`;
+  - `"nested": true`: the field's value (a `select` option that is a piece of body) is itself
+    filled, so one field can choose a shape and another supply its content.
 
   A client that meets an `as` it does not know must refuse the action.
 - `fields` are the inputs to ask for. `type` is one of:
@@ -145,6 +147,26 @@ its usual checks.
 - `success`, when not empty, replaces the default "done" message. `show` lists keys of the
   route's answer worth showing after success (for example the hash of the record it wrote).
 - `refresh`: what to re-read afterwards. Always `"screen"` today.
+- `ask`, when present, is a list of questions put **after the operator presses send and
+  before anything is sent**, each `{when, text}`. Every question asked must be answered yes;
+  a no drops the action. `when` is `{}` (always), `{"changed": F}` (the field's value differs
+  from what it was when the dialog opened), `{"empty": F}`, or `{"field": F, "one_of": [...]}`.
+  `F` names a field, or `name.KEY` for one entry of a `map` field. A client that meets a
+  condition it does not know must refuse the action.
+- `follow_up`, when present, is a list of `{status, has, text, resend}`: when the route
+  answers with that HTTP status and its answer has a member named `has` (present and not
+  null, false, zero or empty text), the client puts `text` as a question; on yes it sends the same
+  request again with the members of `resend` added to the body. Each follow-up is used at
+  most once per use of the action. This is how "the daemon refused, with a reason the
+  operator may override" is described: the first request never carries the override.
+- Question texts (`ask` and `follow_up`) may contain `{field:F}` (what the operator
+  entered), `{was:F}` (what the field held when the dialog opened, after any `prefill`) and
+  `{answer:KEY}` (a member of the daemon's answer, in a follow-up). Each may end `|fallback`,
+  used when the value is empty: `{was:env.HESTIA_ROLE|member}`. Other braces are plain text.
+- `each`, when present, is `{items: [...]}`: the request is sent once per item, in order,
+  with `{item}` in `path` replaced by the item (percent-encoded) and the same body. Every
+  item is attempted; follow-ups do not apply, so nothing is overridden; the client then
+  reports how many were done and, for each that was not, the daemon's `error`.
 - `prefill`, when present, is `{path, fields: {<field name>: <JSON pointer>}}`: an editor that
   starts from current values. When the operator opens it (not before), the client sends
   `GET path` to the daemon and fills each named field from the answer. If that read fails the
@@ -174,7 +196,8 @@ and the app.
 
 History: 1 was the first vocabulary. 2 added `shared` on a `choices` block, the `map` field
 type, object-valued `select` options with `key`, `as` / `prefix` / `or` on a placeholder, and
-`prefill` on an action.
+`prefill` on an action. 3 added questions on an action: `ask`, `follow_up` and `each`, the
+`{field:..}` / `{was:..}` / `{answer:..}` forms in their texts, and `nested` on a placeholder.
 
 A client compares it with the version it was built for. If the daemon's is higher, the client
 says that this daemon describes screens in a newer format, and marks what it cannot draw.
@@ -238,7 +261,7 @@ says that this daemon describes screens in a newer format, and marks what it can
 | `hubs` | hubs | `GET /api/hub/status`, `/memberships`, `/topics`, `/urls` | join, withdraw, make active, add / remove a hub, open a topic, reply |
 | `channels` | channels | `GET /api/channel/binding`, `/outbox` | mark an outbox message answered |
 | `devices` | devices | `GET /api/dashboard` | none: "not yet implemented" and the stored record, as on the dashboard |
-| `deployment` | the header's update controls | `GET /api/dashboard` | check for updates, update now, turn scheduled auto-update on / off |
+| `deployment` | the header's update controls | `GET /api/dashboard` | one update control (check, update, retry, or none, as the dashboard would show); scheduled auto-update on / off |
 | `govern.ledger` | govern, ledger; the pending banners | `GET /api/governance/ledger` | approve / deny an escalation; approve once, for now, standing (each with the reach: the path, the path and below, or a directory above), or refuse a scope request |
 | `govern.grants` | govern, grants | `GET /api/dashboard` | grant a path, make standing, widen / narrow, edit, move, copy to another member, revoke; add to / remove from the floor |
 | `govern.delegations` | agents, delegations panel | `GET /api/agents/:id/delegations` | delegate roles / actions, revoke |
@@ -247,7 +270,7 @@ says that this daemon describes screens in a newer format, and marks what it can
 | `govern.config` | govern, runtime config | `GET /api/config/seat` | inspect and edit a seat or the shared set (the values are read by the recorded route when the editor opens), configure a new seat |
 | `govern.vault` | govern, vault | `GET /api/vault` | add, delete |
 | `govern.gates` | govern, gates | `GET /api/gates/verify` | ratify one, ratify all, forget |
-| `govern.discover` | govern, discover | `GET /api/agents` | register a found harness |
+| `govern.discover` | govern, discover | `GET /api/agents`, `GET /api/dashboard` | register a found harness; retire a recorded member nothing accounts for; retire all that never acted |
 
 The member selector above the dashboard's views is the `member` filter (a `shared` choices
 block) on agents, ledger, grants, delegations and policy.
@@ -270,28 +293,52 @@ calls, with a different body. That is caught by review, not by the test.
 
 ## Where a description differs from the dashboard
 
-- **Sign-in** (`/api/operator/challenge`, `/api/operator/session`) is not a screen: the client
-  signs in itself, before any description can be read.
-- **Retiring a member that acted recently.** The dashboard asks, is refused with a count of
-  recent acts, shows that count and asks again. The description offers one dialog with a tick
-  box ("retire even if it acted recently"); left unticked, the daemon's refusal and its count
-  are shown and nothing is retired. The check stays in the daemon either way.
-- **Retiring several members that never acted, in one go** is one retire per member here.
-- **Changing a seat's capacity role.** The dashboard asks "change role from A to B?" when the
-  edit changes `HESTIA_ROLE`. A description cannot compare typed text with stored text, so the
-  editor's confirmation says, every time, that a role change needs a new note; the daemon
-  refuses a role change without one, as it does for the dashboard.
-- **Society preset.** The dashboard asks for a reason only when the change loosens; the
-  description always offers the reason field and the daemon requires it when loosening.
-- **Custom rule.** The dashboard has one form with a "what it matches" selector; the
-  descriptions have three forms, one per thing matched. Same route, same body.
-- **Granting ahead of a member's first connect.** After the daemon answers that it does not
-  know the member, the dashboard offers to resend with `grant_ahead_of_connect`. The
-  description puts that choice in the form as a tick box, off by default; unticked, the
-  daemon's refusal of an unknown member is shown.
-- **Update / check button.** The dashboard shows one button that is "check" or "update"
-  depending on what the last check found. The description offers both whenever this machine
-  can do them; the daemon decides.
-- **Device management** has no daemon routes yet. The screen says so.
-- On `govern.acts`, the table of latest chain entries is an addition: the dashboard shows its
-  recent activity on the agents view only.
+In what is asked of the operator and what is sent to the daemon: nowhere. The cases that used
+to differ are described the dashboard's way:
+
+- **Retiring a member that acted recently**: the first request carries no override; the
+  daemon's refusal (with its count of recent acts, or its reason for not being able to count)
+  becomes a second question in the dashboard's words (`follow_up`), and only a yes sends
+  again with `confirm_active`.
+- **Retiring every member that never acted, at once** (discover): one reason and one evidence
+  pointer, then the same retire route once per id, never with an override (`each`), as the
+  dashboard loops over it; the result lists what the daemon refused.
+- **Changing a seat's capacity role**: the dashboard's question, "Change capacity role for X
+  from A to B?", asked only when the edit changes `HESTIA_ROLE` (`ask` with
+  `{"changed": "env.HESTIA_ROLE"}`). The role it was comes from the values the editor opened
+  with, which the client read by the recorded route; the description itself still carries
+  no values.
+- **Society preset**: the dashboard's "This loosens every member. Continue?" question, asked
+  only when the chosen preset is looser than the one in force.
+- **Adding a vault entry nobody is named to read**: the dashboard's "ANY member could read
+  it. Add it anyway?" question, asked only when the reader list is empty.
+- **Custom rule**: one form with a "matches" choice, as on the dashboard.
+- **Granting ahead of a member's first connect**: offered only after the daemon refuses an
+  unknown member id, as on the dashboard (`follow_up`).
+- **Update / check**: one control, whichever the dashboard would show for what the deploy
+  supervisor last reported.
+
+A second test (`DASHBOARD_QUESTIONS` in `screens/more.rs`) keeps this true: every `confirm(`
+and `prompt(` call in the dashboard page (41 today) must be matched by a line of a hand-kept
+table that names the text in the descriptions asking the same thing.
+
+What remains, each for a reason that holds for the dashboard too:
+
+- **Sign-in** (`/api/operator/challenge`, `/api/operator/session`) is not a described screen.
+  A description can only be read with a session, so whatever draws descriptions must sign in
+  first, by itself. The dashboard's own sign-in is likewise page code that runs before any
+  data route answers.
+- **Devices** shows "Not yet implemented" and the stored record, because that is the
+  dashboard's devices view (`renderDevices`, `core/src/server/dashboard/index.html` line
+  4770): the daemon has no device-management routes for either to call.
+- **How it is drawn** is the client's: where the dashboard puts successive browser prompts
+  (a reason, then an evidence pointer), the client shows the same inputs in one dialog; a
+  reason that the dashboard asks for only in some cases (a loosening, a widening) is a field
+  that is always there and that the daemon requires in exactly those cases. Nothing more is
+  sent and nothing is skipped.
+- **The dashboard's waiting states** ("checking…", "updating…" in the moment between a click
+  and the daemon's next report) live in the browser's memory. A description reflects what
+  the daemon reports, so the same state appears on the next read.
+
+One addition: on `govern.acts`, a table of the latest chain entries, which this work was
+asked to include; the dashboard shows recent activity on its agents view only.

@@ -25,6 +25,11 @@ const MANIFEST_REFRESH: Duration = Duration::from_secs(10);
 struct Dialog {
     action: ActionSpec,
     inputs: Vec<FieldInput>,
+    /// What the fields held when the dialog opened (after any prefill): questions such as
+    /// "change X from A to B?" are worded from it.
+    was: Vec<FieldInput>,
+    /// Set once the inputs passed their checks: the questions still to put, and the body.
+    talk: Option<describe::Conversation>,
     sending: bool,
 }
 
@@ -581,8 +586,13 @@ impl Core {
                 // An editor that starts from current values opens "reading" and cannot be
                 // sent until they have arrived: saving defaults over real values would
                 // replace them.
-                self.inner.lock().unwrap().dialog =
-                    Some(Dialog { action: action.clone(), inputs, sending: reading });
+                self.inner.lock().unwrap().dialog = Some(Dialog {
+                    action: action.clone(),
+                    was: inputs.clone(),
+                    inputs,
+                    talk: None,
+                    sending: reading,
+                });
                 self.on_ui(move |ui| {
                     ui.set_dialog_title(shared(&title));
                     ui.set_dialog_confirm(shared(&confirm));
@@ -625,6 +635,7 @@ impl Core {
         match read {
             Ok(v) => {
                 d.inputs = describe::prefilled_inputs(&action, &v);
+                d.was = d.inputs.clone();
                 d.sending = false;
                 let fields: Vec<(describe::FieldSpec, FieldInput)> =
                     action.fields.iter().cloned().zip(d.inputs.iter().cloned()).collect();
@@ -658,24 +669,60 @@ impl Core {
         self.on_ui(|ui| ui.set_dialog_open(false));
     }
 
-    /// The dialog's send button: check what was typed, fill the body, send.
+    /// Put a question in the dialog: its text and a button to go on. The inputs are put
+    /// away while it is asked; Cancel drops the whole action, as "no" does on the dashboard.
+    fn show_question(&self, text: String) {
+        self.log(&format!("question: {text}"));
+        self.on_ui(move |ui| {
+            ui.set_dialog_fields(model(Vec::new()));
+            ui.set_dialog_confirm(shared(&text));
+            ui.set_dialog_error(SharedString::default());
+            ui.set_dialog_ok(shared("Yes, continue"));
+            ui.set_dialog_busy(false);
+        });
+    }
+
+    /// The dialog's button. The first press checks what was typed; then each question the
+    /// description asks is put in turn; then the request is sent.
     fn dialog_ok(self: &Arc<Self>) {
-        let prepared = {
+        enum Next {
+            Refused(String),
+            Ask(String),
+            Send(ActionSpec, Value),
+        }
+        let next = {
             let mut inner = self.inner.lock().unwrap();
             let Some(d) = inner.dialog.as_mut() else { return };
             if d.sending {
                 return;
             }
-            let body = describe::collect_values(&d.action, &d.inputs)
-                .and_then(|values| describe::fill_body(&d.action.body, &values));
-            if body.is_ok() {
-                d.sending = true;
+            let started = if d.talk.is_some() {
+                Ok(())
+            } else {
+                match describe::Conversation::start(&d.action, &d.inputs, &d.was) {
+                    Ok(talk) => {
+                        d.talk = Some(talk);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match started {
+                Err(e) => Next::Refused(e),
+                Ok(()) => match d.talk.as_mut().map(|talk| (talk.next_question(), talk.body().clone())) {
+                    Some((Some(question), _)) => Next::Ask(question),
+                    Some((None, body)) => {
+                        d.sending = true;
+                        Next::Send(d.action.clone(), body)
+                    }
+                    None => Next::Refused("this action could not be prepared".to_string()),
+                },
             }
-            body.map(|b| (d.action.clone(), b))
         };
-        match prepared {
-            Err(e) => self.on_ui(move |ui| ui.set_dialog_error(shared(&e))),
-            Ok((action, body)) => {
+        match next {
+            Next::Refused(e) => self.on_ui(move |ui| ui.set_dialog_error(shared(&e))),
+            Next::Ask(question) => self.show_question(question),
+            Next::Send(action, body) => {
                 self.on_ui(|ui| {
                     ui.set_dialog_error(SharedString::default());
                     ui.set_dialog_busy(true);
@@ -685,33 +732,90 @@ impl Core {
         }
     }
 
+    /// An `each` action: the same request once per item, every item attempted, nothing
+    /// overridden. What the daemon refused is reported in its own words.
+    async fn send_each(&self, action: &ActionSpec, items: &[String], body: Option<Value>) -> describe::Outcome {
+        let method = Method::from_bytes(action.method.as_bytes()).unwrap_or(Method::POST);
+        let mut refused = Vec::new();
+        for item in items {
+            let path = describe::each_path(&action.path, item);
+            match daemon::request_status(&self.state, method.clone(), &path, body.clone()).await {
+                Ok((status, _)) if status.is_success() => {}
+                Ok((status, v)) => refused.push(format!(
+                    "{item}: {}",
+                    v.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| status.to_string())
+                )),
+                Err(e) => refused.push(format!("{item}: {e}")),
+            }
+        }
+        describe::each_outcome(action, items.len(), &refused)
+    }
+
     /// Send one action to the route the daemon named, and report what the daemon said.
     fn send(self: &Arc<Self>, action: ActionSpec, body: Value) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
             let method = Method::from_bytes(action.method.as_bytes()).unwrap_or(Method::POST);
             let body = if body.is_null() { None } else { Some(body) };
-            let answer = daemon::request_status(&core.state, method, &action.path, body).await;
-            let outcome = match answer {
-                Ok((status, v)) => describe::outcome(&action, status.as_u16(), &v),
-                Err(e) => describe::Outcome {
-                    tone: "bad",
-                    text: format!("{}: not sent. {e}", action.label),
-                    settled: false,
-                },
+            let outcome = if let Some(items) = &action.each {
+                core.send_each(&action, items, body).await
+            } else {
+                let answer = daemon::request_status(&core.state, method, &action.path, body).await;
+                // A refusal the description has a question for: ask it; "yes" sends again.
+                if let Ok((status, v)) = &answer {
+                    let question = {
+                        let mut inner = core.inner.lock().unwrap();
+                        let question = inner
+                            .dialog
+                            .as_mut()
+                            .and_then(|d| d.talk.as_mut())
+                            .and_then(|talk| talk.after_answer(status.as_u16(), v));
+                        if question.is_some() {
+                            if let Some(d) = inner.dialog.as_mut() {
+                                d.sending = false;
+                            }
+                        }
+                        question
+                    };
+                    if let Some(question) = question {
+                        core.show_question(question);
+                        return;
+                    }
+                }
+                match answer {
+                    Ok((status, v)) => describe::outcome(&action, status.as_u16(), &v),
+                    Err(e) => describe::Outcome {
+                        tone: "bad",
+                        text: format!("{}: not sent. {e}", action.label),
+                        settled: false,
+                    },
+                }
             };
-            let dialog_open = {
+            // Refused: back to the inputs as they were typed, with the reason shown there.
+            let reopened = {
                 let mut inner = core.inner.lock().unwrap();
                 if outcome.settled {
                     inner.dialog = None;
-                } else if let Some(d) = inner.dialog.as_mut() {
-                    d.sending = false;
+                    None
+                } else {
+                    inner.dialog.as_mut().map(|d| {
+                        d.sending = false;
+                        d.talk = None;
+                        let fields: Vec<(describe::FieldSpec, FieldInput)> =
+                            d.action.fields.iter().cloned().zip(d.inputs.iter().cloned()).collect();
+                        (fields, d.action.confirm.clone(), d.action.label.clone())
+                    })
                 }
-                inner.dialog.is_some()
             };
+            let dialog_open = reopened.is_some();
             let (tone, text) = (outcome.tone, outcome.text);
             core.on_ui(move |ui| {
                 ui.set_dialog_busy(false);
+                if let Some((fields, confirm, label)) = reopened {
+                    ui.set_dialog_fields(model(fields.iter().map(|(f, i)| field_item(f, i)).collect()));
+                    ui.set_dialog_confirm(shared(&confirm));
+                    ui.set_dialog_ok(shared(&label));
+                }
                 if dialog_open {
                     // Refused: keep the dialog and what was typed, and say why right there.
                     ui.set_dialog_error(shared(&text));

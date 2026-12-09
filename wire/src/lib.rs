@@ -65,8 +65,11 @@ pub const OPERATOR_API_COMPAT: u32 = 1;
 ///
 /// History: 1 = the first vocabulary (hestia 0.4.0). 2 = a filter can be `shared` across
 /// screens; a `map` field type; select options whose value is an object, with `key` to pick a
-/// member; `as`/`prefix` and `or` on a placeholder; `prefill` on an action.
-pub const SCREEN_VOCABULARY: u32 = 2;
+/// member; `as`/`prefix` and `or` on a placeholder; `prefill` on an action. 3 = questions on
+/// an action: `ask` (before sending, under a condition, with `{field:..}` / `{was:..}` in the
+/// text), `follow_up` (after a named refusal, with `{answer:..}`, then a resend) and `each`
+/// (one request per item); `nested` on a placeholder.
+pub const SCREEN_VOCABULARY: u32 = 3;
 
 /// Domain separator for the operator-session transcript.
 ///

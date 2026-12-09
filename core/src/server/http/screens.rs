@@ -199,7 +199,12 @@ pub(super) async fn screen_describe(
         "govern.discover" => {
             refresh = SLOW_REFRESH_SECS;
             match read_json(agents_inventory(State(state)).await).await {
-                Ok(v) => discover_blocks(&v),
+                Ok(v) => {
+                    // What the registry has recorded comes from the snapshot, as on the
+                    // dashboard: registry state and disk state are different sources.
+                    let snap = snapshot(&model, None).await.ok();
+                    discover_blocks(&v, snap.as_ref())
+                }
                 Err(e) => vec![e],
             }
         }
@@ -379,9 +384,35 @@ trait ActionExt {
     fn fields(self, fields: Vec<Value>) -> Value;
     fn confirm(self, text: &str) -> Value;
     fn show(self, keys: &[&str]) -> Value;
+    fn ask(self, when: Value, text: &str) -> Value;
+    fn follow_up(self, status: u16, has: &str, text: &str, resend: Value) -> Value;
+    fn each(self, items: Vec<String>) -> Value;
 }
 
 impl ActionExt for Value {
+    /// A question put after the operator presses send and before anything is sent. `when`
+    /// is `{}` (always), `{"changed": field}`, `{"empty": field}` or
+    /// `{"field": f, "one_of": [...]}`. The text may use `{field:..}` and `{was:..}`.
+    fn ask(mut self, when: Value, text: &str) -> Value {
+        let mut asks = self.get("ask").and_then(Value::as_array).cloned().unwrap_or_default();
+        asks.push(json!({"when": when, "text": text}));
+        self["ask"] = Value::Array(asks);
+        self
+    }
+    /// A question put when the route answers `status` with a member `has`: on yes, the same
+    /// request is sent again with `resend` added to its body. The text may use `{answer:..}`.
+    fn follow_up(mut self, status: u16, has: &str, text: &str, resend: Value) -> Value {
+        let mut all = self.get("follow_up").and_then(Value::as_array).cloned().unwrap_or_default();
+        all.push(json!({"status": status, "has": has, "text": text, "resend": resend}));
+        self["follow_up"] = Value::Array(all);
+        self
+    }
+    /// Send once per item: `{item}` in the path is replaced by each in turn. Every item is
+    /// attempted and nothing is overridden; follow-ups do not apply.
+    fn each(mut self, items: Vec<String>) -> Value {
+        self["each"] = json!({"items": items});
+        self
+    }
     fn fields(mut self, fields: Vec<Value>) -> Value {
         self["fields"] = Value::Array(fields);
         self
@@ -821,7 +852,6 @@ fn grants_blocks(snap: &Value, member: &str) -> Vec<Value> {
                 "plugin_id": input("plugin_id"), "path": input("path"), "reason": input("reason"),
                 "recursive": input("recursive"), "modes": input("modes"),
                 "expires_in_secs": input("expires_in_secs"),
-                "grant_ahead_of_connect": input("grant_ahead_of_connect"),
             }),
         )
         .fields(vec![
@@ -832,15 +862,18 @@ fn grants_blocks(snap: &Value, member: &str) -> Vec<Value> {
             field("recursive", "Include everything below", "bool", false, ""),
             modes_field(""),
             field("expires_in_secs", "Expires in (seconds)", "number", false, "Leave empty for the default term."),
-            field(
-                "grant_ahead_of_connect",
-                "Grant even if this member has never connected",
-                "bool",
-                false,
-                "Unticked, the daemon refuses a member id it does not know, which catches a typo.",
-            ),
             reason_required(),
-        ]),
+        ])
+        // As on the dashboard: the daemon refuses a member id it has never seen (which is
+        // also what a typo looks like), and only on exactly that refusal is granting ahead
+        // of the member's first connect offered. The first request never carries it.
+        .follow_up(
+            409,
+            "nearest",
+            "{answer:error}\n\nGrant ahead of first connect? Only if this member is real and simply \
+             has not connected yet. A typo granted this way reaches nothing, and shows up as a phantom agent.",
+            json!({"grant_ahead_of_connect": true}),
+        ),
     ));
 
     let rows: Vec<Value> = list(snap, "scope_grants")
@@ -864,15 +897,36 @@ fn grants_blocks(snap: &Value, member: &str) -> Vec<Value> {
                 vec![shown, text(f, "modes"), text(f, "added_by"), text(f, "reason")],
                 "",
                 "",
-                vec![action(
-                    "Remove",
-                    "danger",
-                    "POST",
-                    "/api/scope/floor/remove".into(),
-                    json!({"path": path, "reason": input("reason")}),
-                )
-                .fields(vec![reason_optional()])
-                .confirm("Removes this path from the floor for every member.")],
+                vec![
+                    // Reach and modes of one floor entry, bound to the generation shown: the
+                    // daemon refuses the edit if the standing set moved in between.
+                    action(
+                        "Edit",
+                        "normal",
+                        "POST",
+                        "/api/scope/floor".into(),
+                        json!({
+                            "path": path, "reason": input("reason"), "recursive": input("recursive"),
+                            "modes": input("modes"), "expected_generation": generation,
+                        }),
+                    )
+                    .fields(vec![
+                        field("recursive", "Include everything below", "bool", false, "")
+                            .default(if flag(f, "recursive") { "true" } else { "false" }),
+                        modes_field(&text(f, "modes")),
+                        field("reason", "Reason", "text", true, "Required. Say whether this WIDENS what every member may reach or do, or only narrows it."),
+                    ])
+                    .confirm(&format!("Save this change to the society floor, for EVERY member?\n\n{path}")),
+                    action(
+                        "Remove",
+                        "danger",
+                        "POST",
+                        "/api/scope/floor/remove".into(),
+                        json!({"path": path, "reason": input("reason")}),
+                    )
+                    .fields(vec![reason_optional()])
+                    .confirm(&format!("Remove {path} from the society floor?\n\nThis narrows EVERY member at once.")),
+                ],
             )
         })
         .collect();
@@ -899,7 +953,7 @@ fn grants_blocks(snap: &Value, member: &str) -> Vec<Value> {
             modes_field(""),
             reason_required(),
         ])
-        .confirm("Add to the society floor, for EVERY member?"),
+        .confirm("Add to the society floor, for EVERY member without a grant of its own there?"),
     ));
     blocks
 }
@@ -924,8 +978,10 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
                 "/api/scope/standing/promote".into(),
                 json!({"plugin_id": plugin_id, "path": path, "reason": input("reason")}),
             )
-            .fields(vec![field("reason", "Reason", "text", false, "Leave empty to keep the grant's own reason.")])
-            .confirm("A standing grant survives restarts and lasts until it is revoked."),
+            .fields(vec![field("reason", "Reason", "text", false, "Leave empty to keep the live grant's reason.")])
+            .confirm(&format!(
+                "Make this grant STANDING for {plugin_id}?\n\n{path}\n\nIt will survive daemon restarts until revoked."
+            )),
         );
     }
     // Reach: the opposite of what the grant has now. Widening needs a reason; narrowing does not.
@@ -938,10 +994,10 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
             json!({"plugin_id": plugin_id, "path": path, "recursive": !recursive, "reason": input("reason")}),
         )
         .fields(vec![if recursive { reason_optional() } else { reason_required() }])
-        .confirm(if recursive {
-            "Narrows this grant to the exact path."
+        .confirm(&if recursive {
+            format!("Narrow this grant back to EXACTLY {path} for {plugin_id}?")
         } else {
-            "Widens this grant to everything below the path."
+            format!("Make this grant RECURSIVE for {plugin_id}?\n\n{path}\n\nIt will reach everything under this path.")
         }),
     );
     if standing {
@@ -965,7 +1021,7 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
                 field("recursive", "Include everything below", "bool", false, "")
                     .default(if recursive { "true" } else { "false" }),
                 modes_field(&text(g, "modes")),
-                field("reason", "Reason", "text", false, "Required when the edit widens the grant."),
+                field("reason", "Reason", "text", false, "Required when this WIDENS what the member may reach or do; optional when it only narrows."),
             ]),
         );
         actions.push(
@@ -978,8 +1034,12 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
             )
             .fields(vec![
                 field("to", "Move to member", "text", true, "The id of the member that should hold this grant."),
-                reason_required(),
-            ]),
+                field("reason", "Reason", "text", true, "Required: this widens that member's reach."),
+            ])
+            .confirm(&format!(
+                "MOVE this {} grant from \"{plugin_id}\" to another member?\n\n{path}",
+                if recursive { "recursive" } else { "exact" }
+            )),
         );
         // The dashboard's "duplicate": the same grant for another member; this one keeps it.
         // A grant with a term is copied with what is left of that term.
@@ -1001,9 +1061,12 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
             )
             .fields(vec![
                 field("to", "Copy to member", "text", true, "The id of the member that should also hold this grant."),
-                field("reason", "Reason", "text", true, "Recorded with the act. This widens that member's reach.")
+                field("reason", "Reason", "text", true, "Required: this widens that member's reach.")
                     .default(&text(g, "reason")),
-            ]),
+            ])
+            .confirm(&format!(
+                "DUPLICATE this grant for another member (\"{plugin_id}\" keeps it)?\n\n{path}"
+            )),
         );
         actions.push(
             action(
@@ -1014,7 +1077,7 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
                 json!({"plugin_id": plugin_id, "path": path, "reason": input("reason")}),
             )
             .fields(vec![reason_optional()])
-            .confirm("Revokes this standing grant."),
+            .confirm(&format!("Revoke standing scope for {plugin_id}?\n\n{path}")),
         );
     } else if !request_id.is_empty() {
         actions.push(
@@ -1026,7 +1089,7 @@ fn grant_row(g: &Value, generation: &Value) -> Value {
                 json!({"request_id": request_id, "reason": input("reason")}),
             )
             .fields(vec![reason_optional()])
-            .confirm("Revokes this grant."),
+            .confirm(&format!("Revoke live scope for {plugin_id}?\n\n{path}")),
         );
     }
 
@@ -1217,9 +1280,18 @@ fn policy_blocks(policy: &Value, snap: Option<&Value>, member: &str) -> Vec<Valu
                 field("preset", "Preset", "select", true, "")
                     .option_values(presets.clone())
                     .default(&text(policy, "active_preset")),
-                field("reason", "Reason", "text", false, "Required when the change loosens the policy."),
+                field("reason", "Reason", "text", false, "Required when the change loosens the policy: this loosening is recorded in the witness chain."),
             ])
-            .confirm("This changes the policy for every member."),
+            // The dashboard's question, asked only when the chosen preset is looser than
+            // the one in force (the same strictness order the dashboard uses).
+            .ask(
+                json!({"field": "preset", "one_of": looser_presets(&text(policy, "active_preset"))}),
+                &format!(
+                    "Change SOCIETY policy from {}{} to {{field:preset}}. This loosens every member. Continue?",
+                    text(policy, "active_preset"),
+                    if flag(policy, "enforce") { "" } else { " (audit)" }
+                ),
+            ),
         ));
     } else {
         // As on the dashboard: with a member chosen, the preset control scopes to that
@@ -1239,7 +1311,7 @@ fn policy_blocks(policy: &Value, snap: Option<&Value>, member: &str) -> Vec<Valu
                 reason_required(),
             ])
             .confirm(&format!(
-                "{member} gets this preset in place of the society policy. The rules and overrides below are society-wide and are not changed."
+                "Set policy for {member} only (not the society).\n\nThe reason is recorded in the witness chain. The rules and overrides below are society-wide and are not changed."
             )),
         ));
     }
@@ -1395,6 +1467,16 @@ fn policy_blocks(policy: &Value, snap: Option<&Value>, member: &str) -> Vec<Valu
         ]),
     ));
     blocks
+}
+
+/// The presets looser than `current`, in the dashboard's strictness order. When the preset
+/// in force is not one of the four, every preset counts as a loosening, as on the dashboard.
+fn looser_presets(current: &str) -> Vec<&'static str> {
+    const STRICTNESS: [&str; 4] = ["permissive", "audit-only", "safety", "strict"];
+    match STRICTNESS.iter().position(|p| *p == current) {
+        Some(rank) => STRICTNESS[..rank].to_vec(),
+        None => STRICTNESS.to_vec(),
+    }
 }
 
 /// What a custom rule matches, in one line, from its stored `match` object.
@@ -1595,7 +1677,12 @@ fn vault_blocks(v: &Value) -> Vec<Value> {
             field("allowed_consumers", "Who may read", "list", false, "Member ids. Empty means anyone."),
             field("scope", "Scope", "list", false, ""),
             field("tags", "Tags", "list", false, ""),
-        ]),
+        ])
+        // The dashboard's question when no reader is named.
+        .ask(
+            json!({"empty": "allowed_consumers"}),
+            "'{field:name}' has no allowed consumers, so ANY member could read it. Add it anyway?",
+        ),
     ));
     blocks
 }
@@ -1747,7 +1834,7 @@ fn gates_blocks(v: &Value) -> Vec<Value> {
 // Govern: discover
 // ---------------------------------------------------------------------------------------
 
-fn discover_blocks(v: &Value) -> Vec<Value> {
+fn discover_blocks(v: &Value, snap: Option<&Value>) -> Vec<Value> {
     let mut blocks = vec![heading("Discover")];
     let status = text(v, "status");
     if status == "UNKNOWN" {
@@ -1826,7 +1913,10 @@ fn discover_blocks(v: &Value) -> Vec<Value> {
                         json!({"atlas_id": agent, "reason": input("reason")}),
                     )
                     .fields(vec![reason_required()])
-                    .confirm("Registers this installed harness as a member."),
+                    .confirm(&format!(
+                        "Register \"{agent}\" as a member of this society?\n\nIts governance id is \
+                         derived from what was discovered here; you are not typing one."
+                    )),
                 );
             }
             let tone = if is_bypassed || !findings.is_empty() || (installed && !governed) { "warn" } else if governed { "ok" } else { "dim" };
@@ -1852,6 +1942,15 @@ fn discover_blocks(v: &Value) -> Vec<Value> {
         rows,
         "Nothing found.",
     ));
+    if snap.is_none() {
+        // Not "none": the list of recorded members has not been read, so nothing is claimed.
+        blocks.push(notice(
+            "info",
+            "The daemon's record of its members is still loading, so members that nothing on \
+             this machine accounts for are not listed yet.",
+        ));
+    }
+    blocks.extend(more::unaccounted_blocks(v, snap));
     blocks
 }
 
@@ -1941,7 +2040,7 @@ fn agents_blocks(
                     format!("/api/agents/{seg}/bypass"),
                     json!({"reason": input("reason")}),
                 )
-                .fields(vec![reason_required()])
+                .fields(vec![field("reason", "Reason", "text", true, "Why may it act ungoverned? Recorded on the chain.")])
                 .confirm(&format!(
                     "BYPASS the gate for \"{id}\"?\n\nIts gate is replaced by a stub that ALLOWS \
                      every tool call. Until you restore it, {id} acts UNGOVERNED: no gate, no \
@@ -1961,24 +2060,7 @@ fn agents_blocks(
                 .confirm(&format!(
                     "Restore {id}'s gate? Its registration goes back exactly as it was before the bypass."
                 )),
-                action(
-                    "Retire",
-                    "danger",
-                    "POST",
-                    format!("/api/agents/{seg}/retire"),
-                    json!({"reason": input("reason"), "ref": input("ref"),
-                           "confirm_active": input("confirm_active")}),
-                )
-                .fields(vec![
-                    reason_required(),
-                    field("ref", "Reference", "text", true, "What the retirement rests on: an issue, a decision."),
-                    field("confirm_active", "Retire even if it acted recently", "bool", false, ""),
-                ])
-                .confirm(&format!(
-                    "Retire \"{id}\" on this seat?\n\nIts standing grants are revoked and the row \
-                     is hidden. Not deletion: the chain keeps every act it made, and this is \
-                     reversible. If it acted recently the daemon refuses unless the box below is ticked."
-                )),
+                more::retire_action(&id),
             ];
             actions.extend(more::member_more_actions(o, &id, &alias));
             row(
@@ -2152,8 +2234,10 @@ fn hubs_blocks(
                                 "/api/hub/withdraw".into(),
                                 json!({"url": url, "reason": input("reason")}),
                             )
-                            .fields(vec![reason_optional()])
-                            .confirm(&format!("Withdraw from {url}?"))
+                            .fields(vec![field("reason", "Reason", "text", false, "Optional, recorded by the hub.")])
+                            .confirm(&format!(
+                                "Withdraw from {url}?\n\nThis ends your membership now. Re-joining is a new application, not an undo."
+                            ))
                             .show(&["status"]),
                         );
                     }
@@ -2332,7 +2416,9 @@ fn channels_blocks(outbox: Result<Value, Value>, bindings: Result<Value, Value>)
                                 format!("/api/channel/outbox/{}/answer", segment(&id)),
                                 Value::Null,
                             )
-                            .confirm(&format!("Mark outbox #{id} answered? This can be done once only.")),
+                            .confirm(&format!(
+                                "Mark outbox #{id} answered? The recipient replied; this frees the member's budget. Once only."
+                            )),
                         );
                     }
                     row(
@@ -2426,7 +2512,10 @@ mod tests {
             match v {
                 Value::Object(m) if m.contains_key("$field") => {
                     // A placeholder may carry only the properties the vocabulary names.
-                    assert!(m.keys().all(|k| ["$field", "as", "prefix", "key", "or"].contains(&k.as_str())), "{v}");
+                    assert!(
+                        m.keys().all(|k| ["$field", "as", "prefix", "key", "or", "nested"].contains(&k.as_str())),
+                        "{v}"
+                    );
                     out.push(m["$field"].as_str().unwrap().to_string())
                 }
                 Value::Object(m) => m.values().for_each(|x| placeholders(x, out)),
@@ -2771,13 +2860,13 @@ mod tests {
 
     #[test]
     fn discover_says_unknown_when_the_inventory_could_not_run() {
-        let blocks = discover_blocks(&json!({"status": "UNKNOWN", "reason": "inventory could not run: x"}));
+        let blocks = discover_blocks(&json!({"status": "UNKNOWN", "reason": "inventory could not run: x"}), None);
         assert!(blocks.iter().all(|b| b["kind"] != "table"), "no empty table that reads as 'nothing ungoverned'");
         assert!(blocks[1]["text"].as_str().unwrap().contains("UNKNOWN"));
         let found = discover_blocks(&json!({
             "status": "OK", "machine": "m", "scope": {}, "gaps": {"ungoverned": ["x"]}, "members": {},
             "detail": [{"agent": "x", "member": "", "installed": true, "governed": false, "findings": ["no hook"]}],
-        }));
+        }), None);
         let screen = json!({"vocabulary": VOCABULARY, "refresh_secs": 1, "blocks": found});
         check_shape(&screen);
         let row = &table_named(&screen, "Harnesses")["rows"][0];

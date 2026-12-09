@@ -112,10 +112,12 @@ reach of a grant), grants, delegations, acts, policy (including custom rules), r
 follows you across screens.
 
 A test in the daemon reads the dashboard page and fails when a view or a route it uses has no
-description, so the two cannot drift apart silently. `docs/SCREEN_DESCRIPTIONS.md` has the
-full table, how the test works, and the few places where a description differs from the
-dashboard (for example: retiring a recently active member is one dialog with a tick box
-instead of a second question).
+description, and when a question the dashboard asks before acting is not asked by a
+description, so the two cannot drift apart silently. Questions are part of the descriptions
+too: "change capacity role from A to B?", or the second question when the daemon refuses to
+retire a member that acted recently, are asked by this app in the dashboard's words because
+the daemon describes them. `docs/SCREEN_DESCRIPTIONS.md` has the full table and how the
+tests work.
 
 ## Renderer: why software
 

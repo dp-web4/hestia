@@ -85,7 +85,49 @@ where
 /// Perform an action the way the dialog does: typed text for the named fields, the
 /// description's defaults for the rest, then the app's own checks, filling and transport.
 async fn perform(state: &AppState, action: &ActionSpec, typed: &[(&str, &str)]) -> Result<Value, String> {
+    let inputs = typed_inputs(action, typed);
+    let was: Vec<FieldInput> = action.fields.iter().map(describe::initial_input).collect();
+    converse(state, action, &inputs, &was).await.map(|(_, answer)| answer)
+}
+
+/// Use an action the way the window does, answering "yes" to every question: the checks, the
+/// questions the description asks before sending, the send, and any follow-up question the
+/// daemon's answer calls for (after which the request is sent again). Returns the questions
+/// that were put, in order, and the daemon's final answer.
+async fn converse(
+    state: &AppState,
+    action: &ActionSpec,
+    inputs: &[FieldInput],
+    was: &[FieldInput],
+) -> Result<(Vec<String>, Value), String> {
     describe::check_request(action)?;
+    let mut talk = describe::Conversation::start(action, inputs, was)?;
+    let mut asked = Vec::new();
+    while let Some(question) = talk.next_question() {
+        asked.push(question);
+    }
+    let method = Method::from_bytes(action.method.as_bytes()).map_err(|e| e.to_string())?;
+    loop {
+        let body = talk.body().clone();
+        let (status, answer) =
+            session::request(state, method.clone(), &action.path, if body.is_null() { None } else { Some(body) }).await?;
+        if let Some(question) = talk.after_answer(status, &answer) {
+            asked.push(question);
+            continue;
+        }
+        return if (200..300).contains(&status) {
+            Ok((asked, answer))
+        } else {
+            Err(answer
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("daemon returned {status}")))
+        };
+    }
+}
+
+fn typed_inputs(action: &ActionSpec, typed: &[(&str, &str)]) -> Vec<FieldInput> {
     let inputs: Vec<FieldInput> = action
         .fields
         .iter()
@@ -103,10 +145,7 @@ async fn perform(state: &AppState, action: &ActionSpec, typed: &[(&str, &str)]) 
             None => describe::initial_input(f),
         })
         .collect();
-    let values = describe::collect_values(action, &inputs)?;
-    let body = describe::fill_body(&action.body, &values)?;
-    let method = Method::from_bytes(action.method.as_bytes()).map_err(|e| e.to_string())?;
-    daemon::send(state, method, &action.path, if body.is_null() { None } else { Some(body) }).await
+    inputs
 }
 
 #[tokio::test]
@@ -314,6 +353,66 @@ async fn sign_in_draw_every_screen_and_act_through_the_descriptions() {
     assert!(mine.lines.iter().any(|l| l.kind == "choices" && l.buttons.iter().any(|b| b.label == "claude-code" && b.style == "selected")));
     let delegations = screen(&state, "govern.delegations", &[("member", "claude-code")]).await;
     assert!(delegations.lines.iter().all(|l| !(l.kind == "notice" && l.text.contains("cannot draw"))));
+
+    // ---- runtime config: changing the capacity role is asked about, in the dashboard's words ----
+    for (role, expected) in [
+        ("builder", "Change capacity role for live-test-seat from member to builder?"),
+        ("reviewer", "Change capacity role for live-test-seat from builder to reviewer?"),
+    ] {
+        let config = screen(&state, "govern.config", &[]).await;
+        let seat = rows(&config).find(|l| l.cells[0] == "live-test-seat").unwrap().clone();
+        let edit = action(&config, &seat, "Inspect and edit");
+        let current = daemon::get(&state, &edit.prefill.as_ref().unwrap().path).await.expect("reading the seat's values");
+        let was = describe::prefilled_inputs(edit, &current);
+        let inputs = vec![
+            FieldInput::Text(format!("LIVE_TEST_KEY=live-value-7731\nSECOND_KEY=two\nHESTIA_ROLE={role}")),
+            FieldInput::Text(format!("live test: this seat now runs as {role}")),
+        ];
+        let (asked, _) = converse(&state, edit, &inputs, &was).await.expect("changing the capacity role");
+        assert_eq!(asked, [expected], "the role question, worded from the values the editor opened with");
+    }
+    // The same edit with the role unchanged asks nothing.
+    let config = screen(&state, "govern.config", &[]).await;
+    let seat = rows(&config).find(|l| l.cells[0] == "live-test-seat").unwrap().clone();
+    let edit = action(&config, &seat, "Inspect and edit");
+    let current = daemon::get(&state, &edit.prefill.as_ref().unwrap().path).await.unwrap();
+    let was = describe::prefilled_inputs(edit, &current);
+    let mut inputs = was.clone();
+    inputs[0] = FieldInput::Text("LIVE_TEST_KEY=live-value-7731\nHESTIA_ROLE=reviewer".into());
+    let (asked, _) = converse(&state, edit, &inputs, &was).await.expect("an edit that keeps the role");
+    assert!(asked.is_empty(), "no role question when the role does not change: {asked:?}");
+
+    // ---- agents: retiring a member that acted is refused, asked about, and only then done ----
+    let agents = screen(&state, "agents", &[]).await;
+    let row = rows(&agents).find(|l| l.cells[0].contains("claude-code")).expect("claude-code is a member").clone();
+    let retire = action(&agents, &row, "Retire");
+    let inputs = typed_inputs(retire, &[("reason", "live test: retire then reinstate"), ("ref", "PR 1835 live test")]);
+    // What the first send carries: no override. The daemon must refuse it for a live member.
+    let first = describe::Conversation::start(retire, &inputs, &inputs).unwrap();
+    assert!(first.body().get("confirm_active").is_none(), "{}", first.body());
+    let (status, refusal) = session::request(&state, Method::POST, &retire.path, Some(first.body().clone())).await.unwrap();
+    assert_eq!(status, 409, "a member that acted recently is not retired on the first ask: {refusal}");
+    assert!(refusal["acts_recently"].as_u64().is_some_and(|n| n > 0), "{refusal}");
+    // Through the conversation: the refusal becomes the dashboard's second question; "yes" retires.
+    let (asked, _) = converse(&state, retire, &inputs, &inputs).await.expect("retiring after the second question");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].starts_with("\"claude-code\" has taken ") && asked[0].contains("act(s) in the last ")
+            && asked[0].contains("this is a LIVE member, not a phantom") && asked[0].ends_with("Continue?"),
+        "{}",
+        asked[0]
+    );
+    assert!(!asked[0].contains("{answer:"), "the daemon's numbers are filled in: {}", asked[0]);
+    // Retired members are listed with a way back; reinstate, so the daemon is left as found.
+    let (agents, retired) = until("the retired member is listed", || async {
+        let agents = screen(&state, "agents", &[]).await;
+        let found = rows(&agents)
+            .find(|l| l.cells[0] == "claude-code" && l.buttons.iter().any(|b| b.label == "Reinstate"))
+            .cloned();
+        found.map(|r| (agents, r))
+    })
+    .await;
+    perform(&state, action(&agents, &retired, "Reinstate"), &[("reason", "live test done")]).await.expect("reinstating");
 
     // ---- sign out forgets the session ----
     session::sign_out(&state);
