@@ -659,7 +659,7 @@ _OPERATORS = tuple(sorted(
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "\n"})
 _WRAPPERS = frozenset({"sudo", "doas", "env", "command", "exec", "nohup", "nice", "time",
                        "stdbuf"})
-_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Shell-block / control-flow keywords: a simple command headed by one of these means the line
 # is a compound construct the write-position parser does not model — out of grammar.
 _SHELL_BLOCK_KEYWORDS = frozenset({
@@ -896,7 +896,7 @@ _SAFE_ENV_NAMES = frozenset({"LANG", "TZ", "TERM", "COLUMNS", "LINES"})
 
 
 def _safe_env_assignment(word: str) -> bool:
-    name = word.split("=", 1)[0]
+    name = re.split(r"\+?=", word, maxsplit=1)[0]
     return name.startswith("LC_") or name in _SAFE_ENV_NAMES
 
 
@@ -904,9 +904,12 @@ def _strip_wrappers(words: list) -> list:
     words = list(words)
     for _ in range(8):  # bounded; wrappers nest shallowly
         while words and _ASSIGN_RE.match(words[0]):
-            # A bare assignment starts no child to inherit the variable. Only a prefix
-            # on an actual command changes that command's environment.
-            if len(words) > 1 and not _safe_env_assignment(words[0]):
+            # A prefix always changes its child's environment. A standalone assignment
+            # reaches later children only when that name is already exported; shell
+            # temporaries such as r=$(...) stay in grammar.
+            if (not _safe_env_assignment(words[0])
+                    and (len(words) > 1
+                     or re.split(r"\+?=", words[0], maxsplit=1)[0] in os.environ)):
                 raise _OutOfGrammar()
             words.pop(0)
         if not words:
@@ -1433,12 +1436,24 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     name = os.path.basename(words[0])
     args = words[1:]
 
+    if name == "set":
+        # allexport makes every later bare assignment a child-environment mutation.
+        for i, arg in enumerate(args):
+            if arg == "--":
+                break
+            if arg == "-o" and i + 1 < len(args) and args[i + 1] == "allexport":
+                raise _OutOfGrammar()
+            if (arg.startswith("-") and not arg.startswith("--")
+                    and "a" in arg[1:]):
+                raise _OutOfGrammar()
+        return []
+
     if name in ("export", "readonly", "declare", "typeset", "local"):
         # An unsafe variable exported here reaches a LATER simple command, which the
         # per-command prefix check cannot see. Declaration flags do not make the name inert:
         # declare -x LD_PRELOAD=... is the same execution path as export LD_PRELOAD=....
         for arg in args:
-            var = arg.split("=", 1)[0]
+            var = re.split(r"\+?=", arg, maxsplit=1)[0]
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var) and not _safe_env_assignment(var):
                 raise _OutOfGrammar()
         return []

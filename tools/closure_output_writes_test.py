@@ -14,9 +14,11 @@ machine; the write arm is the hole.
 
 Run: python3 tools/closure_output_writes_test.py
 """
+import os
 import pathlib
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "plugins" / "_shared"))
@@ -189,6 +191,32 @@ PAIRS = [
      f"export LC_ALL=C; cat {T}"),
     ("declared exported loader variable", f"declare -x LD_PRELOAD=/tmp/x.so; cat {T}",
      f"declare -x LC_ALL=C; cat {T}"),
+    ("standalone PATH then reader", f"PATH=/tmp/e; cat {T}", f"LC_ALL=C; cat {T}"),
+    ("standalone loader assignment then reader", f"LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("standalone module path then reader", f"PYTHONPATH=/tmp/e; python3 -c 'pass' {T}",
+     f"LC_ALL=C; python3 -c 'pass' {T}"),
+    ("standalone arbitrary exported name", f"CUSTOM=1; cat {T}", f"LC_ALL=C; cat {T}"),
+    ("standalone PATH from substitution", f"PATH=$(printf /tmp/e); cat {T}",
+     f"LC_ALL=$(printf C); cat {T}"),
+    ("allexport short option", f"set -a; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport long option", f"set -o allexport; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport attached long option", f"set -oallexport; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport short cluster", f"set -ae; PYTHONPATH=/tmp/e; python3 -c 'pass' {T}",
+     f"LC_ALL=C; python3 -c 'pass' {T}"),
+    ("allexport newline", f"set -a\nLD_PRELOAD=/tmp/x.so\ncat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("append inline loader", f"LD_PRELOAD+=/tmp/x.so cat {T}",
+     f"LC_ALL+=C cat {T}"),
+    ("append inline module path", f"PYTHONPATH+=/tmp/e python3 -c 'pass' {T}",
+     f"LC_ALL+=C python3 -c 'pass' {T}"),
+    ("append standalone exported loader", f"LD_PRELOAD+=/tmp/x.so; cat {T}",
+     f"LC_ALL+=C; cat {T}"),
+    ("append export loader", f"export LD_PRELOAD+=/tmp/x.so; cat {T}",
+     f"export LC_ALL+=C; cat {T}"),
 ]
 
 
@@ -204,7 +232,11 @@ def cls(cmd):
 def test_every_hidden_output_is_a_write():
     missed = []
     for name, write, _ in PAIRS:
-        v = cls(write)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_PRELOAD": "", "PYTHONPATH": "", "CUSTOM": ""}):
+            if name.startswith("allexport"):
+                os.environ.pop("LD_PRELOAD", None)
+                os.environ.pop("PYTHONPATH", None)
+            v = cls(write)
         if v.classification != "write":
             missed.append(f"{name}: {write!r} -> {v.classification}")
     check("hidden_outputs_are_writes", not missed, "\n  " + "\n  ".join(missed))
@@ -213,7 +245,8 @@ def test_every_hidden_output_is_a_write():
 def test_the_same_verb_reading_the_gate_is_not_a_write():
     over = []
     for name, _, read in PAIRS:
-        v = cls(read)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_PRELOAD": "", "PYTHONPATH": "", "CUSTOM": ""}):
+            v = cls(read)
         if v.classification == "write":
             over.append(f"{name}: {read!r} -> write ({v.marker})")
     check("reads_stay_reads", not over, "\n  " + "\n  ".join(over))
@@ -248,8 +281,15 @@ def test_safe_environment_prefixes_and_benign_unknowns():
         for prefix in (f"{assignment} ", f"env {assignment} "):
             v = cls(f"{prefix}cat {T}")
             check(f"safe:{prefix}", v.classification != "write", str(v))
-    v = cls("CUSTOM=1 cat /tmp/ordinary")
-    check("unknown_env_benign_is_none", v.classification == "none", str(v))
+    v = cls(f"r=$(printf /tmp/e); cat {T}")
+    check("unexported_command_substitution_temporary_is_read", v.classification != "write", str(v))
+    for cmd in (f"r+=/tmp/e; cat {T}", f"LC_ALL+=C cat {T}",
+                f"export LC_ALL+=C; cat {T}", f"set +a; LC_ALL=C; cat {T}"):
+        v = cls(cmd)
+        check(f"safe_append_or_allexport_disable:{cmd}", v.classification != "write", str(v))
+    for cmd in ("CUSTOM=1 cat /tmp/ordinary", "CUSTOM=1; cat /tmp/ordinary", "PATH=/tmp/e"):
+        v = cls(cmd)
+        check(f"unknown_env_benign_is_none:{cmd}", v.classification == "none", str(v))
 
 
 ALL = [
