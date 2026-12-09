@@ -120,11 +120,11 @@ for (const [name, g] of [
   check('app: the sign-out-to-app button is shown', w.leave.hidden === false && typeof w.leave.onclick === 'function');
 }
 
-// 4. A session that stopped working (daemon restarted): ask again, use the new one.
+// 4. A token saved by an earlier load (a reload inside the app, or a load after the menu's
+//    Sign out) is never reused: the app is the only source of a session, so the first call
+//    goes without one and the app is asked. This world is built by hand with a saved token.
 {
   const a = app(['tok-2']);
-  // The page reads its saved session when the block first runs (a reload inside the app), so
-  // this world is built by hand with one already there.
   const fetched = [];
   const session = storage();
   session.m.set('hestia_op_token', 'stale');
@@ -140,9 +140,12 @@ for (const [name, g] of [
       return { status, ok: status === 200, json: async () => ({}) };
     }, { subtle: {} });
   const res = await auth.apiFetch('/api/dashboard');
-  check('app: a stale session is replaced by asking the app again',
-    res.status === 200 && fetched[0] === 'Bearer stale' && fetched[1] === 'Bearer tok-2' && a.calls.length === 1,
+  check('app: a token saved by an earlier load is never reused',
+    res.status === 200 && !fetched.includes('Bearer stale') && fetched[0] === null
+      && fetched[1] === 'Bearer tok-2' && a.calls.length === 1,
     JSON.stringify({ fetched, calls: a.calls }));
+  check('app: after the load, the saved session is the one the app gave',
+    session.m.get('hestia_op_token') === 'tok-2', JSON.stringify([...session.m]));
 }
 
 // 5. Many requests refused at once ask the app once.
