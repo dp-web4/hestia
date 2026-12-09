@@ -176,6 +176,14 @@ fn go_home<R: Runtime>(app: &AppHandle<R>, sign_out: bool) {
         state.clear_operator();
     }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        if sign_out {
+            // The dashboard keeps its session token in the page's sessionStorage. The page drops
+            // any saved token when it loads inside the app (index.html, the shell branch of
+            // `auth`), which is the guarantee; this also forgets it in the page now, as the
+            // page's own sign-out button does, rather than leaving it until the next load.
+            // The script is a constant; nothing from the page or the daemon goes into it.
+            let _ = window.eval("try { sessionStorage.removeItem('hestia_op_token'); } catch (_) {}");
+        }
         let _ = window.navigate(home_url(&state));
     }
 }

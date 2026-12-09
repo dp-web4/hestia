@@ -2118,6 +2118,11 @@
       sessionStorage.setItem('hestia_op_token', token);
     }
     if (shell) {
+      // Inside the app, the app is the only source of a session. A token saved by an earlier
+      // load may belong to a sign-in the app has since ended (its menu's Sign out locks the
+      // vault without this page running), so it is never reused: the first call asks the app.
+      token = null;
+      sessionStorage.removeItem('hestia_op_token');
       const leave = document.getElementById('shell-leave');
       if (leave) {
         leave.hidden = false;
