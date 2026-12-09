@@ -74,8 +74,16 @@ impl ServerHandler for HestiaServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        // S2a.0: which listener this call arrived on, and for the unix socket the kernel's
+        // account of the caller. Each listener stamps it on the HTTP request (`peer_cred`); rmcp
+        // carries the request parts. None means the marker was lost on the way here.
+        let transport = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<super::peer_cred::Transport>())
+            .copied();
         let name = request.name.to_string();
         let args: Value = request
             .arguments
@@ -93,8 +101,8 @@ impl ServerHandler for HestiaServer {
         // they read is durable. The gate's own hot path does not wait on other requests' rows.
         let reports_shared_state = reports_shared_state(name.as_str());
         let scoped = super::state_lock::with_label(lock_label, async { match name.as_str() {
-            "hestia_connect" => tool_connect(&self.state, &args).await,
-            "hestia_connect_dry_run" => tool_connect_dry_run(&self.state, &args).await,
+            "hestia_connect" => tool_connect_as(&self.state, &args, transport).await,
+            "hestia_connect_dry_run" => tool_connect_dry_run_as(&self.state, &args, transport).await,
             "hestia_begin_action" => tool_begin_action(&self.state, &args).await,
             "hestia_record_outcome" => tool_record_outcome(&self.state, &args).await,
             "hestia_record_reversal" => tool_record_reversal(&self.state, &args).await,
@@ -106,13 +114,17 @@ impl ServerHandler for HestiaServer {
             "hestia_request_scope" => tool_request_scope(&self.state, &args).await,
             "hestia_scope_status" => tool_scope_status(&self.state, &args).await,
             "hestia_scope_claim" => tool_scope_claim(&self.state, &args).await,
+            "hestia_scope_escalate" => tool_scope_escalate(&self.state, &args).await,
+            "hestia_scope_withdraw" => tool_scope_withdraw(&self.state, &args).await,
             "hestia_scope_peer_decide" => tool_scope_peer_decide(&self.state, &args).await,
             "hestia_scope_request_view" => tool_scope_request_view(&self.state, &args).await,
             "hestia_gate_escalation_open" => tool_gate_escalation_open(&self.state, &args).await,
             "hestia_gate_escalation_poll" => tool_gate_escalation_poll(&self.state, &args).await,
             "hestia_escalation_evidence" => tool_escalation_evidence(&self.state, &args).await,
             "hestia_gate_escalation_claim" => tool_gate_escalation_claim(&self.state, &args).await,
+            "hestia_gate_escalation_escalate" => tool_gate_escalation_escalate(&self.state, &args).await,
             "hestia_gate_escalation_lookup" => tool_gate_escalation_lookup(&self.state, &args).await,
+            "hestia_gate_escalation_presented" => tool_gate_escalation_presented(&self.state, &args).await,
             "hestia_gate_escalation_corroborate" => {
                 tool_gate_escalation_corroborate(&self.state, &args).await
             }
@@ -122,15 +134,23 @@ impl ServerHandler for HestiaServer {
             "hestia_scope_arbitrate" => tool_scope_arbitrate(&self.state, &args).await,
             "hestia_witness_decision" => tool_witness_decision(&self.state, &args).await,
             "hestia_cross_chain_checkpoint" => tool_cross_chain_checkpoint(&self.state, &args).await,
+            "hestia_gate_evaluate" => tool_gate_evaluate(&self.state, &args).await,
             "hestia_query_policy" => tool_query_policy(&self.state, &args).await,
             "hestia_operating_law" => tool_operating_law(&self.state, &args).await,
             "hestia_vault_get" => tool_vault_get(&self.state, &args).await,
             "hestia_vault_set" => tool_vault_set(&self.state, &args).await,
             "hestia_query_history" => tool_query_history(&self.state, &args).await,
             "hestia_request_witness" => tool_request_witness(&self.state, &args).await,
+            "hestia_witness_history_append" => {
+                tool_witness_history_append(&self.state, &args).await
+            }
+            "hestia_history_witnesses" => tool_history_witnesses(&self.state, &args).await,
+            "hestia_receipt_append" => tool_receipt_append(&self.state, &args).await,
+            "hestia_receipts" => tool_receipts(&self.state, &args).await,
             "hestia_notify" => tool_notify(&self.state, &args).await,
             "hestia_member_notify" => tool_member_notify(&self.state, &args).await,
             "hestia_member_inbox" => tool_member_inbox(&self.state, &args).await,
+            "hestia_member_claim" => tool_member_claim(&self.state, &args).await,
             "hestia_egress_pending" => tool_egress_pending(&self.state, &args).await,
             "hestia_transport_binding" => tool_transport_binding(&self.state, &args).await,
             "hestia_channel_send" => tool_channel_send(&self.state, &args).await,
@@ -236,8 +256,10 @@ impl ServerHandler for HestiaServer {
                 "hestia://escalation/{id}",
                 "Gate escalation and its decision by id",
                 "Dereference the pointer an escalation invitation (#corroborate-or-dissent) \
-                 or disposition notice (#decided, #459) carries: status/decided_by/decided_at/\
-                 reason. Unknown id answers UNKNOWN, never denied.",
+                 or disposition notice (#decided, #459) carries: status/decided_by/decided_at. \
+                 Historical reason/factors and stated rationale require the original asking \
+                 session, matching poll; unproven reads return null for those fields. Unknown \
+                 id answers UNKNOWN, never denied.",
             ),
             make_resource_template(
                 "hestia://chain/{hash}",
@@ -252,9 +274,31 @@ impl ServerHandler for HestiaServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResult, ErrorData> {
         let uri = request.uri.clone();
+        // S2a.0: `hestia://session/own` can hand a session to a caller that names none, so it
+        // is answered under the same transport rule as `hestia_connect`.
+        let transport = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<super::peer_cred::Transport>())
+            .copied();
+        if let Err(refusal) = transport_cred(transport) {
+            if uri.starts_with("hestia://session/own") {
+                let s = self.state.lock().await;
+                record_refused_acquisition(
+                    &s,
+                    "hestia.caller.transport_unknown",
+                    None,
+                    None,
+                    None,
+                    super::peer_cred::via::SESSION_OWN,
+                );
+                drop(s);
+                return resource_contents(&uri, serde_json::to_string(&refusal).unwrap_or_default());
+            }
+        }
         // Label by scheme + first segment (`hestia://adjudication`), never the whole uri: the
         // tail is caller-chosen, and the interner is bounded but labels should stay meaningful.
         let lock_label = super::state_lock::intern_label(
@@ -264,7 +308,10 @@ impl ServerHandler for HestiaServer {
         // DURABLE READS: a resource answer (a ruling, an appeal, an escalation) must not be served
         // before the chain rows it reflects are durable.
         let (body, durable) = crate::storage::durability::durable_scope_observing(
-            super::state_lock::with_label(lock_label, read_resource_body(&self.state, &uri)),
+            super::state_lock::with_label(
+                lock_label,
+                read_resource_body_for(&self.state, &uri, transport),
+            ),
         )
         .await;
         if let Err(e) = durable {
@@ -277,16 +324,21 @@ impl ServerHandler for HestiaServer {
             }
         };
 
-        // Build TextResourceContents through serde (non-exhaustive enum variant)
-        let contents_value = json!([{
-            "uri": uri,
-            "mimeType": "application/json",
-            "text": body,
-        }]);
-        let contents: Vec<ResourceContents> = serde_json::from_value(contents_value)
-            .map_err(|e| ErrorData::internal_error(format!("contents serialization: {e}"), None))?;
-        Ok(ReadResourceResult::new(contents))
+        resource_contents(&uri, body)
     }
+}
+
+/// One JSON text body as a `resources/read` result.
+fn resource_contents(uri: &str, body: String) -> Result<ReadResourceResult, ErrorData> {
+    // Build TextResourceContents through serde (non-exhaustive enum variant)
+    let contents_value = json!([{
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": body,
+    }]);
+    let contents: Vec<ResourceContents> = serde_json::from_value(contents_value)
+        .map_err(|e| ErrorData::internal_error(format!("contents serialization: {e}"), None))?;
+    Ok(ReadResourceResult::new(contents))
 }
 
 // =========================================================================
@@ -307,6 +359,7 @@ pub(crate) fn reports_shared_state(name: &str) -> bool {
             | "hestia_gate_pending_escalations"
             | "hestia_escalation_evidence"
             | "hestia_gate_escalation_claim"
+            | "hestia_gate_escalation_escalate"
             | "hestia_member_inbox"
             | "hestia_member_unanswered"
             | "hestia_inbox"
@@ -316,12 +369,24 @@ pub(crate) fn reports_shared_state(name: &str) -> bool {
             | "hestia_open_appeals"
             | "hestia_my_appeals"
             | "hestia_witness_decision"
+            // An idempotent history witness answers with a row an EARLIER request committed,
+            // and the read reports rows other requests committed: neither replies before
+            // those rows are durable.
+            | "hestia_witness_history_append"
+            | "hestia_history_witnesses"
+            // The same two cases for action receipts: an idempotent repeat (or a repeated
+            // conflict) answers with a row an earlier request committed, and the read
+            // reports other requests' rows.
+            | "hestia_receipt_append"
+            | "hestia_receipts"
             // #1232 on #1268's rules: a scope claim answers `approved` / `in_force` /
             // `pending` / `refused` / a reservation's state from rows OTHER requests
             // committed (a peer's or the operator's ruling, the request itself), and the
             // gate lets an act run on `approved`. So the reply waits for those rows to be
             // durable. A peer decide may report a request it did not write the same way.
             | "hestia_scope_claim"
+            | "hestia_scope_escalate"
+            | "hestia_scope_withdraw"
             | "hestia_scope_peer_decide"
     )
 }
@@ -392,7 +457,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_connect_dry_run",
-            "Loopback-only, read-only connect for a gate dry run: returns the EXISTING session for (plugin_id, host_session_id), as minted, or an error when there is none or the listener is non-loopback. Mints, touches and records nothing",
+            "Loopback-only, read-only connect for a gate dry run: returns the EXISTING session for (plugin_id, host_session_id), as minted, or an error when there is none or the listener is non-loopback. Mints and touches nothing, and records nothing except: a session whose id is returned to a caller on another basis or uid than it was acquired by reads 'token' on its rows from then on (one session_acquired row says so), and a refused caller is recorded once",
         ),
         t("hestia_begin_action", "Begin tracking an R6/R7 action. Optional `serves`: the goal or question id the act is for; its verdict's `feedback.serves` carries it (\"unknown\" when unstated)"),
         t(
@@ -429,7 +494,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_my_appeals",
-            "YOUR OWN appeals and what happened to each: open, ruled, or never ruled and now past the ruling window. A ruled appeal carries the verdict (upheld or deny stands), who ruled it, when, and their rationale verbatim. Self-scoped by your session_id; read-only; no recency window, so a ruling does not disappear because the fleet was busy. This is the poll beside the disposition notice (hestia://appeal/<deny_hash>#ruled) that a ruling sends you. hestia_open_appeals cannot answer this: it lists only unruled appeals",
+            "YOUR OWN appeals and what happened to each: open or ruled. A ruled appeal carries the verdict (upheld or deny stands), who ruled it, when, and their rationale verbatim. Self-scoped by your session_id; read-only; no recency window, so neither an open appeal nor its ruling disappears because the fleet was busy. This is the poll beside the disposition notice (hestia://appeal/<deny_hash>#ruled) that a ruling sends you. hestia_open_appeals cannot answer this: it lists only unruled appeals",
         ),
         t(
             "hestia_open_appeals",
@@ -437,7 +502,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_request_scope",
-            "Ask the operator for read access to ONE path outside your granted MRH. Requires an absolute path and a stated reason — the operator has only that sentence to rule on. This is the door the scope deny has been naming; it now exists. DIFFERENT CHANNEL FROM hestia_appeal, on purpose: an appeal asks whether a deny was WRONG and yields a verdict on conduct; this accepts the deny and asks for reach. An upheld appeal grants no access, and a granted request repairs no score. Any grant is MEMORY-ONLY and dies with the daemon — it never edits your identity file. Returns pending and permits nothing; no answer within the window is a refusal, not a retry",
+            "Ask for read access to ONE path outside your granted MRH. Requires an absolute path and a stated reason — the decider has only that sentence to rule on. recursive=true asks for the subtree too; the decider may honor that or narrow it to exact only when exact reach would authorize the refused act. A member-filed ask goes to the operator. A dispatcher filing after a deny may also pass origin=dispatcher_after_deny and deny_witness=<chain hash>; the daemon promotes that ask to the NOT-SAME peer tier only when the live session, member, enforced mrh deny, recorded act and path all check out (the exact target, or its parent for a glob deny), and advertises this as supports=[request_origin] on hestia_scope_status. A policy deny carries no complete-act authorization digest, so these asks accept session/standing grants or refusal, never an unspendable one-time approval. DIFFERENT CHANNEL FROM hestia_appeal, on purpose: an appeal asks whether a deny was WRONG and yields a verdict on conduct; this accepts the deny and asks for reach. An upheld appeal grants no access, and a granted request repairs no score. Any grant is MEMORY-ONLY and dies with the daemon — it never edits your identity file. Returns pending and permits nothing; no answer within the window is a refusal, not a retry",
         ),
         t(
             "hestia_scope_status",
@@ -445,7 +510,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_scope_peer_decide",
-            "Rule ANOTHER member's gate-opened scope request as a NOT-SAME PEER (dp, 2026-10-05: scope escalations go to peers, the operator is the override). Pass your own live session_id, the request_id, decision = once | session | standing | refuse, a reason (the asker reads it), and for session/standing optionally grant_path (the asked path or a directory above it, never the root) with recursive=true, and modes (a string of r read, w write, e execute, d delete; default all four, #1345). Refused by name when: you are the asker (in either direction — the asker can never decide its own request); the asker was never proven against a session (NOT-SAME cannot peer-clear an asserted name, eligibility clause 0); you are not a recognised reasoner; the request was filed by the member rather than opened by the gate. The record names you (granted_by peer:<you>), the channel (peer_not_same) and your NOT-SAME basis",
+            "Rule ANOTHER member's gate-opened or verified dispatcher-after-deny scope request as a NOT-SAME PEER (dp, 2026-10-05: scope escalations go to peers, the operator is the override). Pass your own live session_id, the request_id, decision = once (only with a complete-act digest) | session | standing | refuse, a reason (the asker reads it), and for session/standing optionally recursive=true only when the witnessed deny covered a subtree, grant_path (the asked path only; ancestors are operator-only), and modes (a string of r read, w write, e execute, d delete; default all four, #1345). Refused by name when: you are the asker (in either direction — the asker can never decide its own request); the asker was never proven against a session (NOT-SAME cannot peer-clear an asserted name, eligibility clause 0); you are not a recognised reasoner; a grant was requested for a member-filed ask (a peer may still REFUSE one). The record names you (granted_by peer:<you>), the channel (peer_not_same) and your NOT-SAME basis",
         ),
         t(
             "hestia_scope_request_view",
@@ -453,7 +518,27 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_scope_claim",
-            "The GATE's question after it refuses you a path (mrh.path / mrh.command) — your gate calls this, you normally do not. It ASKS and READS; it never decides: a grant already in force answers in_force; a one-time approval the operator made for exactly this act (same act string) answers approved and is spent (single use, claim window); a request still pending for this path answers pending with the SAME id (a re-issue never mints a second ask); a refusal inside its window answers refused; otherwise a scope request is opened on the operator's queue, carrying the refused act, and the operator rules it once, for the session, or standing, at the breadth they choose. Watch it with hestia_scope_status and re-issue the identical act afterwards. Not the appeal channel: hestia_appeal disputes whether the deny was right",
+            "The GATE's question after it refuses you a path (mrh.path / mrh.command) — your gate calls this, you normally do not. It ASKS and READS; it never decides: a grant already in force answers in_force; a one-time approval the operator made for exactly this act (same act string) answers approved and is spent (single use, claim window); a request still pending for this path answers pending with the SAME id (a re-issue never mints a second ask); a refusal inside its window answers refused; otherwise NOTHING is opened: the refusal is recorded and answered not_asked with a refusal_id, and nobody is told (dp, 2026-11-05). If you really need the path, escalate deliberately with hestia_scope_escalate. Not the appeal channel: hestia_appeal disputes whether the deny was right",
+        ),
+        t(
+            "hestia_scope_escalate",
+            "Escalate ONE scope refusal the gate recorded (its deny names the refusal_id) into a scope request, as a deliberate act. Pass plugin_id, refusal_id and reason: what you are doing and why it needs this path (the decider has only that sentence and the refused act). The gate never asks on your behalf (dp, 2026-11-05); this is how you ask. The request carries the gate's record of the act, so a one-time approval binds to exactly that act; a NOT-SAME peer decides it, the operator may override, and you cannot decide it yourself. Only the member the gate refused may escalate its refusal. Watch it with hestia_scope_status and re-issue the identical act after it is ruled. CLI: hestia scope escalate <refusal_id> --as <member> --reason '...'",
+        ),
+        t_args(
+            "hestia_scope_withdraw",
+            "Withdraw YOUR OWN still-pending scope request because the probe was mistaken or is no longer needed (#1297). Pass your live session_id, the request_id and a reason. Only the proven asker may withdraw, only while pending, and it can never grant reach: the request becomes terminal withdrawn, peers see nothing left to decide, and the withdrawal is witnessed as scope_withdrawn. A retry is idempotent and writes no second record. CLI: hestia scope withdraw <request_id> --as <member> --reason '...'",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["request_id", "reason"],
+                "anyOf": [{"required": ["session_id"]}, {"required": ["sessionId"]}],
+                "properties": {
+                    "request_id": {"type": "string", "minLength": 1, "description": "Your own pending scope request id."},
+                    "reason": {"type": "string", "minLength": 8, "description": "Why this request is no longer needed."},
+                    "session_id": {"type": "string", "description": "Your own live session id from hestia_connect."},
+                    "sessionId": {"type": "string", "description": "Alternate spelling of session_id; snake_case wins when both are present."}
+                }
+            }),
         ),
         t(
             "hestia_gate_escalation_open",
@@ -462,6 +547,10 @@ fn hestia_tools() -> Vec<Tool> {
              OPTIONAL resolved_targets = the paths the write reaches (#810; a single-string \
              resolved_target is also accepted): the bar is priced over the marker, the act and \
              every target, highest wins, so naming them can raise the bar and never lower it",
+        ),
+        t(
+            "hestia_gate_escalation_escalate",
+            "Escalate ONE governance-write refusal the gate recorded (its deny names the refusal_id) into an escalation, as a deliberate act. Pass plugin_id, refusal_id and reason: what you are doing and why it needs this write (the decider has only that sentence and the refused act). The gate never asks on your behalf (dp, 2026-11-05); this is how you ask. The escalation is the one the gate would have opened: the same act, marker, targets, bytes and bar, plus your reason. It is decided exactly as before, and you cannot decide it yourself. Only the member the gate refused may escalate its refusal. It never permits the write: after approval, re-issue the write BYTE-FOR-BYTE and the gate claims it. A scope refusal id is accepted too and goes to hestia_scope_escalate. CLI: hestia gate escalate <refusal_id> --as <member> --reason '...'",
         ),
         t(
             "hestia_gate_pending_escalations",
@@ -519,6 +608,21 @@ fn hestia_tools() -> Vec<Tool> {
             "Rule on ANOTHER member's governance-write escalation. NOT-SAME enforced server-side using the same independence rules as the appeal arbiter — you can never grant your own gate write, and an escalation whose asker was never proven against a session (asker_basis: asserted) cannot be peer-cleared at all; the operator decides those. Approving requires a stated reason; refusing does not. Records role@agent and the independence tier. At A1 a peer shares the operator's UID, so this is recorded SECOND-PARTY REVIEW, not an enforced boundary",
         ),
         t_args(
+            "hestia_gate_escalation_presented",
+            "Record a member-REPORTED completed CLI wake of one exact escalation invitation. This is wake-completion evidence, not proof that a model read or understood the invitation, and not a peer factor or ruling. The required notice_id must name this member's own review_request for the same escalation, so the row has a durable wake anchor. A settled escalation cannot newly record observed_no_response; duplicate presentation is idempotent. Mailbox drains, watcher liveness, generic actor activity, and escalation polls MUST NOT call this. At A1 the caller's plugin_id remains session-asserted, not an adversary-proof identity boundary",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["escalation_id", "notice_id"],
+                "properties": {
+                    "escalation_id": {"type": "string", "description": "The exact escalation presented in this member's completed wake."},
+                    "notice_id": {"type": "integer", "description": "This member's own review_request notice for the same escalation; the durable wake anchor."},
+                    "session_id": {"type": "string", "description": "The presented member's own live session_id from hestia_connect."},
+                    "sessionId": {"type": "string", "description": "Alternate spelling of session_id; both resolve to the same session."}
+                }
+            }),
+        ),
+        t_args(
             "hestia_gate_escalation_corroborate",
             "Add your evidence to ANOTHER member's governance-write escalation WITHOUT deciding it (NOT-SAME enforced). Your STANCE is required and explicit — 'concur' or 'dissent' — because an unstated stance used to default to concurrence and recorded one peer's dissent as agreement (#367, escalation 99417cc). A dissent must carry its argument; it is evidence surfaced to the decider, NEVER a veto — the sovereign decision stands regardless. Approval is not first-answer-wins: your factor joins the set, the operator or arbiter decides later, and the stated bar is evaluated over the whole set. A factor permits nothing by itself; it is witnessed separately so it cannot be laundered into a ruling. TIMING — a DECIDED escalation STILL TAKES YOUR FACTOR. The guard here is expiry, not the ruling: an approved or denied row accepts evidence indefinitely (the ruling stands and cannot reopen, and your factor cannot change `bar_met` — what it buys is the record, which is what the invitation was for), while only a LAPSED, never-decided row refuses with `Expired`. A factor whose permit was already spent is marked post_claim:true on the factor, chain event and response, so late commentary cannot masquerade as input that informed the ruling. Do not skip filing because the row already reads approved or denied; that belief is fleet-wide, false, and this sentence is here because the seats holding it each re-derived it from documentation rather than from the door. This schema is the WHOLE contract: arguments outside it are refused by name, not discarded",
             json!({
@@ -556,7 +660,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t_args(
             "hestia_gate_escalation_claim",
-            "Claim a human's approval for a write to the governance surface, or open an escalation and REFUSE. One round trip, because a hook that outlives its harness timeout is killed and the tool then runs ANYWAY — so nothing waits in-hook. Either an approval already exists for this exact (member, file) and is spent here (single use), or the write is refused now and a human decides out of band; re-issue the write to use the approval. ONE ACT, ONE RULING (#668): if this exact act is \
+            "Claim a human's approval for a write to the governance surface, or REFUSE. Your gate calls this; you normally do not. It never opens an escalation on its own (dp, 2026-11-05: all escalations are deliberate acts by the member, with a reason): with no approval and nothing of yours pending for this act, the refusal is recorded and answered not_asked with a refusal_id, and nobody is told. Escalate it with hestia_gate_escalation_escalate if you really need the write. One round trip, because a hook that outlives its harness timeout is killed and the tool then runs ANYWAY — so nothing waits in-hook. Either an approval already exists for this exact (member, file) and is spent here (single use), or the write is refused now and a human decides out of band; re-issue the write to use the approval. ONE ACT, ONE RULING (#668): if this exact act is \
              already pending from you, the answer carries THAT escalation_id with `coalesced: true` \
              — no second petition is minted and no peer is woken again; wait on the id you are given. \
              OPTIONAL resolved_targets = EVERY write-position path the gate's closure resolved \
@@ -646,6 +750,7 @@ fn hestia_tools() -> Vec<Tool> {
                     "verdict_available": {"type": "boolean", "description": "False means the gate could not judge; records infrastructure, not member conduct."},
                     "rule_id": {"type": "string"},
                     "attempted": {"type": "string", "description": "Bounded, redacted summary of the act."},
+                    "attempted_exact": {"type": "boolean", "description": "True only when the sender preserved the act byte-for-byte before redaction; absent means not exact."},
                     "role": {"type": "string"},
                     "action_id": {"type": "string", "format": "uuid"},
                     "correlation_key": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,200}$"},
@@ -701,6 +806,23 @@ fn hestia_tools() -> Vec<Tool> {
                 }
             }),
         ),
+        t_args(
+            "hestia_gate_evaluate",
+            "Side-effect-free SOCIETY-LAW evaluation for a trusted local client. Resolves the member from your live session, evaluates tool_name plus optional target/command against the SAME publication and law fold as hestia_query_policy, and returns an AuthZEN-shaped subject/action/resource, a fail-closed boolean decision plus a separate society_law_allows result, verdict, rule, reason and law generation. The decision is positive only when every required stage and input has been evaluated; unevaluable or partial probes are not authorization. It never begins an action, appends a witness, charges trust, consumes rate-limit capacity, opens a scope request or escalation, or grants permission. Local MRH/scope, governance closure and egress are explicitly NOT evaluated here; use the gate's dry run for those stages. Session identity is claimed, not authenticated (#824/#954)",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tool_name"],
+                "anyOf": [{"required": ["session_id"]}, {"required": ["sessionId"]}],
+                "properties": {
+                    "tool_name": {"type": "string", "minLength": 1},
+                    "target": {"type": "string", "description": "Optional path or resource. Bash/Shell prefers command when both are present."},
+                    "command": {"type": "string", "description": "Optional complete Bash/Shell command; never executed"},
+                    "session_id": {"type": "string", "description": "Your live session id from hestia_connect"},
+                    "sessionId": {"type": "string", "description": "Alternate spelling; snake_case wins"}
+                }
+            }),
+        ),
         t(
             "hestia_query_policy",
             "Query the user's policy for a decision",
@@ -744,6 +866,93 @@ fn hestia_tools() -> Vec<Tool> {
         t(
             "hestia_request_witness",
             "Append a custom witness chain event",
+        ),
+        t_args(
+            "hestia_witness_history_append",
+            "Witness one record of YOUR OWN append-only JSONL log (schema hestia:history-witness:v1). The entity is your session's member LCT, and caller_basis and caller_uid are how your session was acquired: 'peercred' or 'peercred:daemon-uid' with the kernel uid for a session connected over the unix socket, 'token' with a null uid for one connected over TCP or since handed to a caller on another basis. None of them is an argument, and offering entity_lct or caller_uid is refused. seq is the log's own 0-based record index; entry_sha256 is the sha256 of the record's line WITHOUT its LF; prev_sha256 is the entry_sha256 of seq-1 (64 zeros at seq 0). The first witness for a log must be seq 0, and each later one must be last+1, else history_witness.gap. A prev_sha256 that disagrees with the witnessed seq-1, or a different hash at an already-witnessed seq, is history_witness.fork. An exact repeat returns the existing row (idempotent:true). Every refusal is recorded on the chain as a history_witness_refused row. Requires your own live session_id",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["log_name", "seq", "entry_sha256", "prev_sha256"],
+                "properties": {
+                    "log_name": {"type": "string", "enum": crate::server::history_witness::LOG_NAMES, "description": "The log, from the closed v1 set. A compacted or rotated log is a NEW name (v2)."},
+                    "seq": {"type": "integer", "minimum": 0, "description": "The log's own 0-based record index."},
+                    "entry_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Lowercase hex sha256 of the record's line without its terminating LF."},
+                    "prev_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "entry_sha256 of seq-1; 64 zeros at seq 0."},
+                    "session_id": {"type": "string", "description": "Your own live session id from hestia_connect. The entity is derived from it."},
+                    "sessionId": {"type": "string", "description": "Camel-case spelling of session_id."}
+                }
+            }),
+        ),
+        t_args(
+            "hestia_history_witnesses",
+            "Read the history_witness rows of one entity's log in seq order, from from_seq (default 0), at most limit rows (default and max 1000). Returns the rows, last_witnessed_seq over the whole log, and next_from_seq when more follow. A verifier compares them with the log: fewer records than last_witnessed_seq+1 is truncation, a hash mismatch at i is a rewrite, more records is an unwitnessed tail (pending, not tampering). Each row carries caller_basis and caller_uid. Under 'token' (null uid) a matching chain proves integrity only, not which uid wrote the log. Under 'peercred' or 'peercred:daemon-uid' the uid is the one the witnessing session was acquired by over the unix socket; the session id is still a bearer value, so this names who acquired the session, not who made each call",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["entity_lct", "log_name"],
+                "properties": {
+                    "entity_lct": {"type": "string", "minLength": 1, "description": "The entity whose log to read (the entity_lct a witness reply reported)."},
+                    "log_name": {"type": "string", "enum": crate::server::history_witness::LOG_NAMES, "description": "The log, from the closed v1 set."},
+                    "from_seq": {"type": "integer", "minimum": 0, "description": "First seq to return; default 0."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": crate::server::history_witness::READ_LIMIT_MAX, "description": "Most rows to return; default and max 1000."},
+                    "session_id": {"type": "string", "description": "Optional; the read is not session-bound."},
+                    "sessionId": {"type": "string", "description": "Camel-case spelling of session_id."}
+                }
+            }),
+        ),
+        t_args(
+            "hestia_receipt_append",
+            "Report that an act of yours ended, as one bounded chain row of digests and outcomes, never content (schema hestia:action-receipt:v1). hestia sets seq (your next receipt number, gapless), reported_by (your session's member LCT), caller_basis 'token' and observed; offering any of them is refused. kind is beat, run, seat_run, seat_decline or ask. key is your own id for this receipt, unique per reporter: a retry with the same key and the same content returns the first row (idempotent:true) and writes nothing; the same key with different content is receipt.conflict, recorded once per key as an action_receipt_refused row. Every other refusal is returned and not recorded. reported is your word, and each kind carries its own fields (a breach is receipt.field): a beat requires result_sha256 (the beat record line); a run requires subject_sha256; an ask requires subject_sha256 and peer_sha256; a seat_run requires about_lct (the being), subject_sha256, answers and the ran_as_uid key (null when the seat ran the file as itself); a seat_decline requires about_lct, subject_sha256 and answers, and its ok and exit must be null. peer_sha256 is for ask only, answers for the two seat kinds only, ran_as_uid for seat_run only. If reported.action_id names a hestia action, observed.action carries hestia's own record of it (tool name, and whether your member began it), read from the in-flight actions and the newest outcome rows; it does not say the action is the act you describe. Text fields are printable ASCII without double quote or backslash. Requires your own live session_id",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "key"],
+                "properties": {
+                    "kind": {"type": "string", "enum": crate::server::receipt::KINDS, "description": "What ended, from the closed v1 set."},
+                    "key": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::KEY_MAX, "description": "Your own id for this receipt; the same on a retry."},
+                    "about_lct": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::ABOUT_LCT_MAX, "description": "Whose act it was, when not your own (a seat reporting a run for a being). Omit for your own act. Recorded as your word; hestia does not check it."},
+                    "reported": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Your word about the act. Every field is optional except what the kind requires.",
+                        "properties": {
+                            "at": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::AT_MAX, "description": "When the act ended, by your clock. Stored as text, never parsed; the row's own timestamp is hestia's."},
+                            "beat": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::BEAT_MAX, "description": "The beat's id."},
+                            "ok": {"type": ["boolean", "null"], "description": "Whether the act succeeded, if that is known."},
+                            "exit": {"type": ["integer", "null"], "minimum": crate::server::receipt::EXIT_MIN, "maximum": crate::server::receipt::EXIT_MAX, "description": "Integer exit status."},
+                            "subject_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "What was acted on: the run's key, the file the seat read, the ask's text."},
+                            "result_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Digest of the output, or of the beat record line."},
+                            "result_bytes": {"type": ["integer", "null"], "minimum": 0, "description": "Size of what result_sha256 digests."},
+                            "peer_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "ask only, and required there: sha256 of the peer key the ask went to (lowercased, the part before the first '/'). hestia checks the shape; the normalization is the reader's."},
+                            "answers": {"type": "array", "minItems": 1, "maxItems": crate::server::receipt::ANSWERS_MAX, "uniqueItems": true, "items": {"type": "integer", "minimum": 0, "maximum": crate::server::receipt::ANSWER_SEQ_MAX}, "description": "seat_run and seat_decline only, and required there: the conversation seqs this answers. hestia checks the shape and does not interpret them."},
+                            "ran_as_uid": {"type": ["integer", "null"], "minimum": 0, "maximum": crate::server::receipt::UID_MAX, "description": "seat_run only, and the key is required there: the uid the file ran as, or null when the seat ran it as itself. Leave the key out on every other kind. hestia does not verify it."},
+                            "action_id": {"type": "string", "format": "uuid", "description": "The hestia action this receipt closes (the actionId hestia_begin_action returned), lowercase."}
+                        }
+                    },
+                    "session_id": {"type": "string", "description": "Your own live session id from hestia_connect. reported_by is derived from it."},
+                    "sessionId": {"type": "string", "description": "Camel-case spelling of session_id."}
+                }
+            }),
+        ),
+        t_args(
+            "hestia_receipts",
+            "Read action_receipt rows, oldest first. Name reported_by (whose receipts), about_lct (receipts about whom), or both; at least one is required. About X means about_lct is X, or the row is X's own (about_lct null and reported_by X), so a being finds its own rows and its seat's rows about it in one read. Optional: kind; since (rows whose HESTIA row time is at or after it; reported.at is never consulted); limit (default 200, max 1000); cursor (the next of a previous reply to the same read); key (with reported_by: the one receipt under that key). One call examines at most 1000 index positions, so a filtered read can return fewer than limit rows, or none, with next set: keep reading until next is null. Each row carries its chain hash and hestia's own timestamp. hestia does not judge about_lct: any proven session can append a row about anyone, so a reader that decides something filters by reporter (a seat_run or seat_decline counts only from the being's seat; ask, run and beat rows only from the being itself). Credit seq, reported_by, caller_* and observed as hestia's; kind, key, about_lct and reported are the reporter's word. Under caller_basis 'token' reported_by says which session token was held, not which uid",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "reported_by": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::READ_LCT_MAX, "description": "Whose receipts: the member LCT of the reporter (the reporterLct an append reply reported). Required unless about_lct is given."},
+                    "about_lct": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::READ_LCT_MAX, "description": "Receipts about this LCT, including its own. Required unless reported_by is given. Alone, it walks an index anyone can add to; with reported_by, the reporter's own."},
+                    "kind": {"type": "string", "enum": crate::server::receipt::KINDS, "description": "Return only this kind."},
+                    "key": {"type": "string", "minLength": 1, "maxLength": crate::server::receipt::KEY_MAX, "description": "Exact lookup, with reported_by: the one receipt that reporter appended under this key. Not used with cursor."},
+                    "since": {"type": "string", "format": "date-time", "description": "RFC 3339. Return rows whose chain row time is at or after this. Compared with hestia's clock, never reported.at."},
+                    "cursor": {"type": "string", "description": "The next of a previous reply to a read with the same selectors; continues from there."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": crate::server::history_witness::READ_LIMIT_MAX, "description": "Most rows to return; default 200, max 1000."},
+                    "session_id": {"type": "string", "description": "Optional; the read is not session-bound."},
+                    "sessionId": {"type": "string", "description": "Camel-case spelling of session_id."}
+                }
+            }),
         ),
         t(
             "hestia_notify",
@@ -845,7 +1054,23 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_member_inbox",
-            "Drain YOUR member notices (consume-once; recipient-scoped by resolved caller identity)",
+            "Drain YOUR member notices (consume-once; recipient-scoped by resolved caller identity). A consuming drain skips another session's unexpired claims and never marks those rows drained; peek:true remains non-consuming",
+        ),
+        t_args(
+            "hestia_member_claim",
+            "Claim one of YOUR queued notices before acting on it. The default action=claim takes a 15-minute lease; renew uses the same transition and reports renewed:false if it took an available claim rather than extending your live one; release returns your claim to the queue. A different session's unexpired claim is a conflict, never an overwrite. Expired claims may be reclaimed. Requires your own live session_id; only notices addressed to your member can be claimed. Claims and releases are witnessed; a bystander's consuming hestia_member_inbox neither returns nor marks a live-claimed notice",
+            json!({
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["notice_id"],
+                "properties": {
+                    "notice_id": {"type": "integer", "minimum": 0},
+                    "action": {"type": "string", "enum": ["claim", "renew", "release"], "default": "claim"},
+                    "lease_secs": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 900},
+                    "session_id": {"type": "string", "description": "Your own live session_id from hestia_connect."},
+                    "sessionId": {"type": "string", "description": "Alternate spelling of session_id."}
+                }
+            }),
         ),
         t(
             "hestia_egress_pending",
@@ -912,6 +1137,49 @@ type ToolResult = Result<Value, anyhow::Error>;
 ///
 /// It is a separate RPC, not a `dry_run` flag on `hestia_connect`, so a daemon that predates it
 /// answers "unknown tool" rather than performing an ordinary, mutating connect.
+/// `hestia_connect_dry_run` as the MCP dispatch calls it (S2a.0). The dry run returns the REAL
+/// session id of an existing session, so it is a way to acquire one and takes the same caller
+/// decision as [`tool_connect_as`], before anything is looked up: no transport marker is refused,
+/// and a socket uid that may not connect as this `plugin_id` gets the refusal connect would give
+/// it. A TCP caller and an admitted socket caller get exactly [`tool_connect_dry_run`]'s reply.
+///
+/// ONE EXCEPTION to "nothing mutates" (#1773): because the reply carries the real id, a dry run
+/// answered to a caller on another basis or uid than the session was acquired by lowers the
+/// session's recorded basis, once, and that fall is a `session_acquired` row. A refused dry
+/// run is recorded like a refused connect.
+pub(crate) async fn tool_connect_dry_run_as(
+    state: &SharedState,
+    args: &Value,
+    transport: Option<super::peer_cred::Transport>,
+) -> ToolResult {
+    use super::peer_cred::{via, Acquisition};
+    let plugin_id = args.get("plugin_id").and_then(Value::as_str);
+    let check = match caller_claim(state, plugin_id, transport, via::DRY_RUN).await {
+        Ok(check) => check,
+        Err(refusal) => return Ok(refusal),
+    };
+    let out = tool_connect_dry_run(state, args).await?;
+    // The one thing a dry run changes (#1773): it hands out a real session id, so when the
+    // caller it goes to is not the one the session was acquired by, the session's basis falls,
+    // and that fall is a chain row. A dry run for the caller that holds the session already
+    // changes nothing and writes nothing, as before.
+    let session = out.get("sessionId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+    if let (Some(session), Some(plugin_id), Some((acquired, transport))) =
+        (session, plugin_id, check.as_ref().and_then(Acquisition::of).zip(transport))
+    {
+        let dir = state.published().sessions.clone();
+        if let Some(ident) = dir.get(&session) {
+            let hand_out = HandOut { acquired, transport, via: via::DRY_RUN };
+            let lowered = ident.acquired.hand_out(acquired);
+            if let Some(due) = due_acquisition_row(&dir, plugin_id, hand_out, true, lowered) {
+                let s = state.lock().await;
+                write_acquisition_row(&s, &dir, plugin_id, hand_out, due);
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn tool_connect_dry_run(state: &SharedState, args: &Value) -> ToolResult {
     if !state.lock().await.allow_connect_dry_run {
         return Ok(hestia_error_envelope(
@@ -938,17 +1206,20 @@ async fn tool_connect_dry_run(state: &SharedState, args: &Value) -> ToolResult {
     // real connect also re-checks. Both are reads.
     let found = match state.published().sessions.find_reuse(&plugin_id, &host_session_id) {
         Some(id) => Some((id.session_id, id.soft_lct.clone(), id.assigned_role.clone(),
-                          id.constellation_role.clone(), id.role_basis.clone())),
+                          id.constellation_role.clone(), id.role_basis.clone(),
+                          id.identity_basis, id.canonical_principal.clone())),
         None => {
             let s = state.lock().await;
             s.sessions
                 .find_reuse_id(&plugin_id, &host_session_id)
                 .and_then(|id| s.sessions.get(&id))
                 .map(|e| (e.session_id, e.soft_lct.clone(), e.assigned_role.clone(),
-                          e.constellation_role.clone(), e.role_basis.clone()))
+                          e.constellation_role.clone(), e.role_basis.clone(),
+                          e.identity_basis, e.canonical_principal.clone()))
         }
     };
-    let Some((session_id, soft_lct, assigned_role, constellation_role, role_basis)) = found else {
+    let Some((session_id, soft_lct, assigned_role, constellation_role, role_basis,
+              identity_basis, canonical_principal)) = found else {
         return Ok(hestia_error_envelope(
             "hestia.connect_dry_run_no_session",
             "no live session for this (plugin_id, host_session_id): a real connect would mint \
@@ -964,6 +1235,8 @@ async fn tool_connect_dry_run(state: &SharedState, args: &Value) -> ToolResult {
         "constellationRole": constellation_role,
         "roleDeclarationHonored": !declared_role.is_empty() && declared_role == constellation_role,
         "roleBasis": role_basis,
+        "identityBasis": identity_basis,
+        "canonicalPrincipal": canonical_principal,
         "gateCapabilityReportAccepted": false,
         "protocolVersion": 1,
         "reused": true,
@@ -972,7 +1245,219 @@ async fn tool_connect_dry_run(state: &SharedState, args: &Value) -> ToolResult {
     }))
 }
 
+/// `hestia_connect` as the MCP dispatch calls it, with the transport the call arrived on
+/// (S2a.0). A TCP call is exactly [`tool_connect`] plus `caller.basis = "asserted"`. A socket
+/// call is refused BEFORE any session is minted or reused when its uid may not claim this
+/// `plugin_id`; otherwise the reply says how the claim was established. The check runs on every
+/// connect, reuse included, because the reuse key is the claimed name — the very thing being
+/// checked. A call with NO transport marker is refused: both listeners stamp one, so its absence
+/// means the marker was dropped between the listener and here, and reading that as TCP would
+/// turn a socket caller's kernel-checked claim into an asserted one without a word.
+pub(crate) async fn tool_connect_as(
+    state: &SharedState,
+    args: &Value,
+    transport: Option<super::peer_cred::Transport>,
+) -> ToolResult {
+    use super::peer_cred::{via, Acquisition};
+    let plugin_id = args.get("plugin_id").and_then(Value::as_str);
+    let check = match caller_claim(state, plugin_id, transport, via::CONNECT).await {
+        Ok(check) => check,
+        Err(refusal) => return Ok(refusal),
+    };
+    let hand_out = check
+        .as_ref()
+        .and_then(Acquisition::of)
+        .zip(transport)
+        .map(|(acquired, transport)| HandOut { acquired, transport, via: via::CONNECT });
+    let mut out = tool_connect_handed(state, args, hand_out).await?;
+    if let (Some(obj), Some(caller)) = (out.as_object_mut(), check.and_then(|c| c.caller_json())) {
+        if !obj.contains_key("_hestia_error") {
+            obj.insert("caller".into(), caller);
+        }
+    }
+    Ok(out)
+}
+
+/// One hand-out of a session id through the MCP dispatch: the caller decision it was made
+/// under, the listener it came over, and which door (`peer_cred::via`).
+#[derive(Clone, Copy)]
+struct HandOut {
+    acquired: super::peer_cred::Acquisition,
+    transport: super::peer_cred::Transport,
+    via: &'static str,
+}
+
+/// A `session_acquired` row that is due, and whether writing it spends the run's one row for
+/// its `(member, basis, uid, transport)`.
+struct DueAcquisitionRow {
+    data: Value,
+    claimed: bool,
+}
+
+/// Is a `session_acquired` row due for this hand-out (#1773 gap 1)? Two cases, both bounded:
+/// a connect that is the FIRST this daemon run for its `(member, basis, uid, transport)` (see
+/// [`AcquisitionRows`](super::peer_cred::AcquisitionRows) for why not every connect), and any
+/// hand-out that lowered an existing session's basis, which a session can suffer once. The dry
+/// run and `session/own` mint nothing, so only the second case writes for them.
+fn due_acquisition_row(
+    dir: &super::published::SessionDirectory,
+    member: &str,
+    hand_out: HandOut,
+    reused: bool,
+    lowered: Option<super::peer_cred::Lowered>,
+) -> Option<DueAcquisitionRow> {
+    let claimed = hand_out.via == super::peer_cred::via::CONNECT
+        && dir.acquisition_rows.claim_acquired(member, hand_out.acquired, hand_out.transport);
+    (claimed || lowered.is_some()).then(|| DueAcquisitionRow {
+        claimed,
+        data: super::peer_cred::acquired_data(
+            member,
+            hand_out.acquired,
+            hand_out.transport,
+            hand_out.via,
+            reused,
+            lowered,
+        ),
+    })
+}
+
+/// Append a due `session_acquired` row. A chain failure does not fail the connect — a member
+/// locked out because the record could not be written is worse than a late record — so the
+/// tuple is released and the next hand-out writes it. That retry covers only a claimed
+/// `(member, basis, uid, transport)` row. A failed LOWERING row is not retried: the cell has
+/// already fallen, so `AcquisitionCell::hand_out` never
+/// reports that fall again. The record does not overclaim — later rows under the session carry
+/// the lowered basis — but the row naming who it was lowered by is lost.
+fn write_acquisition_row(
+    s: &super::state::ServerState,
+    dir: &super::published::SessionDirectory,
+    member: &str,
+    hand_out: HandOut,
+    due: DueAcquisitionRow,
+) {
+    if let Err(e) = s.append_chain(super::peer_cred::ACQUIRED_EVENT, due.data) {
+        if due.claimed {
+            dir.acquisition_rows.release_acquired(member, hand_out.acquired, hand_out.transport);
+        }
+        tracing::warn!("session_acquired row not written for {member}: {e:#}");
+    }
+}
+
+/// Record a refused acquisition (#1773 gap 1): one `session_acquisition_refused` row per
+/// distinct `(uid, code, claimed member)` per daemon run, at most
+/// [`REFUSAL_ROWS_PER_UID_MAX`](super::peer_cred::REFUSAL_ROWS_PER_UID_MAX) per uid and
+/// [`REFUSAL_ROWS_MAX`](super::peer_cred::REFUSAL_ROWS_MAX) in all; the row that spends a bound
+/// says so.
+/// Before this a refusal reached only the caller: #1751 put nothing on the chain for it.
+fn record_refused_acquisition(
+    s: &super::state::ServerState,
+    code: &str,
+    claimed: Option<&str>,
+    uid: Option<u32>,
+    transport: Option<super::peer_cred::Transport>,
+    via: &str,
+) {
+    use super::peer_cred::{refused_claim, refused_data, ACQUISITION_REFUSED_EVENT};
+    let claimed = claimed.map(refused_claim).unwrap_or_default();
+    let dir = s.sessions.directory();
+    let Some(cap) = dir.acquisition_rows.claim_refused(uid, code, &claimed) else {
+        return;
+    };
+    let data = refused_data(code, &claimed, uid, transport, via, cap);
+    if let Err(e) = s.append_chain(ACQUISITION_REFUSED_EVENT, data) {
+        dir.acquisition_rows.release_refused(uid, code, &claimed);
+        tracing::warn!("session_acquisition_refused row not written ({code}): {e:#}");
+    }
+}
+
+/// The kernel credential a transport marker carries: `None` for TCP, the peer's for the unix
+/// socket. No marker at all is the `hestia.caller.transport_unknown` refusal, as `Err`.
+fn transport_cred(
+    transport: Option<super::peer_cred::Transport>,
+) -> Result<Option<super::peer_cred::CallerCred>, Value> {
+    use super::peer_cred::Transport;
+    match transport {
+        Some(Transport::Tcp) => Ok(None),
+        Some(Transport::Unix(c)) => Ok(Some(c)),
+        None => Err(hestia_error_envelope(
+            "hestia.caller.transport_unknown",
+            "this call reached the daemon with no transport marker, so it cannot tell whether \
+             the call came over TCP or the unix socket and will not guess: a socket caller read \
+             as TCP would lose its kernel uid check. Both listeners stamp the marker; its \
+             absence is a daemon defect, not something the caller did.",
+            None,
+        )),
+    }
+}
+
+/// The S2a.0 caller decision, taken by every MCP path that hands out a session id for a claimed
+/// `plugin_id` (connect, and the dry run that returns an existing session). `Err` is the refusal
+/// to reply with. `Ok(Some(_))` says how the claim stands; `Ok(None)` is a socket caller whose
+/// claim names no member — nothing to check, and the tool's own argument error follows.
+async fn caller_claim(
+    state: &SharedState,
+    plugin_id: Option<&str>,
+    transport: Option<super::peer_cred::Transport>,
+    via: &'static str,
+) -> Result<Option<super::peer_cred::ClaimCheck>, Value> {
+    use super::peer_cred::{check_claim, daemon_uid, load_uid_map, ClaimCheck};
+    let cred = match transport_cred(transport) {
+        Ok(cred) => cred,
+        Err(refusal) => {
+            let s = state.lock().await;
+            record_refused_acquisition(
+                &s,
+                "hestia.caller.transport_unknown",
+                plugin_id,
+                None,
+                None,
+                via,
+            );
+            return Err(refusal);
+        }
+    };
+    let check = match (cred, plugin_id) {
+        // TCP. Refused outright on a daemon that hands out sessions only over its socket.
+        (None, _) if state.lock().await.refuse_tcp_sessions => {
+            let check = super::peer_cred::tcp_session_refused(plugin_id);
+            if let ClaimCheck::Refused { code, .. } = &check {
+                let s = state.lock().await;
+                record_refused_acquisition(&s, code, plugin_id, None, transport, via);
+            }
+            check
+        }
+        (None, _) => ClaimCheck::Asserted,
+        (Some(_), None) => return Ok(None),
+        (Some(c), Some(plugin_id)) => {
+            let home = state.lock().await.home.clone();
+            let check = check_claim(Some(c), plugin_id, &load_uid_map(&home), daemon_uid());
+            if let ClaimCheck::Refused { code, .. } = &check {
+                let s = state.lock().await;
+                record_refused_acquisition(&s, code, Some(plugin_id), Some(c.uid), transport, via);
+            }
+            check
+        }
+    };
+    match check {
+        ClaimCheck::Refused { code, message, detail } => {
+            Err(hestia_error_envelope(code, &message, Some(detail)))
+        }
+        admitted => Ok(Some(admitted)),
+    }
+}
+
+/// `hestia_connect` for an in-process caller: no listener, so no caller decision. The session
+/// is minted [`Acquisition::Asserted`](super::peer_cred::Acquisition) and no acquisition row is
+/// written; the MCP dispatch goes through [`tool_connect_as`].
 pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResult {
+    tool_connect_handed(state, args, None).await
+}
+
+async fn tool_connect_handed(
+    state: &SharedState,
+    args: &Value,
+    hand_out: Option<HandOut>,
+) -> ToolResult {
     reject_unknown_keys(args, CONNECT_ACCEPTED_KEYS, "hestia_connect")?;
     let plugin_id = require_string(args, "plugin_id")?;
     // `/` is the routed-address separator (r6-routing branch 2: `peer/member`), so a
@@ -1090,6 +1575,17 @@ pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResul
             if let Some(capabilities) = gate_capabilities.as_ref() {
                 published.gate_capabilities.insert(plugin_id.clone(), capabilities.clone());
             }
+            // #1773: the same id goes out again. On the gate's hot path this is two short
+            // mutexes and no state lock; the lock is taken only when a row is actually due.
+            if let Some(h) = hand_out {
+                let lowered = existing.acquired.hand_out(h.acquired);
+                if let Some(due) =
+                    due_acquisition_row(&published.sessions, &plugin_id, h, true, lowered)
+                {
+                    let s = state.lock().await;
+                    write_acquisition_row(&s, &published.sessions, &plugin_id, h, due);
+                }
+            }
             let honored = !declared_role.is_empty() && declared_role == existing.constellation_role;
             return Ok(json!({
                 "sessionId": existing.session_id,
@@ -1098,6 +1594,8 @@ pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResul
                 "constellationRole": existing.constellation_role,
                 "roleDeclarationHonored": honored,
                 "roleBasis": existing.role_basis,
+                "identityBasis": existing.identity_basis,
+                "canonicalPrincipal": existing.canonical_principal,
                 "gateCapabilityReportAccepted": gate_capability_report_accepted,
                 "protocolVersion": 1,
                 "reused": true,
@@ -1128,7 +1626,9 @@ pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResul
     if let Some(hsid) = host_session_id.as_deref() {
         let reuse_id = s.sessions.find_reuse_id(&plugin_id, hsid);
         let caps_table = s.gate_capabilities.clone();
-        if let Some(mut existing) = reuse_id.and_then(|id| s.sessions.get_mut(&id)) {
+        // The reply is built inside the borrow and the rest done after it, because the
+        // acquisition row below needs the state the session guard is borrowing.
+        let reused = reuse_id.and_then(|id| s.sessions.get_mut(&id)).map(|mut existing| {
             existing.connected_at = Utc::now(); // Guard A: liveness only — no other field mutates
             // Guard A means a reused session keeps the role it was MINTED with — this
             // call's `role` argument is ignored outright. Report against the role the
@@ -1142,11 +1642,22 @@ pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResul
                 "constellationRole": existing.constellation_role,
                 "roleDeclarationHonored": honored,
                 "roleBasis": existing.role_basis,
+                "identityBasis": existing.identity_basis,
+                "canonicalPrincipal": existing.canonical_principal,
                 "gateCapabilityReportAccepted": gate_capability_report_accepted,
                 "protocolVersion": 1,
                 "reused": true,
             });
-            drop(existing);
+            let lowered = hand_out.and_then(|h| existing.acquired.hand_out(h.acquired));
+            (response, lowered)
+        });
+        if let Some((response, lowered)) = reused {
+            if let Some(h) = hand_out {
+                let dir = s.sessions.directory();
+                if let Some(due) = due_acquisition_row(&dir, &plugin_id, h, true, lowered) {
+                    write_acquisition_row(&s, &dir, &plugin_id, h, due);
+                }
+            }
             // Store the report only after this call has been accepted as a real reuse. A
             // refused connect must never leave a green deployment-health residue.
             if let Some(capabilities) = gate_capabilities.as_ref() {
@@ -1168,9 +1679,14 @@ pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResul
         assigned_role: requested_role.clone(),
         constellation_role: constellation_role.clone(),
         role_basis,
+        identity_basis: crate::server::state::IdentityBasis::Asserted,
+        canonical_principal: None,
         soft_lct: soft_lct.clone(),
         connected_at: Utc::now(),
         host_session_id,
+        acquired: super::peer_cred::AcquisitionCell::new(
+            hand_out.map_or(super::peer_cred::Acquisition::Asserted, |h| h.acquired),
+        ),
     };
     // Fail-closed synthetic declaration: a client that declares itself synthetic
     // must have that exclusion durably PERSISTED before we admit it — otherwise a
@@ -1250,6 +1766,8 @@ pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResul
     // and a later policy change can't silently split them.
     let assigned_role = s.sessions[&session_id].assigned_role.clone();
     let role_basis = s.sessions[&session_id].role_basis.clone();
+    let identity_basis = s.sessions[&session_id].identity_basis;
+    let canonical_principal = s.sessions[&session_id].canonical_principal.clone();
 
     // session_started is intentionally NOT written to the witness chain.
     // Sessions are RAM-only by design (transport artifacts); every hook
@@ -1258,12 +1776,23 @@ pub(crate) async fn tool_connect(state: &SharedState, args: &Value) -> ToolResul
     // identity is already captured on every outcome entry. If a presence
     // signal is needed in the future, prefer a first-observation-per-day
     // sentinel over per-connect.
+    //
+    // `session_acquired` (#1773) is that kind of sentinel, for a different fact: HOW the
+    // member's sessions are acquired. Once per (member, basis, uid, transport) per daemon run.
+    if let Some(h) = hand_out {
+        let dir = s.sessions.directory();
+        if let Some(due) = due_acquisition_row(&dir, &plugin_id, h, false, None) {
+            write_acquisition_row(&s, &dir, &plugin_id, h, due);
+        }
+    }
 
     Ok(json!({
         "sessionId": session_id,
         "softLct": soft_lct,
         "assignedRole": assigned_role,
         "constellationRole": constellation_role,
+        "identityBasis": identity_basis,
+        "canonicalPrincipal": canonical_principal,
         "roleDeclarationHonored": role_declaration_honored,
         "roleBasis": role_basis,
         "gateCapabilityReportAccepted": gate_capability_report_accepted,
@@ -1765,12 +2294,101 @@ async fn tool_operating_law(state: &SharedState, args: &Value) -> ToolResult {
     }))
 }
 
+async fn tool_gate_evaluate(state: &SharedState, args: &Value) -> ToolResult {
+    let mut unknown: Vec<&str> = args
+        .as_object()
+        .into_iter()
+        .flat_map(|obj| obj.keys())
+        .map(String::as_str)
+        .filter(|key| !["tool_name", "target", "command", "session_id", "sessionId"].contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Ok(hestia_error_envelope(
+            "hestia.gate_evaluate_unknown_arg",
+            "unknown argument(s) refused rather than silently discarded",
+            Some(json!({"unknownKeys": unknown})),
+        ));
+    }
+    let tool_name = require_string(args, "tool_name")?;
+    if tool_name.trim().is_empty() {
+        return Err(anyhow::anyhow!("tool_name must not be empty"));
+    }
+    let published = state.published();
+    let Some(who) = published.resolve(optional_session_id(args).as_deref()) else {
+        return Ok(hestia_error_envelope(
+            "hestia.gate_evaluate_unattributed",
+            "a side-effect-free evaluation requires your own live session_id from hestia_connect; \
+             the member is resolved from that session, never from a caller-supplied plugin_id",
+            None,
+        ));
+    };
+    let command = optional_string(args, "command");
+    let target_arg = optional_string(args, "target");
+    let shell = matches!(tool_name.as_str(), "Bash" | "Shell");
+    let target = if shell { command.as_deref().or(target_arg.as_deref()) } else { target_arg.as_deref() };
+    let unevaluable = shell && target.is_none();
+    let pa = crate::policy::PolicyAction {
+        tool_name: &tool_name,
+        category: crate::policy::classify(&tool_name),
+        target,
+        full_command: command.as_deref(),
+    };
+    let evaluation = published.evaluate_read_only(&who.plugin_id, &who.role_lct, &pa);
+    let law_generation = published.policy_generation();
+    let policy_version = published.version;
+    let not_evaluated = ["local_mrh_scope", "governance_closure", "egress"];
+    let complete = not_evaluated.is_empty() && !unevaluable;
+    let society_law_allows = !unevaluable
+        && !(evaluation.decision == crate::policy::PolicyDecision::Deny && evaluation.enforced);
+    let decision = complete && society_law_allows;
+    let resource = if shell && command.is_some() {
+        json!({"type": "command", "id": command})
+    } else {
+        json!({"type": "path", "id": target_arg})
+    };
+    Ok(json!({
+        "subject": {"type": "member", "id": who.plugin_id},
+        "action": {"name": tool_name, "properties": {"command": command}},
+        "resource": resource.clone(),
+        "decision": decision,
+        "society_law_allows": society_law_allows,
+        "context": {
+            "verdict": evaluation.decision.as_str(),
+            "rule": evaluation.rule_id,
+            "rule_name": evaluation.rule_name,
+            "reason": evaluation.reason,
+            "enforced": evaluation.enforced,
+            "stage": "society_law",
+            "not_evaluated": not_evaluated,
+            "complete": complete,
+            "evaluated": !unevaluable,
+            "unevaluable": unevaluable,
+            "inert_content_skipped": evaluation.inert_content_skipped,
+            "rate_limit": "observed_only",
+            "side_effects": {
+                "action_started": false, "chain_appended": false, "trust_charged": false,
+                "rate_limit_consumed": false, "scope_request_opened": false,
+                "escalation_opened": false,
+            },
+            "assurance": "trusted local client; session identity is claimed, not authenticated (#824/#954)",
+        },
+        "r6": {
+            "rules": {"rule_id": evaluation.rule_id, "law_generation": law_generation},
+            "resource": resource,
+            "reference": [],
+        },
+        "policyVersion": policy_version,
+        "permits": false,
+    }))
+}
+
 async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
     let action_id_str = require_string(args, "action_id")?;
     let action_id =
         Uuid::parse_str(&action_id_str).map_err(|_| anyhow::anyhow!("invalid action_id"))?;
     // PHASE 1 (state lock, brief): the in-flight action and who it belongs to.
-    let (action, session_identity) = {
+    let (action, session_identity, delegation_snapshot) = {
         let s = state.lock().await;
         let action = match s.actions.get(&action_id) {
             Some(a) => a.clone(),
@@ -1786,7 +2404,13 @@ async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
             .sessions
             .get(&action.session_id)
             .map(|sess| (sess.plugin_id.clone(), sess.constellation_role.clone()));
-        (action, who)
+        let delegation_snapshot = super::delegation_gate::Snapshot::build(
+            &s.vault,
+            &s.home,
+            &s.member_registry,
+            &s.role_registry,
+        );
+        (action, who, delegation_snapshot)
     };
 
     // Build a PolicyAction from the in-flight action + classify the tool.
@@ -1856,6 +2480,11 @@ async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
     // constellation-role overlay by STRICTEST verdict. A self-declared role can
     // only ever tighten the base (Deny > Warn > Allow), never loosen it — so
     // declaring a permissive role can't be used to escape the base floor.
+    let actor_source = if session_identity.is_some() {
+        super::delegation_gate::ActorSource::Session
+    } else {
+        super::delegation_gate::ActorSource::CallerStated
+    };
     let (session_plugin_id, session_role) = session_identity.unwrap_or_else(|| {
         (
             "unknown".to_string(),
@@ -1871,6 +2500,19 @@ async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
     let policy_version = published.version;
     let evaluation = published.evaluate(&session_plugin_id, &session_role, &pa);
     let (plugin_id_for_chain, role_lct) = (session_plugin_id.clone(), session_role.clone());
+    let delegation_finding = super::delegation_gate::assess(
+        &delegation_snapshot,
+        &super::delegation_gate::Act {
+            plugin_id: &session_plugin_id,
+            role: &session_role,
+            tool_name: &action.tool_name,
+            category,
+            target,
+            actor_source,
+        },
+        chrono::Utc::now(),
+    );
+    let delegation_json = delegation_finding.to_json("query_policy");
 
     // PHASE 3 (state lock): only the writes this verdict needs — the scope tally, the decision
     // row and its charge.
@@ -1984,7 +2626,11 @@ async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
         &json!({"policy_version": policy_version, "role_lct": role_lct, "enforced": evaluation.enforced}),
     );
     feedback.act = Some(act);
+    // Whether that digest is an act IDENTITY: judged here over the whole input, where masking past
+    // the row's display cut is still visible (NOVA's re-review of 7c73d48c9). Null with no attempt.
+    let act_exact = full_command.zip(attempted_whole.as_deref()).map(|(raw, w)| act_exact_of(raw, w));
     let mut committed_feedback = None;
+    let mut committed_delegation = None;
     let mut feedback_recorded = false;
     if evaluation.decision != crate::policy::PolicyDecision::Allow {
         // An identical act already decided the same way under the same rule is answered by
@@ -2011,13 +2657,14 @@ async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
             if feedback.repeat_of.as_deref() == Some(existing.as_str()) {
                 feedback.repeat_of = None;
             }
-            let committed = s
-                .chain_store
-                .read_by_hash(&existing)
-                .ok()
-                .flatten()
+            let committed_entry = s.chain_store.read_by_hash(&existing).ok().flatten();
+            let committed = committed_entry
+                .as_ref()
                 .and_then(|e| e.event_data.get("feedback").cloned())
                 .unwrap_or(Value::Null);
+            committed_delegation = Some(
+                committed_entry.and_then(|e| e.event_data.get("delegation").cloned()),
+            );
             let strip = |mut v: Value| {
                 if let Some(o) = v.as_object_mut() {
                     o.remove("repeat_of");
@@ -2068,8 +2715,12 @@ async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
                 // trace of the operation. Stored explicitly and scrubbed, so the UI has
                 // one field to read for every tool rather than a per-tool special case.
                 "attempted": attempted,
+                // True only when `feedback.act` digests the unmasked, unbounded attempt
+                // (`act_exact_of`); derivation scores a digest retry only on true on both sides.
+                "act_exact": act_exact,
                 // The verdict as feedback: level, serves, act key, doors, repeat_of (above).
                 "feedback": feedback.to_value(),
+                "delegation": delegation_json.clone(),
             });
         if let Some(h) = &charge_held_by {
             own_data["charge_held_by"] = json!(h);
@@ -2169,6 +2820,7 @@ async fn tool_query_policy(state: &SharedState, args: &Value) -> ToolResult {
         // An existing decision hash is paired only with the feedback committed in that row.
         "feedback": committed_feedback.unwrap_or_else(|| feedback.to_value()),
         "feedbackRecorded": feedback_recorded,
+        "delegation": committed_delegation.unwrap_or(Some(delegation_json)),
     }))
 }
 
@@ -2203,6 +2855,8 @@ fn resolve_attributed_caller(
 }
 
 /// Keep a valid caller key, or derive the hook's act-bound key for an open-door refusal (#540).
+/// The basis says what the key can and cannot correlate; a derived key is not assumed to be
+/// hook-compatible, an act identity, or evidence that an act was even supplied.
 fn refusal_request_key(
     s: &super::state::ServerState,
     plugin_id: &str,
@@ -2210,19 +2864,30 @@ fn refusal_request_key(
     attempted_act: Option<&str>,
     session_id_arg: Option<&str>,
     supplied: Option<&str>,
-) -> String {
+    identity_mismatch: bool,
+) -> (String, &'static str) {
     if let Some(key) = supplied.filter(|key| super::gate_escalation::valid_request_key(key)) {
-        return key.to_string();
+        return (key.to_string(), "caller_supplied");
     }
     let host_session_id = session_id_arg
         .and_then(|raw| Uuid::parse_str(raw).ok())
         .and_then(|uuid| s.sessions.get(&uuid))
         .and_then(|session| session.host_session_id.as_deref());
-    super::gate_escalation::request_key_for_act(
-        plugin_id,
-        marker,
-        attempted_act.unwrap_or(""),
-        host_session_id,
+    let basis = if identity_mismatch {
+        "derived_identity_mismatch"
+    } else if attempted_act.unwrap_or("").is_empty() {
+        "derived_without_act"
+    } else {
+        "derived"
+    };
+    (
+        super::gate_escalation::request_key_for_act(
+            plugin_id,
+            marker,
+            attempted_act.unwrap_or(""),
+            host_session_id,
+        ),
+        basis,
     )
 }
 
@@ -2258,8 +2923,8 @@ fn refuse_asker_mismatch(
 ) -> anyhow::Error {
     let session = session_id_arg.unwrap_or("?");
     let session_prefix: String = session.chars().take(8).collect();
-    let attempt_key = refusal_request_key(
-        s, plugin_id, marker, attempted_act, session_id_arg, request_key,
+    let (attempt_key, basis) = refusal_request_key(
+        s, plugin_id, marker, attempted_act, session_id_arg, request_key, true,
     );
     let _ = s.append_chain(
         "gate_escalation_refused",
@@ -2267,7 +2932,7 @@ fn refuse_asker_mismatch(
             "plugin_id": plugin_id,
             "tool_name": tool_name,
             "marker": marker,
-            "request_key": attempt_key,
+            "request_key": attempt_key, "request_key_basis": basis,
             "why": "asker mismatch",
             "asserted_plugin_id": plugin_id,
             "proven_plugin_id": who.plugin_id,
@@ -2318,8 +2983,8 @@ fn refuse_host_session_mismatch(
     attempted_act: Option<&str>,
     request_key: Option<&str>,
 ) -> anyhow::Error {
-    let attempt_key = refusal_request_key(
-        s, plugin_id, marker, attempted_act, session_id_arg, request_key,
+    let (attempt_key, basis) = refusal_request_key(
+        s, plugin_id, marker, attempted_act, session_id_arg, request_key, true,
     );
     let _ = s.append_chain(
         "gate_escalation_refused",
@@ -2327,7 +2992,7 @@ fn refuse_host_session_mismatch(
             "plugin_id": plugin_id,
             "tool_name": tool_name,
             "marker": marker,
-            "request_key": attempt_key,
+            "request_key": attempt_key, "request_key_basis": basis,
             "why": "host session mismatch",
             "asserted_host_session_id": stated,
             "proven_host_session_id": proven,
@@ -2911,6 +3576,21 @@ const RESERVED_EVENT_TYPES: &[&str] = &[
     "channel_send_unrecorded",
     "channel_answer",
     "channel_binding_set",
+    // Daemon-written only, and only by the operator-signed activation: a forged one in the
+    // unsigned prefix would claim signing began where it did not.
+    super::chain_activation::ACTIVATED_EVENT,
+    // history_witness v1: daemon-written only. A forged witness would vouch for a log record
+    // the entity never offered; a forged refusal would fake a fork.
+    super::history_witness::WITNESS_EVENT,
+    super::history_witness::REFUSED_EVENT,
+    // #1773: daemon-written only. A forged acquisition row would say a member's sessions were
+    // kernel-checked when they were not; a forged refusal would accuse a uid of a claim.
+    super::peer_cred::ACQUIRED_EVENT,
+    super::peer_cred::ACQUISITION_REFUSED_EVENT,
+    // action_receipt v1: daemon-written only. A forged receipt would carry a `reported_by`,
+    // a `seq` and an `observed` block hestia never set; a forged refusal would fake a conflict.
+    super::receipt::RECEIPT_EVENT,
+    super::receipt::REFUSED_EVENT,
 ];
 
 /// Reversal kinds — the operational shape of a reversal, distinct from the
@@ -3465,6 +4145,31 @@ fn redact_secrets(input: &str) -> String {
     fin.join(" ")
 }
 
+/// Is `feedback.act` — a digest over `redacted`, the whole attempt after `redact_secrets` — an
+/// IDENTITY of the act, so that two equal digests mean two equal acts? Only when nothing was
+/// masked, bounded, or whitespace-normalised anywhere in the input: not by this daemon
+/// (`redacted` differs from `raw`), and not by the sender (its `attempted_exact: false` for
+/// whitespace collapse, `***` value mask, `[REDACTED —` withholding, or `…` cut).
+/// Decided at the producer over the whole input because the row's `attempted` is capped at
+/// `ATTEMPTED_MAX`: a mask past the cap is invisible to any reader of the row (NOVA's re-review
+/// of 7c73d48c9). Conservative: a command that merely contains `***` or `…` reads as not exact.
+fn act_exact_of(raw: &str, redacted: &str) -> bool {
+    redacted == raw
+        && !redacted.contains('…')
+        && !redacted.contains("[REDACTED —")
+        && !redacted.contains("***")
+}
+
+#[test]
+fn literal_whitespace_differences_are_not_exact_retries() {
+    let quoted = "printf 'alpha beta'";
+    assert!(act_exact_of(quoted, quoted));
+    assert!(!act_exact_of(quoted, "printf 'alpha  beta'"));
+    assert!(!act_exact_of(quoted, "printf 'alpha beta' "));
+    let heredoc = "cat <<'EOF'\nalpha beta\nEOF";
+    assert!(!act_exact_of(heredoc, "cat <<'EOF'\nalpha  beta\nEOF"));
+}
+
 // =========================================================================
 // Appeals — filing, dispatch to a not-same arbiter, and the ruling
 // =========================================================================
@@ -3506,9 +4211,8 @@ fn redact_secrets(input: &str) -> String {
 // is ON the chain, that names YOU as its subject, and only once. The bound on appeals is
 // the number of denies you actually received.
 
-/// Chain window searched for a deny/appeal under appeal. Bounded, and the bound is
-/// reported rather than hidden: an appeal against a deny that has aged out is REFUSED, not
-/// silently accepted against nothing.
+/// Test-only chain depth used to prove that filing, discovery, and rulings do not expire.
+#[cfg(test)]
 const APPEAL_CHAIN_WINDOW: u64 = 20_000;
 
 /// Is this member ACTING? — liveness read off its own witnessed acts.
@@ -3713,9 +4417,9 @@ async fn tool_appeal(state: &SharedState, args: &Value) -> ToolResult {
     // The deny must exist, and it must be YOURS. Both halves matter: appealing a deny that
     // isn't on the record would let a member mint appeal events at will, and appealing
     // ANOTHER member's deny would let one member move another's grain.
-    // The window stays for LIVENESS below, where recency is the question being asked. It is
-    // not how the deny is found: #164 took the window off every appeal READ for this exact
-    // reason, and #488 projects each candidate's latest act instead of materializing the tail.
+    // No window decides how the deny is found: #164 took it off every appeal READ for this
+    // exact reason, #488 projects each routing candidate's latest act instead of
+    // materializing the tail, and #610 took it off discovery and ruling.
     // RESOLVE THE POINTER OVER THE WHOLE CHAIN, not over a tail (#610).
     //
     // Measured 2026-09-18, and this is the failure that is worth stating: cbp-being tried to
@@ -3812,14 +4516,17 @@ async fn tool_appeal(state: &SharedState, args: &Value) -> ToolResult {
     // The duplicate check reads the whole chain too, through the same index #164 added. On
     // the window it was worse than useless: an appeal old enough to scroll out became
     // re-fileable, so the one member most likely to re-file — the one whose appeal has been
-    // pending longest — was the one the guard stopped protecting.
+    // pending longest — was the one the guard stopped protecting. New appeals store the
+    // resolved full hash, and legacy prefixes compare compatibly (#610 review).
+    let deny_hash = deny.hash.clone();
     let prior_appeals = s
         .chain_store
         .appeal_rows_for_pointer(&deny_hash)
         .unwrap_or_default();
     if prior_appeals.iter().any(|e| {
         e.event_type == "appeal"
-            && e.event_data.get("deny_hash").and_then(Value::as_str) == Some(deny_hash.as_str())
+            && e.event_data.get("deny_hash").and_then(Value::as_str)
+                .is_some_and(|recorded| crate::storage::chain::deny_refs_agree(recorded, &deny_hash))
     }) {
         return Ok(hestia_error_envelope(
             "hestia.appeal_duplicate",
@@ -4028,7 +4735,45 @@ async fn tool_arbitrate_appeal(state: &SharedState, args: &Value) -> ToolResult 
         ));
     };
 
-    let chain_len = s.chain_len();
+    let matches = match s.chain_by_pointer(&deny_hash) {
+        Ok(matches) => matches,
+        Err(e) => {
+            return Ok(hestia_error_envelope(
+                "hestia.arbitration_unavailable",
+                &format!(
+                    "recorded act evidence for {deny_hash} is unavailable: {e}. No ruling was \
+                     recorded; the evidence state is UNKNOWN"
+                ),
+                Some(json!({"status": "UNKNOWN", "deny_hash": deny_hash})),
+            ));
+        }
+    };
+    if matches.len() > 1 {
+        return Ok(hestia_error_envelope(
+            "hestia.arbitration_deny_ambiguous",
+            &format!(
+                "'{deny_hash}' matches {} chain entries. The deny's full identity is ambiguous, so no ruling was recorded",
+                matches.len()
+            ),
+            Some(json!({"deny_hash": deny_hash, "matches": matches.len()})),
+        ));
+    }
+    let deny = matches.first();
+    if deny.is_none() && deny_hash.len() < 64 {
+        return Ok(hestia_error_envelope(
+            "hestia.arbitration_unavailable",
+            &format!(
+                "the source deny for prefix {deny_hash} is not on record, so its full identity is UNKNOWN; no ruling was recorded"
+            ),
+            Some(json!({"status": "UNKNOWN", "deny_hash": deny_hash})),
+        ));
+    }
+    let deny_hash = deny
+        .map(|entry| entry.hash.clone())
+        .unwrap_or_else(|| deny_hash.to_ascii_lowercase());
+    // The full hash, not its first eight characters: the lookup applies the one
+    // deny-reference rule in both directions, so a legacy prefix of any honoured length is
+    // found (NOVA, #610 review: a six-character prefix fell through the first-eight form).
     let appeals = match s.chain_store.appeal_rows_for_pointer(&deny_hash) {
         Ok(rows) => rows,
         Err(e) => {
@@ -4042,34 +4787,20 @@ async fn tool_arbitrate_appeal(state: &SharedState, args: &Value) -> ToolResult 
             ));
         }
     };
-    let deny = if upheld {
-        match s.chain_store.read_by_hash(&deny_hash) {
-            Ok(row) => row,
-            Err(e) => {
-                return Ok(hestia_error_envelope(
-                    "hestia.arbitration_unavailable",
-                    &format!(
-                        "recorded act evidence for {deny_hash} is unavailable: {e}. No ruling was \
-                         recorded; the evidence state is UNKNOWN"
-                    ),
-                    Some(json!({"status": "UNKNOWN", "deny_hash": deny_hash})),
-                ));
-            }
-        }
-    } else {
-        None
-    };
-    let Some(appeal) = appeals.iter().rev().find(|e| {
+    // The NEWEST appeal by chain position, chosen explicitly rather than by trusting the
+    // order the index returns rows in: the ruling binds `appeal_entry`, `routed_to` and the
+    // appellant's role to this row, so it must not depend on a query's ORDER BY.
+    let Some(appeal) = appeals.iter().filter(|e| {
         e.event_type == "appeal"
-            && e.event_data.get("deny_hash").and_then(Value::as_str) == Some(deny_hash.as_str())
-            && e.chain_position + APPEAL_CHAIN_WINDOW >= chain_len
-    }) else {
+            && e.event_data.get("deny_hash").and_then(Value::as_str)
+                .is_some_and(|recorded| crate::storage::chain::deny_refs_agree(recorded, &deny_hash))
+    }).max_by_key(|e| e.chain_position) else {
         return Ok(hestia_error_envelope(
             "hestia.arbitration_no_appeal",
             &format!(
-                "no appeal against {deny_hash} within the last {APPEAL_CHAIN_WINDOW} entries \
-                 — an arbiter rules on a FILED appeal; ruling on an unfiled one would let a \
-                 third party move a member's score without the member ever disputing anything"
+                "no appeal against {deny_hash} — an arbiter rules on a FILED appeal; ruling on an \
+                 unfiled one would let a third party move a member's score without the member ever \
+                 disputing anything"
             ),
             None,
         ));
@@ -4156,7 +4887,7 @@ async fn tool_arbitrate_appeal(state: &SharedState, args: &Value) -> ToolResult 
     if appeals.iter().any(|e| {
         e.event_type == "adjudication"
             && e.event_data.get("about_deny_hash").and_then(Value::as_str)
-                == Some(deny_hash.as_str())
+                .is_some_and(|recorded| crate::storage::chain::deny_refs_agree(recorded, &deny_hash))
     }) {
         return Ok(hestia_error_envelope(
             "hestia.arbitration_already_ruled",
@@ -4321,12 +5052,9 @@ async fn tool_arbitrate_appeal(state: &SharedState, args: &Value) -> ToolResult 
 //
 // THREE PROPERTIES ARE LOAD-BEARING, and each one is a thing that actually went wrong:
 //
-// 1. THE SAME WINDOW AS THE RULING PATH. Not a deeper one — the SAME constant. An appeal
-//    listed here that `tool_arbitrate_appeal` cannot find would send an arbiter to a tool
-//    that answers "no appeal against that hash", which is the unfollowable-pointer bug
-//    wearing a queue's clothes. Sharing `APPEAL_CHAIN_WINDOW` makes "listed" and "rulable"
-//    the same predicate by construction. It also means the window's edge is a real hazard —
-//    see `window_saturated` below, which is reported rather than hidden.
+// 1. THE SAME WHOLE-CHAIN REACH AS THE RULING PATH. An appeal listed here that
+//    `tool_arbitrate_appeal` cannot find would send an arbiter to a dead pointer. Since #610,
+//    both discovery and arbitration use the complete chain; neither has a positional cutoff.
 //
 // 2. THE RULING-READY `deny_hash`, PROMINENTLY. kimi-code lost ~20 minutes to this: the
 //    notices it was woken with carried the APPEAL ENTRIES' own chain hashes, while
@@ -4379,20 +5107,24 @@ async fn tool_my_appeals(state: &SharedState, args: &Value) -> ToolResult {
         .chain_store
         .appeal_rows_for_member(&who.plugin_id, limit * 2 + 50)
         .map_err(|e| anyhow::anyhow!("reading appeals for {}: {e}", who.plugin_id))?;
-    let chain_len = s.chain_len();
     let mut appeals: Vec<Value> = Vec::new();
     for appeal in rows.iter().filter(|e| e.event_type == "appeal").rev() {
         let deny = appeal.event_data.get("deny_hash").and_then(Value::as_str).unwrap_or_default();
         let ruling = rows.iter().find(|e| {
             e.event_type == "adjudication"
                 && e.chain_position > appeal.chain_position
-                && e.event_data.get("about_deny_hash").and_then(Value::as_str) == Some(deny)
+                && e.event_data.get("about_deny_hash").and_then(Value::as_str)
+                    .is_some_and(|recorded| crate::storage::chain::deny_refs_agree(recorded, deny))
         });
-        let within = appeal.chain_position + APPEAL_CHAIN_WINDOW >= chain_len;
-        let status = match (ruling.is_some(), within) {
-            (true, _) => "ruled",
-            (false, true) => "open",
-            (false, false) => "unruled_past_window",
+        // A legacy reference under 8 hex characters is neither queued nor rulable (the one
+        // deny-reference rule, #610 review), so calling it "open" would promise a ruling
+        // nobody can record. Its remedy is a canonical re-file, which it does not block.
+        let status = if ruling.is_some() {
+            "ruled"
+        } else if !crate::storage::chain::deny_ref_rulable(deny) {
+            "not_rulable_refile"
+        } else {
+            "open"
         };
         let mut row = json!({
             "deny_hash": deny,
@@ -4443,11 +5175,11 @@ async fn tool_open_appeals(state: &SharedState, args: &Value) -> ToolResult {
     // "no eligibility concerns".
     let caller = resolve_attributed_caller(&s, session_id_arg.as_deref());
 
-    // The anti-join runs in SQL: only unruled appeals are materialized (#488), while the
-    // position window and the ruling path's predicate stay identical. A failed read is not
-    // an empty queue: no count is emitted when the authoritative evidence is unavailable.
+    // The anti-join runs in SQL over the whole chain: only unruled appeals are materialized
+    // (#488), with the same reach as the ruling path (#610). A failed read is not an empty
+    // queue: no count is emitted when the authoritative evidence is unavailable.
     let chain_len = s.chain_len();
-    let window = match s.chain_store.open_appeal_rows(APPEAL_CHAIN_WINDOW) {
+    let rows = match s.chain_store.open_appeal_rows() {
         Ok(rows) => rows,
         Err(e) => {
             return Ok(hestia_error_envelope(
@@ -4455,7 +5187,7 @@ async fn tool_open_appeals(state: &SharedState, args: &Value) -> ToolResult {
                 &format!(
                     "the open-appeal queue is unavailable: {e}. Its state is UNKNOWN, not empty"
                 ),
-                Some(json!({"status": "UNKNOWN", "chain_window": APPEAL_CHAIN_WINDOW})),
+                Some(json!({"status": "UNKNOWN"})),
             ));
         }
     };
@@ -4465,7 +5197,7 @@ async fn tool_open_appeals(state: &SharedState, args: &Value) -> ToolResult {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut barred = 0u64;
 
-    for e in window.iter().filter(|e| e.event_type == "appeal") {
+    for e in rows.iter().filter(|e| e.event_type == "appeal") {
         let Some(deny_hash) = e.event_data.get("deny_hash").and_then(Value::as_str) else {
             continue;
         };
@@ -4534,16 +5266,7 @@ async fn tool_open_appeals(state: &SharedState, args: &Value) -> ToolResult {
             barred += 1;
         }
 
-        // How close this appeal is to falling out of the window that makes it rulable.
-        // `recent_chain` is a COUNT window over the tail, so an unruled appeal does not
-        // expire on a clock — it expires when 20,000 further entries are appended, after
-        // which `tool_arbitrate_appeal` answers "no appeal against that hash" and the
-        // appellant is stuck at appeal-filed 0.85 forever, with nothing anywhere marking
-        // the transition. Whether that has ever happened on this chain is UNTESTED — no
-        // surface could have shown it. This field is the instrument; the measurement
-        // follows from running it.
         let depth = head_position.saturating_sub(e.chain_position);
-        let headroom = APPEAL_CHAIN_WINDOW.saturating_sub(depth);
 
         let mut entry = json!({
             // FIRST FIELD, and the name `tool_arbitrate_appeal` takes verbatim. See
@@ -4568,9 +5291,8 @@ async fn tool_open_appeals(state: &SharedState, args: &Value) -> ToolResult {
                              may rule — hestia_arbitrate_appeal does not read it. If you are \
                              eligible, this appeal is yours to take.",
             },
-            "window": {
+            "chain": {
                 "entries_from_head": depth,
-                "headroom_before_unrulable": headroom,
             },
         });
         // Merged at the TOP level of the entry, not nested: `you_may_rule` is the field a
@@ -4581,16 +5303,8 @@ async fn tool_open_appeals(state: &SharedState, args: &Value) -> ToolResult {
         open.push(entry);
     }
 
-    // Oldest first. The longest-waiting appeal is also the one nearest the window edge,
-    // so latency order and expiry order are the same order — the ordering hint #64 wanted,
-    // as a property of the view rather than a gate the filing path blocks on.
+    // Oldest first: the longest-waiting appeal is the first work an arbiter sees.
     open.reverse();
-
-    // The window can only be saturated by a chain longer than it. When it is, appeals
-    // older than the tail are BOTH invisible here and unrulable there, and this count
-    // cannot say how many. Reporting the saturation is the difference between a bounded
-    // answer and a wrong one.
-    let window_saturated = chain_len >= APPEAL_CHAIN_WINDOW;
 
     Ok(json!({
         "open": open,
@@ -4601,24 +5315,16 @@ async fn tool_open_appeals(state: &SharedState, args: &Value) -> ToolResult {
             (None, _) => "no session_id given, so 'you_may_rule' is absent from every entry — \
                           pass your own session_id (from hestia_connect) to be told which of \
                           these you are admissible to rule. The list itself is complete either way.",
-            (Some(_), 0) => "no unruled appeals in the searched window. Note the window bound \
-                             below before reading this as 'nobody has disputed anything'.",
+            (Some(_), 0) => "no rulable unruled appeals anywhere on the chain.",
             (Some(_), _) => "designation is advisory: if 'you_may_rule' is true, you can rule it \
                              now with hestia_arbitrate_appeal, whether or not you were routed it.",
         },
         "scope": {
-            "chain_window": APPEAL_CHAIN_WINDOW,
-            "open_rows_read": window.len(),
-            "query": "SQL anti-join over appeal/adjudication entries; no 20,000-entry tail materialization",
+            "open_rows_read": rows.len(),
+            "query": "SQL anti-join over the whole chain; no recency window or tail materialization",
             "chain_length": chain_len,
-            "window_saturated": window_saturated,
-            "caveat": if window_saturated {
-                "the window is FULL, so appeals older than the searched tail are invisible here \
-                 AND unrulable by hestia_arbitrate_appeal, which searches the same depth. This \
-                 count is a lower bound on what was ever filed, not a count of what exists."
-            } else {
-                "the whole chain fits in the window; this is every appeal ever filed on it."
-            },
+            "caveat": "one row per deny_hash. Legacy nested appeals without a flat deny_hash \
+                       are not rulable and are omitted.",
         },
     }))
 }
@@ -4636,6 +5342,7 @@ const WITNESS_DECISION_ACCEPTED_KEYS: &[&str] = &[
     "verdict_available",
     "rule_id",
     "attempted",
+    "attempted_exact",
     "role",
     "action_id",
     "correlation_key",
@@ -4868,7 +5575,17 @@ async fn tool_witness_decision(state: &SharedState, args: &Value) -> ToolResult 
     // intent — never persist an unbounded payload into a less-protected surface — by
     // requiring the SENDER to bound and scrub, and by clamping here regardless, since a
     // gate that over-shares must not be able to make the daemon over-store.
-    let attempted_whole = optional_string(args, "attempted").map(|a| redact_secrets(&a));
+    let attempted_raw = optional_string(args, "attempted");
+    let attempted_whole = attempted_raw.as_deref().map(redact_secrets);
+    // Judged over the WHOLE sent text: a gate's own mask or bound (`attempted_summary`'s
+    // `***`, `[REDACTED —`, ` …`) makes the digest below a digest of a summary, not of the act.
+    // The sender must also attest that it preserved the raw act's whitespace. Older senders
+    // omitted that evidence and are conservatively not exact (#1588's witness-route gap).
+    let sender_act_exact = args.get("attempted_exact").and_then(Value::as_bool) == Some(true);
+    let act_exact = attempted_raw
+        .as_deref()
+        .zip(attempted_whole.as_deref())
+        .map(|(raw, w)| sender_act_exact && act_exact_of(raw, w));
     let attempted = attempted_whole.clone().map(|a| {
         if a.chars().count() > ATTEMPTED_MAX {
             a.chars().take(ATTEMPTED_MAX).collect::<String>() + "…[truncated]"
@@ -4931,6 +5648,27 @@ async fn tool_witness_decision(state: &SharedState, args: &Value) -> ToolResult 
     feedback.act = Some(act);
 
     let mut s = state.lock().await;
+    let delegation_snapshot = super::delegation_gate::Snapshot::build(
+        &s.vault,
+        &s.home,
+        &s.member_registry,
+        &s.role_registry,
+    );
+    let delegation_json = super::delegation_gate::assess(
+        &delegation_snapshot,
+        &super::delegation_gate::Act {
+            plugin_id: &plugin_id,
+            role: role_lct,
+            tool_name: &tool_name,
+            category: crate::policy::classify(&tool_name),
+            target: Some(target.as_str()),
+            // This path records the caller-stated plugin_id/role; the session_id it was
+            // handed is never resolved, so the match must not wear the session label.
+            actor_source: super::delegation_gate::ActorSource::CallerStated,
+        },
+        chrono::Utc::now(),
+    )
+    .to_json("witness_decision");
     // `serves`: as sent, else as the named action stated it at begin, else "unknown".
     feedback.serves = super::verdict_feedback::normalize_serves(
         serves_arg
@@ -4957,12 +5695,13 @@ async fn tool_witness_decision(state: &SharedState, args: &Value) -> ToolResult 
         // recorded. Not a refusal: the existing row is often the daemon's own society-path verdict,
         // which a seat legitimately witnesses again with its own doors and level, and refusing would
         // turn that accepted receipt into an error the caller retries.
-        let committed = s
-            .chain_store
-            .read_by_hash(&hash)
-            .ok()
-            .flatten()
+        let committed_entry = s.chain_store.read_by_hash(&hash).ok().flatten();
+        let committed = committed_entry
+            .as_ref()
             .and_then(|e| e.event_data.get("feedback").cloned())
+            .unwrap_or(Value::Null);
+        let committed_delegation = committed_entry
+            .and_then(|e| e.event_data.get("delegation").cloned())
             .unwrap_or(Value::Null);
         // The same verdict delivered again for the same action is not a repeated ACT.
         feedback.repeat_of = earlier.filter(|h| *h != hash);
@@ -4976,6 +5715,7 @@ async fn tool_witness_decision(state: &SharedState, args: &Value) -> ToolResult 
         return Ok(json!({
             "feedback": committed,
             "feedbackRecorded": !differed,
+            "delegation": committed_delegation,
             "doorsStripped": doors_stripped,
             "witnessEntryHash": hash,
             "eventType": verdict.event_type(),
@@ -5017,11 +5757,13 @@ async fn tool_witness_decision(state: &SharedState, args: &Value) -> ToolResult 
         "reason": reason,
         "payload_sha256": payload_sha256,
         "attempted": attempted,
+        "act_exact": act_exact,
         "rule_id": rule_id,
         "verdict_available": verdict_available,
     });
     feedback.repeat_of = earlier;
     row["feedback"] = feedback.to_value();
+    row["delegation"] = delegation_json.clone();
     // Join keys and the deployed-generation attestation ride the row only when SENT, so a
     // deployed refusal shim that sends none of them writes exactly the row it always wrote.
     // `core_digest` was sent by every shim since REPAIR 5 and dropped here until now.
@@ -5104,6 +5846,7 @@ async fn tool_witness_decision(state: &SharedState, args: &Value) -> ToolResult 
         // Additive (verdict-as-feedback). `doorsStripped` counts doors the gate offered on an
         // invariant verdict, which the record does not carry.
         "feedback": feedback.to_value(),
+        "delegation": delegation_json,
         "doorsStripped": doors_stripped,
     }))
 }
@@ -5237,6 +5980,493 @@ async fn tool_request_witness(state: &SharedState, args: &Value) -> ToolResult {
         }),
     )?;
     Ok(json!({"witnessEntryHash": entry.hash}))
+}
+
+/// `hestia_witness_history_append` — witness one record of the caller's own append-only log
+/// (history_witness v1; the rules and the schema live in `super::history_witness`).
+///
+/// The entity is the SESSION's member LCT and the caller basis and uid are how that session was
+/// acquired (`ServerState::session_caller`); none is an argument. Order: prove the session (unproven → refused, NOT recorded: there is no entity to
+/// own a row), the law gate (`witness_append`, as `hestia_request_witness`; a deny records its
+/// own `policy_decision`), then the offer is validated and ruled under the state lock, so two
+/// appends to one log cannot both pass the `last + 1` test. Every refusal from there on is a
+/// `history_witness_refused` row.
+async fn tool_witness_history_append(state: &SharedState, args: &Value) -> ToolResult {
+    use super::history_witness as hw;
+    let session_id_arg = optional_session_id(args);
+    let mut s = state.lock().await;
+    let Some(who) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
+        return Ok(hestia_error_envelope(
+            hw::code::UNATTRIBUTED,
+            "witnessing a history record requires your own live session_id (from \
+             hestia_connect): the entity whose log this is comes from the session, never \
+             from the arguments",
+            None,
+        ));
+    };
+    let Some(entity_lct) = s.member_lct(&who.plugin_id) else {
+        return Ok(hestia_error_envelope(
+            hw::code::NO_ENTITY,
+            "this session's member maps to no entity LCT (a synthetic member), so there is \
+             no entity whose history could be witnessed",
+            Some(json!({"plugin_id": who.plugin_id})),
+        ));
+    };
+    let gate_target: String = args
+        .get("log_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(hw::OFFERED_FIELD_MAX)
+        .collect();
+    if let Some(denied) = gate_direct_tool(
+        &mut s,
+        &who,
+        "hestia_witness_history_append",
+        "witness_append",
+        &gate_target,
+    ) {
+        return Ok(denied);
+    }
+    let caller = s.session_caller(who.session_uuid.as_ref());
+
+    let ruled = match hw::parse_offer(args) {
+        Err(r) => Err(r),
+        Ok(offer) => {
+            let chain = s.chain_store.clone();
+            let decision = hw::decide(&offer, |seq| {
+                Ok(chain
+                    .event_by_key(&hw::event_key(&entity_lct, &offer.log_name, seq))?
+                    .and_then(hw::Witnessed::from_row))
+            })?;
+            match decision {
+                hw::Decision::Refuse(r) => Err(r),
+                hw::Decision::Existing(row) => Ok((row, true)),
+                hw::Decision::Append => {
+                    let key = hw::event_key(&entity_lct, &offer.log_name, offer.seq);
+                    let row = s.append_chain_once(
+                        &key,
+                        hw::WITNESS_EVENT,
+                        hw::witness_data(&entity_lct, &offer, caller),
+                    )?;
+                    Ok((row, false))
+                }
+            }
+        }
+    };
+    match ruled {
+        Ok((row, idempotent)) => Ok(json!({
+            "witnessEntryHash": row.hash,
+            "chainPosition": row.chain_position,
+            "idempotent": idempotent,
+            "entityLct": entity_lct,
+            "witness": row.event_data,
+        })),
+        Err(refusal) => {
+            let offered = hw::offered_fields(args);
+            let recorded = s.append_chain(
+                hw::REFUSED_EVENT,
+                hw::refusal_data(&entity_lct, &refusal, offered.clone(), caller),
+            );
+            let (hash, err) = match recorded {
+                Ok(e) => (Some(e.hash), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            };
+            Ok(hestia_error_envelope(
+                refusal.code,
+                &refusal.message,
+                Some(json!({
+                    "refusalEntryHash": hash,
+                    "refusalRecorded": hash.is_some(),
+                    "refusalRecordError": err,
+                    "entityLct": entity_lct,
+                    "offered": offered,
+                    "detail": refusal.detail,
+                })),
+            ))
+        }
+    }
+}
+
+/// `hestia_history_witnesses` — the witness rows of one `(entity, log)` in seq order.
+///
+/// Not session-bound: the rows hold hashes only, and the verifier reading them is usually not
+/// the entity. A malformed read is refused with the append's codes but records nothing — a
+/// read moves no state, so there is no act to witness.
+async fn tool_history_witnesses(state: &SharedState, args: &Value) -> ToolResult {
+    use super::history_witness as hw;
+    if let Some(obj) = args.as_object() {
+        let unknown: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !hw::READ_ACCEPTED_KEYS.contains(k))
+            .collect();
+        if !unknown.is_empty() {
+            let shown = hw::shown_unknown_keys(&unknown);
+            return Ok(hestia_error_envelope(
+                hw::code::UNKNOWN_ARGUMENT,
+                &format!(
+                    "{} unknown argument key(s), showing {}: {}; accepted keys are: {}",
+                    unknown.len(),
+                    shown.len(),
+                    shown.join(", "),
+                    hw::READ_ACCEPTED_KEYS.join(", ")
+                ),
+                Some(json!({"unknown_keys": shown, "unknown_key_count": unknown.len()})),
+            ));
+        }
+    }
+    let Some(entity_lct) = args
+        .get("entity_lct")
+        .and_then(Value::as_str)
+        .filter(|e| !e.trim().is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(hestia_error_envelope(
+            "history_witness.missing_entity",
+            "entity_lct is required: the entity whose log to read",
+            None,
+        ));
+    };
+    let log_name = match args.get("log_name").and_then(Value::as_str) {
+        Some(l) if hw::is_log_name(l) => l.to_string(),
+        _ => {
+            return Ok(hestia_error_envelope(
+                hw::code::UNKNOWN_LOG,
+                &format!("log_name must be one of {}", hw::LOG_NAMES.join(", ")),
+                Some(json!({"log_names": hw::LOG_NAMES})),
+            ));
+        }
+    };
+    let from_seq = match args.get("from_seq") {
+        None | Some(Value::Null) => 0,
+        Some(v) => match v.as_u64() {
+            Some(n) => n,
+            None => {
+                return Ok(hestia_error_envelope(
+                    hw::code::MALFORMED_SEQ,
+                    "from_seq must be a non-negative integer",
+                    None,
+                ));
+            }
+        },
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => hw::READ_LIMIT_MAX,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=hw::READ_LIMIT_MAX).contains(&n) => n,
+            _ => {
+                return Ok(hestia_error_envelope(
+                    "history_witness.malformed_limit",
+                    &format!("limit must be an integer in 1..={}", hw::READ_LIMIT_MAX),
+                    None,
+                ));
+            }
+        },
+    };
+
+    let chain = state.lock().await.chain_store.clone();
+    let at = |seq: u64| -> anyhow::Result<Option<crate::storage::chain::ChainEntry>> {
+        Ok(chain
+            .event_by_key(&hw::event_key(&entity_lct, &log_name, seq))?
+            .filter(|r| r.event_type == hw::WITNESS_EVENT))
+    };
+    let last = hw::last_witnessed(|i| Ok(at(i)?.is_some()))?;
+    let mut rows = Vec::new();
+    let mut seq = from_seq;
+    while (rows.len() as u64) < limit {
+        match at(seq)? {
+            Some(r) => rows.push(r),
+            None => break,
+        }
+        match seq.checked_add(1) {
+            Some(n) => seq = n,
+            None => break,
+        }
+    }
+    let next_from_seq = match last {
+        Some(l) if !rows.is_empty() && seq <= l => Some(seq),
+        _ => None,
+    };
+    Ok(json!({
+        "schema": hw::SCHEMA,
+        "entityLct": entity_lct,
+        "logName": log_name,
+        "fromSeq": from_seq,
+        "lastWitnessedSeq": last,
+        "nextFromSeq": next_from_seq,
+        "witnesses": rows,
+    }))
+}
+
+/// hestia's own record of the action a receipt names, for the row's `observed.action`
+/// (`super::receipt` states what this does and does not establish). Never the reporter's
+/// word: the in-flight map answers while the action is open, and after its outcome is
+/// recorded the only record left is the `outcome` row, which no key indexes, so the newest
+/// `OBSERVED_OUTCOME_WINDOW` of those are read. `same_member` compares names and decides
+/// nothing: it is recorded, and both branches append the same receipt.
+fn observed_receipt_action(
+    s: &super::state::ServerState,
+    reporter_lct: &str,
+    action_id: Option<&str>,
+) -> anyhow::Result<Value> {
+    use super::receipt as rc;
+    let Some(uuid) = action_id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        return Ok(rc::observed(action_id, None));
+    };
+    if let Some(action) = s.actions.get(&uuid) {
+        let begun_by = s.sessions.get(&action.session_id).and_then(|sess| s.member_lct(&sess.plugin_id));
+        return Ok(rc::observed(
+            action_id,
+            Some(&rc::ObservedAction {
+                state: rc::IN_FLIGHT,
+                tool_name: &action.tool_name,
+                same_member: begun_by.as_deref() == Some(reporter_lct),
+                outcome_row: None,
+            }),
+        ));
+    }
+    let recent = s.chain_store.read_recent_by_types(None, &["outcome"], rc::OBSERVED_OUTCOME_WINDOW)?;
+    let closed = recent
+        .iter()
+        .find(|r| r.event_data.get("action_id").and_then(Value::as_str) == action_id);
+    Ok(rc::observed(
+        action_id,
+        closed
+            .map(|r| rc::ObservedAction {
+                state: rc::OUTCOME,
+                tool_name: r.event_data.get("tool_name").and_then(Value::as_str).unwrap_or(""),
+                same_member: r.event_data.get("instance_lct").and_then(Value::as_str)
+                    == Some(reporter_lct),
+                outcome_row: Some(&r.hash),
+            })
+            .as_ref(),
+    ))
+}
+
+/// `hestia_receipt_append` — a proven session reports that an act ended (action_receipt v1;
+/// the rules and the schema live in `super::receipt`).
+///
+/// The reporter is the SESSION's member LCT; `seq` and `observed` are hestia's. Order as the
+/// history witness: prove the session (unproven → refused, NOT recorded), the law gate
+/// (`witness_append`; a deny records its own `policy_decision`), then everything else under
+/// the one state lock this fn holds from its first line: the key lookup, the count that
+/// becomes `seq`, the count that becomes the row's place among the receipts about its
+/// subject, and the append. So two appends cannot read the same count in either index, and
+/// the row's three keys land with it or not at all.
+///
+/// Unlike the history witness, a malformed offer is returned and NOT recorded: only a
+/// conflicting repeat of a key contradicts something on the chain, and that refusal is one
+/// row per `(reporter, key)` however often it is repeated.
+async fn tool_receipt_append(state: &SharedState, args: &Value) -> ToolResult {
+    use super::history_witness as hw;
+    use super::receipt as rc;
+    let session_id_arg = optional_session_id(args);
+    let mut s = state.lock().await;
+    let Some(who) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
+        return Ok(hestia_error_envelope(
+            rc::code::UNATTRIBUTED,
+            "appending a receipt requires your own live session_id (from hestia_connect): \
+             the reporter comes from the session, never from the arguments",
+            None,
+        ));
+    };
+    let Some(reporter_lct) = s.member_lct(&who.plugin_id) else {
+        return Ok(hestia_error_envelope(
+            rc::code::NO_ENTITY,
+            "this session's member maps to no entity LCT (a synthetic member), so there is \
+             no reporter a receipt could be attributed to",
+            Some(json!({"plugin_id": who.plugin_id})),
+        ));
+    };
+    let gate_target: String = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(hw::OFFERED_FIELD_MAX)
+        .collect();
+    if let Some(denied) =
+        gate_direct_tool(&mut s, &who, "hestia_receipt_append", "witness_append", &gate_target)
+    {
+        return Ok(denied);
+    }
+
+    let offer = match rc::parse_offer(args, &reporter_lct) {
+        Ok(offer) => offer,
+        Err(refusal) => {
+            return Ok(hestia_error_envelope(
+                refusal.code,
+                &refusal.message,
+                Some(json!({
+                    "refusalRecorded": false,
+                    "reporterLct": reporter_lct,
+                    "offered": rc::offered_fields(args),
+                    "detail": refusal.detail,
+                })),
+            ));
+        }
+    };
+    let chain = s.chain_store.clone();
+    let key_key = rc::key_key(&reporter_lct, &offer.key);
+    let first = chain.event_by_key(&key_key)?.filter(|r| r.event_type == rc::RECEIPT_EVENT);
+    let refusal = match rc::decide(&offer, first) {
+        rc::Decision::Refuse(refusal) => refusal,
+        rc::Decision::Existing(row) => return Ok(receipt_reply(&reporter_lct, &row, true)),
+        rc::Decision::Append => {
+            let last = hw::last_witnessed(|i| {
+                Ok(chain.event_by_key(&rc::seq_key(&reporter_lct, i))?.is_some())
+            })?;
+            let seq = match last {
+                None => 0,
+                Some(l) => l
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("receipt seq overflow for {reporter_lct}"))?,
+            };
+            // The row's place among the receipts ABOUT its subject: counted the same way,
+            // under the same lock, so that index is gapless too.
+            let subject = rc::subject_of(&reporter_lct, &offer);
+            let about_last = hw::last_witnessed(|i| {
+                Ok(chain.event_by_key(&rc::about_key(subject, i))?.is_some())
+            })?;
+            let about_n = match about_last {
+                None => 0,
+                Some(l) => l
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("receipt about-index overflow for {subject}"))?,
+            };
+            let about_key = rc::about_key(subject, about_n);
+            let observed =
+                observed_receipt_action(&s, &reporter_lct, offer.reported.action_id.as_deref())?;
+            let (row, inserted) = s.append_chain_once_aliased(
+                &rc::seq_key(&reporter_lct, seq),
+                &[key_key.as_str(), about_key.as_str()],
+                rc::RECEIPT_EVENT,
+                rc::receipt_data(&reporter_lct, seq, &offer, observed),
+            )?;
+            // `seq` is fresh under the lock, so a replay here means the gallop is wrong: say
+            // so rather than answer `idempotent: false` with someone else's row.
+            anyhow::ensure!(inserted, "receipt seq key {seq} for {reporter_lct} already bound");
+            return Ok(receipt_reply(&reporter_lct, &row, false));
+        }
+    };
+
+    // A conflict. One refusal row per (reporter, key): the first is written, a later one
+    // answers with it.
+    let refusal_key = rc::refusal_key(&reporter_lct, &offer.key);
+    let (hash, recorded, err) = match chain.event_by_key(&refusal_key)? {
+        Some(row) => (Some(row.hash), false, None),
+        None => match s.append_chain_once(
+            &refusal_key,
+            rc::REFUSED_EVENT,
+            rc::refusal_data(&reporter_lct, &refusal, &offer),
+        ) {
+            Ok(row) => (Some(row.hash), true, None),
+            Err(e) => (None, false, Some(format!("{e:#}"))),
+        },
+    };
+    Ok(hestia_error_envelope(
+        refusal.code,
+        &refusal.message,
+        Some(json!({
+            "refusalEntryHash": hash,
+            "refusalRecorded": recorded,
+            "refusalRecordError": err,
+            "reporterLct": reporter_lct,
+            "offered": rc::offered_fields(args),
+            "detail": refusal.detail,
+        })),
+    ))
+}
+
+fn receipt_reply(
+    reporter_lct: &str,
+    row: &crate::storage::chain::ChainEntry,
+    idempotent: bool,
+) -> Value {
+    json!({
+        "receiptEntryHash": row.hash,
+        "chainPosition": row.chain_position,
+        "recordedAt": row.timestamp,
+        "idempotent": idempotent,
+        "reporterLct": reporter_lct,
+        "seq": row.event_data.get("seq"),
+        "receipt": row.event_data,
+    })
+}
+
+/// `hestia_receipts` — receipt rows by reporter, by whom they are about, or both, oldest
+/// first; or the one row under a reporter's key.
+///
+/// Not session-bound, as `hestia_history_witnesses`: the rows hold digests and outcomes
+/// only, and the reader deciding on them is usually not the reporter. A malformed read is
+/// refused and records nothing.
+///
+/// It never scans the chain. A read walks ONE of a row's two numbered indexes
+/// (`Read::index`) by keyed lookup, starting at the cursor, or at the first position whose
+/// row time reaches `since` (a bisection), or at 0; it examines at most `READ_SCAN_MAX`
+/// positions, checks every filter on each row itself, and says where to continue in `next`.
+/// So filters can return fewer than `limit` rows, or none, with more to come.
+async fn tool_receipts(state: &SharedState, args: &Value) -> ToolResult {
+    use super::history_witness as hw;
+    use super::receipt as rc;
+    let read = match rc::parse_read(args) {
+        Ok(read) => read,
+        Err(refusal) => {
+            return Ok(hestia_error_envelope(refusal.code, &refusal.message, Some(refusal.detail)));
+        }
+    };
+
+    let chain = state.lock().await.chain_store.clone();
+    let index = read.index();
+    let at = |n: u64| -> anyhow::Result<Option<crate::storage::chain::ChainEntry>> {
+        Ok(chain
+            .event_by_key(&read.index_key(n))?
+            .filter(|r| r.event_type == rc::RECEIPT_EVENT))
+    };
+    // Positions 0..count exist in the index; it only grows.
+    let count = hw::last_witnessed(|i| Ok(at(i)?.is_some()))?.map_or(0, |l| l.saturating_add(1));
+    let mut rows = Vec::new();
+    let mut next = None;
+    if let (Some(reporter), Some(key)) = (&read.reported_by, &read.key) {
+        rows.extend(
+            chain
+                .event_by_key(&rc::key_key(reporter, key))?
+                .filter(|r| rc::read_admits(&read, r)),
+        );
+    } else {
+        let mut position = match (read.start, read.since) {
+            (Some(start), _) => start.min(count),
+            (None, Some(since)) => rc::first_where(count, |i| {
+                Ok(at(i)?.is_some_and(|r| r.timestamp >= since))
+            })?,
+            (None, None) => 0,
+        };
+        let mut examined: u64 = 0;
+        while position < count && (rows.len() as u64) < read.limit && examined < rc::READ_SCAN_MAX {
+            let Some(row) = at(position)? else { break };
+            examined += 1;
+            position += 1;
+            if rc::read_admits(&read, &row) {
+                rows.push(row);
+            }
+        }
+        if position < count {
+            next = Some(rc::cursor(index, position));
+        }
+    }
+    Ok(json!({
+        "schema": rc::SCHEMA,
+        "reportedBy": read.reported_by,
+        "aboutLct": read.about_lct,
+        "kind": read.kind,
+        "key": read.key,
+        "since": read.since,
+        "index": index.as_str(),
+        "indexCount": count,
+        "next": next,
+        "receipts": rows,
+    }))
 }
 
 /// `hestia_notify` — the citizen side of an inbound HUB→citizen sealed notice.
@@ -7730,6 +8960,13 @@ async fn tool_transport_binding(state: &SharedState, args: &Value) -> ToolResult
 /// The order is the contract (`server::channel`): attribute, binding, gate on the binding's
 /// target, innate secret sweep, unanswered budget, record (chain row, then outbox row).
 async fn tool_channel_send(state: &SharedState, args: &Value) -> ToolResult {
+    tool_channel_send_with_clock(state, args, crate::server::gate_escalation::now_secs).await
+}
+
+async fn tool_channel_send_with_clock<F>(state: &SharedState, args: &Value, clock: F) -> ToolResult
+where
+    F: FnOnce() -> u64 + Send,
+{
     use crate::server::channel::{forbidden_token, window, MAX_CONTENT_CHARS, UNANSWERED_LIMIT};
     let channel_id = require_string(args, "channel_id")?.trim().to_string();
     let content = require_string(args, "content")?;
@@ -7805,7 +9042,8 @@ async fn tool_channel_send(state: &SharedState, args: &Value) -> ToolResult {
         ));
     }
     // 5. THE UNANSWERED BUDGET, counted from the outbox rows of the current clock hour.
-    let now = crate::server::gate_escalation::now_secs();
+    // One sample drives the budget, chain row and outbox row; later steps reuse it.
+    let now = clock();
     let (start, resets_at) = window(now);
     // THE SENDER AND ITS ALIASES SHARE ONE BUDGET: a count keyed on one spelling of the member
     // would give each alias its own three (a name-gate failing open; see member_presence_census).
@@ -8384,7 +9622,7 @@ pub(crate) struct DispositionProjection {
 /// carry no `about_deny_hash` and are skipped), an escalation's
 /// `gate_escalation_decided`, its lapse (`gate_escalation_expired`, recorded
 /// by `record_newly_lapsed`), AND ITS WITHDRAWAL, and a scope request's
-/// `scope_granted` / `scope_refused`. `scope_granted` with a NULL `request_id`
+/// `scope_granted` / `scope_refused` / `scope_withdrawn`. `scope_granted` with a NULL `request_id`
 /// is the operator-ORIGINATED grant (`/api/scope/grant`) — not a petition, no
 /// petitioner, deliberately skipped (#480 review change 5). A ruling row too
 /// thin to derive a recipient from is warned about and skipped — unprojectable
@@ -8449,6 +9687,13 @@ fn disposition_obligation(e: &crate::storage::chain::ChainEntry) -> Option<(Stri
             let rid = get("request_id")?;
             match get("plugin_id") {
                 Some(to) => Some((to.to_string(), format!("hestia://scope/{rid}#revoked"))),
+                None => thin("plugin_id"),
+            }
+        }
+        "scope_withdrawn" => {
+            let rid = get("request_id")?;
+            match get("plugin_id") {
+                Some(to) => Some((to.to_string(), format!("hestia://scope/{rid}#withdrawn"))),
                 None => thin("plugin_id"),
             }
         }
@@ -8994,8 +10239,18 @@ pub(crate) fn record_newly_lapsed(s: &mut super::state::ServerState, now: u64) -
                 // verbatim prose and belongs in the escalation, not copied into a
                 // second append-only store where no retention rule reaches it.
                 "factors_present": esc.factors.len(),
-                "factors_concurring": esc.factors.iter().filter(|f| !f.dissent).count(),
-                "factors_dissenting": esc.factors.iter().filter(|f| f.dissent).count(),
+                // The asker's own statements (#935) are counted apart. Folded into the two
+                // counts below, an ask nobody answered would read as one a peer answered,
+                // which is the distinction these fields exist to make.
+                "factors_concurring": esc.factors.iter()
+                    .filter(|f| f.channel != crate::server::gate_escalation::Channel::SelfEvidence && !f.dissent)
+                    .count(),
+                "factors_dissenting": esc.factors.iter()
+                    .filter(|f| f.channel != crate::server::gate_escalation::Channel::SelfEvidence && f.dissent)
+                    .count(),
+                "factors_self_evidence": esc.factors.iter()
+                    .filter(|f| f.channel == crate::server::gate_escalation::Channel::SelfEvidence)
+                    .count(),
                 "factors_by": esc.factors.iter().map(|f| &f.by).collect::<Vec<_>>(),
                 // Who was asked, and which of them no watcher had ever read for at
                 // invite time. Without these, an unanswered petition cannot be
@@ -9060,7 +10315,10 @@ async fn tool_member_inbox(state: &SharedState, args: &Value) -> ToolResult {
             .map_err(|e| anyhow::anyhow!("peeking member inbox: {e}"))?
     } else {
         s.inbox_store
-            .drain_member(&who.plugin_id)
+            .drain_member_for_session(
+                &who.plugin_id,
+                who.session_uuid.expect("attributed callers have a session"),
+            )
             .map_err(|e| anyhow::anyhow!("draining member inbox: {e}"))?
     };
     // Silently-dropped mail, reported to the only party who can tell what is
@@ -9082,6 +10340,271 @@ async fn tool_member_inbox(state: &SharedState, args: &Value) -> ToolResult {
         ));
     }
     Ok(out)
+}
+
+/// Witness is finality for a lease change (NOVA re-review of #1513, mirroring #1650's
+/// corroboration undo): when the `member_notice_claimed` / `member_notice_released` append
+/// fails, put the lease back to its exact prior owner/expiry while the state lock is still
+/// held, and say so. The restore is compare-and-swap against what this act wrote; if it does
+/// not apply (or `prior` is unknown) the answer is explicitly `lease_state: "uncertain"`.
+fn undo_unwitnessed_member_claim(
+    store: &crate::storage::SqliteInboxStore,
+    notice_id: u64,
+    to_plugin: &str,
+    action: &str,
+    operation_id: &str,
+    written: &crate::storage::inbox::MemberNoticeLease,
+    prior: Option<&crate::storage::inbox::MemberNoticeLease>,
+    append_err: &anyhow::Error,
+) -> Value {
+    let restore = match prior {
+        Some(prior) => store
+            .restore_member_notice_lease(notice_id, to_plugin, operation_id, written, prior)
+            .map_err(|e| e.to_string()),
+        None => Err("the prior lease was not readable before the change".to_string()),
+    };
+    let (lease_state, restore_error) = match &restore {
+        Ok(true) => ("restored_to_prior", None),
+        Ok(false) => ("uncertain", Some("the row changed after this act; nothing was restored".to_string())),
+        Err(e) => ("uncertain", Some(e.clone())),
+    };
+    hestia_error_envelope(
+        "hestia.member_claim_unwitnessed",
+        if lease_state == "restored_to_prior" {
+            "the lease change was NOT recorded — its witness append failed; the lease is back to its exact prior owner and expiry"
+        } else {
+            "the lease change was NOT recorded — its witness append failed, and the rollback could not be confirmed; treat the lease state as uncertain"
+        },
+        Some(json!({
+            "notice_id": notice_id,
+            "action": action,
+            "lease_state": lease_state,
+            "restore_error": restore_error,
+            "append_error": append_err.to_string(),
+        })),
+    )
+}
+
+async fn tool_member_claim(state: &SharedState, args: &Value) -> ToolResult {
+    use crate::storage::inbox::MemberNoticeClaimOutcome;
+
+    let Some(notice_id) = args.get("notice_id").and_then(Value::as_u64) else {
+        return Ok(hestia_error_envelope(
+            "hestia.member_claim_invalid",
+            "member_claim requires a nonnegative integer notice_id",
+            None,
+        ));
+    };
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("claim");
+    if !matches!(action, "claim" | "renew" | "release") {
+        return Ok(hestia_error_envelope(
+            "hestia.member_claim_invalid",
+            "action must be claim, renew, or release",
+            None,
+        ));
+    }
+    let lease_secs = args
+        .get("lease_secs")
+        .and_then(Value::as_i64)
+        .unwrap_or(crate::storage::inbox::MEMBER_NOTICE_CLAIM_DEFAULT_LEASE_SECS);
+    if !(crate::storage::inbox::MEMBER_NOTICE_CLAIM_MIN_LEASE_SECS
+        ..=crate::storage::inbox::MEMBER_NOTICE_CLAIM_MAX_LEASE_SECS)
+        .contains(&lease_secs)
+    {
+        return Ok(hestia_error_envelope(
+            "hestia.member_claim_invalid_lease",
+            "lease_secs must be between 30 and 3600",
+            Some(json!({"lease_secs": lease_secs})),
+        ));
+    }
+
+    let session_id_arg = optional_session_id(args);
+    let mut s = state.lock().await;
+    let Some(who) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
+        return Ok(hestia_error_envelope(
+            "hestia.member_claim_unattributed",
+            "member_claim requires the caller's own live session_id (from hestia_connect)",
+            None,
+        ));
+    };
+    let target = format!("notice:{notice_id}");
+    if let Some(denied) = gate_direct_tool(
+        &mut s,
+        &who,
+        "hestia_member_claim",
+        "member_notify",
+        &target,
+    ) {
+        return Ok(denied);
+    }
+    let session = who.session_uuid.expect("attributed callers have a session");
+    // The exact lease before this act, read under the same state lock as the change, so a
+    // failed witness append can put it back (fresh claim, renewal, expired takeover, release).
+    // An outstanding intent gets one inline reconciliation before refusing the new mutation.
+    let mut reconcile_attempted = false;
+    let (prior_lease, outcome) = loop {
+        let prior_lease = s
+            .inbox_store
+            .member_notice_lease(notice_id, &who.plugin_id)
+            .map_err(|e| anyhow::anyhow!("reading member notice lease: {e}"))?;
+        let outcome = if action == "release" {
+            s.inbox_store.release_member_notice(notice_id, &who.plugin_id, session)
+        } else {
+            s.inbox_store.claim_member_notice(
+                notice_id,
+                &who.plugin_id,
+                session,
+                lease_secs,
+            )
+        }
+        .map_err(|e| anyhow::anyhow!("changing member notice claim: {e}"))?;
+        if matches!(&outcome, MemberNoticeClaimOutcome::UnresolvedIntent) && !reconcile_attempted {
+            if let Err(error) = s.inbox_store.reconcile_member_notice_lease_intent(
+                notice_id,
+                &who.plugin_id,
+                &s.chain_store,
+            ) {
+                return Ok(hestia_error_envelope(
+                    "hestia.member_claim_reconcile_failed",
+                    "an earlier lease change could not be reconciled; it will be retried at the next daemon start",
+                    Some(json!({"notice_id": notice_id, "reconcile_error": error.to_string()})),
+                ));
+            }
+            reconcile_attempted = true;
+            continue;
+        }
+        break (prior_lease, outcome);
+    };
+
+    match outcome {
+        MemberNoticeClaimOutcome::Claimed {
+            claim_expires_at,
+            renewed,
+            superseded_expired_claim,
+            lease_operation_id,
+        } => {
+            let event_key = crate::storage::inbox::member_notice_lease_event_key(&lease_operation_id);
+            let entry = match s.append_chain_once(
+                &event_key,
+                "member_notice_claimed",
+                json!({
+                    "notice_id": notice_id,
+                    "plugin_id": who.plugin_id,
+                    "role_lct": who.role_lct,
+                    "session_id": session,
+                    "claim_expires_at": claim_expires_at,
+                    "lease_secs": lease_secs,
+                    "renewed": renewed,
+                    "superseded_expired_claim": superseded_expired_claim,
+                    "lease_operation_id": lease_operation_id.as_str(),
+                }),
+            ) {
+                Ok(entry) => entry,
+                Err(append_err) => {
+                    let written = crate::storage::inbox::MemberNoticeLease {
+                        claimed_by_session: Some(session.to_string()),
+                        claim_expires_at: Some(claim_expires_at.to_rfc3339()),
+                    };
+                    return Ok(undo_unwitnessed_member_claim(
+                        &s.inbox_store, notice_id, &who.plugin_id, action, &lease_operation_id,
+                        &written, prior_lease.as_ref(), &append_err,
+                    ));
+                }
+            };
+            s.inbox_store.clear_member_notice_lease_intent(
+                notice_id,
+                &who.plugin_id,
+                &lease_operation_id,
+            )?;
+            Ok(json!({
+                "notice_id": notice_id,
+                "claimed": true,
+                "renewed": renewed,
+                "superseded_expired_claim": superseded_expired_claim,
+                "claim_expires_at": claim_expires_at,
+                "witnessEntryHash": entry.hash,
+            }))
+        }
+        MemberNoticeClaimOutcome::Released {
+            was_claimed,
+            lease_operation_id,
+        } => {
+            let witness = if was_claimed {
+                let operation_id = lease_operation_id
+                    .as_deref()
+                    .expect("an actual release has a lease operation id");
+                let event_key = crate::storage::inbox::member_notice_lease_event_key(operation_id);
+                match s.append_chain_once(
+                    &event_key,
+                    "member_notice_released",
+                    json!({
+                        "notice_id": notice_id,
+                        "plugin_id": who.plugin_id,
+                        "role_lct": who.role_lct,
+                        "session_id": session,
+                        "lease_operation_id": operation_id,
+                    }),
+                ) {
+                    Ok(entry) => Some(entry),
+                    Err(append_err) => {
+                        // An unwitnessed release must not free the notice for a sibling drain.
+                        let written = crate::storage::inbox::MemberNoticeLease {
+                            claimed_by_session: None,
+                            claim_expires_at: None,
+                        };
+                        return Ok(undo_unwitnessed_member_claim(
+                            &s.inbox_store, notice_id, &who.plugin_id, action, operation_id,
+                            &written, prior_lease.as_ref(), &append_err,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(operation_id) = lease_operation_id {
+                s.inbox_store.clear_member_notice_lease_intent(
+                    notice_id,
+                    &who.plugin_id,
+                    &operation_id,
+                )?;
+            }
+            Ok(json!({
+                "notice_id": notice_id,
+                "released": was_claimed,
+                "witnessEntryHash": witness.map(|entry| entry.hash),
+            }))
+        }
+        MemberNoticeClaimOutcome::UnresolvedIntent => Ok(hestia_error_envelope(
+            "hestia.member_claim_unresolved_intent",
+            "an earlier lease change is still unresolved after inline reconciliation; it will be retried at the next daemon start",
+            Some(json!({"notice_id": notice_id, "reconcile_attempted": reconcile_attempted})),
+        )),
+        MemberNoticeClaimOutcome::Conflict {
+            claimed_by_session,
+            claim_expires_at,
+        } => {
+            let owner_prefix: String = claimed_by_session.chars().take(8).collect();
+            Ok(hestia_error_envelope(
+                "hestia.member_claim_conflict",
+                "this notice is claimed by another session; wait for its lease to expire or coordinate with that session",
+                Some(json!({
+                    "notice_id": notice_id,
+                    "claimed_by_session_prefix": owner_prefix,
+                    "claim_expires_at": claim_expires_at,
+                })),
+            ))
+        }
+        MemberNoticeClaimOutcome::NotFound => Ok(hestia_error_envelope(
+            "hestia.member_claim_not_found",
+            "no queued notice with that id is addressed to your member on this machine",
+            Some(json!({"notice_id": notice_id})),
+        )),
+        MemberNoticeClaimOutcome::AlreadyDrained => Ok(hestia_error_envelope(
+            "hestia.member_claim_already_drained",
+            "this notice has already been drained and cannot be claimed",
+            Some(json!({"notice_id": notice_id})),
+        )),
+    }
 }
 
 /// "Which notices were queued and never answered?" — the query the mesh could
@@ -9148,47 +10671,51 @@ async fn tool_member_unanswered(state: &SharedState, args: &Value) -> ToolResult
     let (mine, theirs): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .partition(|n| n.to_plugin == who.plugin_id);
-    // #1354: a transient ask dies with its target. A `review_request` row whose
-    // pointer names a scope request that is TERMINAL (ruled, revoked, or past its
-    // window) is moot: it stops counting as debt and moves to `*_moot`. Derivation
-    // is read-time against the live request map — no sweep — so a request the map
-    // no longer holds (a restart; scope requests are memory-only) reads UNKNOWN,
-    // and unknown is NOT moot: the row stays owed and fails toward visibility, the
-    // pointer resolver's "UNKNOWN, not refused" principle one level up. That also
-    // makes mootness NON-MONOTONIC across an eviction/restart (moot -> owed), which
-    // is intentional: the durable fix (event-driven `mooted_at` evidence at the
-    // terminal transition) is #1354's named follow-up, not this slice.
+    // #1354: a transient ask dies with its terminal scope/escalation target. The
+    // disposition projection durably marks that evidence; a live terminal target is also
+    // recognized at read time, without a sweep or a mutation by this read-only tool. Once
+    // live evidence is gone (scope eviction, escalation reaping, restart), an unmarked row
+    // fails back to owed: unknown is NOT moot. Durable marks do not un-derive.
     //
     // KIND-RESTRICTED (nova's P1 on #1357): only a transient ASK dies with its
-    // target. A durable `reply` carrying a terminal scope pointer is CONTENT the
-    // recipient is still owed — mooting it would silently erase debt. The match is
-    // by kind ROOT, because the send gate admits dotted specializations
-    // (review_request.pr) and the ledger's own kind matching is by prefix; the two
-    // must agree here too.
+    // target. A durable `reply` carrying a terminal target is CONTENT the recipient is
+    // still owed — mooting it would silently erase debt. The match is by kind ROOT, because
+    // the send gate admits dotted specializations (review_request.pr) and the ledger's own
+    // kind matching is by prefix; the two must agree here too.
     //
     // In `owed_to_me` a misroute (recipient_liveness "unknown") outranks mootness —
     // the misroute is sender-actionable, mootness is not.
     let now = super::gate_escalation::now_secs();
-    let scope_moot = |kind: &str, pointer_uri: &Option<String>| -> bool {
-        if kind.split('.').next() != Some("review_request") {
+    let target_moot = |n: &crate::storage::inbox::UnansweredNotice| -> bool {
+        if n.kind.split('.').next() != Some("review_request") {
             return false;
         }
-        let Some(p) = pointer_uri.as_deref() else {
+        if n.mooted_at.is_some()
+            && n.moot_reason.as_deref().is_some_and(|r| !r.trim().is_empty())
+        {
+            return true;
+        }
+        let Some(p) = n.pointer_uri.as_deref() else {
             return false;
         };
-        let Some(rest) = p.strip_prefix("hestia://scope/") else {
-            return false;
-        };
-        let id = rest.split('#').next().unwrap_or(rest);
-        match s.scope_requests.get(id) {
-            Some(req) => {
+        if let Some(rest) = p.strip_prefix("hestia://scope/") {
+            let id = rest.split('#').next().unwrap_or(rest);
+            return s.scope_requests.get(id).is_some_and(|req| {
                 req.granted.is_some() || req.revoked.is_some() || now >= req.expires_at
-            }
-            None => false,
+            });
         }
+        if let Some(rest) = p.strip_prefix("hestia://escalation/") {
+            let id = rest.split('#').next().unwrap_or(rest);
+            // status_of deliberately maps an UNKNOWN id to Expired for gate denial. Mootness
+            // is evidence classification instead: only a record actually present can be terminal.
+            return s.gate_escalations.get(id).is_some_and(|esc| {
+                esc.status_at(now) != super::gate_escalation::Status::Pending
+            });
+        }
+        false
     };
     let (mine, mine_moot): (Vec<_>, Vec<_>) =
-        mine.into_iter().partition(|n| !scope_moot(&n.kind, &n.pointer_uri));
+        mine.into_iter().partition(|n| !target_moot(&n));
     // Arm the strong asker (the fire primer) with the distinction that matters
     // on THIS side of the ledger: "live and unanswered" is a member choosing
     // not to reply; "never seen locally" is a misroute, and the two want
@@ -9198,7 +10725,7 @@ async fn tool_member_unanswered(state: &SharedState, args: &Value) -> ToolResult
     let (theirs, theirs_moot): (Vec<(bool, Value)>, Vec<(bool, Value)>) = theirs
         .into_iter()
         .map(|n| {
-            let moot = scope_moot(&n.kind, &n.pointer_uri);
+            let moot = target_moot(&n);
             let (liveness, evidence) = recipient_liveness(&s.inbox_store, &n.to_plugin);
             let mut row = serde_json::to_value(&n).unwrap_or_else(|_| json!({}));
             row["recipient_liveness"] = json!(liveness);
@@ -9222,15 +10749,19 @@ async fn tool_member_unanswered(state: &SharedState, args: &Value) -> ToolResult
         "i_owe_moot": mine_moot,
         "owed_to_me_moot": theirs_moot,
         "moot_scope": "moot = a review_request row (the transient ASK kind — a durable \
-                       reply never moots) whose pointer names a scope request that is \
-                       TERMINAL (ruled, revoked, or past its window), derived at read \
-                       time against the live request map — no sweep (#1354). A request \
-                       the memory-only map no longer holds reads UNKNOWN, and unknown \
-                       stays owed: absence of evidence is not mootness. Eviction or \
-                       restart therefore reverts moot -> owed; that non-monotonicity is \
-                       intentional until durable mooted_at evidence lands (the #1354 \
-                       follow-up). In owed_to_me a misroute (recipient_liveness unknown) \
-                       outranks mootness — the misroute is sender-actionable.",
+                       reply never moots) whose scope/escalation target is terminal. Moot means \
+                       no longer counted as responsiveness debt, not that late review is \
+                       worthless: a factor filed now is still recorded. A terminal disposition \
+                       durably marks mooted_at and moot_reason on rows already queued and on \
+                       late asks enqueued after the ruling; those marks survive map eviction, \
+                       escalation reaping, and restart. A still-live target can also be derived \
+                       at read time, with no sweep and no mutation by this read-only tool. An \
+                       undecided scope request whose window merely lapses has no disposition, \
+                       so its live-derived mootness returns to owed after map eviction or \
+                       restart; the same fail-back applies to every unmarked target. An absent \
+                       target is UNKNOWN, never terminal. In owed_to_me a misroute \
+                       (recipient_liveness unknown) outranks mootness — the misroute is \
+                       sender-actionable (#1354).",
         "scope": "unanswered = no notice binds in_reply_to to it; \
                   drained_at:null means the drain mark is absent; a peek may still \
                   have seen it. A mark does not prove it was returned or read; \
@@ -9358,6 +10889,8 @@ async fn tool_pair_inbox(state: &SharedState, args: &Value) -> ToolResult {
         return Ok(json!({ "total": 0, "secrets": [], "note": "no hub connection" }));
     };
 
+    let rest_endpoint = crate::hub::absolute_rest_endpoint(&conn.url, &conn.rest_endpoint)?;
+
     // Member identity keypair — same load path as tool_inbox.
     let secret_hex = s
         .vault
@@ -9378,7 +10911,7 @@ async fn tool_pair_inbox(state: &SharedState, args: &Value) -> ToolResult {
     for p in &snapshot {
         // Need the (active) pair detail for the peer ephemeral; skip inactive pairs.
         let detail = match client
-            .get_pair(&conn.rest_endpoint, conn.hub_lct_id, p.pair_id)
+            .get_pair(&rest_endpoint, conn.hub_lct_id, p.pair_id)
             .await
         {
             Ok(d) if d.is_active() => d,
@@ -9390,7 +10923,7 @@ async fn tool_pair_inbox(state: &SharedState, args: &Value) -> ToolResult {
         };
         let since = pairings.cursor(&p.pair_id);
         let msgs = match client
-            .get_pair_messages(&conn.rest_endpoint, conn.hub_lct_id, p.pair_id, since)
+            .get_pair_messages(&rest_endpoint, conn.hub_lct_id, p.pair_id, since)
             .await
         {
             Ok(m) => m,
@@ -9488,6 +11021,17 @@ async fn tool_cosign(state: &SharedState, args: &Value) -> ToolResult {
 // =========================================================================
 
 async fn read_resource_body(state: &SharedState, uri: &str) -> Result<String, String> {
+    read_resource_body_for(state, uri, None).await
+}
+
+/// [`read_resource_body`] for a caller whose listener is known (`transport`, S2a.0); `None` is
+/// an in-process caller. It bears on one answer only: `hestia://session/own` with no session id
+/// named, which hands a session id to a caller that did not present it.
+async fn read_resource_body_for(
+    state: &SharedState,
+    uri: &str,
+    transport: Option<super::peer_cred::Transport>,
+) -> Result<String, String> {
     let s = state.lock().await;
 
     if uri == "hestia://context/shared" {
@@ -9538,7 +11082,64 @@ async fn read_resource_body(state: &SharedState, uri: &str) -> Result<String, St
             None => {
                 let mut it = s.sessions.values();
                 match (it.next(), it.next()) {
-                    (Some(only), None) => Some(only.clone()), // exactly one session: unambiguous
+                    (Some(only), None) => {
+                        // Exactly one session: unambiguous, but it is handed to a caller that
+                        // named none. A socket caller gets it only if its uid could have
+                        // connected as that member (S2a.0); otherwise this would be the way
+                        // around the check connect makes.
+                        use super::peer_cred::{
+                            check_claim, daemon_uid, load_uid_map, via, Acquisition, ClaimCheck, Transport,
+                        };
+                        let check = match transport {
+                            Some(Transport::Unix(cred)) => Some(check_claim(
+                                Some(cred),
+                                &only.plugin_id,
+                                &load_uid_map(&s.home),
+                                daemon_uid(),
+                            )),
+                            Some(Transport::Tcp) if s.refuse_tcp_sessions => {
+                                Some(super::peer_cred::tcp_session_refused(Some(&only.plugin_id)))
+                            }
+                            Some(Transport::Tcp) => Some(ClaimCheck::Asserted),
+                            None => None,
+                        };
+                        if let Some(ClaimCheck::Refused { code, message, detail }) = check {
+                            record_refused_acquisition(
+                                &s,
+                                code,
+                                Some(&only.plugin_id),
+                                // The kernel's uid, already in hand: not read back out of the
+                                // refusal's detail, whose shape this does not depend on.
+                                match transport {
+                                    Some(Transport::Unix(cred)) => Some(cred.uid),
+                                    _ => None,
+                                },
+                                transport,
+                                via::SESSION_OWN,
+                            );
+                            return Ok(serde_json::to_string(&hestia_error_envelope(
+                                code,
+                                &message,
+                                Some(detail),
+                            ))
+                            .unwrap_or("{}".into()));
+                        }
+                        // The id leaves here to a caller that did not present it: a hand-out
+                        // like a connect reuse, so it lowers the session's basis the same way.
+                        if let Some((acquired, transport)) =
+                            check.as_ref().and_then(Acquisition::of).zip(transport)
+                        {
+                            let hand_out = HandOut { acquired, transport, via: via::SESSION_OWN };
+                            let lowered = only.acquired.hand_out(acquired);
+                            let dir = s.sessions.directory();
+                            if let Some(due) =
+                                due_acquisition_row(&dir, &only.plugin_id, hand_out, true, lowered)
+                            {
+                                write_acquisition_row(&s, &dir, &only.plugin_id, hand_out, due);
+                            }
+                        }
+                        Some(only.clone())
+                    }
                     (None, _) => None,                        // no sessions connected
                     (Some(_), Some(_)) => {
                         // multiple sessions + no caller id → do not guess the newest
@@ -9807,9 +11408,8 @@ fn resolve_appeal_pointer(s: &super::state::ServerState, pointer: &str) -> Value
     // EXACT, NOT WINDOWED (#164). This used to search the last APPEAL_CHAIN_WINDOW entries,
     // parsing 20,000 JSON trees per call, and reported a ruled appeal as not found once the
     // fleet had appended that many entries after it — measured on cbp-being's nine rulings,
-    // ~40,000 entries back by the next evening. A reader of what HAPPENED to an appeal has no
-    // reason to forget; only the acts (filing, ruling) keep a window, and `within_ruling_window`
-    // below says which side of it an open appeal is on.
+    // ~40,000 entries back by the next evening. Filing, discovery, and ruling are all
+    // windowless now, so an open appeal remains actionable at any chain depth (#610).
     let rows = match s.chain_store.appeal_rows_for_pointer(ptr) {
         Ok(rows) => rows,
         Err(e) => {
@@ -9820,18 +11420,26 @@ fn resolve_appeal_pointer(s: &super::state::ServerState, pointer: &str) -> Value
             );
         }
     };
-    let is_prefix_of = |full: &str| full == ptr || (ptr.len() >= 8 && full.starts_with(ptr));
-    // Newest matching appeal: a deny can be appealed again after a ruling.
+    // The appeal-entry arm compares against a lowercase chain hash, so the pointer is
+    // lowercased like `validate_hash_pointer` does for the SQL; the deny arm is the one
+    // deny-reference rule (#610 review), which ignores case itself.
+    let ptr_lc = ptr.to_ascii_lowercase();
+    let is_prefix_of = |full: &str| full == ptr_lc || (ptr_lc.len() >= 8 && full.starts_with(&ptr_lc));
+    // Newest matching appeal: a deny can be appealed again after a ruling. Chosen by chain
+    // position, not by the row order the index returns (#610 review).
     let found = rows
         .iter()
-        .rev()
         .filter(|e| e.event_type == "appeal")
-        .find(|e| e.event_data.get("deny_hash").and_then(Value::as_str).is_some_and(is_prefix_of))
+        .filter(|e| {
+            e.event_data.get("deny_hash").and_then(Value::as_str)
+                .is_some_and(|recorded| crate::storage::chain::deny_refs_agree(recorded, ptr))
+        })
+        .max_by_key(|e| e.chain_position)
         .map(|e| (e, "deny_hash"))
         .or_else(|| {
             rows.iter()
-                .rev()
-                .find(|e| e.event_type == "appeal" && is_prefix_of(&e.hash))
+                .filter(|e| e.event_type == "appeal" && is_prefix_of(&e.hash))
+                .max_by_key(|e| e.chain_position)
                 .map(|e| (e, "appeal_entry_hash"))
         });
 
@@ -9856,14 +11464,12 @@ fn resolve_appeal_pointer(s: &super::state::ServerState, pointer: &str) -> Value
         &by_deny
     };
     // The ruling on THIS appeal: the first adjudication about its deny at or after it.
-    let ruling = pool.iter().find(|e| {
+    let ruling = pool.iter().filter(|e| {
         e.event_type == "adjudication"
             && e.chain_position > appeal.chain_position
-            && e.event_data.get("about_deny_hash").and_then(Value::as_str) == Some(deny_hash)
-    });
-    let within_ruling_window =
-        appeal.chain_position + APPEAL_CHAIN_WINDOW >= s.chain_len();
-
+            && e.event_data.get("about_deny_hash").and_then(Value::as_str)
+                .is_some_and(|recorded| crate::storage::chain::deny_refs_agree(recorded, deny_hash))
+    }).min_by_key(|e| e.chain_position);
     json!({
         "pointer": ptr,
         // Which namespace the caller handed us. Reported because a member that learns its
@@ -9875,15 +11481,18 @@ fn resolve_appeal_pointer(s: &super::state::ServerState, pointer: &str) -> Value
         "entry": chain_entry_json(appeal),
         "ruled": ruling.is_some(),
         "ruling": ruling.map(chain_entry_json),
-        "within_ruling_window": within_ruling_window,
-        "next": match (&ruling, within_ruling_window) {
-            (Some(_), _) => "already ruled — the adjudication entry is inline above. A second \
-                        ruling is refused; there is nothing to do here.",
-            (None, true) => "open. If you are not the appellant and not the gate that denied, you may \
-                     rule it now: hestia_arbitrate_appeal with the deny_hash above. You do not \
-                     need to have been routed it — designation is advisory.",
-            (None, false) => "never ruled, and now older than the ruling window, so it can no longer \
-                     be ruled: hestia_arbitrate_appeal refuses an aged-out deny. It stays unruled.",
+        "next": if ruling.is_some() {
+            "already ruled — the adjudication entry is inline above. A second ruling is refused; \
+             there is nothing to do here."
+        } else if !crate::storage::chain::deny_ref_rulable(deny_hash) {
+            "not rulable: this legacy appeal recorded a deny reference shorter than 8 hex \
+             characters, which no longer identifies one deny, so it is not in the open queue and \
+             hestia_arbitrate_appeal cannot reach it. The appellant can re-file it with \
+             hestia_appeal and the deny's full hash (#610 review)."
+        } else {
+            "open. If you are not the appellant and not the gate that denied, you may rule it now: \
+             hestia_arbitrate_appeal with the deny_hash above. You do not need to have been routed \
+             it — designation is advisory. Chain depth does not make this appeal unrulable."
         },
     })
 }
@@ -9893,8 +11502,8 @@ fn resolve_appeal_pointer(s: &super::state::ServerState, pointer: &str) -> Value
 ///
 /// The store is MEMORY-ONLY (state.rs's asymmetry table: live loosening dies with
 /// the daemon), so on a store miss this falls back to the witness chain (#480
-/// review, change 1) before saying UNKNOWN: a `scope_granted` / `scope_refused`
-/// naming the id IS the decision, and a `scope_requested` with no decision yet is
+/// review, change 1) before saying UNKNOWN: a `scope_granted` / `scope_refused` /
+/// `scope_withdrawn` naming the id IS the decision, and a `scope_requested` with no decision yet is
 /// the ask, still open or run out. Only when the chain window also misses is the
 /// answer "unknown" — and the not-found arm has to keep saying so, because the two
 /// failure readings are otherwise indistinguishable: "no such request" is the null
@@ -9923,6 +11532,9 @@ fn resolve_scope_pointer(s: &super::state::ServerState, pointer: &str) -> Value 
             "granted": req.granted,
             "decided_by": req.decided_by,
             "decision_reason": req.decision_reason,
+            "withdrawn_at": req.ext.withdrawn.as_ref().map(|w| w.at),
+            "withdrawn_by": req.ext.withdrawn.as_ref().map(|w| w.by.clone()),
+            "withdrawal_reason": req.ext.withdrawn.as_ref().map(|w| w.reason.clone()),
             "expires_at": req.expires_at,
             // A revocation is the terminal fact a `#revoked` disposition announces; the
             // pointer it carries must be able to show who withdrew the grant and why.
@@ -9938,7 +11550,7 @@ fn resolve_scope_pointer(s: &super::state::ServerState, pointer: &str) -> Value 
     let scan = paged_chain_lookup(
         &s.chain_store,
         &|e| {
-            matches!(e.event_type.as_str(), "scope_granted" | "scope_refused")
+            matches!(e.event_type.as_str(), "scope_granted" | "scope_refused" | "scope_withdrawn")
                 && e.event_data.get("request_id").and_then(Value::as_str) == Some(ptr)
         },
         &|e| {
@@ -9983,7 +11595,7 @@ fn resolve_scope_pointer(s: &super::state::ServerState, pointer: &str) -> Value 
             "hestia.scope_pointer_not_found",
             &format!(
                 "no scope request with id '{ptr}' on this daemon, and no scope_requested / \
-                 scope_granted / scope_refused / scope_revoked naming it in {}. That is UNKNOWN, not \
+                 scope_granted / scope_refused / scope_withdrawn / scope_revoked naming it in {}. That is UNKNOWN, not \
                  refused: scope requests live in memory and do not survive a restart, so \
                  an absent id says nothing about whether any ask was granted or refused",
                 scan_coverage_note(searched, complete),
@@ -9994,6 +11606,7 @@ fn resolve_scope_pointer(s: &super::state::ServerState, pointer: &str) -> Value 
     };
     let status = match &decision {
         _ if revocation.is_some() => "revoked",
+        Some(e) if e.event_type == "scope_withdrawn" => "withdrawn",
         Some(e) if e.event_type == "scope_granted" => "granted",
         Some(_) => "refused",
         // An ask with no decision yet keeps the store's own clock semantics: past
@@ -10037,6 +11650,15 @@ fn resolve_scope_pointer(s: &super::state::ServerState, pointer: &str) -> Value 
             .and_then(|e| e.event_data.get("granted_by"))
             .or_else(|| revocation.as_ref().and_then(|e| e.event_data.get("granted_by"))),
         "decision_reason": decision.as_ref().and_then(|e| e.event_data.get("decision_reason")),
+        "withdrawn_at": decision.as_ref()
+            .filter(|e| e.event_type == "scope_withdrawn")
+            .and_then(|e| e.event_data.get("withdrawn_at")),
+        "withdrawn_by": decision.as_ref()
+            .filter(|e| e.event_type == "scope_withdrawn")
+            .and_then(|e| e.event_data.get("withdrawn_by")),
+        "withdrawal_reason": decision.as_ref()
+            .filter(|e| e.event_type == "scope_withdrawn")
+            .and_then(|e| e.event_data.get("decision_reason")),
         "expires_at": anchor
             .event_data
             .get("expires_at")
@@ -10062,6 +11684,51 @@ fn resolve_scope_pointer(s: &super::state::ServerState, pointer: &str) -> Value 
     })
 }
 
+/// What a peer's answer does on this escalation, derived from the bar predicate
+/// (`Escalation::peer_ruling_suffices`) rather than restated, so it cannot go stale the way
+/// the dashboard's copy of the bar once did. Three cases, each naming the door:
+///
+/// * an ELIGIBLE NOT-SAME peer's ruling CAN DECIDE: a peer factor would meet the bar, the
+///   asker is proven, and the request is open;
+/// * a peer ruling cannot decide (sovereign bar, unproven asker, or already settled):
+///   corroboration is the useful answer and is evidence only.
+///
+/// The resolver does not authenticate its reader. Eligibility is checked by the arbitrate door,
+/// so a true answer is a conditional statement about an eligible peer, never a promise that the
+/// particular reader may rule.
+fn peer_answer(esc: &crate::server::gate_escalation::Escalation, now: u64) -> Value {
+    use crate::server::gate_escalation::Status;
+    let open = esc.status_at(now) == Status::Pending;
+    let proven = esc.asker_basis == crate::arbiter::AskerBasis::Session;
+    let suffices = esc.peer_ruling_suffices();
+    if open && proven && suffices {
+        json!({
+            "eligible_not_same_peer_ruling_decides": true,
+            "rule_with": "hestia_gate_arbitrate_escalation",
+            "eligibility_checked_at": "hestia_gate_arbitrate_escalation",
+            "note": "An eligible NOT-SAME peer's ruling can decide this escalation without \
+                     waiting on the operator. This record does not authenticate the reader or \
+                     decide eligibility: hestia_gate_arbitrate_escalation does. Approve (with a \
+                     stated reason) or deny there. hestia_gate_escalation_corroborate only adds \
+                     evidence and decides nothing.",
+        })
+    } else {
+        let why = if !open {
+            "already settled: a factor now is a record for later readers, not a decision"
+        } else if !suffices {
+            "sovereign_plus_peer: only an operator factor meets this bar; a peer ruling is \
+             recorded but authorises nothing"
+        } else {
+            "asker_basis is asserted: no peer may rule it (#128); the operator decides"
+        };
+        json!({
+            "eligible_not_same_peer_ruling_decides": false,
+            "why": why,
+            "corroborate_with": "hestia_gate_escalation_corroborate",
+        })
+    }
+}
+
 /// Dereference `hestia://escalation/{id}` — carried by escalation invitations
 /// (`#corroborate-or-dissent`, minted since 2026-08 with no resolver behind it)
 /// and by escalation `disposition` notices (`#decided` / `#lapsed`, #459). All
@@ -10082,11 +11749,25 @@ fn escalation_answer_guidance() -> Value {
     json!({
         "tool": "hestia_gate_escalation_corroborate",
         "cli": "hestia gate corroborate <escalation_id> --stance concur|dissent --argument <text>",
-        "note": "Put your stance and argument on the escalation record. A review_done mesh notice is only a wake, not a factor; a pointer fragment alone is not a durable review."
+        "note": "Put your stance and argument on the escalation record. A review_done mesh notice is only a wake, not a factor; a pointer fragment alone is not a durable review.",
+        // 2026-11-12: this guidance named only the evidence door, on every bar, and peers
+        // followed it: single-approver asks their ruling alone would have decided were
+        // corroborated and expired. Static on purpose (it must read the same before and
+        // after a reap); the bar-aware answer is `peer_answer` on the live record.
+        "rule_instead": "If peer_answer.eligible_not_same_peer_ruling_decides is true, an eligible NOT-SAME peer may rule with hestia_gate_arbitrate_escalation (approve with a stated reason, or deny); that door checks the reader's eligibility. Corroboration decides nothing.",
+        "rule_tool": "hestia_gate_arbitrate_escalation"
     })
 }
 
 fn resolve_escalation_pointer(s: &super::state::ServerState, pointer: &str) -> Value {
+    resolve_escalation_pointer_for_session(s, pointer, None)
+}
+
+fn resolve_escalation_pointer_for_session(
+    s: &super::state::ServerState,
+    pointer: &str,
+    session_id_arg: Option<&str>,
+) -> Value {
     let ptr = pointer.trim();
     if ptr.is_empty() {
         return hestia_error_envelope(
@@ -10124,6 +11805,14 @@ fn resolve_escalation_pointer(s: &super::state::ServerState, pointer: &str) -> V
             "factors_present": esc.factors,
             "invited_peers": esc.invited_peers,
             "asker_basis": esc.asker_basis,
+            // WHAT YOUR ANSWER DOES (2026-11-12). Every invitation points at
+            // `#corroborate-or-dissent`, whatever the bar, so invited peers corroborated
+            // single-approver asks their RULING alone would have decided, and the asks
+            // expired waiting on a human. This says, from the bar predicate itself, which
+            // door decides and which only adds evidence. Eligibility (NOT-SAME, #128) is
+            // still enforced at the arbitrate door; `asker_basis` above is the half a peer
+            // can check before trying.
+            "peer_answer": peer_answer(esc, now),
             "decided_by": esc.decided_by,
             "decided_at": esc.decided_at,
             "reason": esc.reason,
@@ -10183,11 +11872,77 @@ fn resolve_escalation_pointer(s: &super::state::ServerState, pointer: &str) -> V
             .cloned()
     };
     let opened = newest(&["gate_escalation_opened"]);
-    let settled = newest(&[
-        "gate_escalation_decided",
-        "gate_escalation_withdrawn",
-        "gate_escalation_expired",
-    ]);
+    // A terminal event TYPE alone is not a valid ruling. Inspect the newest terminal candidate
+    // first: an unparseable newer ruling is UNKNOWN history, never permission to revive an older
+    // approval (#1661 review).
+    let settled = opened.as_ref().and_then(|opened| {
+        let opened_plugin = opened.event_data.get("plugin_id").and_then(Value::as_str);
+        rows.iter().rev().find(|e| {
+            e.chain_position > opened.chain_position
+                && opened_plugin.is_some()
+                && e.event_data.get("plugin_id").and_then(Value::as_str) == opened_plugin
+                && matches!(e.event_type.as_str(),
+                    "gate_escalation_decided" | "gate_escalation_withdrawn" | "gate_escalation_expired")
+        }).cloned()
+    });
+    let asking_session_proven = resolve_attributed_caller(s, session_id_arg).is_some_and(|caller| {
+        let session = caller.session_uuid.map(|uuid| uuid.to_string());
+        let original_session = opened.as_ref()
+            .and_then(|opened| opened.event_data.get("session_id"))
+            .and_then(Value::as_str);
+        let original_plugin = opened.as_ref()
+            .and_then(|opened| opened.event_data.get("plugin_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        caller.plugin_id == original_plugin
+            && session.is_some()
+            && session.as_deref() == original_session
+    });
+    if let Some(e) = settled.as_ref() {
+        let status = e.event_data.get("status").and_then(Value::as_str);
+        let decided_by = e
+            .event_data
+            .get("decided_by")
+            .and_then(Value::as_str)
+            .is_some_and(|by| !by.trim().is_empty());
+        let valid = match e.event_type.as_str() {
+            "gate_escalation_decided" => {
+                matches!(status, Some("approved") | Some("denied")) && decided_by
+            }
+            "gate_escalation_withdrawn" => {
+                status == Some("denied")
+                    && e.event_data.get("decided_via").and_then(Value::as_str)
+                        == Some("self_withdrawn")
+                    && decided_by
+            }
+            "gate_escalation_expired" => true,
+            _ => false,
+        };
+        if !valid {
+            let terminal_entry = if asking_session_proven {
+                chain_entry_json(e)
+            } else {
+                Value::Null
+            };
+            let mut out = hestia_error_envelope(
+                "hestia.escalation_history_invalid",
+                &format!(
+                    "the newest terminal row for escalation {ptr} has an unrecognized status or decision shape; the older approval is not authoritative"
+                ),
+                Some(json!({"terminal_entry": terminal_entry.clone()})),
+            );
+            out["source"] = json!("witness_chain");
+            out["status"] = json!("unknown");
+            out["escalation_id"] = json!(ptr);
+            out["terminal"] = json!(true);
+            out["historical_details_proven"] = json!(asking_session_proven);
+            out["terminal_event_type"] = json!(e.event_type);
+            out["terminal_chain_position"] = json!(e.chain_position);
+            out["terminal_hash"] = json!(e.hash);
+            out["terminal_entry"] = terminal_entry;
+            return out;
+        }
+    }
     // THE SPEND, which is not a settlement and must not be mistaken for one: a claimed entry
     // carries no `status`, and reading it as the settlement would render it `denied`.
     let claimed = newest(&["gate_escalation_claimed"]);
@@ -10242,11 +11997,16 @@ fn resolve_escalation_pointer(s: &super::state::ServerState, pointer: &str) -> V
         "marker": get("marker"),
         "status": status,
         "how_to_answer": escalation_answer_guidance(),
-        "stated_reason": get("stated_reason"),
-        "stated_detail": get("stated_detail"),
+        // Historical rationale and peer factors follow the same rule as poll: only the original
+        // asking session may read them. An unauthenticated resource read must not expose them
+        // directly or smuggle them inside the full terminal entry (#1725).
+        "stated_reason": if asking_session_proven { get("stated_reason") } else { Value::Null },
+        "stated_detail": if asking_session_proven { get("stated_detail") } else { Value::Null },
         "bar": get("bar"),
         "invited_peers": get("invited_peers"),
         "asker_basis": get("asker_basis"),
+        "asking_session_proven": asking_session_proven,
+        "historical_details_proven": asking_session_proven,
         // Shape parity with the live arm on the SPEND too — see there for why this
         // is not a fuse field. `claimed: false` is a measured absence here, not an
         // unsearched one: the exact lookup returns every entry naming this escalation
@@ -10271,9 +12031,14 @@ fn resolve_escalation_pointer(s: &super::state::ServerState, pointer: &str) -> V
         // `decided_at` passes through whatever the entry carries (null on
         // entries that predate the field, and while still unsettled).
         "decided_at": settled_get("decided_at"),
-        "factors_present": settled_get("factors_present"),
-        "reason": settled_get("reason"),
-        "settled_entry": settled.as_ref().map(chain_entry_json),
+        "terminal": settled.is_some(),
+        "factors_present": if asking_session_proven { settled_get("factors_present") } else { Value::Null },
+        "reason": if asking_session_proven { settled_get("reason") } else { Value::Null },
+        "settled_entry": if asking_session_proven {
+            settled.as_ref().map(chain_entry_json).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
         "searched": searched,
         "complete": true,
         "lookup": "exact",
@@ -10459,6 +12224,7 @@ const CONNECT_ACCEPTED_KEYS: &[&str] = &[
     "instance_name",
 ];
 const APPEAL_ACCEPTED_KEYS: &[&str] = &["deny_hash", "reason", "session_id", "sessionId"];
+const SCOPE_WITHDRAW_ACCEPTED_KEYS: &[&str] = &["request_id", "reason", "session_id", "sessionId"];
 const ESCALATION_CLAIM_ACCEPTED_KEYS: &[&str] = &[
     "plugin_id",
     "tool_name",
@@ -10528,6 +12294,217 @@ fn optional_string(args: &Value, key: &str) -> Option<String> {
 /// Pinned by `a_session_id_moves_from_connect_to_a_consumer_under_one_name`.
 fn optional_session_id(args: &Value) -> Option<String> {
     optional_string(args, "session_id").or_else(|| optional_string(args, "sessionId"))
+}
+
+#[cfg(test)]
+mod delegation_gate_tests {
+    use super::*;
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+    use web4_core::crypto::KeyPair;
+
+    async fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    async fn connect(state: &SharedState, plugin: &str) -> String {
+        tool_connect(state, &json!({"plugin_id": plugin, "host_agent": "test"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn seed_delegation(state: &SharedState, plugin: &str, actions: &[&str]) -> String {
+        let op = KeyPair::generate();
+        let mut s = state.lock().await;
+        std::fs::write(
+            s.home.join("operator.key"),
+            json!({"secret_key_hex": hex::encode(op.secret_key_bytes())}).to_string(),
+        )
+        .unwrap();
+        let member_lct = s.member_registry.get(plugin).unwrap().lct_id();
+        let mut store = crate::delegation::DelegationStore::load(&s.vault).unwrap();
+        let id = store
+            .create_delegation(
+                crate::delegation::VerifyingKey::new(op.verifying_key()).id,
+                crate::delegation::agent_key_for_lct(&member_lct),
+                vec![],
+                actions.iter().map(|a| a.to_string()).collect(),
+                None,
+                &op,
+            )
+            .id
+            .to_string();
+        store.save(&mut s.vault).unwrap();
+        id
+    }
+
+    async fn revoke(state: &SharedState, id: &str) {
+        let mut s = state.lock().await;
+        let mut store = crate::delegation::DelegationStore::load(&s.vault).unwrap();
+        store.revoke(Uuid::parse_str(id).unwrap()).unwrap();
+        store.save(&mut s.vault).unwrap();
+    }
+
+    async fn begin_read(state: &SharedState, sid: &str, target: &str) -> String {
+        tool_begin_action(
+            state,
+            &json!({"tool_name": "Read", "target": target, "session_id": sid}),
+        )
+        .await
+        .unwrap()["actionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn query_and_witness_rows_record_authority_without_changing_verdict() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "codex").await;
+        let delegation_id = seed_delegation(&state, "codex", &["act"]).await;
+        {
+            let mut s = state.lock().await;
+            *s.policy_engine = crate::policy::PolicyEngine::new(
+                crate::policy::get_preset("safety").unwrap().config,
+            );
+        }
+        let action_id = tool_begin_action(
+            &state,
+            &json!({
+                "tool_name": "Bash", "target": "rm -rf /home/user/data",
+                "parameters": {"command": "rm -rf /home/user/data"}, "session_id": sid,
+            }),
+        )
+        .await
+        .unwrap()["actionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let query = tool_query_policy(&state, &json!({"action_id": action_id})).await.unwrap();
+        assert_eq!(query["decision"], "deny", "the safety fixture must still deny");
+        assert_eq!(query["delegation"]["status"], "match", "{query}");
+        assert_eq!(query["delegation"]["delegation_ids"], json!([delegation_id]), "{query}");
+        assert_eq!(query["delegation"]["verdict_changed"], false, "{query}");
+        let decision_row = state.lock().await.recent_chain(30).into_iter()
+            .find(|e| e.event_type == "policy_decision")
+            .expect("the deny is witnessed");
+        assert_eq!(
+            decision_row.event_data["delegation"]["status"], "match",
+            "the chain carries the same authority: {decision_row:?}"
+        );
+
+        revoke(&state, &delegation_id).await;
+        let repeated = tool_query_policy(&state, &json!({"action_id": action_id})).await.unwrap();
+        assert_eq!(
+            repeated["delegation"]["status"], "match",
+            "query must read the committed authority after revocation too: {repeated}"
+        );
+        assert_eq!(repeated["delegation"]["delegation_ids"], json!([delegation_id]), "{repeated}");
+        let witnessed = tool_witness_decision(
+            &state,
+            &json!({
+                "plugin_id": "codex", "decision": "deny", "adjudicator": "test",
+                "tool_name": "Bash", "target": "rm -rf /home/user/data",
+                "reason": "the committed decision is witnessed again",
+                "action_id": action_id,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(witnessed["recorded"], "existing", "{witnessed}");
+        assert_eq!(
+            witnessed["delegation"]["status"], "match",
+            "the committed row's authority must not be recomputed after revocation: {witnessed}"
+        );
+        assert_eq!(
+            witnessed["delegation"]["delegation_ids"], json!([delegation_id]),
+            "{witnessed}"
+        );
+
+        let allowed = tool_witness_decision(
+            &state,
+            &json!({
+                "plugin_id": "codex", "decision": "allow", "adjudicator": "test",
+                "tool_name": "Read", "target": "notes.md", "reason": "permit witness",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed["delegation"]["status"], "revoked", "{allowed}");
+        let allow_row = state.lock().await.recent_chain(30).into_iter()
+            .find(|e| e.event_type == "policy_allow")
+            .expect("the permit is witnessed");
+        assert_eq!(allow_row.event_data["delegation"]["status"], "revoked", "{allow_row:?}");
+    }
+
+    #[tokio::test]
+    async fn handler_entry_points_label_the_actor_source_on_a_match() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "codex").await;
+        let _ = seed_delegation(&state, "codex", &["act"]).await;
+
+        let action_id = begin_read(&state, &sid, "resolved.md").await;
+        let resolved = tool_query_policy(&state, &json!({"action_id": action_id})).await.unwrap();
+        assert_eq!(resolved["delegation"]["status"], "match", "{resolved}");
+        assert_eq!(
+            resolved["delegation"]["coverage_basis"],
+            json!("operator-signed act scope matched to the A1 session identity"),
+            "{resolved}"
+        );
+
+        let witnessed = tool_witness_decision(
+            &state,
+            &json!({
+                "plugin_id": "codex", "decision": "allow", "adjudicator": "test",
+                "tool_name": "Read", "target": "witness.md", "reason": "caller-stated actor",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(witnessed["delegation"]["status"], "match", "{witnessed}");
+        assert_eq!(
+            witnessed["delegation"]["coverage_basis"],
+            json!("operator-signed act scope matched to the caller-stated plugin_id (no session resolved)"),
+            "{witnessed}"
+        );
+
+        let _ = connect(&state, "unknown").await;
+        let _ = seed_delegation(&state, "unknown", &["act"]).await;
+        let missing_sid = Uuid::new_v4().to_string();
+        let action_id = begin_read(&state, &missing_sid, "unresolved.md").await;
+        let unresolved = tool_query_policy(&state, &json!({"action_id": action_id})).await.unwrap();
+        assert_eq!(unresolved["delegation"]["status"], "match", "{unresolved}");
+        assert_eq!(
+            unresolved["delegation"]["coverage_basis"],
+            json!("operator-signed act scope matched to the caller-stated plugin_id (no session resolved)"),
+            "{unresolved}"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_mode_reports_none_and_revoked_without_changing_verdict() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "codex").await;
+        let first = begin_read(&state, &sid, "first.md").await;
+        let none = tool_query_policy(&state, &json!({"action_id": first})).await.unwrap();
+        assert_eq!(none["decision"], "allow", "record mode changes no verdict: {none}");
+        assert_eq!(none["delegation"]["status"], "none", "{none}");
+        assert_eq!(none["delegation"]["verdict_changed"], false, "{none}");
+
+        let delegation_id = seed_delegation(&state, "codex", &["act"]).await;
+        revoke(&state, &delegation_id).await;
+        let second = begin_read(&state, &sid, "second.md").await;
+        let revoked = tool_query_policy(&state, &json!({"action_id": second})).await.unwrap();
+        assert_eq!(revoked["decision"], "allow", "{revoked}");
+        assert_eq!(revoked["delegation"]["status"], "revoked", "{revoked}");
+        assert_eq!(revoked["delegation"]["delegation_ids"], json!([delegation_id]), "{revoked}");
+    }
 }
 
 #[cfg(test)]
@@ -12420,7 +14397,17 @@ mod inbox_tests {
 
     pub(super) fn open_state(dir: &TempDir) -> SharedState {
         let vault = Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
-        crate::server::build_state(vault, dir.path(), "p").unwrap()
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        state.try_lock().expect("fresh state is unlocked").gate_wired_verified = test_known_harnesses();
+        state
+    }
+
+    /// The fixture fleet's known harnesses (#1808): a test world whose seats have wired, verified
+    /// gates, as a real fleet does after its first gate_watch pass. Only invitees and peer arbiters
+    /// read it. A test about the known-harness rule itself sets the list explicitly.
+    pub(super) fn test_known_harnesses() -> Vec<String> {
+        ["claude-code", "codex", "codex-cli", "kimi-code", "gemini", "gemini-cli", "antigravity"]
+            .iter().map(|s| s.to_string()).collect()
     }
 
     /// Seat a live session for `plugin_id` (the attributed-caller shape the
@@ -12439,9 +14426,12 @@ mod inbox_tests {
                 assigned_role: "citizen".into(),
                 constellation_role: "role:constellation:member".into(),
                 role_basis: None,
+                identity_basis: crate::server::state::IdentityBasis::Asserted,
+                canonical_principal: None,
                 soft_lct: format!("lct:test:{plugin_id}"),
                 connected_at: chrono::Utc::now(),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
         sid
@@ -12619,9 +14609,12 @@ mod inbox_tests {
                     assigned_role: "citizen".into(),
                     constellation_role: "role:constellation:mesh-worker".into(),
                     role_basis: None,
+                    identity_basis: crate::server::state::IdentityBasis::Asserted,
+                    canonical_principal: None,
                     soft_lct: "lct:test".into(),
                     connected_at: chrono::Utc::now(),
                     host_session_id: None,
+                    acquired: Default::default(),
                 },
             );
         }
@@ -13217,6 +15210,225 @@ mod member_mesh_tests {
         assert_eq!(kimi_mail["notices"][0]["from_plugin"], json!("claude-code"));
     }
 
+    #[tokio::test]
+    async fn a_claim_routes_one_notice_to_its_owner_without_blocking_other_mail() {
+        let (_dir, state) = test_state().await;
+        let sender = connect(&state, "claude-code").await;
+        let owner = connect(&state, "kimi-code").await;
+        let bystander = connect(&state, "kimi-code").await;
+
+        let mut queued = Vec::new();
+        for pointer in ["shared-context/forum/claimed.md", "shared-context/forum/other.md"] {
+            let sent = tool_member_notify(
+                &state,
+                &json!({
+                    "to_plugin_id": "kimi-code",
+                    "kind": "review_request",
+                    "pointer_uri": pointer,
+                    "session_id": sender,
+                }),
+            )
+            .await
+            .unwrap();
+            queued.push(sent["queued_id"].as_u64().expect("notice queued"));
+        }
+
+        let claimed = tool_member_claim(
+            &state,
+            &json!({"notice_id": queued[0], "session_id": owner}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed["claimed"], json!(true), "claim failed: {claimed}");
+        assert!(claimed["witnessEntryHash"].is_string());
+
+        let conflict = tool_member_claim(
+            &state,
+            &json!({"notice_id": queued[0], "session_id": bystander}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict["_hestia_error"]["code"], json!("hestia.member_claim_conflict"));
+        assert!(conflict["_hestia_error"]["data"]["claim_expires_at"].is_string());
+
+        let bystander_mail = tool_member_inbox(
+            &state,
+            &json!({"session_id": bystander}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bystander_mail["total"], json!(1));
+        assert_eq!(bystander_mail["notices"][0]["id"], json!(queued[1]));
+
+        let owner_mail = tool_member_inbox(&state, &json!({"session_id": owner}))
+            .await
+            .unwrap();
+        assert_eq!(owner_mail["total"], json!(1), "the bystander consumed the claim: {owner_mail}");
+        assert_eq!(owner_mail["notices"][0]["id"], json!(queued[0]));
+
+        let s = state.lock().await;
+        let event = s
+            .recent_chain(20)
+            .into_iter()
+            .find(|entry| entry.event_type == "member_notice_claimed")
+            .expect("claim was not witnessed");
+        assert_eq!(event.event_data["notice_id"], json!(queued[0]));
+        assert_eq!(event.event_data["plugin_id"], json!("kimi-code"));
+    }
+
+    /// NOVA re-review of #1513: a lease change whose witness append fails must not stay
+    /// effective. For each of fresh claim, renewal, expired takeover and release, inject a
+    /// failure on exactly that act's chain event, and require (a) an explicit unwitnessed
+    /// error with `lease_state: restored_to_prior`, (b) the row's owner/expiry byte-identical
+    /// to before, and (c) for release, that a sibling session still cannot drain the notice.
+    async fn unwitnessed_lease_change_rolls_back(arm: &str) {
+        let (dir, state) = test_state().await;
+        let sender = connect(&state, "claude-code").await;
+        let owner = connect(&state, "kimi-code").await;
+        let sibling = connect(&state, "kimi-code").await;
+        let key = crate::storage::storage_key(dir.path(), "p").unwrap();
+        let witness = rusqlite::Connection::open(dir.path().join("witness.db")).unwrap();
+        witness.pragma_update(None, "key", hex::encode(key)).unwrap();
+        let sent = tool_member_notify(
+            &state,
+            &json!({"to_plugin_id": "kimi-code", "kind": "review_request",
+                    "pointer_uri": "shared-context/forum/lease.md", "session_id": sender}),
+        )
+        .await
+        .unwrap();
+        let id = sent["queued_id"].as_u64().expect("notice queued");
+        let lease = || {
+            let state = state.clone();
+            async move {
+                state.lock().await.inbox_store.member_notice_lease(id, "kimi-code").unwrap()
+                    .expect("notice still undrained")
+            }
+        };
+        let claim = |session: &str, extra: Value| {
+            let state = state.clone();
+            let mut args = json!({"notice_id": id, "session_id": session});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            async move { tool_member_claim(&state, &args).await.unwrap() }
+        };
+
+        // Arrange the lease the failing act starts from.
+        let (actor, extra, event) = match arm {
+            "fresh" => (&owner, json!({}), "member_notice_claimed"),
+            "renew" => {
+                let ok = claim(&owner, json!({"lease_secs": 120})).await;
+                assert_eq!(ok["claimed"], json!(true), "{ok}");
+                (&owner, json!({"lease_secs": 3600}), "member_notice_claimed")
+            }
+            "takeover" => {
+                let ok = claim(&owner, json!({})).await;
+                assert_eq!(ok["claimed"], json!(true), "{ok}");
+                let inbox = rusqlite::Connection::open(dir.path().join("inbox.db")).unwrap();
+                inbox.pragma_update(None, "key", hex::encode(key)).unwrap();
+                inbox.execute("UPDATE member_notices SET claim_expires_at = ?1 WHERE id = ?2",
+                              rusqlite::params!["2000-01-01T00:00:00+00:00", id as i64]).unwrap();
+                (&sibling, json!({}), "member_notice_claimed")
+            }
+            "release" => {
+                let ok = claim(&owner, json!({})).await;
+                assert_eq!(ok["claimed"], json!(true), "{ok}");
+                (&owner, json!({"action": "release"}), "member_notice_released")
+            }
+            other => panic!("unknown arm {other}"),
+        };
+        let prior = lease().await;
+        assert_eq!(prior.claimed_by_session.is_some(), arm != "fresh", "{arm}: setup {prior:?}");
+
+        witness.execute_batch(&format!(
+            "CREATE TRIGGER fail_lease BEFORE INSERT ON chain_entries
+             WHEN NEW.event_type = '{event}'
+             BEGIN SELECT RAISE(FAIL, 'injected witness failure'); END;")).unwrap();
+        let r = claim(actor, extra).await;
+        witness.execute_batch("DROP TRIGGER fail_lease").unwrap();
+
+        assert_eq!(r["_hestia_error"]["code"], json!("hestia.member_claim_unwitnessed"),
+                   "{arm}: {r}");
+        assert_eq!(r["_hestia_error"]["data"]["lease_state"], json!("restored_to_prior"),
+                   "{arm}: {r}");
+        assert_eq!(lease().await, prior, "{arm}: the lease change stayed effective unwitnessed");
+        if arm == "release" {
+            let sibling_mail = tool_member_inbox(&state, &json!({"session_id": sibling}))
+                .await
+                .unwrap();
+            assert_eq!(sibling_mail["total"], json!(0),
+                       "an unwitnessed release let a sibling consume the notice: {sibling_mail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unwitnessed_fresh_claim_is_rolled_back() {
+        unwitnessed_lease_change_rolls_back("fresh").await;
+    }
+
+    #[tokio::test]
+    async fn an_unwitnessed_renewal_is_rolled_back_to_the_prior_expiry() {
+        unwitnessed_lease_change_rolls_back("renew").await;
+    }
+
+    #[tokio::test]
+    async fn an_unwitnessed_expired_takeover_is_rolled_back_to_the_prior_owner() {
+        unwitnessed_lease_change_rolls_back("takeover").await;
+    }
+
+    #[tokio::test]
+    async fn an_unwitnessed_release_is_rolled_back_and_blocks_sibling_drain() {
+        unwitnessed_lease_change_rolls_back("release").await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_lease_intent_clear_reconciles_inline_on_the_next_claim() {
+        let (dir, state) = test_state().await;
+        let sender = connect(&state, "claude-code").await;
+        let owner = connect(&state, "kimi-code").await;
+        let key = crate::storage::storage_key(dir.path(), "p").unwrap();
+        let inbox = rusqlite::Connection::open(dir.path().join("inbox.db")).unwrap();
+        inbox.pragma_update(None, "key", hex::encode(key)).unwrap();
+        let sent = tool_member_notify(
+            &state,
+            &json!({"to_plugin_id": "kimi-code", "kind": "review_request",
+                    "pointer_uri": "shared-context/forum/lease-inline.md", "session_id": sender}),
+        )
+        .await
+        .unwrap();
+        let id = sent["queued_id"].as_u64().expect("notice queued");
+        inbox.execute_batch(
+            r#"CREATE TRIGGER fail_lease_intent_clear
+               BEFORE UPDATE OF lease_intent_json ON member_notices
+               WHEN OLD.lease_intent_json IS NOT NULL AND NEW.lease_intent_json IS NULL
+               BEGIN SELECT RAISE(ABORT, 'injected lease intent clear failure'); END;"#,
+        ).unwrap();
+
+        let first = tool_member_claim(
+            &state,
+            &json!({"notice_id": id, "session_id": owner, "lease_secs": 60}),
+        )
+        .await;
+        assert!(first.is_err(), "the injected clear failure must surface: {first:?}");
+        inbox.execute_batch("DROP TRIGGER fail_lease_intent_clear").unwrap();
+        assert_eq!(state.lock().await.inbox_store.member_notice_lease_intents().unwrap().len(), 1);
+
+        let second = tool_member_claim(
+            &state,
+            &json!({"notice_id": id, "session_id": owner, "action": "renew", "lease_secs": 120}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["claimed"], json!(true), "{second}");
+        assert_eq!(second["renewed"], json!(true), "{second}");
+        assert!(state.lock().await.inbox_store.member_notice_lease_intents().unwrap().is_empty());
+
+        let delivered = tool_member_inbox(&state, &json!({"session_id": owner})).await.unwrap();
+        assert_eq!(delivered["total"], json!(1), "{delivered}");
+        let second_drain = tool_member_inbox(&state, &json!({"session_id": owner})).await.unwrap();
+        assert_eq!(second_drain["total"], json!(0), "{second_drain}");
+    }
+
     /// T3 (McNugget on `17a928d`): a REFUSED forward must be distinguishable from an
     /// accepted one **on the chain**, not just in an ephemeral tool response.
     ///
@@ -13775,9 +15987,9 @@ mod member_mesh_tests {
     /// post-restart every id is unknown, and unknown fails toward owed), a durable
     /// pointer (no `hestia://scope/` referent), and any DURABLE kind (a `reply` carrying
     /// a terminal scope pointer is content, still owed — nova's P1) all stay owed. A
-    /// dotted specialization of the ask kind moots exactly like its root. Evicting the
-    /// request from the map moves the row BACK to owed (moot -> owed): read-time
-    /// derivation is deliberately non-monotonic until durable mooted_at evidence lands.
+    /// dotted specialization of the ask kind moots exactly like its root. Without durable
+    /// evidence, evicting the request moves a live-derived row BACK to owed (moot -> owed).
+    /// Once the terminal disposition marks mooted_at/moot_reason, eviction cannot un-moot it.
     /// In `owed_to_me` a misroute (recipient_liveness "unknown") outranks mootness,
     /// because the misroute is the sender-actionable signal. Binding to a mooted row
     /// still works: mootness reclassifies the debt, it does not close the row.
@@ -13915,12 +16127,10 @@ mod member_mesh_tests {
         assert!(owed_moot.contains(&"claude-code|hestia://scope/scope-moot-decided#peer-decide".to_string()), "{rows}");
         assert_eq!(owed_moot.len(), 1, "{rows}");
 
-        // Eviction/restart regression (dp-web4 review of #1357): the request map is
-        // memory-only, so losing the request must move the row BACK to owed. Mootness
-        // is a read-time property of available evidence, not a row state — the
-        // non-monotonicity is intentional until durable `mooted_at` evidence lands
-        // (the #1354 follow-up), and this transition is the proof it fails toward
-        // visibility rather than silently staying moot.
+        // Eviction/restart regression (dp-web4 review of #1357): with no terminal
+        // disposition yet, mootness is only derived from the live request. Losing that
+        // evidence must move the row BACK to owed rather than silently staying moot.
+        // The next block proves the durable-mark arm does not revert.
         {
             let mut s = state.lock().await;
             s.scope_requests.remove("scope-moot-decided");
@@ -13950,6 +16160,49 @@ mod member_mesh_tests {
         assert!(!ptrs2("i_owe_moot").contains(&"kimi-code|hestia://scope/scope-moot-decided#peer-decide".to_string()),
                 "nothing stays moot on absent evidence: {rows2}");
 
+        // The terminal disposition carries durable evidence. Once it has landed, eviction of
+        // the memory-only request cannot resurrect the transient ask as debt.
+        {
+            let s = state.lock().await;
+            ensure_disposition(&s, "cbp-being", "hestia://scope/scope-moot-decided",
+                               "scope-ruling-hash");
+        }
+        let late_scope_ptr =
+            "hestia://scope/scope-moot-decided#peer-decide;late-after-eviction";
+        tool_member_notify(
+            &state,
+            &json!({"to_plugin_id": "kimi-code", "kind": "review_request",
+                    "pointer_uri": late_scope_ptr, "session_id": claude}),
+        )
+        .await
+        .unwrap();
+        let rows3 = tool_member_unanswered(
+            &state,
+            &json!({"session_id": kimi, "older_than_secs": 0}),
+        )
+        .await
+        .unwrap();
+        let durable = rows3["i_owe_moot"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["pointer_uri"] == "hestia://scope/scope-moot-decided#peer-decide")
+            .unwrap_or_else(|| panic!("durable scope mootness survives eviction: {rows3}"));
+        assert!(durable["mooted_at"].is_string(), "{rows3}");
+        assert!(durable["moot_reason"].as_str().unwrap_or_default().contains("scope-ruling-hash"),
+                "the evidence names the ruling that made it moot: {rows3}");
+        let late_scope = rows3["i_owe_moot"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["pointer_uri"] == late_scope_ptr)
+            .unwrap_or_else(|| {
+                panic!("a post-ruling scope ask inherits durable mootness: {rows3}")
+            });
+        assert!(late_scope["mooted_at"].is_string(), "{rows3}");
+        assert!(late_scope["moot_reason"].as_str().unwrap_or_default()
+                .contains("scope-ruling-hash"), "{rows3}");
+
         // Mootness reclassifies; it does not close. The ASKED member can still bind late.
         let late = tool_member_notify(
             &state,
@@ -13960,6 +16213,134 @@ mod member_mesh_tests {
         .await
         .unwrap();
         assert!(late["queued_id"].is_u64(), "binding to a mooted row stays legal: {late}");
+    }
+
+    #[tokio::test]
+    async fn unanswered_moots_terminal_escalations_without_treating_unknown_as_expired() {
+        use crate::server::gate_escalation::{now_secs, Channel};
+
+        let (_dir, state) = test_state().await;
+        let kimi = connect(&state, "kimi-code").await;
+        let claude = connect(&state, "claude-code").await;
+        let now = now_secs();
+        let (decided, expired, pending) = {
+            let mut s = state.lock().await;
+            let decided = s.gate_escalations
+                .open("claude-code", "role:constellation:member", "Edit", "test-marker",
+                      Some("Edit -> /tmp/x"), None, None, now, 3600)
+                .unwrap()
+                .id;
+            s.gate_escalations
+                .decide(&decided, false, "claude-code", "role:constellation:member",
+                        Channel::SelfWithdrawn, None, Some("false positive"), now)
+                .unwrap();
+            let expired = s.gate_escalations
+                .open("claude-code", "role:constellation:member", "Edit", "test-marker",
+                      Some("Edit -> /tmp/x"), None, None, now - 10, 1)
+                .unwrap()
+                .id;
+            let pending = s.gate_escalations
+                .open("claude-code", "role:constellation:member", "Edit", "test-marker",
+                      Some("Edit -> /tmp/x"), None, None, now, 3600)
+                .unwrap()
+                .id;
+            (decided, expired, pending)
+        };
+        let decided_ptr = format!("hestia://escalation/{decided}#corroborate-or-dissent");
+        let expired_ptr = format!("hestia://escalation/{expired}#corroborate-or-dissent");
+        let pending_ptr = format!("hestia://escalation/{pending}#corroborate-or-dissent");
+        let unknown_ptr = "hestia://escalation/not-present#corroborate-or-dissent";
+        for (kind, pointer) in [
+            ("review_request", decided_ptr.as_str()),
+            ("review_request", expired_ptr.as_str()),
+            ("review_request.pr", expired_ptr.as_str()),
+            ("review_request", pending_ptr.as_str()),
+            ("review_request", unknown_ptr),
+            ("reply", decided_ptr.as_str()),
+        ] {
+            tool_member_notify(
+                &state,
+                &json!({"to_plugin_id": "kimi-code", "kind": kind,
+                        "pointer_uri": pointer, "session_id": claude}),
+            )
+            .await
+            .unwrap();
+        }
+        let rows = tool_member_unanswered(
+            &state,
+            &json!({"session_id": kimi, "older_than_secs": 0}),
+        )
+        .await
+        .unwrap();
+        let pointers = |rows: &Value, key: &str| {
+            rows[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r["pointer_uri"].as_str())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        for ptr in [&decided_ptr, &expired_ptr] {
+            assert!(pointers(&rows, "i_owe_moot").contains(ptr),
+                    "a live terminal escalation moots its transient ask: {rows}");
+        }
+        for ptr in [&pending_ptr, &unknown_ptr.to_string()] {
+            assert!(pointers(&rows, "i_owe").contains(ptr),
+                    "pending and UNKNOWN targets stay owed: {rows}");
+        }
+        assert!(rows["i_owe"].as_array().unwrap().iter().any(|r|
+                r["kind"] == "reply" && r["pointer_uri"] == decided_ptr),
+                "a durable reply remains content even when its target is terminal: {rows}");
+
+        {
+            let s = state.lock().await;
+            ensure_disposition(&s, "claude-code",
+                               &format!("hestia://escalation/{decided}#withdrawn"),
+                               "withdrawn-ruling-hash");
+        }
+        let late_ptr = format!("{decided_ptr};exact-reviewed-v2-late-follow-up");
+        tool_member_notify(
+            &state,
+            &json!({"to_plugin_id": "kimi-code", "kind": "review_request",
+                    "pointer_uri": late_ptr, "session_id": claude}),
+        )
+        .await
+        .unwrap();
+        {
+            let mut s = state.lock().await;
+            s.gate_escalations.reap(now + 7200, 0);
+        }
+        let after = tool_member_unanswered(
+            &state,
+            &json!({"session_id": kimi, "older_than_secs": 0}),
+        )
+        .await
+        .unwrap();
+        let durable = after["i_owe_moot"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["pointer_uri"] == decided_ptr)
+            .unwrap_or_else(|| panic!("terminal evidence survives escalation eviction: {after}"));
+        assert!(durable["mooted_at"].is_string(), "{after}");
+        assert!(durable["moot_reason"].as_str().unwrap_or_default()
+                .contains("withdrawn-ruling-hash"), "{after}");
+        let late = after["i_owe_moot"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["pointer_uri"] == late_ptr)
+            .unwrap_or_else(|| {
+                panic!("a post-ruling ask keeps durable mootness after reaping: {after}")
+            });
+        assert!(late["mooted_at"].is_string(), "{after}");
+        assert!(late["moot_reason"].as_str().unwrap_or_default()
+                .contains("withdrawn-ruling-hash"), "{after}");
+        assert!(pointers(&after, "i_owe").contains(&expired_ptr),
+                "an unmarked expired row fails back to owed after its live evidence is gone: {after}");
+        assert!(!pointers(&after, "i_owe_moot").contains(&pending_ptr),
+                "a pending ask never becomes moot merely because its live row was reaped: {after}");
     }
 
     /// Kimi review Finding 3: a pointer NAMES a location. Multi-line /
@@ -14536,6 +16917,12 @@ mod tests {
                     || l == "hestia_scope_status"
                     || l == "hestia_scope_arbitrate"
                     || l == "hestia_scope_claim"
+                    // dp 2026-11-05: ASKS (opens a request from the member's own refusal);
+                    // decides nothing. Held by `scope_escalate_*`.
+                    || l == "hestia_scope_escalate"
+                    // #1297: WITHDRAWS the asker's own still-pending request, which can only
+                    // narrow scope. Held by `an_asker_can_withdraw_a_pending_scope_request`.
+                    || l == "hestia_scope_withdraw"
                     // dp 2026-10-05: gate-opened scope requests go to NOT-SAME peers. Held by
                     // the behavioural tests `scope_peer_decide_*` (self refused in both
                     // directions, asserted asker refused, record names peer and basis).
@@ -14546,9 +16933,9 @@ mod tests {
                 "MCP tool `{n}` reaches the scope surface. Member-callable doors are ASKING \
                  (hestia_request_scope), READING (hestia_scope_status), and ruling ANOTHER \
                  member's request under an operator delegation (hestia_scope_arbitrate). \
-                 Deciding your own remains operator-only through the challenge-signed HTTP \
-                 surface. A member holding both halves is not governed by the control, it \
-                 operates it."
+                 Granting or refusing your own remains operator-only through the challenge-signed \
+                 HTTP surface; withdrawing your own pending ask only narrows (#1297). A member \
+                 holding both halves is not governed by the control, it operates it."
             );
         }
         // The delegated door must keep saying, in the text a member actually reads, the three
@@ -15622,7 +18009,9 @@ mod tests {
                 hex::encode(web4_core::crypto::KeyPair::generate().secret_key_bytes()),
             ))
             .unwrap();
-        let state = super::super::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let mut state = super::super::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        // A fleet whose seats' gates are wired and verified (#1808); see `test_known_harnesses`.
+        state.gate_wired_verified = super::inbox_tests::test_known_harnesses();
         (dir, std::sync::Arc::new(crate::server::state_lock::StateCell::new(state)))
     }
 
@@ -15665,9 +18054,12 @@ mod tests {
                 assigned_role: "citizen".into(),
                 constellation_role: role.into(),
                 role_basis: None,
+                identity_basis: crate::server::state::IdentityBasis::Asserted,
+                canonical_principal: None,
                 soft_lct: "lct:test".into(),
                 connected_at: Utc::now(),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
         sid
@@ -15999,6 +18391,42 @@ mod tests {
         assert_eq!(s.sessions.len(), 2, "one session per (member, host session)");
         assert!(s.sessions.values().any(|session| session.plugin_id == "victim"));
         assert!(s.sessions.values().any(|session| session.plugin_id == "other-member"));
+    }
+
+    /// #824 stage A: the identity basis is explicit metadata, never a caller-selected
+    /// upgrade. Current sessions are asserted/A1, and Guard-A reuse cannot change that fact.
+    #[tokio::test]
+    async fn connect_labels_legacy_identity_basis_asserted_and_reuse_does_not_upgrade() {
+        let (_dir, shared) = make_shared_state();
+        let fresh = tool_connect(&shared, &json!({
+            "plugin_id": "legacy-member", "host_agent": "legacy-harness",
+            "host_session_id": "legacy-wake",
+        })).await.unwrap();
+        assert_eq!(fresh["identityBasis"], "asserted");
+        assert!(fresh["canonicalPrincipal"].is_null());
+        let session_id = fresh["sessionId"].as_str().unwrap();
+        {
+            let s = shared.lock().await;
+            let stored = &s.sessions[&Uuid::parse_str(session_id).unwrap()];
+            assert_eq!(stored.identity_basis, crate::server::state::IdentityBasis::Asserted);
+            assert_eq!(stored.canonical_principal, None);
+        }
+
+        let reused = tool_connect(&shared, &json!({
+            "plugin_id": "legacy-member", "host_agent": "legacy-harness",
+            "host_session_id": "legacy-wake",
+        })).await.unwrap();
+        assert_eq!(reused["reused"], true);
+        assert_eq!(reused["sessionId"], session_id);
+        assert_eq!(reused["identityBasis"], "asserted");
+        assert!(reused["canonicalPrincipal"].is_null());
+
+        let dry = tool_connect_dry_run(&shared, &json!({
+            "plugin_id": "legacy-member", "host_agent": "legacy-harness",
+            "host_session_id": "legacy-wake",
+        })).await.unwrap();
+        assert_eq!(dry["identityBasis"], "asserted");
+        assert!(dry["canonicalPrincipal"].is_null());
     }
 
     /// The declared constellation role must be READABLE BACK. Before this, a member
@@ -16586,9 +19014,9 @@ mod tests {
         };
 
         // The open's answer is lost; the re-issue folds into it and lookup finds it.
-        let first = tool_gate_escalation_claim(&shared, &claim("inv-1")).await.unwrap();
+        let first = gate_claim_and_escalate(&shared, &claim("inv-1")).await.unwrap();
         let esc_id = first["escalation_id"].as_str().unwrap().to_string();
-        let again = tool_gate_escalation_claim(&shared, &claim("inv-2")).await.unwrap();
+        let again = gate_claim_and_escalate(&shared, &claim("inv-2")).await.unwrap();
         assert_eq!(again["coalesced"], json!(true), "{again}");
         let looked = tool_gate_escalation_lookup(&shared, &json!({"request_key": key})).await.unwrap();
         assert_eq!(looked["escalation_id"], json!(esc_id));
@@ -16597,11 +19025,11 @@ mod tests {
         //     the society-safety begin_action (execution path). A NEW identical invocation
         //     must NOT inherit it.
         approve(shared.clone(), esc_id.clone()).await;
-        let spent = tool_gate_escalation_claim(&shared, &claim("inv-3")).await.unwrap();
+        let spent = gate_claim_and_escalate(&shared, &claim("inv-3")).await.unwrap();
         assert_eq!(spent["claimed"], json!(true), "{spent}");
         tool_begin_action(&shared, &json!({"tool_name": "Bash", "session_id": sid,
                                            "correlation_key": "inv-3"})).await.unwrap();
-        let repeat = tool_gate_escalation_claim(&shared, &claim("inv-4")).await.unwrap();
+        let repeat = gate_claim_and_escalate(&shared, &claim("inv-4")).await.unwrap();
         assert_eq!(repeat["permits_write"], json!(false), "a delivered, executed permit is not inherited: {repeat}");
         assert!(repeat["reclaim_refused"].as_str().unwrap_or("").contains("reached execution"), "{repeat}");
 
@@ -16610,15 +19038,15 @@ mod tests {
         //     reclaims ONCE; a further retry is refused.
         let esc2 = repeat["escalation_id"].as_str().unwrap().to_string();
         approve(shared.clone(), esc2.clone()).await;
-        let spent2 = tool_gate_escalation_claim(&shared, &claim("inv-5")).await.unwrap();
+        let spent2 = gate_claim_and_escalate(&shared, &claim("inv-5")).await.unwrap();
         assert_eq!(spent2["claimed"], json!(true), "{spent2}");
         let observed_before = shared.lock().await.gate_escalations.get(&esc2).unwrap().observed_at;
-        let re = tool_gate_escalation_claim(&shared, &claim("inv-6")).await.unwrap();
+        let re = gate_claim_and_escalate(&shared, &claim("inv-6")).await.unwrap();
         assert_eq!(re["reclaimed"], json!(true), "{re}");
         assert_eq!(re["permits_write"], json!(true));
         assert_eq!(re["escalation_id"], json!(esc2));
         assert!(re["witnessEntryHash"].as_str().is_some(), "the reclaim is durably witnessed: {re}");
-        let twice = tool_gate_escalation_claim(&shared, &claim("inv-7")).await.unwrap();
+        let twice = gate_claim_and_escalate(&shared, &claim("inv-7")).await.unwrap();
         assert_eq!(twice["permits_write"], json!(false), "only once: {twice}");
         assert!(twice["reclaim_refused"].as_str().unwrap_or("").contains("already reclaimed"), "{twice}");
         // Lookup is read-only.
@@ -16628,9 +19056,9 @@ mod tests {
         // (c) THE SAME INVOCATION retried: its permit was delivered to it.
         let esc3 = twice["escalation_id"].as_str().unwrap().to_string();
         approve(shared.clone(), esc3.clone()).await;
-        let spent3 = tool_gate_escalation_claim(&shared, &claim("inv-8")).await.unwrap();
+        let spent3 = gate_claim_and_escalate(&shared, &claim("inv-8")).await.unwrap();
         assert_eq!(spent3["claimed"], json!(true), "{spent3}");
-        let same = tool_gate_escalation_claim(&shared, &claim("inv-8")).await.unwrap();
+        let same = gate_claim_and_escalate(&shared, &claim("inv-8")).await.unwrap();
         assert_eq!(same["permits_write"], json!(false), "{same}");
         assert!(same["reclaim_refused"].as_str().unwrap_or("").contains("same invocation"), "{same}");
 
@@ -16679,12 +19107,12 @@ mod tests {
         };
 
         // (a) the race: claim A, reclaim B BEFORE A begins.
-        let opened = tool_gate_escalation_claim(&shared, &claim("inv-A0")).await.unwrap();
+        let opened = gate_claim_and_escalate(&shared, &claim("inv-A0")).await.unwrap();
         let esc = opened["escalation_id"].as_str().unwrap().to_string();
         approve(shared.clone(), esc.clone()).await;
-        let a = tool_gate_escalation_claim(&shared, &claim("inv-A")).await.unwrap();
+        let a = gate_claim_and_escalate(&shared, &claim("inv-A")).await.unwrap();
         assert_eq!(a["claimed"], json!(true), "{a}");
-        let b = tool_gate_escalation_claim(&shared, &claim("inv-B")).await.unwrap();
+        let b = gate_claim_and_escalate(&shared, &claim("inv-B")).await.unwrap();
         assert_eq!(b["reclaimed"], json!(true), "B reclaims: A has not begun: {b}");
         let begin_a = tool_begin_action(&shared, &begin("inv-A")).await.unwrap();
         assert_eq!(begin_a["_hestia_error"]["code"], json!("hestia.invocation_superseded"),
@@ -16699,7 +19127,7 @@ mod tests {
         assert_eq!(row.event_data["fenced_invocation_key"], json!("inv-A"));
 
         // A third invocation cannot reclaim again, and B cannot be superseded.
-        let c = tool_gate_escalation_claim(&shared, &claim("inv-C")).await.unwrap();
+        let c = gate_claim_and_escalate(&shared, &claim("inv-C")).await.unwrap();
         assert_eq!(c["permits_write"], json!(false), "{c}");
 
         // (e) replay rebuilds the fence from the reclaimed row.
@@ -16717,18 +19145,18 @@ mod tests {
         // (b) the other order: claim D, begin D, then a reclaim is REFUSED.
         let e2 = c["escalation_id"].as_str().unwrap().to_string();
         approve(shared.clone(), e2.clone()).await;
-        let d = tool_gate_escalation_claim(&shared, &claim("inv-D")).await.unwrap();
+        let d = gate_claim_and_escalate(&shared, &claim("inv-D")).await.unwrap();
         assert_eq!(d["claimed"], json!(true), "{d}");
         let begin_d = tool_begin_action(&shared, &begin("inv-D")).await.unwrap();
         assert!(begin_d.get("actionId").is_some(), "{begin_d}");
-        let late = tool_gate_escalation_claim(&shared, &claim("inv-E")).await.unwrap();
+        let late = gate_claim_and_escalate(&shared, &claim("inv-E")).await.unwrap();
         assert_eq!(late["permits_write"], json!(false), "{late}");
         assert!(late["reclaim_refused"].as_str().unwrap_or("").contains("reached execution"), "{late}");
 
         // (d) eviction under pressure inside the window refuses the reclaim.
         let e3 = late["escalation_id"].as_str().unwrap().to_string();
         approve(shared.clone(), e3.clone()).await;
-        let g = tool_gate_escalation_claim(&shared, &claim("inv-G")).await.unwrap();
+        let g = gate_claim_and_escalate(&shared, &claim("inv-G")).await.unwrap();
         assert_eq!(g["claimed"], json!(true), "{g}");
         {
             let mut s = shared.lock().await;
@@ -16737,7 +19165,7 @@ mod tests {
                 s.gate_escalations.record_begin(&format!("filler-{i}"), now);
             }
         }
-        let h = tool_gate_escalation_claim(&shared, &claim("inv-H")).await.unwrap();
+        let h = gate_claim_and_escalate(&shared, &claim("inv-H")).await.unwrap();
         assert_eq!(h["permits_write"], json!(false), "evicted evidence is not recovery authority: {h}");
         assert!(h["reclaim_refused"].as_str().unwrap_or("").contains("evicted"), "{h}");
     }
@@ -16774,9 +19202,9 @@ mod tests {
                 }
                 a
             };
-            let opened = tool_gate_escalation_claim(&shared, &claim(&format!("{a_inv}-0"), declared)).await.unwrap();
+            let opened = gate_claim_and_escalate(&shared, &claim(&format!("{a_inv}-0"), declared)).await.unwrap();
             approve(shared.clone(), opened["escalation_id"].as_str().unwrap().to_string()).await;
-            let a = tool_gate_escalation_claim(&shared, &claim(a_inv, declared)).await.unwrap();
+            let a = gate_claim_and_escalate(&shared, &claim(a_inv, declared)).await.unwrap();
             assert_eq!(a["claimed"], json!(true), "{a}");
             let row = {
                 let s = shared.lock().await;
@@ -16785,7 +19213,7 @@ mod tests {
                     .find(|e| e.event_data["request_key"] == json!(key)).unwrap()
             };
             // B ALWAYS declares: the capability that matters is the ORIGINAL's.
-            let b = tool_gate_escalation_claim(&shared, &claim(b_inv, true)).await.unwrap();
+            let b = gate_claim_and_escalate(&shared, &claim(b_inv, true)).await.unwrap();
             let begin_a = tool_begin_action(&shared, &json!({"tool_name": "Bash", "session_id": sid,
                                                               "correlation_key": a_inv})).await.unwrap();
             if declared {
@@ -16847,8 +19275,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_known_harness_is_invited_and_the_rest_are_recorded() {
+        // #1808 / #1747: on cbp's live daemon, escalations invited `totally-not-an-attacker`,
+        // `a-completely-different-impostor`, `contention-probe`, `hestia-cli` and the
+        // `agent-inventory` plugin alongside the real seats. None has a wired gate.
+        let (_dir, shared) = make_shared_state();
+        let mut sessions = std::collections::HashMap::new();
+        for id in ["claude-code", "codex", "kimi-code", "totally-not-an-attacker", "hestia-cli"] {
+            let r = tool_connect(&shared, &json!({"plugin_id": id, "host_agent": "h"})).await.unwrap();
+            sessions.insert(id, r["sessionId"].as_str().unwrap().to_string());
+        }
+        shared.lock().await.gate_wired_verified =
+            vec!["claude-code".into(), "codex".into(), "kimi-code".into()];
+
+        let claimed = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "codex", "session_id": sessions["codex"], "tool_name": "Edit",
+            "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
+        })).await.unwrap();
+        let mut invited: Vec<String> = claimed["invited_peers"].as_array().unwrap().iter()
+            .map(|v| v.as_str().unwrap().to_string()).collect();
+        invited.sort();
+        assert_eq!(invited, vec!["claude-code", "kimi-code"], "{claimed}");
+
+        let opened = {
+            let s = shared.lock().await;
+            s.chain_store.read_recent(60).unwrap().into_iter()
+                .find(|e| e.event_type == "gate_escalation_opened").expect("witnessed").event_data
+        };
+        let left_out: std::collections::BTreeMap<String, String> = opened["invitation_ineligible"]
+            .as_array().unwrap().iter()
+            .map(|e| (e["peer"].as_str().unwrap().to_string(), e["reason"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(left_out.get("totally-not-an-attacker").map(String::as_str), Some("not_a_known_harness"));
+        assert_eq!(left_out.get("hestia-cli").map(String::as_str), Some("not_a_known_harness"));
+    }
+
+    #[tokio::test]
+    async fn with_no_known_harness_the_escalation_still_opens_for_the_operator() {
+        // Before the first gate_watch pass, or when the gate set cannot be established, nobody
+        // is known. The ask must still open (an invitation is not a gate), just with no peer.
+        let (_dir, shared) = make_shared_state();
+        shared.lock().await.gate_wired_verified.clear();
+        let codex = tool_connect(&shared, &json!({"plugin_id": "codex", "host_agent": "h"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        tool_connect(&shared, &json!({"plugin_id": "kimi-code", "host_agent": "h"})).await.unwrap();
+        let claimed = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "codex", "session_id": codex, "tool_name": "Edit",
+            "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
+        })).await.unwrap();
+        assert!(claimed["escalation_id"].as_str().is_some(), "{claimed}");
+        assert_eq!(claimed["invited_peers"].as_array().map(Vec::len), Some(0), "{claimed}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_id_with_a_live_session_cannot_rule_but_a_known_peer_can() {
+        // A ruling does not need an invitation, and hestia_connect authenticates nobody. The
+        // arbiter's lineage clause already refuses a name with no vendor prefix
+        // (`totally-not-an-attacker`), but it is a PREFIX match: `claude-probe` is "recognised".
+        // The known-harness check is what refuses that one: it has no wired, verified gate.
+        let (_dir, shared) = make_shared_state();
+        let mut sessions = std::collections::HashMap::new();
+        for id in ["codex", "kimi-code", "totally-not-an-attacker", "claude-probe"] {
+            let r = tool_connect(&shared, &json!({"plugin_id": id, "host_agent": "h"})).await.unwrap();
+            sessions.insert(id, r["sessionId"].as_str().unwrap().to_string());
+        }
+        shared.lock().await.gate_wired_verified = vec!["codex".into(), "kimi-code".into()];
+        let claimed = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "codex", "session_id": sessions["codex"], "tool_name": "Edit",
+            "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
+        })).await.unwrap();
+        let esc_id = claimed["escalation_id"].as_str().unwrap().to_string();
+
+        // The lineage clause refuses the unprefixed fixture id first (unchanged behaviour).
+        let err = tool_gate_arbitrate_escalation(&shared, &json!({
+            "escalation_id": esc_id, "approve": true,
+            "session_id": sessions["totally-not-an-attacker"], "reason": "looks fine to me",
+        })).await.unwrap_err();
+        assert!(format!("{err:#}").contains("not a recognised reasoning harness"), "{err:#}");
+        // A prefix-matching id with no wired gate passes lineage and is refused here, both ways.
+        for approve in [true, false] {
+            let err = tool_gate_arbitrate_escalation(&shared, &json!({
+                "escalation_id": esc_id, "approve": approve,
+                "session_id": sessions["claude-probe"], "reason": "looks fine to me",
+            })).await.unwrap_err();
+            assert!(format!("{err:#}").contains("not a known harness"), "approve={approve}: {err:#}");
+        }
+        {
+            let s = shared.lock().await;
+            let refused = s.chain_store.read_recent(80).unwrap().into_iter()
+                .filter(|e| e.event_type == "gate_escalation_arbiter_refused"
+                    && e.event_data["why"] == "not_a_known_harness")
+                .count();
+            assert_eq!(refused, 2, "both attempts are witnessed");
+        }
+        // Decisions are single-shot, so this approval landing is also the proof that the two
+        // refused attempts decided nothing.
+        let decided = tool_gate_arbitrate_escalation(&shared, &json!({
+            "escalation_id": esc_id, "approve": true,
+            "session_id": sessions["kimi-code"], "reason": "known peer reviewed the change",
+        })).await.unwrap();
+        assert_eq!(decided["status"], "approved", "{decided}");
+    }
+
+    #[tokio::test]
     async fn an_invitation_skips_a_member_that_declared_no_review_door() {
         let (_dir, shared) = make_shared_state();
+        // #1808: this test is about another mechanic, so its stand-in seat (cbp-being) is a known harness here.
+        shared.lock().await.gate_wired_verified.extend(["cbp-being".to_string()]);
         // A seat that says it holds the door, a being that says it does not, and a seat that
         // says nothing at all.
         //
@@ -16873,7 +19406,7 @@ mod tests {
         let codex = tool_connect(&shared, &json!({"plugin_id": "codex", "host_agent": "h"}))
             .await.unwrap()["sessionId"].as_str().unwrap().to_string();
 
-        let claimed = tool_gate_escalation_claim(&shared, &json!({
+        let claimed = gate_claim_and_escalate(&shared, &json!({
             "plugin_id": "codex", "session_id": codex, "tool_name": "Edit",
             "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
         })).await.unwrap();
@@ -16932,7 +19465,7 @@ mod tests {
         let codex = tool_connect(&shared, &json!({"plugin_id": "codex", "host_agent": "h"}))
             .await.unwrap()["sessionId"].as_str().unwrap().to_string();
 
-        let claimed = tool_gate_escalation_claim(&shared, &json!({
+        let claimed = gate_claim_and_escalate(&shared, &json!({
             "plugin_id": "codex", "session_id": codex, "tool_name": "Edit",
             "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
         })).await.unwrap();
@@ -16954,7 +19487,7 @@ mod tests {
         tool_connect(&shared2, &json!({"plugin_id": "kimi-code", "host_agent": "h"})).await.unwrap();
         let codex2 = tool_connect(&shared2, &json!({"plugin_id": "codex", "host_agent": "h"}))
             .await.unwrap()["sessionId"].as_str().unwrap().to_string();
-        let claimed2 = tool_gate_escalation_claim(&shared2, &json!({
+        let claimed2 = gate_claim_and_escalate(&shared2, &json!({
             "plugin_id": "codex", "session_id": codex2, "tool_name": "Edit",
             "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
         })).await.unwrap();
@@ -17064,7 +19597,7 @@ mod tests {
                 if !targets.is_null() {
                     args["resolved_targets"] = targets;
                 }
-                tool_gate_escalation_claim(&shared, &args).await.unwrap()
+                gate_claim_and_escalate(&shared, &args).await.unwrap()
             }
         };
         // The sovereign target is SECOND: every target is priced, not the first.
@@ -17138,13 +19671,13 @@ mod tests {
         };
 
         // A targetless claim opens the weak row; it is approved.
-        let first = tool_gate_escalation_claim(&shared, &claim("inv-1", false)).await.unwrap();
+        let first = gate_claim_and_escalate(&shared, &claim("inv-1", false)).await.unwrap();
         let weak_id = first["escalation_id"].as_str().unwrap().to_string();
         assert_eq!(shared.lock().await.gate_escalations.get(&weak_id).unwrap().bar, Bar::SingleApprover);
         approve(shared.clone(), weak_id.clone()).await;
 
         // SPEND: the same act, now carrying the sovereign target, must not consume it.
-        let stronger = tool_gate_escalation_claim(&shared, &claim("inv-2", true)).await.unwrap();
+        let stronger = gate_claim_and_escalate(&shared, &claim("inv-2", true)).await.unwrap();
         assert_eq!(stronger["claimed"], json!(false), "{stronger}");
         assert_eq!(stronger["permits_write"], json!(false), "{stronger}");
         assert_eq!(stronger["bar_shortfall"]["escalation_id"], json!(weak_id), "{stronger}");
@@ -17162,9 +19695,9 @@ mod tests {
         // RECLAIM: a targetless invocation spends the weak approval (control: its own price),
         // its answer is "lost" (no begin_action), and the retry carries the target. Recovery
         // of a lost answer never covers a stronger act.
-        let spent = tool_gate_escalation_claim(&shared, &claim("inv-3", false)).await.unwrap();
+        let spent = gate_claim_and_escalate(&shared, &claim("inv-3", false)).await.unwrap();
         assert_eq!(spent["claimed"], json!(true), "control: same act, own price: {spent}");
-        let retry = tool_gate_escalation_claim(&shared, &claim("inv-4", true)).await.unwrap();
+        let retry = gate_claim_and_escalate(&shared, &claim("inv-4", true)).await.unwrap();
         assert_ne!(retry["reclaimed"], json!(true), "{retry}");
         assert_eq!(retry["permits_write"], json!(false), "{retry}");
         assert!(retry["reclaim_refused"].as_str().unwrap_or("").contains("prices above"), "{retry}");
@@ -17187,7 +19720,7 @@ mod tests {
             let shared = shared.clone();
             let sid = sid.clone();
             async move {
-                tool_gate_escalation_claim(
+                gate_claim_and_escalate(
                     &shared,
                     &json!({
                         "plugin_id": "claude-code",
@@ -17310,7 +19843,7 @@ mod tests {
             let shared = shared.clone();
             let sid = sid.clone();
             async move {
-                let c = tool_gate_escalation_claim(
+                let c = gate_claim_and_escalate(
                     &shared,
                     &json!({
                         "plugin_id": "claude-code",
@@ -17425,7 +19958,7 @@ mod tests {
             let shared = shared.clone();
             let sid = sid.clone();
             async move {
-                let c = tool_gate_escalation_claim(
+                let c = gate_claim_and_escalate(
                     &shared,
                     &json!({
                         "plugin_id": "claude-code",
@@ -17444,7 +19977,26 @@ mod tests {
         // THE GRANT DIRECTION STAYS SHUT. Asserted first: if this ever opens, the withdrawal
         // arm below is worthless, and a test that only proved the permissive half would read
         // as a pass while the boundary was gone.
-        let to_approve = open_one("pre_tool_use.py").await;
+        // Use a single-approver ask here: the conditional peer-ruling offer is true on that
+        // bar, and the asker still may not approve its own request.
+        let to_approve = open_one("seat_gate_boundary_test.py").await;
+        {
+            let s = shared.lock().await;
+            let body = resolve_escalation_pointer(&s, &to_approve);
+            assert!(
+                !body["invited_peers"].as_array().unwrap().contains(&json!("claude-code")),
+                "the asker is not invited to rule its own request: {body}"
+            );
+            assert_eq!(
+                body["peer_answer"]["eligible_not_same_peer_ruling_decides"], true,
+                "the offer describes only what an eligible peer could do: {body}"
+            );
+            assert!(
+                body["peer_answer"]["note"].as_str().unwrap().contains("does not authenticate"),
+                "and never claims this reader was authenticated: {body}"
+            );
+            assert!(body["peer_answer"].get("your_ruling_decides").is_none(), "{body}");
+        }
         let denied_self_grant = tool_gate_arbitrate_escalation(
             &shared,
             &json!({
@@ -17529,7 +20081,7 @@ mod tests {
         // Nothing to claim, so this opens — the auto-open the gate performs on every refused
         // governance write. Same marker the open-door tests use, so `bar_for` selects the arm
         // that invites peers and the two doors are being asked the same question.
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "codex",
@@ -17587,7 +20139,10 @@ mod tests {
         // WHICH DOOR. Before this change the two payloads were distinguishable only by an
         // accident of which keys each happened to carry; unifying them destroys that
         // discriminator, so it is replaced with a deliberate one rather than lost.
-        assert_eq!(d["opened_via"], "claim", "{d}");
+        // dp 2026-11-05: an escalation of a refused claim is the member's deliberate act with
+        // an explicit act, so it is recorded as the member door ("open"), and says where from.
+        assert_eq!(d["opened_via"], "open", "{d}");
+        assert!(d["escalated_from"].as_str().is_some_and(|r| r.starts_with("refusal-")), "{d}");
 
         // AND NOBODY WAS WOKEN, because the asker is a bare string. This is not the fix
         // failing — it is the half of the remedy that lives in the hook, asserted so that the
@@ -17623,7 +20178,7 @@ mod tests {
             session_of.insert(id, r["sessionId"].as_str().unwrap().to_string());
         }
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "codex",
@@ -17678,15 +20233,18 @@ mod tests {
     /// to ids with no mailbox reader, and `kimi-code` was passed over on two escalations by
     /// names like `attest-probe` and `egress-drain` that sort ahead of it.
     ///
-    /// The fix is a tie-break, NOT a filter, and this test pins both halves: the real peer is
-    /// invited, and the residue is still invited when slots remain. dp's rule for evidence of
-    /// this kind — *"it reorders routing, it never excludes"* — is what makes the second half
-    /// a requirement rather than an accident.
+    /// The tie-break (#990) settled who survives the cap among peers alike to `actor_liveness`.
+    /// dp's rule for that kind of evidence, *"it reorders routing, it never excludes"*, still
+    /// holds for liveness and mailbox rows. What changed (#1808, dp 2026-12-03: "we should never
+    /// invite an entity to perform a role they are not authorized to fill") is that residue is
+    /// not a candidate at all: it has no wired, verified gate, so it is not a known harness, and
+    /// it is left out and RECORDED, not ranked. Among known harnesses the doorbell fact is still
+    /// carried per peer, and a readerless invitee is still held out of `absent`.
     #[tokio::test]
     async fn probe_residue_no_longer_evicts_a_live_peer_from_the_invitation_cap() {
         let (_dir, shared) = make_shared_state();
-        // Nine residue ids, all sorting alphabetically ahead of `kimi-code`, so under the old
-        // key they fill all eight slots and the real peer lands in `passed_over`.
+        // Nine residue ids, all sorting alphabetically ahead of `kimi-code`. Under #990's key
+        // they filled all eight slots; under #1808 none of them is a candidate.
         let residue = [
             "a-completely-different-impostor",
             "agent-inventory",
@@ -17699,18 +20257,17 @@ mod tests {
             "kimi-a-probe",
         ];
         let mut session_of = std::collections::HashMap::new();
-        for id in residue.iter().copied().chain(["kimi-code", "codex"]) {
+        for id in residue.iter().copied().chain(["kimi-code", "codex", "gemini", "antigravity"]) {
             let r = tool_connect(&shared, &json!({ "plugin_id": id, "host_agent": "h" }))
                 .await
                 .unwrap();
             session_of.insert(id.to_string(), r["sessionId"].as_str().unwrap().to_string());
         }
-        // The ONLY difference between `kimi-code` and the residue: something has read its
-        // mailbox. Neither has acted, so `actor_liveness` calls both `Unknown` — which is
-        // exactly the tier the old alphabetical tie-break decided by name length and luck.
+        // Only `kimi-code`'s mailbox has been read; `gemini` and `antigravity` are known
+        // harnesses whose watchers have not started yet.
         shared.lock().await.inbox_store.drain_member("kimi-code").unwrap();
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "codex",
@@ -17729,22 +20286,19 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
-        assert_eq!(
-            invited.len(),
-            MAX_INVITED_PEERS,
-            "the cap is still spent in full: {invited:?}"
-        );
         assert!(
             invited.contains(&"kimi-code".to_string()),
-            "the seat with a mailbox reader must survive the cap, whatever it is called: \
-             {invited:?}"
+            "the known seat with a mailbox reader is invited: {invited:?}"
         );
-        // NOT A FILTER. Residue still fills the slots the real peers leave, because absence of
-        // a reader is weak evidence about a route and permanent about nothing — a member whose
-        // watcher starts tomorrow reads the notice queued today.
         assert!(
-            invited.iter().any(|p| residue.contains(&p.as_str())),
-            "reordering, not exclusion: readerless candidates still take free slots: {invited:?}"
+            !invited.iter().any(|p| residue.contains(&p.as_str())),
+            "no residue id is invited: not a known harness (#1808): {invited:?}"
+        );
+        // Readerless KNOWN harnesses are still invited: absence of a reader reorders, it never
+        // excludes, because a watcher that starts tomorrow reads the notice queued today.
+        assert!(
+            invited.contains(&"gemini".to_string()) && invited.contains(&"antigravity".to_string()),
+            "readerless known harnesses still take slots: {invited:?}"
         );
 
         // And the fact is RECORDED per peer ON THE CHAIN, at invite time, so a reader of the
@@ -17804,6 +20358,8 @@ mod tests {
     #[tokio::test]
     async fn a_retired_member_holds_no_invitation_slot_until_reinstated() {
         let (_dir, shared) = make_shared_state();
+        // #1808: this test is about another mechanic, so its stand-in seat (attest-probe) is a known harness here.
+        shared.lock().await.gate_wired_verified.extend(["attest-probe".to_string()]);
         let mut session_of = std::collections::HashMap::new();
         for id in ["claude-code", "kimi-code", "attest-probe", "codex"] {
             let r = tool_connect(&shared, &json!({ "plugin_id": id, "host_agent": "h" }))
@@ -17832,7 +20388,7 @@ mod tests {
             let sid = session_of["codex"].clone();
             let act = act.to_string();
             async move {
-                tool_gate_escalation_claim(
+                gate_claim_and_escalate(
                     &shared,
                     &json!({
                         "plugin_id": "codex",
@@ -17910,7 +20466,7 @@ mod tests {
             )
             .expect("the filler mints");
         }
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "codex",
@@ -18017,7 +20573,7 @@ mod tests {
 
         // A marker outside the two-factor list, so `bar_for` returns `SingleApprover` — the
         // same marker shape the live escalations above carried.
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "codex",
@@ -18170,7 +20726,7 @@ mod tests {
             );
         }
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "claude-code",
@@ -18307,6 +20863,9 @@ mod tests {
     #[tokio::test]
     async fn a_never_drained_seat_stamps_false_on_both_readings() {
         let (_dir, shared) = make_shared_state();
+        // #1808: this test is about another mechanic, so its stand-in seats (egress-drain and the
+        // fresh-drain control) are known harnesses here.
+        shared.lock().await.gate_wired_verified.extend(["egress-drain".to_string(), "fresh-drain".to_string()]);
         let mut session_of = std::collections::HashMap::new();
         // `egress-drain` is named for the fleet condition being reproduced: a member the
         // mesh has NEVER SEEN read a mailbox — no inbox row exists, on any timescale.
@@ -18328,7 +20887,7 @@ mod tests {
             s.inbox_store.drain_member("fresh-drain").unwrap();
         }
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "claude-code",
@@ -18415,7 +20974,7 @@ mod tests {
             session_of.insert(id, r["sessionId"].as_str().unwrap().to_string());
         }
 
-        let err = tool_gate_escalation_claim(
+        let err = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "codex",
@@ -18450,6 +21009,7 @@ mod tests {
         assert_eq!(row.event_data["proven_plugin_id"], "claude-code");
         assert_eq!(row.event_data["spent"], false);
         assert_eq!(row.event_data["request_key"], "a".repeat(64));
+        assert_eq!(row.event_data["request_key_basis"], "caller_supplied");
         // The chain is broadly readable; the session id is a live capability.
         let prefix = row.event_data["session_prefix"].as_str().unwrap();
         assert_eq!(prefix.len(), 8, "a prefix, not the whole session: {prefix}");
@@ -18462,10 +21022,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn distinct_acts_sharing_a_request_key_keep_distinct_chain_identities() {
+        let (_dir, shared) = make_shared_state();
+        let session = tool_connect(&shared, &json!({
+            "plugin_id": "claude-code", "host_agent": "h", "host_session_id": "hs-acts",
+        })).await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        for tool_name in ["Edit", "Write"] {
+            let error = gate_claim_and_escalate(&shared, &json!({
+                "plugin_id": "codex", "session_id": &session,
+                "tool_name": tool_name, "marker": "pre_tool_use.py",
+                "reason": format!("{tool_name} -> pre_tool_use.py"),
+                "request_key": "a".repeat(64),
+            })).await.expect_err("the mismatched asker must be refused");
+            assert!(error.to_string().contains("asker mismatch"), "{error}");
+        }
+
+        let rows: Vec<_> = shared.lock().await.recent_chain(20)
+            .into_iter()
+            .filter(|e| e.event_type == "gate_escalation_refused")
+            .collect();
+        assert_eq!(rows.len(), 2, "distinct acts must not be deduplicated");
+        let request_keys: std::collections::HashSet<_> = rows.iter()
+            .map(|e| e.event_data["request_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(request_keys.len(), 1, "the correlation key groups retries, not act identities");
+        let chain_hashes: std::collections::HashSet<_> = rows.iter().map(|e| &e.hash).collect();
+        assert_eq!(chain_hashes.len(), 2, "chain identity remains exact per act");
+        let tool_names: std::collections::HashSet<_> = rows.iter()
+            .map(|e| e.event_data["tool_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_names.len(), 2, "the different act classes remain distinguishable");
+        let s = shared.lock().await;
+        assert!(s.recent_chain(20).iter().all(|e| {
+            !matches!(e.event_type.as_str(),
+                "gate_escalation_opened" | "gate_escalation_coalesced" | "gate_escalation_claimed")
+        }), "the correlation key confers no authority, coalescing, or spend");
+    }
+
     /// Open + sovereign-approve, the setup half of the claim-joinability test below —
     /// a plain fn rather than a closure so the borrows across `.await` stay obvious.
     async fn open_and_sovereign_approve(shared: &SharedState, session: &str, marker: &str) {
-        let opened = tool_gate_escalation_claim(
+        let opened = gate_claim_and_escalate(
             shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -18508,6 +21106,811 @@ mod tests {
             .event_data
     }
 
+    // ---- dp, 2026-11-05: "all escalations should be deliberate acts by agent, with reason."
+
+    fn gov_claim_args(session: &str, marker: &str) -> serde_json::Value {
+        json!({
+            "plugin_id": "kimi-code",
+            "session_id": session,
+            "tool_name": "Edit",
+            "marker": marker,
+            "reason": format!("Edit -> {marker}"),
+            "detail": "Auto-opened by the gate on a refused write; the member stated no rationale",
+        })
+    }
+
+    async fn connect_as(shared: &SharedState, who: &str) -> String {
+        let r = tool_connect(shared, &json!({ "plugin_id": who, "host_agent": "h" })).await.unwrap();
+        r["sessionId"].as_str().unwrap().to_string()
+    }
+
+    async fn record_bash_refusal(
+        shared: &SharedState,
+        session: &str,
+        marker: &str,
+        act: &str,
+    ) -> String {
+        let refused = tool_gate_escalation_claim(
+            shared,
+            &json!({
+                "plugin_id": "kimi-code", "session_id": session,
+                "tool_name": "Bash", "marker": marker, "act": act, "reason": act,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused["not_asked"], true, "{refused}");
+        refused["refusal_id"].as_str().unwrap().to_string()
+    }
+
+    fn manual_open_args(session: &str, marker: &str, act: &str) -> Value {
+        json!({
+            "plugin_id": "kimi-code", "session_id": session,
+            "tool_name": "Bash", "marker": marker, "act": act,
+            "reason": "review this exact refused act before I re-issue it",
+        })
+    }
+
+    #[tokio::test]
+    async fn a_manual_open_refuses_a_bare_command_when_the_refusal_has_the_gate_act() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let marker = "pre_tool_use.py";
+        let canonical = "Bash: echo patch | sha256sum";
+        let refusal_id = record_bash_refusal(&shared, &session, marker, canonical).await;
+        let open = |act: &str| {
+            json!({
+                "plugin_id": "kimi-code", "session_id": session,
+                "tool_name": "Bash", "marker": marker, "act": act,
+                "reason": "review the exact patch command before I re-issue it",
+            })
+        };
+
+        let mismatch = tool_gate_escalation_open(&shared, &open("echo patch | sha256sum"))
+            .await
+            .unwrap();
+        assert_eq!(
+            mismatch["_hestia_error"]["code"],
+            "hestia.escalation_open_binding_mismatch",
+            "{mismatch}"
+        );
+        assert_eq!(mismatch["_hestia_error"]["data"]["refusal_id"], refusal_id, "{mismatch}");
+        assert_eq!(
+            mismatch["_hestia_error"]["data"]["expected"]["act"], canonical,
+            "{mismatch}"
+        );
+        assert!(mismatch["escalation_id"].is_null(), "{mismatch}");
+        assert!(
+            !shared.lock().await.recent_chain(50).iter()
+                .any(|e| e.event_type == "gate_escalation_opened"),
+            "a mismatched ask must not reach reviewers"
+        );
+
+        let opened = tool_gate_escalation_open(&shared, &open(canonical)).await.unwrap();
+        assert!(opened["escalation_id"].as_str().is_some(), "{opened}");
+        assert_eq!(opened["marker_recognised"], true, "{opened}");
+        assert_eq!(opened["binding_status"], "exact_refusal", "{opened}");
+        assert_eq!(opened["binding_verified"], true, "{opened}");
+        assert_eq!(opened["bound_refusal_id"], refusal_id, "{opened}");
+        let row = shared.lock().await.recent_chain(50).into_iter()
+            .find(|e| e.event_type == "gate_escalation_opened"
+                && e.event_data["escalation_id"] == opened["escalation_id"])
+            .expect("the exact open is witnessed");
+        assert_eq!(row.event_data["escalated_from"], refusal_id, "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn a_manual_open_refuses_a_marker_the_gate_will_not_claim() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let marker = "plugins/_shared";
+        let wrong_marker = "hestia_governance_closure.py";
+        let canonical = "Bash: cp /tmp/fix.py /repo/plugins/_shared/hestia_gate_mechanism.py";
+        let refusal_id = record_bash_refusal(&shared, &session, marker, canonical).await;
+        let open = |act: &str| {
+            json!({
+                "plugin_id": "kimi-code", "session_id": session,
+                "tool_name": "Bash", "marker": wrong_marker, "act": act,
+                "reason": "review this governance repair before I re-issue it",
+            })
+        };
+
+        let mismatch = tool_gate_escalation_open(&shared, &open(canonical)).await.unwrap();
+        assert_eq!(
+            mismatch["_hestia_error"]["code"],
+            "hestia.escalation_open_binding_mismatch",
+            "{mismatch}"
+        );
+        assert_eq!(
+            mismatch["_hestia_error"]["data"]["expected"]["marker"], marker,
+            "{mismatch}"
+        );
+        let different_act = tool_gate_escalation_open(&shared, &open("Bash: cp /tmp/other.py /repo/x"))
+            .await
+            .unwrap();
+        assert_eq!(
+            different_act["_hestia_error"]["code"],
+            "hestia.escalation_open_marker_mismatch",
+            "{different_act}"
+        );
+        assert!(
+            !shared.lock().await.recent_chain(50).iter()
+                .any(|e| e.event_type == "gate_escalation_opened"),
+            "neither wrong-marker ask may be minted"
+        );
+
+        let mut exact = open(canonical);
+        exact["marker"] = json!(marker);
+        let opened = tool_gate_escalation_open(&shared, &exact).await.unwrap();
+        assert!(opened["escalation_id"].as_str().is_some(), "{opened}");
+        assert_eq!(opened["marker_recognised"], true, "{opened}");
+        assert_eq!(opened["binding_status"], "exact_refusal", "{opened}");
+        assert_eq!(opened["binding_verified"], true, "{opened}");
+        assert_eq!(opened["bound_refusal_id"], refusal_id, "{opened}");
+    }
+
+    #[tokio::test]
+    async fn a_manual_open_disambiguates_same_act_refusals_by_marker_and_session() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let canonical = "Bash: echo patch | sha256sum";
+        let first_marker = "pre_tool_use.py";
+        let second_marker = "plugins/_shared";
+        let first = record_bash_refusal(&shared, &session, first_marker, canonical).await;
+        let second = record_bash_refusal(&shared, &session, second_marker, canonical).await;
+
+        let mismatch = tool_gate_escalation_open(
+            &shared, &manual_open_args(&session, "third.marker", canonical)).await.unwrap();
+        let data = &mismatch["_hestia_error"]["data"];
+        assert_eq!(mismatch["_hestia_error"]["code"], "hestia.escalation_open_binding_mismatch");
+        assert_eq!(data["expected"], Value::Null, "no arbitrary expected refusal: {mismatch}");
+        assert_eq!(data["refusal_id"], Value::Null, "{mismatch}");
+        let alternatives = data["alternatives"].as_array().unwrap();
+        assert_eq!(alternatives.len(), 2, "{mismatch}");
+        assert!(alternatives.iter().any(|r| r["refusal_id"] == first));
+        assert!(alternatives.iter().any(|r| r["refusal_id"] == second));
+        assert!(alternatives.iter().all(|r| r["act"] == canonical));
+
+        for (marker, refusal_id) in [(first_marker, first), (second_marker, second)] {
+            let opened = tool_gate_escalation_open(
+                &shared, &manual_open_args(&session, marker, canonical)).await.unwrap();
+            assert_eq!(opened["binding_status"], "exact_refusal", "{opened}");
+            assert_eq!(opened["binding_verified"], true, "{opened}");
+            assert_eq!(opened["bound_refusal_id"], refusal_id, "{opened}");
+        }
+
+        let sibling = connect_as(&shared, "kimi-code").await;
+        assert_ne!(sibling, session);
+        let independent = tool_gate_escalation_open(
+            &shared, &manual_open_args(&sibling, first_marker, "Bash: echo independent"))
+            .await
+            .unwrap();
+        assert_eq!(independent["binding_status"], "marker_history_only", "{independent}");
+        assert_eq!(independent["binding_verified"], false, "{independent}");
+        assert_eq!(independent["bound_refusal_id"], Value::Null, "{independent}");
+        assert!(independent.get("expected").is_none(), "no other session's act: {independent}");
+
+        let other = connect_as(&shared, "codex").await;
+        let forged = tool_gate_escalation_open(
+            &shared, &manual_open_args(&other, first_marker, "echo a different command"))
+            .await
+            .expect_err("a codex session cannot claim kimi-code's refusal");
+        assert!(!forged.to_string().contains(canonical), "no cross-member act disclosure: {forged}");
+    }
+
+    #[tokio::test]
+    async fn a_manual_open_binds_across_mcp_sessions_with_the_same_host_session() {
+        let (_dir, shared) = make_shared_state();
+        let hook_session = connect_as(&shared, "kimi-code").await;
+        let member_session = tool_connect(&shared, &json!({
+            "plugin_id": "kimi-code", "host_agent": "h", "host_session_id": "wake-1668",
+        }))
+        .await
+        .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(hook_session, member_session);
+        let marker = "pre_tool_use.py";
+        let canonical = "Bash: echo two-session binding";
+        let refused = tool_gate_escalation_claim(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": hook_session,
+            "tool_name": "Bash", "marker": marker, "act": canonical,
+            "reason": canonical, "host_session_id": "wake-1668",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(refused["not_asked"], true, "{refused}");
+        let refusal_id = refused["refusal_id"].as_str().unwrap().to_string();
+
+        let opened = tool_gate_escalation_open(
+            &shared, &manual_open_args(&member_session, marker, canonical))
+            .await
+            .unwrap();
+        assert_eq!(opened["binding_status"], "exact_refusal", "{opened}");
+        assert_eq!(opened["binding_verified"], true, "{opened}");
+        assert_eq!(opened["bound_refusal_id"], refusal_id, "{opened}");
+
+        // The shipped member-mesh client connects without host_session_id. An exact act from
+        // another session must retain independent open/coalesce, not a false mismatch refusal.
+        let other_session = connect_as(&shared, "kimi-code").await;
+        let independent = tool_gate_escalation_open(
+            &shared, &manual_open_args(&other_session, marker, canonical))
+            .await
+            .unwrap();
+        assert!(independent.get("_hestia_error").is_none(), "the door stayed open: {independent}");
+        assert!(independent["escalation_id"].as_str().is_some(), "{independent}");
+        assert_eq!(independent["coalesced"], true, "the existing exact ask coalesced: {independent}");
+        assert!(independent.get("expected").is_none(), "no other session's act: {independent}");
+        assert!(independent.get("refusal_id").is_none(), "no other session's id: {independent}");
+        assert!(independent.get("alternatives").is_none(), "no refusal details: {independent}");
+    }
+
+    #[tokio::test]
+    async fn a_manual_open_with_no_marker_evidence_is_explicitly_unverified() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let opened = tool_gate_escalation_open(
+            &shared, &manual_open_args(&session, "new.marker", "Edit -> new.marker"))
+            .await
+            .unwrap();
+        assert_eq!(opened["marker_recognised"], Value::Null, "{opened}");
+        assert!(opened["known_gate_markers"].as_array().unwrap().is_empty(), "{opened}");
+        assert_eq!(opened["binding_status"], "unverified", "{opened}");
+        assert_eq!(opened["binding_verified"], false, "{opened}");
+        assert_eq!(opened["bound_refusal_id"], Value::Null, "{opened}");
+        assert!(opened["marker_note"].as_str().unwrap().contains("UNVERIFIED"), "{opened}");
+        let row = shared.lock().await.recent_chain(50).into_iter()
+            .find(|e| e.event_type == "gate_escalation_opened"
+                && e.event_data["escalation_id"] == opened["escalation_id"])
+            .expect("the unverified open is witnessed");
+        assert!(row.event_data.get("escalated_from").is_none(), "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn a_manual_open_does_not_bind_spent_or_withdrawn_refusals() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let marker = "pre_tool_use.py";
+        let spent_act = "Bash: echo approval | sha256sum";
+        let spent_refusal = record_bash_refusal(&shared, &session, marker, spent_act).await;
+        let opened = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session, "refusal_id": spent_refusal,
+            "reason": "review and then spend this exact governance approval",
+        }))
+        .await
+        .unwrap();
+        let escalation_id = opened["escalation_id"].as_str().unwrap().to_string();
+        assert!(!shared.lock().await.governance_refusals.contains_key(&spent_refusal));
+        shared.lock().await.gate_escalations.decide(
+            &escalation_id,
+            true,
+            "operator",
+            "role:constellation:sovereign",
+            crate::server::gate_escalation::Channel::OperatorSession,
+            None,
+            Some("approved for this exact act"),
+            crate::server::gate_escalation::now_secs(),
+        )
+        .unwrap();
+        let claimed = tool_gate_escalation_claim(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session,
+            "tool_name": "Bash", "marker": marker, "act": spent_act, "reason": spent_act,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(claimed["claimed"], true, "{claimed}");
+        let after_spend = tool_gate_escalation_open(
+            &shared, &manual_open_args(&session, marker, "Bash: echo after-spend"))
+            .await
+            .unwrap();
+
+        let withdrawn_act = "Bash: echo withdrawal | sha256sum";
+        let withdrawn_refusal = record_bash_refusal(&shared, &session, marker, withdrawn_act).await;
+        let opened = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session, "refusal_id": withdrawn_refusal,
+            "reason": "open this exact refusal before withdrawing it",
+        }))
+        .await
+        .unwrap();
+        assert!(!shared.lock().await.governance_refusals.contains_key(&withdrawn_refusal));
+        tool_gate_arbitrate_escalation(&shared, &json!({
+            "escalation_id": opened["escalation_id"], "approve": false,
+            "session_id": session, "reason": "self-withdraw: this independent ask is not needed",
+        }))
+        .await
+        .unwrap();
+        let after_withdraw = tool_gate_escalation_open(
+            &shared, &manual_open_args(&session, marker, "Bash: echo after-withdraw"))
+            .await
+            .unwrap();
+
+        for out in [after_spend, after_withdraw] {
+            assert_eq!(out["binding_status"], "marker_history_only", "{out}");
+            assert_eq!(out["binding_verified"], false, "{out}");
+            assert_eq!(out["bound_refusal_id"], Value::Null, "{out}");
+            assert!(out.get("expected").is_none(), "no stale refusal disclosure: {out}");
+            assert!(out["marker_note"].as_str().unwrap().contains("UNVERIFIED"), "{out}");
+        }
+    }
+
+    async fn pending_scope_withdrawal() -> (TempDir, SharedState, String, String, String) {
+        let (_dir, shared) = make_shared_state();
+        let asker = connect_as(&shared, "kimi-code").await;
+        let peer = connect_as(&shared, "codex").await;
+        let target = _dir.path().join("withdraw-me.txt");
+        std::fs::write(&target, "test").unwrap();
+        let path = target.to_string_lossy().into_owned();
+        let refused = tool_scope_claim(
+            &shared,
+            &json!({
+                "plugin_id": "kimi-code", "session_id": asker,
+                "path": path, "rule": "mrh.path", "tool_name": "Read",
+                "act": format!("Read -> {path}"), "act_digest": "a".repeat(64),
+                "spend": false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused["verdict"], "not_asked", "{refused}");
+        let opened = tool_scope_escalate(
+            &shared,
+            &json!({
+                "plugin_id": "kimi-code", "session_id": asker,
+                "refusal_id": refused["refusal_id"],
+                "reason": "read this file before deciding whether the probe is needed",
+            }),
+        )
+        .await
+        .unwrap();
+        let request_id = opened["request_id"].as_str().unwrap().to_string();
+        assert_eq!(opened["verdict"], "opened", "{opened}");
+        (_dir, shared, asker, peer, request_id)
+    }
+
+    #[tokio::test]
+    async fn an_asker_can_withdraw_a_pending_scope_request() {
+        let (_dir, shared, asker, peer, request_id) = pending_scope_withdrawal().await;
+
+        let err = tool_scope_withdraw(
+            &shared,
+            &json!({"request_id": request_id, "reason": "the probe was mistaken"}),
+        )
+        .await
+        .expect_err("an asserted name is not the asker");
+        assert!(err.to_string().contains("live session_id"), "{err}");
+        let not_yours = tool_scope_withdraw(
+            &shared,
+            &json!({
+                "request_id": request_id, "session_id": peer,
+                "reason": "another member must not withdraw this",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            not_yours["_hestia_error"]["code"], "hestia.scope_withdraw_not_yours",
+            "{not_yours}"
+        );
+        assert!(shared.lock().await.recent_chain(50).iter()
+            .all(|e| e.event_type != "scope_withdrawn"));
+
+        let withdrawn = tool_scope_withdraw(
+            &shared,
+            &json!({
+                "request_id": request_id, "session_id": asker,
+                "reason": "the probe was a mistake and is no longer needed",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(withdrawn["status"], "withdrawn", "{withdrawn}");
+        assert_eq!(withdrawn["granted"], false, "{withdrawn}");
+        assert_eq!(withdrawn["decided_by"], "asker:kimi-code", "{withdrawn}");
+        assert!(withdrawn["witnessEntryHash"].as_str().is_some(), "{withdrawn}");
+        let chain_after = shared.lock().await.chain_len();
+        let again = tool_scope_withdraw(
+            &shared,
+            &json!({
+                "request_id": request_id, "session_id": asker,
+                "reason": "an idempotent retry must not mint another record",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["already_withdrawn"], true, "{again}");
+        assert_eq!(shared.lock().await.chain_len(), chain_after);
+
+        let view = tool_scope_request_view(
+            &shared,
+            &json!({"request_id": request_id, "session_id": peer}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view["status"], "withdrawn", "{view}");
+        assert_eq!(view["decidable"], false, "{view}");
+        assert_eq!(view["may_decide"], json!([]), "{view}");
+        assert_eq!(view["decided_by"], "asker:kimi-code", "{view}");
+        assert_eq!(view["withdrawn_by"], "kimi-code", "{view}");
+        let decision = tool_scope_peer_decide(
+            &shared,
+            &json!({
+                "request_id": request_id, "session_id": peer,
+                "decision": "refuse", "reason": "a withdrawn request has nothing to decide",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            decision["_hestia_error"]["code"], "hestia.scope_peer_decide_refused",
+            "{decision}"
+        );
+        assert_eq!(decision["_hestia_error"]["data"]["status"], 409, "{decision}");
+
+        let own = tool_scope_status(
+            &shared,
+            &json!({"plugin_id": "kimi-code", "session_id": asker}),
+        )
+        .await
+        .unwrap();
+        let row = own["requests"].as_array().unwrap().iter()
+            .find(|r| r["request_id"] == request_id).unwrap();
+        assert_eq!(row["status"], "withdrawn", "{row}");
+        assert_eq!(row["withdrawn_by"], "kimi-code", "{row}");
+        let live = {
+            let s = shared.lock().await;
+            resolve_scope_pointer(&s, &request_id)
+        };
+        assert_eq!(live["status"], "withdrawn", "{live}");
+        assert_eq!(live["granted"], false, "{live}");
+        assert_eq!(live["source"], "live_store", "{live}");
+        let mail = shared.lock().await.inbox_store.drain_member("kimi-code").unwrap();
+        assert!(mail.iter().any(|n| {
+            n.kind == "disposition"
+                && n.pointer_uri.as_deref()
+                    == Some(format!("hestia://scope/{request_id}#withdrawn").as_str())
+        }), "the withdrawal disposition must be durable: {mail:?}");
+
+        shared.lock().await.scope_requests.clear();
+        let historical = {
+            let s = shared.lock().await;
+            resolve_scope_pointer(&s, &request_id)
+        };
+        assert_eq!(historical["source"], "witness_chain", "{historical}");
+        assert_eq!(historical["status"], "withdrawn", "{historical}");
+        assert_eq!(historical["granted"], false, "{historical}");
+        assert_eq!(historical["decided_by"], "asker:kimi-code", "{historical}");
+        assert_eq!(historical["withdrawn_by"], "kimi-code", "{historical}");
+    }
+
+    #[tokio::test]
+    async fn scope_withdrawal_and_peer_decision_have_one_terminal_winner() {
+        let (_dir, shared, asker, peer, request_id) = pending_scope_withdrawal().await;
+        let decide_args = json!({
+            "request_id": request_id, "session_id": peer,
+            "decision": "session", "reason": "review and grant this exact pending read",
+        });
+        let withdraw_args = json!({
+            "request_id": request_id, "session_id": asker,
+            "reason": "withdraw this probe before any peer grants it",
+        });
+        let (decision, withdrawal) = tokio::join!(
+            tool_scope_peer_decide(&shared, &decide_args),
+            tool_scope_withdraw(&shared, &withdraw_args),
+        );
+        let decision = decision.unwrap();
+        let withdrawal = withdrawal.unwrap();
+        {
+            let s = shared.lock().await;
+            let req = &s.scope_requests[&request_id];
+            let terminal: Vec<_> = s.recent_chain(50).into_iter().filter(|e| {
+                matches!(e.event_type.as_str(), "scope_granted" | "scope_refused" | "scope_withdrawn")
+                    && e.event_data["request_id"] == request_id
+            }).collect();
+            assert_eq!(terminal.len(), 1, "exactly one terminal witness is required: {terminal:?}");
+            match req.status(crate::server::gate_escalation::now_secs()) {
+                "withdrawn" => {
+                    assert_eq!(terminal[0].event_type, "scope_withdrawn");
+                    assert_eq!(withdrawal["status"], "withdrawn", "{withdrawal}");
+                    assert_eq!(decision["_hestia_error"]["code"],
+                               "hestia.scope_peer_decide_refused", "{decision}");
+                    assert!(!s.has_scope_grant("kimi-code", &req.path));
+                }
+                "granted" => {
+                    assert_eq!(terminal[0].event_type, "scope_granted");
+                    assert_eq!(decision["granted"], true, "{decision}");
+                    assert_eq!(withdrawal["_hestia_error"]["code"],
+                               "hestia.scope_withdraw_not_pending", "{withdrawal}");
+                    assert!(s.has_scope_grant("kimi-code", &req.path));
+                }
+                other => panic!("one terminal winner is required, got {other}"),
+            }
+        }
+
+        let (_dir2, shared, asker, peer, request_id) = pending_scope_withdrawal().await;
+        let granted = tool_scope_peer_decide(&shared, &json!({
+            "request_id": request_id, "session_id": peer,
+            "decision": "session", "reason": "the peer ruling lands before the withdrawal",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(granted["granted"], true, "{granted}");
+        let late = tool_scope_withdraw(&shared, &json!({
+            "request_id": request_id, "session_id": asker,
+            "reason": "a late withdrawal cannot erase a prior ruling",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(late["_hestia_error"]["code"], "hestia.scope_withdraw_not_pending", "{late}");
+        let s = shared.lock().await;
+        let path = s.scope_requests[&request_id].path.clone();
+        assert!(s.has_scope_grant("kimi-code", &path));
+    }
+
+    #[tokio::test]
+    async fn an_expired_scope_request_cannot_be_withdrawn_or_granted() {
+        let (_dir, shared, asker, peer, request_id) = pending_scope_withdrawal().await;
+        shared.lock().await.scope_requests.get_mut(&request_id).unwrap().expires_at =
+            crate::server::gate_escalation::now_secs().saturating_sub(1);
+        let withdrawn = tool_scope_withdraw(&shared, &json!({
+            "request_id": request_id, "session_id": asker,
+            "reason": "an already expired request is not withdrawable",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(withdrawn["_hestia_error"]["code"], "hestia.scope_withdraw_not_pending");
+        assert_eq!(withdrawn["_hestia_error"]["data"]["status"], "expired");
+        let decided = tool_scope_peer_decide(&shared, &json!({
+            "request_id": request_id, "session_id": peer,
+            "decision": "session", "reason": "an expired request is not grantable either",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(decided["_hestia_error"]["code"], "hestia.scope_peer_decide_refused");
+        let s = shared.lock().await;
+        let path = s.scope_requests[&request_id].path.clone();
+        assert!(!s.has_scope_grant("kimi-code", &path));
+        assert!(s.recent_chain(50).iter().all(|e| e.event_type != "scope_withdrawn"));
+    }
+
+    #[tokio::test]
+    async fn scope_withdrawal_queued_across_expiry_leaves_the_request_expired() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        use std::time::Duration;
+
+        let (_dir, shared, asker, _peer, request_id) = pending_scope_withdrawal().await;
+        let args = json!({
+            "request_id": request_id, "session_id": asker,
+            "reason": "withdrawal must not win after waiting past the request expiry",
+        });
+        let mut held = shared.lock().await;
+        assert_eq!(shared.stats().report()["waiting_now"], 0);
+        let expires_at = crate::server::gate_escalation::now_secs() + 2;
+        held.scope_requests.get_mut(&request_id).unwrap().expires_at = expires_at;
+        let request_before = serde_json::to_value(&held.scope_requests[&request_id]).unwrap();
+        let chain_before = held.chain_len();
+
+        // Poll the real handler while holding its first awaited lock. StateCell's queued
+        // counter proves it entered lock acquisition, rather than merely being scheduled.
+        let withdrawal = tool_scope_withdraw(&shared, &args);
+        tokio::pin!(withdrawal);
+        poll_fn(|cx| {
+            assert!(withdrawal.as_mut().poll(cx).is_pending(), "the state lock is held");
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            shared.stats().report()["waiting_now"],
+            1,
+            "the withdrawal must actually be queued for the held state lock"
+        );
+        assert!(
+            crate::server::gate_escalation::now_secs() < expires_at,
+            "the withdrawal must have reached the held lock before expiry",
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while crate::server::gate_escalation::now_secs() < expires_at {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the short request deadline must pass while the lock remains held");
+        drop(held);
+        let withdrawn = tokio::time::timeout(Duration::from_secs(2), withdrawal)
+            .await
+            .expect("the queued withdrawal must finish after the lock is released")
+            .unwrap();
+        assert_eq!(
+            withdrawn["_hestia_error"]["code"],
+            "hestia.scope_withdraw_not_pending",
+            "{withdrawn}"
+        );
+        assert_eq!(
+            withdrawn["_hestia_error"]["data"]["status"],
+            "expired",
+            "{withdrawn}"
+        );
+
+        let s = shared.lock().await;
+        let req = &s.scope_requests[&request_id];
+        assert_eq!(req.status(crate::server::gate_escalation::now_secs()), "expired");
+        assert_eq!(
+            serde_json::to_value(req).unwrap(),
+            request_before,
+            "refusal must not mutate the request"
+        );
+        assert_eq!(
+            s.chain_len(),
+            chain_before,
+            "refusal must not append a terminal witness"
+        );
+        assert!(s.recent_chain(50).iter().all(|e| e.event_type != "scope_withdrawn"));
+        assert!(!s.has_scope_grant("kimi-code", &req.path));
+    }
+
+    #[tokio::test]
+    async fn a_failed_withdrawal_append_restores_the_pending_request() {
+        let (_dir, shared, asker, _peer, request_id) = pending_scope_withdrawal().await;
+        shared.lock().await.chain_fault_on.insert("scope_withdrawn".into());
+        let err = tool_scope_withdraw(&shared, &json!({
+            "request_id": request_id, "session_id": asker,
+            "reason": "the witness append must fail before mutation",
+        }))
+        .await
+        .expect_err("the injected append failure must abort withdrawal");
+        assert!(err.to_string().contains("NOT applied"), "{err}");
+        let s = shared.lock().await;
+        let req = &s.scope_requests[&request_id];
+        assert_eq!(req.status(crate::server::gate_escalation::now_secs()), "pending");
+        assert_eq!(req.granted, None);
+        assert!(req.ext.withdrawn.is_none());
+        assert!(s.recent_chain(50).iter().all(|e| e.event_type != "scope_withdrawn"));
+    }
+
+    #[tokio::test]
+    async fn restart_after_withdrawal_append_preserves_only_the_terminal_fact() {
+        let (_dir, shared, asker, _peer, request_id) = pending_scope_withdrawal().await;
+        let withdrawn = tool_scope_withdraw(&shared, &json!({
+            "request_id": request_id, "session_id": asker,
+            "reason": "withdraw and restart immediately after the append",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(withdrawn["status"], "withdrawn", "{withdrawn}");
+        let path = shared.lock().await.scope_requests[&request_id].path.clone();
+        drop(shared);
+
+        let vault = Vault::open(_dir.path().join("v.enc"), "p".into()).unwrap();
+        let restarted = crate::server::build_state(vault, _dir.path(), "p").unwrap();
+        {
+            let s = restarted.lock().await;
+            assert!(s.scope_requests.is_empty(), "live requests remain memory-only");
+            assert!(!s.has_scope_grant("kimi-code", &path));
+            assert!(s.live_scope_grants("kimi-code").is_empty());
+            assert!(s.live_standing_grants("kimi-code").is_empty());
+            let pointer = resolve_scope_pointer(&s, &request_id);
+            assert_eq!(pointer["source"], "witness_chain", "{pointer}");
+            assert_eq!(pointer["status"], "withdrawn", "{pointer}");
+            assert_eq!(pointer["granted"], false, "{pointer}");
+            let rows = crate::server::governance_ledger::project(
+                &s.recent_chain(50), crate::server::gate_escalation::now_secs());
+            let row = rows.iter().find(|r| r.id == request_id).unwrap();
+            assert_eq!(row.status, crate::server::governance_ledger::LedgerStatus::Withdrawn);
+            assert!(!row.status.matches("denied"));
+        }
+    }
+
+    /// The claim alone ASKS NOTHING: no escalation, no opened row, nobody invited. It answers
+    /// `not_asked` with a refusal id and the deliberate door, and a re-issue keeps the id.
+    #[tokio::test]
+    async fn gate_claim_alone_opens_no_escalation_and_names_the_deliberate_door() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let marker = "plugins/_shared/hestia_single_gate.py";
+        let r = tool_gate_escalation_claim(&shared, &gov_claim_args(&session, marker)).await.unwrap();
+        assert_eq!(r["not_asked"], json!(true), "{r}");
+        assert_eq!(r["permits_write"], json!(false));
+        assert!(r["escalation_id"].is_null(), "{r}");
+        let rid = r["refusal_id"].as_str().unwrap().to_string();
+        assert!(rid.starts_with("refusal-"), "{rid}");
+        let detail = r["detail"].as_str().unwrap();
+        assert!(detail.contains("nothing was sent to the operator or to any peer"), "{detail}");
+        assert!(detail.contains(&format!("hestia gate escalate {rid} --as kimi-code")), "{detail}");
+        // An older gate prints `error` when no id comes back; it must read true.
+        assert!(r["error"].as_str().unwrap().starts_with("not asked"), "{r}");
+        {
+            let s = shared.lock().await;
+            assert!(s.gate_escalations.pending(crate::server::gate_escalation::now_secs()).is_empty(), "nothing minted");
+            assert!(
+                !s.recent_chain(50).iter().any(|e| e.event_type == "gate_escalation_opened"),
+                "no opened row"
+            );
+        }
+        let again = tool_gate_escalation_claim(&shared, &gov_claim_args(&session, marker)).await.unwrap();
+        assert_eq!(again["refusal_id"], json!(rid), "a re-issue keeps the id: {again}");
+        assert_eq!(shared.lock().await.governance_refusals[&rid].reissues, 1);
+    }
+
+    /// The deliberate escalation opens the escalation the gate would have opened, with the
+    /// member's reason; a re-issue while it is pending folds into it; after approval the
+    /// gate's byte-identical re-issue spends it.
+    #[tokio::test]
+    async fn gate_escalate_opens_with_the_members_reason_and_the_reissue_claims_it() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let marker = "plugins/_shared/hestia_gate_core.py";
+        let r = tool_gate_escalation_claim(&shared, &gov_claim_args(&session, marker)).await.unwrap();
+        let rid = r["refusal_id"].as_str().unwrap().to_string();
+        let reason = "fixing the deny text the member sees after a refused write";
+        let opened = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session, "refusal_id": rid, "reason": reason,
+        })).await.unwrap();
+        assert_eq!(opened["claimed"], json!(false), "an escalation never permits: {opened}");
+        assert_eq!(opened["permits_write"], json!(false));
+        assert_eq!(opened["escalated_from"], json!(rid));
+        let esc_id = opened["escalation_id"].as_str().expect("opened").to_string();
+        {
+            let s = shared.lock().await;
+            let esc = s.gate_escalations.get(&esc_id).unwrap();
+            assert_eq!(esc.stated_reason.as_deref(), Some(reason), "the member's reason, not the act");
+            assert!(esc.stated_detail.as_deref().unwrap_or("").contains("deliberate act"), "{:?}", esc.stated_detail);
+            assert_eq!(esc.act_text.as_deref(), Some(format!("Edit -> {marker}").as_str()), "the gate's act");
+            assert_eq!(esc.opened_via, crate::server::gate_escalation::OpenedVia::Open);
+            let row = s.recent_chain(50).into_iter()
+                .find(|e| e.event_type == "gate_escalation_opened").expect("witnessed");
+            assert_eq!(row.event_data["escalated_from"], json!(rid));
+            assert_eq!(row.event_data["member_reason"], json!(reason));
+            assert!(!s.governance_refusals.contains_key(&rid), "escalated refusals are consumed");
+        }
+        // Pending: the gate's re-issue answers with the member's own ask, not a new refusal.
+        let fold = tool_gate_escalation_claim(&shared, &gov_claim_args(&session, marker)).await.unwrap();
+        assert_eq!(fold["coalesced"], json!(true), "{fold}");
+        assert_eq!(fold["escalation_id"], json!(esc_id));
+        // Approved: the byte-identical re-issue spends it.
+        shared.lock().await.gate_escalations.decide(
+            &esc_id, true, "operator", "role:constellation:sovereign",
+            crate::server::gate_escalation::Channel::OperatorSession, None, Some("ok"),
+            crate::server::gate_escalation::now_secs()).unwrap();
+        let spent = tool_gate_escalation_claim(&shared, &gov_claim_args(&session, marker)).await.unwrap();
+        assert_eq!(spent["claimed"], json!(true), "{spent}");
+        assert_eq!(spent["escalation_id"], json!(esc_id));
+    }
+
+    /// Only the refused member, with a real reason, on a live id.
+    #[tokio::test]
+    async fn gate_escalate_refuses_another_member_a_thin_reason_and_an_unknown_id() {
+        let (_dir, shared) = make_shared_state();
+        let session = connect_as(&shared, "kimi-code").await;
+        let other = connect_as(&shared, "codex").await;
+        let r = tool_gate_escalation_claim(
+            &shared, &gov_claim_args(&session, "plugins/_shared/hestia_gate_mechanism.py")).await.unwrap();
+        let rid = r["refusal_id"].as_str().unwrap().to_string();
+        let thin = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session, "refusal_id": rid, "reason": "need it",
+        })).await.unwrap();
+        assert!(thin.to_string().contains("hestia.escalate_reason_thin"), "{thin}");
+        let theirs = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "codex", "session_id": other, "refusal_id": rid,
+            "reason": "a different member trying to ask for this write",
+        })).await.unwrap();
+        assert!(theirs.to_string().contains("hestia.escalate_not_yours"), "{theirs}");
+        let forged = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": other, "refusal_id": rid,
+            "reason": "a session that belongs to someone else",
+        })).await.unwrap();
+        assert!(forged.to_string().contains("hestia.escalate_asker_mismatch"), "{forged}");
+        let unknown = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session, "refusal_id": "refusal-000000000000",
+            "reason": "an id that was never recorded here",
+        })).await.unwrap();
+        assert!(unknown.to_string().contains("hestia.escalate_refusal_unknown"), "{unknown}");
+        let s = shared.lock().await;
+        assert!(s.gate_escalations.pending(crate::server::gate_escalation::now_secs()).is_empty(), "none of those opened anything");
+        assert!(s.governance_refusals.contains_key(&rid), "the refusal is still escalatable");
+    }
+
     /// The claim door's REFUSAL RESPONSE carries `decided_awaiting_claim`, and it is the
     /// same list `opened_payload` writes to the chain. Measured 2026-09-01 (`db0b02` →
     /// `c9af97ae`, finding `three-petitions-one-cp-the-daemon-knew-20260901.md`): the field
@@ -18530,7 +21933,7 @@ mod tests {
         // First refusal: nothing decided yet, so the key must be PRESENT and EMPTY. An
         // absent key and an empty list are the same row to a census, and a hook that
         // renders "nothing of yours to spend" has to be able to tell them apart.
-        let first = tool_gate_escalation_claim(
+        let first = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -18570,7 +21973,7 @@ mod tests {
         // The member re-issues with `&& echo LANDED` appended — a different digest (#539) —
         // under the same marker. Refused, a second petition opens, and THIS response is the
         // one surface the refused member is certainly reading.
-        let second = tool_gate_escalation_claim(
+        let second = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -18734,7 +22137,7 @@ mod tests {
             );
         }
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "claude-code",
@@ -18827,7 +22230,7 @@ mod tests {
 
         // The claiming call the hook makes: attempted act in `reason`, and the per-wake key
         // echoed in `host_session_id` — where it is CHECKED against the session, not used.
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -18867,7 +22270,7 @@ mod tests {
             .unwrap();
         let bare_session = r2["sessionId"].as_str().unwrap().to_string();
         open_and_sovereign_approve(&shared, &bare_session, "KINDS.md").await;
-        let sparse = tool_gate_escalation_claim(
+        let sparse = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -18893,7 +22296,7 @@ mod tests {
         // The explicit-null discipline this test exists to guard is still guarded, on the
         // field that can legitimately be absent: a caller may prove no host session. Claim
         // again, naming the act, with no host session sent.
-        let named = tool_gate_escalation_claim(
+        let named = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -18980,7 +22383,7 @@ mod tests {
             "act": ACT,
             "reason": WHY,
         });
-        let claimed = tool_gate_escalation_claim(&shared, &claim_args).await.unwrap();
+        let claimed = gate_claim_and_escalate(&shared, &claim_args).await.unwrap();
         assert_eq!(
             claimed["claimed"], true,
             "the explicit act must spend its approval: {claimed}"
@@ -19000,7 +22403,7 @@ mod tests {
         // Single use remains load-bearing: the same exact act cannot spend the approval twice.
         // `claim` is claim-or-open, so the retry opens a fresh pending ask rather than reusing
         // the approved id; both halves are asserted to distinguish those states.
-        let retry = tool_gate_escalation_claim(&shared, &claim_args).await.unwrap();
+        let retry = gate_claim_and_escalate(&shared, &claim_args).await.unwrap();
         assert_eq!(
             retry["claimed"], false,
             "the approval was already spent: {retry}"
@@ -19117,7 +22520,7 @@ mod tests {
             "a grant nobody has claimed carries no spend instant: {live}"
         );
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "claude-code",
@@ -19359,7 +22762,7 @@ mod tests {
             "marker": "hestia_governance_closure.py", "reason": act, "invocation_key": inv,
         });
 
-        let opened = tool_gate_escalation_claim(&shared, &claim(&asker, ACT, "inv-open")).await.unwrap();
+        let opened = gate_claim_and_escalate(&shared, &claim(&asker, ACT, "inv-open")).await.unwrap();
         let id = opened["escalation_id"].as_str().unwrap().to_string();
         {
             let mut s = shared.lock().await;
@@ -19372,9 +22775,9 @@ mod tests {
             assert!(e.observed_at.is_none() && !e.is_claimable(now_secs()), "precondition: lapsed unobserved");
         }
 
-        let sib = tool_gate_escalation_claim(&shared, &claim(&sibling, ACT, "inv-sib")).await.unwrap();
+        let sib = gate_claim_and_escalate(&shared, &claim(&sibling, ACT, "inv-sib")).await.unwrap();
         assert_ne!(sib["claimed"], json!(true), "a sibling session's re-issue claimed the asker's grant: {sib}");
-        let other = tool_gate_escalation_claim(&shared, &claim(&asker, "Bash: git apply /tmp/other.patch", "inv-other"))
+        let other = gate_claim_and_escalate(&shared, &claim(&asker, "Bash: git apply /tmp/other.patch", "inv-other"))
             .await.unwrap();
         assert_ne!(other["claimed"], json!(true), "a different act claimed the grant: {other}");
         {
@@ -19386,7 +22789,7 @@ mod tests {
         // Nova's review of #1363: observation only AFTER the authenticated session binding.
         // (a) No session at all: an unattributed caller naming the asker's member and exact act
         //     has no proven host session, so nothing is observed and nothing is claimed.
-        let anon = tool_gate_escalation_claim(&shared, &json!({
+        let anon = gate_claim_and_escalate(&shared, &json!({
             "plugin_id": "claude-code", "tool_name": "Bash", "marker": "hestia_governance_closure.py",
             "reason": ACT, "invocation_key": "inv-anon",
         })).await;
@@ -19397,7 +22800,7 @@ mod tests {
         //     refuses the call before observation, so the grant stays unobserved.
         let mut forged = claim(&asker, ACT, "inv-forged");
         forged["host_session_id"] = json!("hs-sibling");
-        let refused = tool_gate_escalation_claim(&shared, &forged).await;
+        let refused = gate_claim_and_escalate(&shared, &forged).await;
         assert!(refused.is_err(), "a mismatched host_session_id must be refused: {refused:?}");
         {
             let s = shared.lock().await;
@@ -19406,7 +22809,7 @@ mod tests {
                     "neither the unattributed nor the forged call may observe or spend: {e:?}");
         }
 
-        let mine = tool_gate_escalation_claim(&shared, &claim(&asker, ACT, "inv-reissue")).await.unwrap();
+        let mine = gate_claim_and_escalate(&shared, &claim(&asker, ACT, "inv-reissue")).await.unwrap();
         assert_eq!(mine["claimed"], json!(true), "the asker's exact re-issue must claim its lapsed grant: {mine}");
         assert_eq!(mine["escalation_id"], json!(id), "{mine}");
     }
@@ -19423,7 +22826,7 @@ mod tests {
             "marker": "policy.json", "reason": "/repo/core/policy.json",
         });
 
-        let opened = tool_gate_escalation_claim(&shared, &args("Edit")).await.unwrap();
+        let opened = gate_claim_and_escalate(&shared, &args("Edit")).await.unwrap();
         let id = opened["escalation_id"].as_str().unwrap().to_string();
         {
             let mut s = shared.lock().await;
@@ -19456,9 +22859,39 @@ mod tests {
             "marker": "policy.json", "reason": summary, "canonical_act": request,
         });
 
-        let opened = tool_gate_escalation_claim(&shared, &args(canonical("b"), "Edit -> one summary"))
+        let cli = tool_connect(&shared, &json!({
+            "plugin_id": "claude-code", "host_agent": "h",
+        })).await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let refused = tool_gate_escalation_claim(&shared, &args(canonical("b"), "Edit -> one summary"))
             .await.unwrap();
+        assert_eq!(refused["not_asked"], true, "the gate records, but does not open: {refused}");
+        let opened = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "claude-code", "session_id": cli,
+            "refusal_id": refused["refusal_id"],
+            "reason": "test: deliberately escalate the canonical request from the CLI",
+        })).await.unwrap();
         let id = opened["escalation_id"].as_str().unwrap().to_string();
+        let mut entries = {
+            let s = shared.lock().await;
+            s.chain_store.read_recent(200).unwrap()
+        };
+        entries.reverse();
+        let mut replayed = crate::server::gate_escalation::EscalationStore::default();
+        replayed.rehydrate(&entries, now_secs());
+        let restored = replayed.get(&id).expect("the handler-written canonical row replays");
+        assert_eq!(restored.act_text.as_deref(), Some("Edit -> one summary"));
+        assert_eq!(restored.act_text_digest, Some(
+            crate::server::gate_escalation::EscalationStore::act_digest_of("Edit -> one summary")
+        ));
+        {
+            let s = shared.lock().await;
+            let esc = s.gate_escalations.get(&id).unwrap();
+            assert_eq!(esc.host_session_id.as_deref(), Some("hs-600-canonical"),
+                       "the CLI ask keeps the refused harness session: {esc:?}");
+            assert_eq!(esc.act_digest, Some(
+                crate::server::gate_escalation::EscalationStore::canonical_act_digest_of(&canonical("b"))
+            ), "the deliberate ask is bound to the canonical request, not its display summary");
+        }
         let folded = tool_gate_escalation_claim(&shared, &args(canonical("b"), "a different summary"))
             .await.unwrap();
         assert_eq!(folded["coalesced"], true, "the digest, not the display text, is the key: {folded}");
@@ -19488,6 +22921,78 @@ mod tests {
             .await.unwrap();
         assert_eq!(same["claimed"], true, "the same normalized request claims: {same}");
         assert_eq!(same["escalation_id"], id, "{same}");
+    }
+
+    /// #1760: THE FLOW MEMBERS ACTUALLY TAKE. The gate's claim is refused under the asker's
+    /// harness session; the member escalates with `hestia gate escalate`, whose CLI session
+    /// carries NO host session; the operator rules 900 s before the re-issue (the claim window
+    /// has lapsed); the hook re-issues the act byte for byte. That re-issue must claim the grant.
+    /// Before #1760 the escalation recorded no asker session, `observe_reissue` matched nothing,
+    /// and the re-issue was refused until a poll re-armed the window: measured on cbp
+    /// 2026-11-30 on four approvals in a row. A sibling session's re-issue still claims nothing
+    /// (#732), and the CLI's own escalating session is not made the asker.
+    #[tokio::test]
+    async fn a_cli_escalated_grant_is_claimed_by_the_refused_sessions_exact_reissue() {
+        use crate::server::gate_escalation::{now_secs, Channel};
+        let (_dir, shared) = make_shared_state();
+        let connect = |hs: Option<&'static str>| {
+            let shared = shared.clone();
+            async move {
+                let mut args = json!({ "plugin_id": "claude-code", "host_agent": "h" });
+                if let Some(h) = hs {
+                    args["host_session_id"] = json!(h);
+                }
+                tool_connect(&shared, &args).await.unwrap()["sessionId"].as_str().unwrap().to_string()
+            }
+        };
+        let asker = connect(Some("hs-asker")).await;
+        let sibling = connect(Some("hs-sibling")).await;
+        let cli = connect(None).await; // `hestia gate escalate`: hestia_connect without a host session
+        const ACT: &str = "Bash: cd /tmp/wt && git apply /tmp/gt.patch";
+        let claim = |sid: &str, inv: &str| json!({
+            "plugin_id": "claude-code", "session_id": sid, "tool_name": "Bash",
+            "marker": "hestia_governance_closure.py", "reason": ACT, "invocation_key": inv,
+        });
+
+        let refused = tool_gate_escalation_claim(&shared, &claim(&asker, "inv-refused")).await.unwrap();
+        assert_eq!(refused["not_asked"], json!(true), "fixture: the gate records a refusal: {refused}");
+        let opened = tool_gate_escalation_escalate(&shared, &json!({
+            "plugin_id": "claude-code", "session_id": cli, "refusal_id": refused["refusal_id"],
+            "reason": "test: escalated from the CLI, as members do",
+        })).await.unwrap();
+        let id = opened["escalation_id"].as_str().unwrap_or_else(|| panic!("opened: {opened}")).to_string();
+        {
+            let mut s = shared.lock().await;
+            let e = s.gate_escalations.get(&id).unwrap();
+            assert_eq!(e.host_session_id.as_deref(), Some("hs-asker"),
+                       "the asker session is the REFUSED one, not the CLI's (which has none): {e:?}");
+            s.gate_escalations
+                .decide(&id, true, "operator", "role:constellation:sovereign",
+                        Channel::OperatorSession, None, Some("k"), now_secs() - 900)
+                .expect("the sovereign channel approves");
+            let e = s.gate_escalations.get(&id).unwrap();
+            assert!(e.observed_at.is_none() && !e.is_claimable(now_secs()),
+                    "precondition: ruled 900 s ago, lapsed, unobserved");
+        }
+
+        let sib = tool_gate_escalation_claim(&shared, &claim(&sibling, "inv-sibling")).await.unwrap();
+        assert_ne!(sib["claimed"], json!(true), "a sibling session's re-issue claimed the asker's grant: {sib}");
+        // #1785: the asker can still revive and claim this grant, so the sibling's refusal must
+        // not call it lapsed or tell it to escalate again (that mints the duplicate #1760 removed).
+        assert!(sib["approval_lapsed"].is_null(),
+                "a grant its asker can still claim was reported lapsed to a sibling: {sib}");
+        assert!(!sib.to_string().contains("no longer be spent"),
+                "the sibling was told a still-claimable grant can no longer be spent: {sib}");
+        {
+            let s = shared.lock().await;
+            let e = s.gate_escalations.get(&id).unwrap();
+            assert!(e.observed_at.is_none() && e.consumed_at.is_none(), "untouched by the sibling: {e:?}");
+        }
+
+        let mine = tool_gate_escalation_claim(&shared, &claim(&asker, "inv-reissue")).await.unwrap();
+        assert_eq!(mine["claimed"], json!(true),
+                   "the refused session's first byte-identical re-issue must claim the grant: {mine}");
+        assert_eq!(mine["escalation_id"], json!(id), "{mine}");
     }
 
     /// THE CLAIMABLE REPLY STATES THE ANCHOR ITS OWN CALL USES (GPT review of #613 @ dd3f1b1).
@@ -19624,7 +23129,7 @@ mod tests {
         let session = r["sessionId"].as_str().unwrap().to_string();
         open_and_sovereign_approve(&shared, &session, "<gate-hook>").await;
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -19676,7 +23181,7 @@ mod tests {
         let session = r["sessionId"].as_str().unwrap().to_string();
         open_and_sovereign_approve(&shared, &session, "<gate-hook>").await;
 
-        let err = tool_gate_escalation_claim(
+        let err = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -19710,6 +23215,7 @@ mod tests {
         assert_eq!(refused.event_data["proven_host_session_id"], "host-wake-proven");
         assert_eq!(refused.event_data["spent"], false);
         assert_eq!(refused.event_data["request_key"], "b".repeat(64));
+        assert_eq!(refused.event_data["request_key_basis"], "caller_supplied");
         assert!(
             !rows.iter().any(|e| e.event_type == "gate_escalation_claimed"),
             "a refused claim must mint NO claimed row — a spend recorded for a write that \
@@ -19717,8 +23223,40 @@ mod tests {
         );
         drop(rows);
 
+        let err = gate_claim_and_escalate(
+            &shared,
+            &json!({
+                "plugin_id": "kimi-code",
+                "session_id": session,
+                "tool_name": "Edit",
+                "marker": "<gate-hook>",
+                "reason": "Edit -> <gate-hook>",
+                "host_session_id": "host-wake-asserted-elsewhere",
+            }),
+        )
+        .await
+        .expect_err("the derived-key arm must refuse the same mismatch");
+        assert!(err.to_string().contains("host session mismatch"), "{err}");
+        let rows = shared.lock().await.recent_chain(50);
+        let refused = rows
+            .iter()
+            .find(|e| {
+                e.event_type == "gate_escalation_refused"
+                    && e.event_data["why"] == "host session mismatch"
+                    && e.event_data["request_key_basis"] == "derived_identity_mismatch"
+            })
+            .expect("a mismatch without a caller key must record its derived basis");
+        assert_eq!(
+            refused.event_data["request_key"],
+            crate::server::gate_escalation::request_key_for_act(
+                "kimi-code", "<gate-hook>", "Edit -> <gate-hook>", Some("host-wake-proven"),
+            )
+        );
+        assert_eq!(refused.event_data["spent"], false);
+        drop(rows);
+
         // And the approval was not burned by the refusal: the corrected claim still works.
-        let ok = tool_gate_escalation_claim(
+        let ok = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -19761,7 +23299,7 @@ mod tests {
         let session = r["sessionId"].as_str().unwrap().to_string();
         open_and_sovereign_approve(&shared, &session, "<gate-hook>").await;
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -19835,11 +23373,32 @@ mod tests {
                 "codex", "pre_tool_use.py", "Edit -> pre_tool_use.py", None,
             )
         );
+        assert_eq!(row.event_data["request_key_basis"], "derived_identity_mismatch");
         // O: a denied act leaves state bit-identical — nothing was opened.
         assert!(
             !rows.iter().any(|e| e.event_type == "gate_escalation_opened"),
             "a refused open must not also open: {rows:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn refusal_request_key_basis_is_explicit() {
+        let (_dir, shared) = make_shared_state();
+        let s = shared.lock().await;
+        for (act, mismatch, expected) in [
+            (Some("Edit -> pre_tool_use.py"), false, "derived"),
+            (Some(""), false, "derived_without_act"),
+            (Some("Edit -> pre_tool_use.py"), true, "derived_identity_mismatch"),
+        ] {
+            let (key, basis) = refusal_request_key(
+                &s, "kimi-code", "pre_tool_use.py", act, None, None, mismatch);
+            assert!(crate::server::gate_escalation::valid_request_key(&key));
+            assert_eq!(basis, expected);
+        }
+        let supplied = "a".repeat(64);
+        let (_, basis) = refusal_request_key(
+            &s, "kimi-code", "pre_tool_use.py", Some(""), None, Some(&supplied), true);
+        assert_eq!(basis, "caller_supplied", "a caller key keeps its basis even across a mismatch");
     }
 
     #[tokio::test]
@@ -19850,6 +23409,10 @@ mod tests {
         })).await.unwrap();
         let session = r["sessionId"].as_str().unwrap().to_string();
 
+        // #1497 (dp, 2026-11-05): a claim with nothing approved or pending opens nothing and
+        // writes no chain row; the refusal is recorded in memory and answered `not_asked`.
+        // Identical retries collapse on ONE refusal id, the in-memory twin of the stable key.
+        let mut refusal_ids = Vec::new();
         for _ in 0..2 {
             let refused = tool_gate_escalation_claim(&shared, &json!({
                 "plugin_id": "kimi-code", "session_id": session,
@@ -19857,7 +23420,11 @@ mod tests {
                 "request_key": "d".repeat(64),
             })).await.unwrap();
             assert_eq!(refused["claimed"], false, "an unnamed act is refused: {refused}");
+            assert_eq!(refused["not_asked"], true, "and nothing was asked: {refused}");
+            refusal_ids.push(refused["refusal_id"].as_str().unwrap_or("").to_string());
         }
+        assert!(refusal_ids[0].starts_with("refusal-"), "{refusal_ids:?}");
+        assert_eq!(refusal_ids[0], refusal_ids[1], "a retry keeps its refusal id: {refusal_ids:?}");
         let err = tool_gate_escalation_open(&shared, &json!({
             "plugin_id": "kimi-code", "session_id": session,
             "role": "role:constellation:member", "tool_name": "Bash",
@@ -19870,15 +23437,51 @@ mod tests {
             .filter(|e| e.event_type == "gate_escalation_refused")
             .map(|e| e.event_data["request_key"].as_str().unwrap_or("").to_string())
             .collect();
-        assert_eq!(keys.len(), 3, "two claim refusals and one open refusal: {rows:?}");
+        assert_eq!(keys.len(), 1, "only the open refusal is on the chain: {rows:?}");
         let supplied = "d".repeat(64);
-        assert_eq!(keys.iter().filter(|key| key.as_str() == supplied.as_str()).count(), 2,
-                   "identical claim retries collapse on the supplied key: {keys:?}");
+        assert!(!keys.contains(&supplied), "an unasked claim refusal is not on the chain: {keys:?}");
         let derived = crate::server::gate_escalation::request_key_for_act(
             "kimi-code", "pre_tool_use.py", "", Some("wake-540"),
         );
         assert!(keys.contains(&derived), "the open refusal derives the same hook rule: {keys:?}");
         assert!(keys.iter().all(|key| crate::server::gate_escalation::valid_request_key(key)));
+        let open_row = rows.iter().find(|e| e.event_type == "gate_escalation_refused").unwrap();
+        assert_eq!(open_row.event_data["request_key_basis"], "derived_without_act");
+        assert!(rows.iter().all(|e| e.event_type != "gate_escalation_claimed"),
+                "#540 chain invariant: claimed without decided is zero");
+        assert!(rows.iter().all(|e| e.event_type != "gate_escalation_decided"),
+                "the fixture has not decided an escalation yet");
+        drop(rows);
+
+        let opened = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session,
+            "tool_name": "Edit", "marker": "approved-540.py",
+            "reason": "Edit -> approved-540.py",
+        })).await.unwrap();
+        let esc_id = opened["escalation_id"].as_str().unwrap();
+        let peer = tool_connect(&shared, &json!({
+            "plugin_id": "codex", "host_agent": "h",
+        })).await.unwrap();
+        let decided = tool_gate_arbitrate_escalation(&shared, &json!({
+            "escalation_id": esc_id, "approve": true,
+            "session_id": peer["sessionId"], "reason": "cross-peer approval for the claim invariant",
+        })).await.unwrap();
+        assert_eq!(decided["status"], "approved", "{decided}");
+        let claimed = gate_claim_and_escalate(&shared, &json!({
+            "plugin_id": "kimi-code", "session_id": session,
+            "tool_name": "Edit", "marker": "approved-540.py",
+            "reason": "Edit -> approved-540.py",
+        })).await.unwrap();
+        assert_eq!(claimed["claimed"], true, "{claimed}");
+
+        let rows = shared.lock().await.recent_chain(50);
+        let approved = rows.iter().filter(|e| {
+            e.event_type == "gate_escalation_decided" && e.event_data["status"] == "approved"
+        }).count();
+        let claimed = rows.iter().filter(|e| e.event_type == "gate_escalation_claimed").count();
+        assert_eq!(approved, 1, "the invariant needs a real approved decision: {rows:?}");
+        assert!(claimed <= approved,
+                "#540 chain invariant: every claimed row needs an approved decision: {rows:?}");
     }
 
     /// Negative control for both tests above. A row that appears no matter what the guard
@@ -19929,7 +23532,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        let opened = tool_gate_escalation_claim(
+        let opened = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code", "session_id": session,
@@ -19976,7 +23579,7 @@ mod tests {
                     .to_string(),
             );
         }
-        let opened = tool_gate_escalation_claim(
+        let opened = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "codex", "session_id": sessions["codex"],
@@ -20029,6 +23632,396 @@ mod tests {
         assert!(err.to_string().contains("operator"), "{err}");
         assert!(err.to_string().contains("decided"), "{err}");
         assert!(!err.to_string().contains("unknown ids"), "{err}");
+    }
+
+    pub(crate) async fn reaped_poll_subject() -> (TempDir, SharedState, String, String, Value) {
+        let (_dir, shared) = make_shared_state();
+        let session = tool_connect(&shared, &json!({"plugin_id": "codex", "host_agent": "h"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let opened = tool_gate_escalation_open(
+            &shared,
+            &json!({
+                "plugin_id": "codex", "session_id": session.clone(),
+                "tool_name": "Edit", "marker": "pre_tool_use.py",
+                "act": "Edit -> pre_tool_use.py",
+                "reason": "private ask rationale",
+            }),
+        )
+        .await
+        .unwrap();
+        let id = opened["escalation_id"].as_str().unwrap().to_string();
+        {
+            let mut s = shared.lock().await;
+            let now = crate::server::gate_escalation::now_secs();
+            s.gate_escalations.reap(
+                now + 2 * crate::server::gate_escalation::REAP_KEEP_SECS,
+                crate::server::gate_escalation::REAP_KEEP_SECS,
+            );
+            assert!(s.gate_escalations.get(&id).is_none());
+            let rows = s.chain_store.escalation_rows(&id).unwrap();
+            let open = rows.iter().find(|e| e.event_type == "gate_escalation_opened").unwrap();
+            assert_eq!(open.event_data["session_id"], session);
+        }
+        (_dir, shared, session, id, opened)
+    }
+
+    async fn poll_reaped_ruling(approve: bool) -> Value {
+        let (_dir, shared) = make_shared_state();
+        let session = tool_connect(&shared, &json!({"plugin_id": "codex", "host_agent": "h"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let opened = tool_gate_escalation_open(
+            &shared,
+            &json!({
+                "plugin_id": "codex", "session_id": session,
+                "tool_name": "Edit", "marker": "pre_tool_use.py",
+                "act": "Edit -> pre_tool_use.py",
+            }),
+        )
+        .await
+        .unwrap();
+        let id = opened["escalation_id"].as_str().unwrap().to_string();
+        let reason = if approve { "approved after review" } else { "refused after review" };
+
+        let (expected_bar, expected_factors) = {
+            let mut s = shared.lock().await;
+            let now = crate::server::gate_escalation::now_secs();
+            let decided = s
+                .gate_escalations
+                .decide(
+                    &id,
+                    approve,
+                    "operator",
+                    "role:constellation:sovereign",
+                    crate::server::gate_escalation::Channel::OperatorSession,
+                    None,
+                    Some(reason),
+                    now,
+                )
+                .unwrap();
+            let expected_bar = decided.bar;
+            let expected_factors = decided.factors.clone();
+            let bar_met = decided.bar_met();
+            s.append_chain(
+                "gate_escalation_decided",
+                json!({
+                    "escalation_id": id, "plugin_id": "codex",
+                    "status": decided.stored_status(),
+                    "decided_by": decided.decided_by,
+                    "decided_via": decided.decided_via,
+                    "reason": decided.reason,
+                    "bar": decided.bar,
+                    "bar_met": bar_met,
+                    "factors_present": decided.factors,
+                }),
+            )
+            .unwrap();
+            s.gate_escalations.reap(
+                now + 2 * crate::server::gate_escalation::REAP_KEEP_SECS,
+                crate::server::gate_escalation::REAP_KEEP_SECS,
+            );
+            assert!(s.gate_escalations.get(&id).is_none());
+            let rows = s.chain_store.escalation_rows(&id).unwrap();
+            assert!(rows.iter().any(|e| e.event_type == "gate_escalation_opened"));
+            assert!(rows.iter().any(|e| e.event_type == "gate_escalation_decided"));
+            (expected_bar, expected_factors)
+        };
+
+        let polled = tool_gate_escalation_poll(
+            &shared,
+            &json!({"escalation_id": id, "session_id": session}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(polled["source"], "witness_chain", "{polled}");
+        assert_eq!(polled["history_lookup"], "terminal", "{polled}");
+        assert_eq!(polled["historical_details_proven"], true, "{polled}");
+        assert_eq!(polled["permits_write"], false, "{polled}");
+        assert_eq!(polled["granted"], false, "{polled}");
+        assert_eq!(polled["claim_window_secs_remaining"], 0, "{polled}");
+        assert_eq!(polled["observation_started_claim_window"], false, "{polled}");
+        assert_eq!(polled["decided_by"], "operator", "{polled}");
+        assert_eq!(polled["decided_via"], "operator_session", "{polled}");
+        assert_eq!(polled["reason"], reason, "{polled}");
+        assert_eq!(polled["bar"], json!(expected_bar), "{polled}");
+        assert_eq!(polled["bar_met"], true, "{polled}");
+        assert_eq!(polled["factors_present"], json!(expected_factors), "{polled}");
+        assert_eq!(polled["consumed_at"], Value::Null, "{polled}");
+        assert!(polled["note"].as_str().unwrap().contains("witness chain"), "{polled}");
+        polled
+    }
+
+    #[tokio::test]
+    async fn a_reaped_denial_polls_the_ruling_from_the_chain() {
+        let polled = poll_reaped_ruling(false).await;
+        assert_eq!(polled["status"], "denied", "{polled}");
+        assert_eq!(polled["reason"], "refused after review", "{polled}");
+    }
+
+    #[tokio::test]
+    async fn a_reaped_approval_polls_the_ruling_without_resurrecting_spend_authority() {
+        let polled = poll_reaped_ruling(true).await;
+        assert_eq!(polled["status"], "approved", "{polled}");
+        assert_eq!(polled["reason"], "approved after review", "{polled}");
+        assert_eq!(polled["bar_met"], true, "{polled}");
+        assert_eq!(polled["granted"], false, "{polled}");
+        assert_eq!(polled["permits_write"], false, "{polled}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_poll_distinguishes_a_nonexistent_id_from_a_chain_outage() {
+        let (_dir, shared) = make_shared_state();
+        let args = json!({"escalation_id": "deadbeefdeadbeef"});
+        let missing = tool_gate_escalation_poll(&shared, &args).await.unwrap();
+        assert_eq!(missing["status"], "expired", "{missing}");
+        assert_eq!(missing["source"], "live_store", "{missing}");
+        assert_eq!(missing["history_lookup"], "not_found", "{missing}");
+        assert_eq!(missing["permits_write"], false, "{missing}");
+        assert_eq!(missing["granted"], false, "{missing}");
+        assert_eq!(missing["decided_by"], Value::Null, "{missing}");
+        assert_eq!(missing["reason"], Value::Null, "{missing}");
+        assert!(missing["note"].as_str().unwrap().contains("anywhere on the witness chain"));
+
+        let key = crate::storage::storage_key(_dir.path(), "p").unwrap();
+        let conn = rusqlite::Connection::open(_dir.path().join("witness.db")).unwrap();
+        conn.pragma_update(None, "key", hex::encode(key)).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE chain_entries;").unwrap();
+        let outage = tool_gate_escalation_poll(&shared, &args).await.unwrap();
+        assert_eq!(outage["status"], "expired", "{outage}");
+        assert_eq!(outage["source"], "live_store", "{outage}");
+        assert_eq!(outage["history_lookup"], "error", "{outage}");
+        assert_eq!(outage["permits_write"], false, "{outage}");
+        assert_eq!(outage["granted"], false, "{outage}");
+        assert!(outage["note"].as_str().unwrap().contains("UNKNOWN, not absent"));
+    }
+
+    #[tokio::test]
+    async fn historical_poll_uses_the_latest_valid_terminal_row_without_leaking_superseded_fields() {
+        let (_dir, shared, session, id, opened) = reaped_poll_subject().await;
+        {
+            let s = shared.lock().await;
+            for (status, reason, by) in [
+                ("approved", "an earlier approval", "operator"),
+                ("denied", "the latest valid refusal", "peer:kimi-code"),
+            ] {
+                s.append_chain(
+                    "gate_escalation_decided",
+                    json!({
+                        "escalation_id": id, "plugin_id": "codex", "status": status,
+                        "decided_by": by, "decided_via": "operator_session", "reason": reason,
+                        "bar": "sovereign_plus_peer", "bar_met": status == "approved",
+                        "factors_present": [{"by": by, "argument": reason}],
+                    }),
+                )
+                .unwrap();
+            }
+            s.append_chain(
+                "gate_escalation_decided",
+                json!({"escalation_id": id, "plugin_id": "kimi-code", "status": "approved",
+                       "decided_by": "operator", "reason": "another member cannot settle this"}),
+            )
+            .unwrap();
+        }
+        let denied = tool_gate_escalation_poll(
+            &shared, &json!({"escalation_id": id, "session_id": session}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["history_lookup"], "terminal", "{denied}");
+        assert_eq!(denied["status"], "denied", "{denied}");
+        assert_eq!(denied["reason"], "the latest valid refusal", "{denied}");
+        assert_eq!(denied["factors_present"][0]["by"], "peer:kimi-code", "{denied}");
+        assert_eq!(denied["bar"], "sovereign_plus_peer", "{denied}");
+        assert_eq!(denied["bar_met"], false, "{denied}");
+        assert_eq!(denied["historical_details_proven"], true, "{denied}");
+        assert_eq!(denied["permits_write"], false, "{denied}");
+        assert_eq!(denied["granted"], false, "{denied}");
+
+        for extra in [
+            json!({"escalation_id": id, "plugin_id": "codex", "decided_by": "operator",
+                   "reason": "missing status must not become a denial"}),
+            json!({"escalation_id": id, "plugin_id": "codex", "status": "revoked",
+                   "decided_by": "operator", "reason": "not a supported terminal status"}),
+        ] {
+            shared.lock().await.append_chain("gate_escalation_decided", extra).unwrap();
+            let unknown = tool_gate_escalation_poll(
+                &shared, &json!({"escalation_id": id, "session_id": session}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(unknown["status"], "unknown", "{unknown}");
+            assert_eq!(unknown["history_lookup"], "invalid", "{unknown}");
+            assert_eq!(unknown["reason"], Value::Null, "{unknown}");
+            assert_eq!(unknown["permits_write"], false, "{unknown}");
+            assert_eq!(unknown["granted"], false, "{unknown}");
+            let note = unknown["note"].as_str().unwrap();
+            assert!(note.contains("malformed or unrecognized"), "{note}");
+            assert!(!note.contains("treated as expired"), "malformed is not ordinary expiry: {note}");
+        }
+
+        shared.lock().await.append_chain(
+            "gate_escalation_withdrawn",
+            json!({"escalation_id": id, "plugin_id": "codex", "status": "denied",
+                   "decided_by": "codex", "decided_via": "self_withdrawn"}),
+        )
+        .unwrap();
+        let withdrawn = tool_gate_escalation_poll(
+            &shared, &json!({"escalation_id": id, "session_id": session}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(withdrawn["status"], "denied", "{withdrawn}");
+        assert_eq!(withdrawn["decided_via"], "self_withdrawn", "{withdrawn}");
+        assert_eq!(withdrawn["reason"], Value::Null, "{withdrawn}");
+        assert_eq!(withdrawn["factors_present"], Value::Null, "{withdrawn}");
+        assert_eq!(withdrawn["bar"], opened["bar"], "{withdrawn}");
+        assert_eq!(withdrawn["permits_write"], false, "{withdrawn}");
+        assert_eq!(withdrawn["granted"], false, "{withdrawn}");
+    }
+
+    #[tokio::test]
+    async fn a_reaped_open_ask_does_not_wait_as_live_pending() {
+        let (_dir, shared, session, id, _opened) = reaped_poll_subject().await;
+        let polled = tool_gate_escalation_poll(
+            &shared, &json!({"escalation_id": id, "session_id": session}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(polled["status"], "expired", "{polled}");
+        assert_eq!(polled["history_lookup"], "opened", "{polled}");
+        assert_eq!(polled["permits_write"], false, "{polled}");
+        assert_eq!(polled["granted"], false, "{polled}");
+        assert_eq!(polled["claim_window_secs_remaining"], 0, "{polled}");
+        assert!(polled["note"].as_str().unwrap().contains("no live ruling path"), "{polled}");
+    }
+
+    #[tokio::test]
+    async fn historical_poll_reason_and_factors_require_the_original_asking_session() {
+        let (_dir, shared, session, id, _opened) = reaped_poll_subject().await;
+        shared.lock().await.append_chain(
+            "gate_escalation_decided",
+            json!({
+                "escalation_id": id, "plugin_id": "codex", "status": "approved",
+                "decided_by": "operator", "decided_via": "operator_session",
+                "reason": "private review rationale", "bar_met": true,
+                "factors_present": [{"by": "operator", "argument": "private peer argument"}],
+            }),
+        )
+        .unwrap();
+        let other = tool_connect(&shared, &json!({"plugin_id": "kimi-code", "host_agent": "h"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let sibling = tool_connect(&shared, &json!({
+            "plugin_id": "codex", "host_agent": "h", "host_session_id": "a-different-wake",
+        }))
+        .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(sibling, session);
+
+        for session_id in [None, Some(other.as_str()), Some(sibling.as_str())] {
+            let mut args = json!({"escalation_id": id});
+            if let Some(session_id) = session_id {
+                args["session_id"] = json!(session_id);
+            }
+            let polled = tool_gate_escalation_poll(&shared, &args).await.unwrap();
+            assert_eq!(polled["status"], "approved", "{polled}");
+            assert_eq!(polled["history_lookup"], "terminal", "{polled}");
+            assert_eq!(polled["historical_details_proven"], false, "{polled}");
+            assert_eq!(polled["reason"], Value::Null, "{polled}");
+            assert_eq!(polled["factors_present"], Value::Null, "{polled}");
+            assert_eq!(polled["permits_write"], false, "{polled}");
+            assert_eq!(polled["granted"], false, "{polled}");
+        }
+
+        let mine = tool_gate_escalation_poll(
+            &shared, &json!({"escalation_id": id, "session_id": session}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mine["historical_details_proven"], true, "{mine}");
+        assert_eq!(mine["reason"], "private review rationale", "{mine}");
+        assert_eq!(mine["factors_present"][0]["argument"], "private peer argument", "{mine}");
+        assert_eq!(mine["permits_write"], false, "{mine}");
+        assert_eq!(mine["granted"], false, "{mine}");
+    }
+
+    #[tokio::test]
+    async fn historical_resource_details_require_the_same_original_asking_session() {
+        let (_dir, shared, session, id, _opened) = reaped_poll_subject().await;
+        shared.lock().await.append_chain(
+            "gate_escalation_decided",
+            json!({
+                "escalation_id": id, "plugin_id": "codex", "status": "approved",
+                "decided_by": "operator", "decided_via": "operator_session",
+                "reason": "private review rationale", "bar_met": true,
+                "factors_present": [{"by": "operator", "argument": "private peer argument"}],
+            }),
+        )
+        .unwrap();
+        let other = tool_connect(&shared, &json!({"plugin_id": "kimi-code", "host_agent": "h"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let sibling = tool_connect(&shared, &json!({
+            "plugin_id": "codex", "host_agent": "h", "host_session_id": "another-wake",
+        }))
+        .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+
+        for session_id in [None, Some(other.as_str()), Some(sibling.as_str())] {
+            let body = {
+                let s = shared.lock().await;
+                resolve_escalation_pointer_for_session(&s, &id, session_id)
+            };
+            assert_eq!(body["source"], "witness_chain", "{body}");
+            assert_eq!(body["status"], "approved", "{body}");
+            assert_eq!(body["decided_by"], "operator", "{body}");
+            assert_eq!(body["historical_details_proven"], false, "{body}");
+            for key in ["stated_reason", "stated_detail", "reason", "factors_present", "settled_entry"] {
+                assert_eq!(body[key], Value::Null, "{key} leaked to an unproven reader: {body}");
+            }
+        }
+
+        let mine = {
+            let s = shared.lock().await;
+            resolve_escalation_pointer_for_session(&s, &id, Some(&session))
+        };
+        assert_eq!(mine["historical_details_proven"], true, "{mine}");
+        assert_eq!(mine["stated_reason"], "private ask rationale", "{mine}");
+        assert_eq!(mine["reason"], "private review rationale", "{mine}");
+        assert_eq!(mine["factors_present"][0]["argument"], "private peer argument", "{mine}");
+        assert_eq!(mine["settled_entry"]["eventData"]["reason"], "private review rationale", "{mine}");
+
+        shared.lock().await.append_chain(
+            "gate_escalation_decided",
+            json!({
+                "escalation_id": id, "plugin_id": "codex", "status": "revoked",
+                "decided_by": "operator", "reason": "malformed private rationale",
+                "factors_present": [{"by": "operator", "argument": "malformed private factor"}],
+            }),
+        )
+        .unwrap();
+        let invalid = {
+            let s = shared.lock().await;
+            resolve_escalation_pointer(&s, &id)
+        };
+        assert_eq!(invalid["status"], "unknown", "{invalid}");
+        assert_eq!(invalid["terminal"], true, "{invalid}");
+        assert_eq!(invalid["historical_details_proven"], false, "{invalid}");
+        assert_eq!(invalid["terminal_entry"], Value::Null, "anonymous raw invalid row: {invalid}");
+        assert_eq!(invalid["_hestia_error"]["data"]["terminal_entry"], Value::Null,
+            "invalid error details cannot smuggle the raw row: {invalid}");
+        assert_eq!(invalid["terminal_event_type"], "gate_escalation_decided", "{invalid}");
+
+        let proven_invalid = {
+            let s = shared.lock().await;
+            resolve_escalation_pointer_for_session(&s, &id, Some(&session))
+        };
+        assert_eq!(proven_invalid["historical_details_proven"], true, "{proven_invalid}");
+        assert_eq!(proven_invalid["terminal_entry"]["eventData"]["reason"],
+            "malformed private rationale", "{proven_invalid}");
     }
 
     /// The positive control for the binding above, and the more important half of it: the fix
@@ -20645,6 +24638,165 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn same_name_evidence_is_preserved_without_counting_toward_any_bar() {
+        let (_dir, shared) = make_shared_state();
+        let asker = tool_connect(&shared, &json!({
+            "plugin_id": "claude-code", "host_agent": "h", "host_session_id": "self-wake"
+        })).await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let opened = tool_gate_escalation_open(&shared, &json!({
+            "plugin_id": "claude-code", "session_id": asker,
+            "tool_name": "Edit", "marker": "law_inject.py", "act": "Edit -> law_inject.py",
+        })).await.unwrap();
+        let id = opened["escalation_id"].as_str().unwrap().to_string();
+
+        for stance in ["concur", "dissent"] {
+            let argument = format!("same-name {stance}: the complete reasoning, verbatim");
+            let response = tool_gate_escalation_corroborate(&shared, &json!({
+                "escalation_id": id,
+                "session_id": asker,
+                "stance": stance,
+                "argument": argument,
+            })).await.expect("same-name evidence remains recordable");
+            assert_eq!(response["recorded"], true, "{response}");
+            assert_eq!(response["self_evidence"], true, "{response}");
+            assert_eq!(response["corroborated"], false, "{response}");
+            assert_eq!(response["bar_met_if_decided_now"], false, "{response}");
+            let factor = response["factors_present"].as_array().unwrap().last().unwrap();
+            assert_eq!(factor["channel"], "self_evidence");
+            assert_eq!(factor["argument"], argument);
+            assert!(factor["independence"].is_null(), "{factor}");
+        }
+
+        let s = shared.lock().await;
+        let esc = s.gate_escalations.get(&id).unwrap();
+        assert_eq!(esc.factors.len(), 2);
+        assert!(!esc.bar_met(), "self evidence must not clear SingleApprover");
+        let participation = esc.peer_participation();
+        assert_eq!(participation.self_evidence, 2);
+        assert_eq!((participation.concurred, participation.dissented), (0, 0));
+        let rows: Vec<_> = s.chain_store.read_recent(30).unwrap().into_iter()
+            .filter(|e| e.event_type == "gate_escalation_corroborated")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.event_data["channel"], "self_evidence");
+            assert_eq!(row.event_data["self_declared"], true);
+            assert_eq!(row.event_data["counts_toward_bar"], false);
+            assert!(row.event_data["argument"].as_str().unwrap().contains("complete reasoning"));
+        }
+        let mut entries = s.chain_store.read_recent(200).unwrap();
+        entries.reverse();
+        drop(s);
+
+        let mut replayed = crate::server::gate_escalation::EscalationStore::default();
+        replayed.rehydrate(&entries, crate::server::gate_escalation::now_secs());
+        let restored = replayed.get(&id).unwrap();
+        assert_eq!(restored.factors.len(), 2);
+        assert!(restored.factors.iter().all(|f| {
+            f.channel == crate::server::gate_escalation::Channel::SelfEvidence
+        }));
+        assert!(!restored.bar_met());
+        assert_eq!(restored.peer_participation().self_evidence, 2);
+    }
+
+    /// NOVA's three questions on PR #1658, each as a control that can fail.
+    #[tokio::test]
+    async fn self_evidence_is_bounded_deduplicated_and_never_a_peer_answer() {
+        use crate::server::gate_escalation::{Channel, SELF_EVIDENCE_MAX};
+        let (_dir, shared) = make_shared_state();
+        let mut session_of = std::collections::HashMap::new();
+        for id in ["claude-code", "codex", "kimi-code"] {
+            let r = tool_connect(&shared, &json!({ "plugin_id": id, "host_agent": "h" }))
+                .await.unwrap();
+            session_of.insert(id, r["sessionId"].as_str().unwrap().to_string());
+        }
+        let opened = tool_gate_escalation_open(&shared, &json!({
+            "plugin_id": "claude-code", "session_id": session_of["claude-code"],
+            "tool_name": "Edit", "marker": "law_inject.py", "act": "Edit -> law_inject.py",
+        })).await.unwrap();
+        let id = opened["escalation_id"].as_str().unwrap().to_string();
+        let say = |who: &'static str, stance: &'static str, argument: String| {
+            let (shared, id, sid) = (shared.clone(), id.clone(), session_of[who].clone());
+            async move {
+                tool_gate_escalation_corroborate(&shared, &json!({
+                    "escalation_id": id, "session_id": sid, "stance": stance, "argument": argument,
+                })).await
+            }
+        };
+        let corroborated_rows = |s: &crate::server::state::ServerState| s.chain_store.read_recent(200).unwrap()
+            .into_iter().filter(|e| e.event_type == "gate_escalation_corroborated").count();
+
+        // (3) REPEATS. The same statement twice adds nothing: no factor, no chain row.
+        say("claude-code", "concur", "statement 0".into()).await.unwrap();
+        let err = say("claude-code", "concur", "  statement 0  ".into()).await
+            .expect_err("an identical self statement must not be recorded twice");
+        assert!(format!("{err}").contains("already on the record"), "{err}");
+        {
+            let s = shared.lock().await;
+            assert_eq!(s.gate_escalations.get(&id).unwrap().factors.len(), 1);
+            assert_eq!(corroborated_rows(&s), 1, "a refused repeat writes no chain row");
+        }
+        // The same words under the other stance are a different statement.
+        say("claude-code", "dissent", "statement 0".into()).await.unwrap();
+
+        // (2) MIXED. A genuine peer dissents; the two kinds are counted apart, and the peer's
+        // absence bookkeeping is not touched by the asker's statements.
+        assert!(
+            !shared.lock().await.gate_escalations.get(&id).unwrap().bar_met(),
+            "a concur and a dissent from the asker itself meet no bar"
+        );
+        let before = shared.lock().await.gate_escalations.get(&id).unwrap().peer_participation();
+        assert_eq!((before.concurred, before.dissented, before.self_evidence), (0, 0, 2));
+        say("codex", "dissent", "a peer's reason".into()).await.unwrap();
+        {
+            let s = shared.lock().await;
+            let esc = s.gate_escalations.get(&id).unwrap();
+            let after = esc.peer_participation();
+            assert_eq!((after.concurred, after.dissented, after.self_evidence), (0, 1, 2));
+            assert_eq!(after.absent, before.absent, "self evidence must not move peer absence");
+            // What a peer factor does to `bar_met` is unchanged by this PR and not asserted
+            // here; the self statements' share of it is pinned below, after the bound.
+        }
+
+        // (3) THE BOUND. Distinct statements stop at the limit, and the refusal says so.
+        for n in 2..SELF_EVIDENCE_MAX {
+            say("claude-code", "concur", format!("statement {n}")).await.unwrap();
+        }
+        let err = say("claude-code", "concur", "one too many".into()).await
+            .expect_err("self evidence is bounded per escalation");
+        assert!(format!("{err}").contains("limit"), "{err}");
+        {
+            let s = shared.lock().await;
+            let esc = s.gate_escalations.get(&id).unwrap();
+            let own = esc.factors.iter().filter(|f| f.channel == Channel::SelfEvidence).count();
+            assert_eq!(own, SELF_EVIDENCE_MAX);
+            assert_eq!(esc.factors.len(), SELF_EVIDENCE_MAX + 1, "the peer's factor is still there");
+            assert_eq!(corroborated_rows(&s), SELF_EVIDENCE_MAX + 1);
+        }
+        // The bound is the asker's alone: a peer may still answer after it is reached.
+        say("kimi-code", "concur", "a second peer".into()).await
+            .expect("the self-evidence limit must not close the door on peers");
+
+        // (1) AN ASSERTED ASK. The named member, with a real live session, gets no
+        // self-evidence path on an ask nobody proved it opened, and neither does a peer.
+        let asserted = tool_gate_escalation_open(&shared, &json!({
+            "plugin_id": "codex", "tool_name": "Edit",
+            "marker": "pre_tool_use.py", "act": "Edit -> pre_tool_use.py",
+        })).await.unwrap();
+        assert_eq!(asserted["asker_basis"], "asserted", "{asserted}");
+        let asserted_id = asserted["escalation_id"].as_str().unwrap().to_string();
+        for who in ["codex", "kimi-code"] {
+            let err = tool_gate_escalation_corroborate(&shared, &json!({
+                "escalation_id": asserted_id, "session_id": session_of[who],
+                "stance": "concur", "argument": "evidence against a name nobody proved",
+            })).await.expect_err("an asserted ask collects no factor of any channel");
+            assert!(format!("{err}").contains("you may not corroborate"), "{who}: {err}");
+        }
+        let s = shared.lock().await;
+        assert!(s.gate_escalations.get(&asserted_id).unwrap().factors.is_empty());
+    }
+
     /// Two members with live sessions and one escalation opened by the first — the fixture
     /// every corroborate-stance test below starts from. Returns (state, escalation_id,
     /// corroborator's session_id).
@@ -20671,6 +24823,104 @@ mod tests {
         .unwrap();
         let esc_id = opened["escalation_id"].as_str().unwrap().to_string();
         (dir, shared, esc_id, session_of["codex"].clone())
+    }
+
+    async fn invitation_notice(shared: &SharedState, escalation_id: &str) -> u64 {
+        let asker = tool_connect(shared, &json!({"plugin_id": "claude-code", "host_agent": "h"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        tool_member_notify(
+            shared,
+            &json!({
+                "to_plugin_id": "codex",
+                "kind": "review_request",
+                "pointer_uri": format!("hestia://escalation/{escalation_id}#corroborate-or-dissent"),
+                "session_id": asker,
+            }),
+        )
+        .await
+        .unwrap()["queued_id"]
+            .as_u64()
+            .expect("the invitation notice queued")
+    }
+
+    #[tokio::test]
+    async fn invitation_presentation_is_attributed_idempotent_and_not_a_factor() {
+        let (_dir, shared, esc_id, codex_sid) = opened_escalation_with_peer().await;
+        let notice_id = invitation_notice(&shared, &esc_id).await;
+        let recorded = tool_gate_escalation_presented(
+            &shared,
+            &json!({"escalation_id": esc_id, "notice_id": notice_id, "session_id": codex_sid}),
+        )
+        .await
+        .expect("the invited member's completed wake is observation evidence");
+        assert_eq!(recorded["recorded"], true);
+        assert_eq!(recorded["notice_id"], notice_id);
+        assert_eq!(recorded["presented_to"], "codex");
+        assert_eq!(recorded["peer_participation"]["observed_no_response"], 1);
+        let codex_state = recorded["peer_participation"]["peer_states"].as_array().unwrap()
+            .iter().find(|row| row["peer"] == "codex").unwrap();
+        assert_eq!(codex_state["state"], "observed_no_response");
+
+        let duplicate = tool_gate_escalation_presented(
+            &shared,
+            &json!({"escalation_id": esc_id, "notice_id": notice_id, "session_id": codex_sid}),
+        )
+        .await
+        .expect("a repeated wake is idempotent");
+        assert_eq!(duplicate["recorded"], false);
+        assert_eq!(duplicate["replayed"], true);
+        let s = shared.lock().await;
+        let esc = s.gate_escalations.get(&esc_id).unwrap();
+        assert!(esc.factors.is_empty(), "presentation is not concurrence or dissent");
+        let observations: Vec<_> = s.chain_store.read_recent(100).unwrap().into_iter()
+            .filter(|entry| entry.event_type == "gate_escalation_presented")
+            .collect();
+        assert_eq!(observations.len(), 1, "the duplicate adds no second chain event");
+        assert_eq!(observations[0].event_data["notice_id"], notice_id);
+        assert_eq!(observations[0].event_data["evidence"], "member_reported_wake_completed");
+        drop(s);
+
+        let asker = tool_connect(&shared, &json!({"plugin_id": "claude-code", "host_agent": "h"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let err = tool_gate_escalation_presented(
+            &shared,
+            &json!({"escalation_id": esc_id, "notice_id": notice_id, "session_id": asker}),
+        )
+        .await
+        .expect_err("the uninvited asker cannot mint observation on this invitation");
+        assert!(format!("{err}").contains("not invited"), "{err}");
+        let err = tool_gate_escalation_presented(
+            &shared,
+            &json!({"escalation_id": esc_id, "notice_id": notice_id + 1, "session_id": codex_sid}),
+        )
+        .await
+        .expect_err("a different notice cannot anchor this member's wake");
+        assert!(format!("{err}").contains("not a review_request"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_settled_escalation_cannot_newly_record_observed_no_response() {
+        let (_dir, shared, esc_id, codex_sid) = opened_escalation_with_peer().await;
+        let notice_id = invitation_notice(&shared, &esc_id).await;
+        let ruling = tool_gate_arbitrate_escalation(
+            &shared,
+            &json!({"escalation_id": esc_id, "approve": true,
+                    "reason": "settle before the wake completes", "session_id": codex_sid}),
+        )
+        .await
+        .unwrap();
+        assert!(ruling.get("_hestia_error").is_none(), "{ruling}");
+        let err = tool_gate_escalation_presented(
+            &shared,
+            &json!({"escalation_id": esc_id, "notice_id": notice_id, "session_id": codex_sid}),
+        )
+        .await
+        .expect_err("a late wake is not silence by a peer who could still answer");
+        assert!(format!("{err}").contains("not pending"), "{err}");
+        let s = shared.lock().await;
+        assert_eq!(s.gate_escalations.get(&esc_id).unwrap().peer_participation().observed_no_response, 0);
+        assert_eq!(s.chain_store.read_recent(100).unwrap().into_iter()
+            .filter(|entry| entry.event_type == "gate_escalation_presented").count(), 0);
     }
 
     /// Issue #367's newest specimen, escalation 99417cc39a7acb5d (2026-08-14): codex called
@@ -20991,6 +25241,11 @@ mod tests {
                 ESCALATION_CLAIM_ACCEPTED_KEYS,
                 &["plugin_id", "tool_name", "marker"][..],
             ),
+            (
+                "hestia_scope_withdraw",
+                SCOPE_WITHDRAW_ACCEPTED_KEYS,
+                &["request_id", "reason"][..],
+            ),
         ];
         let tools = hestia_tools();
         for (name, accepted, required) in cases {
@@ -21253,7 +25508,7 @@ mod tests {
         .unwrap();
         let sid = conn["sessionId"].as_str().unwrap().to_string();
 
-        let claimed = tool_gate_escalation_claim(
+        let claimed = gate_claim_and_escalate(
             &shared,
             &json!({
                 "plugin_id": "kimi-code",
@@ -21454,9 +25709,12 @@ mod open_appeals_tests {
                     assigned_role: "citizen".into(),
                     constellation_role: crate::reputation::DEFAULT_CONSTELLATION_ROLE.into(),
                     role_basis: None,
+                    identity_basis: crate::server::state::IdentityBasis::Asserted,
+                    canonical_principal: None,
                     soft_lct: format!("lct:{m}"),
                     connected_at: Utc::now(),
                     host_session_id: None,
+                    acquired: Default::default(),
                 },
             );
             ids.push(sid);
@@ -22418,7 +26676,7 @@ mod ladder_evidence_tests {
         let state = open_state(&dir);
         let src = write_src(dir.path(), "incoming.py", b"one\ntwo\n");
         let act = format!("Bash: cp {} plugins/codex/hooks/pre_tool_use.py", src.display());
-        let _ = tool_gate_escalation_claim(&state, &json!({
+        let _ = gate_claim_and_escalate(&state, &json!({
             "plugin_id": "claude-code", "role": "role:constellation:member", "tool_name": "Bash",
             "marker": "plugins/*/hooks", "reason": act,
         })).await;
@@ -22433,7 +26691,9 @@ mod ladder_evidence_tests {
         let ev = &b["evidence"];
         assert_eq!(ev["act_text"], json!(act), "{ev}");
         assert!(!ev["write_effect"].is_null(), "the bound act is a measurable copy: {ev}");
-        assert_eq!(ev["escalation"]["opened_via"], json!("claim"), "{ev}");
+        // dp 2026-11-05: the claim door no longer opens; the member's deliberate escalation
+        // does, with an explicit act, which is the member door's shape.
+        assert_eq!(ev["escalation"]["opened_via"], json!("open"), "{ev}");
         assert_eq!(
             json!(crate::server::gate_escalation::EscalationStore::act_digest_of(&act)),
             ev["escalation"]["act_digest"], "{ev}"
@@ -22449,7 +26709,7 @@ mod ladder_evidence_tests {
         let (dir, _) = seeded_home();
         let state = open_state(&dir);
         let path = "/repo/deploy/install-members.sh";
-        let _ = tool_gate_escalation_claim(&state, &json!({
+        let _ = gate_claim_and_escalate(&state, &json!({
             "plugin_id": "claude-code", "role": "role:constellation:member", "tool_name": "Edit",
             "marker": "deploy/install-members.sh", "reason": path,
         })).await;
@@ -22535,9 +26795,12 @@ mod appeal_tests {
                 assigned_role: "citizen".into(),
                 constellation_role: APPELLANT_ROLE.into(),
                 role_basis: None,
+                identity_basis: crate::server::state::IdentityBasis::Asserted,
+                canonical_principal: None,
                 soft_lct: format!("lct:test:{plugin_id}"),
                 connected_at: chrono::Utc::now(),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
         sid
@@ -22571,6 +26834,117 @@ mod appeal_tests {
         )
         .unwrap()
         .hash
+    }
+
+    #[tokio::test]
+    async fn unattributed_arbiter_refusal_is_witnessed_before_lookup() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        for (raw_id, stale_session) in [
+            ("missing-first", None),
+            ("missing-second", Some(Uuid::new_v4().to_string())),
+        ] {
+            let before = state.lock().await.chain_len();
+            let args = match stale_session {
+                Some(sid) => json!({"escalation_id": raw_id, "approve": true, "session_id": sid}),
+                None => json!({"escalation_id": raw_id, "approve": true}),
+            };
+            let error = tool_gate_arbitrate_escalation(&state, &args)
+                .await
+                .expect_err("an unattributed arbiter must be refused");
+            assert!(error.to_string().contains("requires your own live session_id"), "{error}");
+            let s = state.lock().await;
+            assert_eq!(s.chain_len(), before + 1, "the refusal must be witnessed exactly once");
+            let refusal = s
+                .recent_chain(10)
+                .into_iter()
+                .find(|entry| entry.event_type == "gate_escalation_arbiter_refused")
+                .expect("the unattributed first guard must mint its row");
+            assert_eq!(refusal.event_data["escalation_id"], raw_id);
+            assert!(refusal.event_data["would_be_arbiter"].is_null());
+            assert!(refusal.event_data["why"]
+                .as_str()
+                .unwrap()
+                .contains("unattributed"));
+        }
+
+        // An id that is not id-shaped is never written raw: length and a digest prefix only.
+        let pasted = format!("token=hunter2 {}", "x".repeat(4096));
+        let _ = tool_gate_arbitrate_escalation(&state, &json!({"escalation_id": pasted, "approve": false}))
+            .await
+            .expect_err("still refused");
+        {
+            let s = state.lock().await;
+            let row = s.recent_chain(1).pop().unwrap();
+            assert_eq!(row.event_type, "gate_escalation_arbiter_refused");
+            let text = row.event_data.to_string();
+            assert!(!text.contains("hunter2") && text.len() < 400, "{text}");
+            assert_eq!(row.event_data["escalation_id"]["not_id_shaped"], true);
+            assert_eq!(row.event_data["escalation_id"]["len"], pasted.len());
+        }
+
+        // THE BUDGET. Three rows so far in this window; two more are written, then the rest are
+        // tallied without a row, and the next window's first row carries the tally.
+        let unattributed = || async {
+            let _ = tool_gate_arbitrate_escalation(&state, &json!({"escalation_id": "flood", "approve": true}))
+                .await
+                .expect_err("refused every time, witnessed or not");
+        };
+        let before = state.lock().await.chain_len();
+        for _ in 0..40 {
+            unattributed().await;
+        }
+        {
+            let mut s = state.lock().await;
+            assert_eq!(
+                s.chain_len(), before + 2,
+                "an unattributed caller writes at most {UNATTRIBUTED_REFUSAL_ROWS_PER_WINDOW} rows per window"
+            );
+            assert_eq!(s.unattributed_arbiter_refusals.2, 38, "the unwritten refusals are counted");
+            // The window passes.
+            s.unattributed_arbiter_refusals.0 = 0;
+        }
+        unattributed().await;
+        {
+            let s = state.lock().await;
+            let row = s.recent_chain(1).pop().unwrap();
+            assert_eq!(row.event_data["unattributed_refusals_not_written_before"], 38, "{:?}", row.event_data);
+            assert_eq!(s.unattributed_arbiter_refusals.2, 0);
+        }
+
+        // A CHAIN THAT CANNOT TAKE THE ROW. The refusal stands, nothing is ruled, and the caller
+        // is told the record is missing instead of getting the ordinary message.
+        {
+            let mut s = state.lock().await;
+            s.unattributed_arbiter_refusals = (0, 0, 0);
+            s.chain_fault_on.insert("gate_escalation_arbiter_refused".into());
+        }
+        let before = state.lock().await.chain_len();
+        let error = tool_gate_arbitrate_escalation(&state, &json!({"escalation_id": "no-chain", "approve": true}))
+            .await
+            .expect_err("refused, and the missing record is named");
+        assert!(error.to_string().contains("refusal_unwitnessed"), "{error}");
+        assert!(error.to_string().contains("requires your own live session_id"), "{error}");
+        {
+            let mut s = state.lock().await;
+            assert_eq!(s.chain_len(), before, "nothing was written");
+            assert_eq!(s.unattributed_arbiter_refusals.1, 0, "a row that did not land spends no budget");
+            s.chain_fault_on.clear();
+        }
+
+        let sid = seat(&state, "claude-code").await;
+        let before = state.lock().await.chain_len();
+        let _ = tool_gate_arbitrate_escalation(&state, &json!({
+            "escalation_id": "missing-attributed-control", "approve": true,
+            "session_id": sid.to_string()
+        }))
+        .await
+        .expect_err("an attributed caller still cannot rule an unknown escalation");
+        assert_eq!(
+            state.lock().await.chain_len(),
+            before,
+            "an attributed unknown-id lookup is outside this repair and must not add a row"
+        );
     }
 
     /// dp's distinction, as a test: the doorbell and the answered door disagree, and the
@@ -23431,8 +27805,8 @@ mod appeal_tests {
     /// #164 / #610, the reported failure: a ruling is still readable after the fleet has
     /// appended more than `APPEAL_CHAIN_WINDOW` entries behind it. Before, the disposition
     /// pointer answered `appeal_pointer_not_found` for an appeal that WAS ruled — cbp-being's
-    /// nine rulings were ~40,000 entries back by the next evening. An open appeal that aged
-    /// out is reported as such, not as open.
+    /// nine rulings were ~40,000 entries back by the next evening. An open appeal remains
+    /// open, discoverable, and rulable at the same depth.
     #[tokio::test]
     async fn a_ruling_stays_readable_after_the_chain_moves_past_the_window() {
         let (dir, _) = seeded_home();
@@ -23500,11 +27874,332 @@ mod appeal_tests {
         assert_eq!(r["status"], "ruled");
         assert_eq!(r["ruling"]["rationale"], "still true a day later: the deny was correct and stands");
         let stale = rows.iter().find(|a| a["deny_hash"] == json!(stale_deny)).unwrap();
-        assert_eq!(stale["status"], "unruled_past_window",
-                   "an open appeal older than the ruling window is not reported as open: {stale}");
+        assert_eq!(stale["status"], "open", "an old unruled appeal is still open: {stale}");
         let body = read_resource_body(&state, &format!("hestia://appeal/{stale_deny}")).await.unwrap();
         let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["within_ruling_window"], json!(false), "{v}");
+        assert!(v.get("within_ruling_window").is_none(), "{v}");
+        assert!(v["next"].as_str().unwrap().starts_with("open."), "{v}");
+
+        let codex_sid = seat(&state, "codex").await;
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()}))
+            .await.unwrap();
+        let queued = queue["open"].as_array().unwrap().iter()
+            .find(|a| a["deny_hash"] == json!(stale_deny))
+            .expect("an old appeal must remain discoverable by an arbiter");
+        assert!(queued["chain"]["entries_from_head"].as_u64().unwrap() > APPEAL_CHAIN_WINDOW);
+        assert!(queued.get("window").is_none(), "{queued}");
+        assert!(queue["scope"]["chain_length"].as_u64().unwrap() > APPEAL_CHAIN_WINDOW);
+        assert!(queue["scope"].get("chain_window").is_none(), "{queue}");
+        let old_ruling = tool_arbitrate_appeal(&state, &json!({
+            "deny_hash": stale_deny, "session_id": codex_sid.to_string(), "upheld": false,
+            "rationale": "fleet traffic cannot make this old appeal unruleable",
+        })).await.unwrap();
+        assert!(old_ruling.get("_hestia_error").is_none(),
+                "#610: an old unruled appeal must remain arbitrable: {old_ruling}");
+        let mine = tool_my_appeals(&state, &json!({"session_id": a_sid.to_string()})).await.unwrap();
+        let stale = mine["appeals"].as_array().unwrap().iter()
+            .find(|a| a["deny_hash"] == json!(stale_deny)).unwrap();
+        assert_eq!(stale["status"], "ruled");
+    }
+
+    /// NOVA's #610 linkage audit: with the window gone, an OLD appeal must still bind to the
+    /// right evidence. Every appeal here is filed, and every identity change made, before
+    /// the chain is pushed past `APPEAL_CHAIN_WINDOW`; every ruling attempt happens after.
+    /// Covers: an already-ruled appeal, several appeal events for one deny, two arbiters
+    /// racing, a source deny that is gone from the store or was filed by prefix, and an
+    /// appellant whose identity (alias) and role were superseded after filing.
+    #[tokio::test]
+    async fn old_appeals_keep_their_linkage_past_the_window() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let a_sid = seat(&state, "claude-code").await;
+        let codex_sid = seat(&state, "codex").await;
+        let reason = "the matched token was data in a heredoc body, not a command";
+        let mut denies = Vec::new();
+        for _ in 0..6 {
+            denies.push(seat_deny(&state, "claude-code", a_sid, "hestia-gate").await);
+        }
+        let [d_ruled, d_multi, d_race, d_gone, d_prefix_full, d_stale] =
+            <[String; 6]>::try_from(denies).unwrap();
+        let d_prefix = d_prefix_full[..16].to_string();
+        for deny in [&d_ruled, &d_multi, &d_race, &d_gone, &d_prefix, &d_stale] {
+            let out = tool_appeal(&state, &json!({
+                "deny_hash": deny, "session_id": a_sid.to_string(), "reason": reason,
+            })).await.unwrap();
+            assert!(out.get("_hestia_error").is_none(), "appeal must land: {out}");
+        }
+        for spelling in [&d_prefix_full, &d_prefix_full[..24]] {
+            let dup = tool_appeal(&state, &json!({
+                "deny_hash": spelling, "session_id": a_sid.to_string(), "reason": reason,
+            })).await.unwrap();
+            assert_eq!(dup["_hestia_error"]["code"], "hestia.appeal_duplicate",
+                       "full and longer-prefix spellings name the same pending appeal: {dup}");
+        }
+        {
+            let s = state.lock().await;
+            let rows = s.chain_store.appeal_rows_for_pointer(&d_prefix_full).unwrap();
+            let filed = rows.iter().find(|e| e.event_type == "appeal").unwrap();
+            assert_eq!(filed.event_data["deny_hash"], d_prefix_full,
+                       "a new prefix filing stores the resolved full hash");
+        }
+        let ruled = tool_arbitrate_appeal(&state, &json!({
+            "deny_hash": d_ruled, "session_id": codex_sid.to_string(), "upheld": false,
+            "rationale": "ruled before the fleet moved on: the deny stands",
+        })).await.unwrap();
+        assert!(ruled.get("_hestia_error").is_none(), "{ruled}");
+        // Several appeal events for one deny. The filing path refuses a second one over the
+        // whole chain; a second row can still exist (a legacy writer, or a planted entry),
+        // and a ruling must bind the NEWEST by position, not whichever the index lists last.
+        let dup = tool_appeal(&state, &json!({
+            "deny_hash": d_multi, "session_id": a_sid.to_string(), "reason": reason,
+        })).await.unwrap();
+        assert_eq!(dup["_hestia_error"]["code"], "hestia.appeal_duplicate", "{dup}");
+        let second_multi = {
+            let s = state.lock().await;
+            let second = s.append_chain("appeal", json!({
+                "plugin_id": "claude-code", "role_lct": APPELLANT_ROLE, "deny_hash": d_multi,
+                "reason": "a second appeal event for the same deny", "routed_to": "kimi-code",
+            })).unwrap().hash;
+            // The appellant's identity is superseded AFTER filing: the operator records that
+            // `gemini` is the appellant under another name.
+            s.append_chain(crate::derivation::IDENTITY_ALIAS_EVENT,
+                           json!({"alias": "gemini", "alias_of": "claude-code", "ref": "test"}))
+                .unwrap();
+            second
+        };
+
+        // Past the window, and the source deny `d_gone` removed from the store on the side
+        // connection. The chain is append-only and has no revocation event for a deny
+        // (chain.rs: no DELETE path), so a missing row is the only form an invalidated source
+        // can take; it stands in for it here.
+        {
+            let key = crate::storage::storage_key(dir.path(), "p").unwrap();
+            let mut conn = rusqlite::Connection::open(dir.path().join("witness.db")).unwrap();
+            conn.pragma_update(None, "key", hex::encode(key)).unwrap();
+            let start: i64 = conn
+                .query_row("SELECT COALESCE(MAX(chain_position), -1) + 1 FROM chain_entries", [], |r| r.get(0))
+                .unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut ins = tx.prepare(
+                    "INSERT INTO chain_entries (chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp)
+                     VALUES (?1, ?2, '', 'filler', '{}', '', '2026-09-17T00:00:00Z')",
+                ).unwrap();
+                for i in 0..(APPEAL_CHAIN_WINDOW as i64 + 50) {
+                    ins.execute(rusqlite::params![start + i, format!("{:064x}", start + i + (1i64 << 40))]).unwrap();
+                }
+            }
+            assert_eq!(tx.execute("DELETE FROM chain_entries WHERE hash = ?1", [&d_gone]).unwrap(), 1);
+            tx.commit().unwrap();
+        }
+        drop(state);
+        let state = open_state(&dir);
+        let codex_sid = seat(&state, "codex").await;
+        let kimi_sid = seat(&state, "kimi-code").await;
+        let gemini_sid = seat(&state, "gemini").await;
+        // The appellant's ROLE is superseded too: its live session now holds another role.
+        let a_sid = seat(&state, "claude-code").await;
+        {
+            let mut s = state.lock().await;
+            if let Some(mut sess) = s.sessions.get_mut(&a_sid) {
+                sess.constellation_role = "role:constellation:reviewer".into();
+            };
+        }
+        let adjudications_about = |state: &SharedState, deny: &str| {
+            let state = state.clone();
+            let deny = deny.to_string();
+            async move {
+                let s = state.lock().await;
+                s.chain_store.appeal_rows_for_pointer(&deny).unwrap().into_iter()
+                    .filter(|e| e.event_type == "adjudication"
+                        && e.event_data["about_deny_hash"] == json!(deny))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let rule = |sid: Uuid, deny: &str, upheld: bool| {
+            let state = state.clone();
+            let args = json!({
+                "deny_hash": deny, "session_id": sid.to_string(), "upheld": upheld,
+                "rationale": "ruled long after filing; the record is what is weighed",
+            });
+            async move { tool_arbitrate_appeal(&state, &args).await.unwrap() }
+        };
+
+        // 1. Already ruled, before the window moved: still already ruled, not "no appeal".
+        let again = rule(kimi_sid, &d_ruled, true).await;
+        assert_eq!(again["_hestia_error"]["code"], "hestia.arbitration_already_ruled", "{again}");
+        assert_eq!(adjudications_about(&state, &d_ruled).await.len(), 1);
+
+        // 2. Several appeal events: listed once, ruled once, bound to the newest.
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()})).await.unwrap();
+        let listed = queue["open"].as_array().unwrap().iter()
+            .filter(|a| a["deny_hash"] == json!(d_multi)).count();
+        assert_eq!(listed, 1, "one queue row per deny: {queue}");
+        let multi = rule(codex_sid, &d_multi, false).await;
+        assert!(multi.get("_hestia_error").is_none(), "{multi}");
+        let adj = adjudications_about(&state, &d_multi).await;
+        assert_eq!(adj.len(), 1);
+        assert_eq!(adj[0].event_data["appeal_entry"], json!(second_multi),
+                   "the ruling binds the newest appeal event by chain position");
+        assert_eq!(adj[0].event_data["routed_to"], "kimi-code");
+        assert_eq!(adj[0].event_data["was_designee"], false);
+
+        // 3. Competing arbiters on one old appeal: exactly one ruling is recorded.
+        let (x, y) = tokio::join!(rule(codex_sid, &d_race, false), rule(kimi_sid, &d_race, true));
+        let landed = [&x, &y].iter().filter(|r| r.get("_hestia_error").is_none()).count();
+        assert_eq!(landed, 1, "{x} / {y}");
+        let loser = if x.get("_hestia_error").is_some() { &x } else { &y };
+        assert_eq!(loser["_hestia_error"]["code"], "hestia.arbitration_already_ruled", "{loser}");
+        assert_eq!(adjudications_about(&state, &d_race).await.len(), 1);
+
+        // 4. Source deny gone: the arbiter rules from the appeal's own copy of the act; the
+        //    upheld ruling still lands and its amendment says it could not name the rule.
+        let gone = rule(codex_sid, &d_gone, true).await;
+        assert!(gone.get("_hestia_error").is_none(), "{gone}");
+        let proposal_hash = gone["amendment_proposal"]["witnessEntryHash"].as_str().unwrap().to_string();
+        let proposal = state.lock().await.chain_store.read_by_hash(&proposal_hash).unwrap().unwrap();
+        assert_eq!(proposal.event_data["rule_id"], "unspecified");
+        assert_eq!(proposal.event_data["about_deny_hash"], json!(d_gone));
+        let appeal = adjudications_about(&state, &d_gone).await;
+        assert!(appeal[0].event_data["appeal_entry"].is_string());
+
+        // 5. Filed by prefix (which filing accepts): the upheld ruling resolves the deny the
+        //    way filing did, so its amendment names the real rule, not "unspecified".
+        let pre = rule(codex_sid, &d_prefix, true).await;
+        assert!(pre.get("_hestia_error").is_none(), "{pre}");
+        let proposal_hash = pre["amendment_proposal"]["witnessEntryHash"].as_str().unwrap().to_string();
+        let proposal = state.lock().await.chain_store.read_by_hash(&proposal_hash).unwrap().unwrap();
+        assert_eq!(proposal.event_data["rule_id"], "test", "prefix-filed deny resolves: {proposal:?}");
+        assert_eq!(pre["about_deny_hash"], d_prefix_full, "the ruling and score key are canonical");
+        let again = rule(codex_sid, &d_prefix_full, true).await;
+        assert_eq!(again["_hestia_error"]["code"], "hestia.arbitration_already_ruled",
+                   "a second ruling under the full hash cannot follow a prefix ruling: {again}");
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()})).await.unwrap();
+        assert!(!queue["open"].as_array().unwrap().iter()
+            .any(|a| a["deny_hash"] == json!(d_prefix_full) || a["deny_hash"] == json!(d_prefix)),
+            "a ruled prefix appeal does not return to the open queue: {queue}");
+        let entries = state.lock().await.chain_store
+            .read_recent(APPEAL_CHAIN_WINDOW + 200).unwrap();
+        let derived = crate::derivation::derive_evidence("claude-code", APPELLANT_ROLE, &entries);
+        assert!(derived.temperament.evidence.iter()
+            .any(|e| e.contribution.starts_with("appeal-upheld")),
+            "a prefix-filed appeal scores against the full deny hash: {derived:?}");
+
+        // 6. Superseded attribution. Identity: the alias recorded after filing is CURRENT
+        //    evidence, so the appellant's other name cannot rule its own old appeal. Role:
+        //    the ruling scores the role the appellant held when it filed, not its live one.
+        let own = rule(gemini_sid, &d_stale, true).await;
+        assert_eq!(own["_hestia_error"]["code"], "hestia.arbitration_self", "{own}");
+        assert!(adjudications_about(&state, &d_stale).await.is_empty());
+        let stale = rule(codex_sid, &d_stale, false).await;
+        assert!(stale.get("_hestia_error").is_none(), "{stale}");
+        let adj = adjudications_about(&state, &d_stale).await;
+        assert_eq!(adj[0].event_data["subject_plugin_id"], "claude-code");
+        assert_eq!(adj[0].event_data["subject_role"], APPELLANT_ROLE,
+                   "the role is the one recorded at filing, not the live session's");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_prefix_appeal_rules_once_and_scores_the_full_deny() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let a_sid = seat(&state, "claude-code").await;
+        let codex_sid = seat(&state, "codex").await;
+        let deny = seat_deny(&state, "claude-code", a_sid, "hestia-gate").await;
+        let prefix = deny[..16].to_string();
+        state.lock().await.append_chain("appeal", json!({
+            "plugin_id": "claude-code", "role_lct": APPELLANT_ROLE, "deny_hash": prefix,
+            "reason": "a legacy appeal recorded before canonical filing", "routed_to": "codex",
+        })).unwrap();
+
+        let ruled = tool_arbitrate_appeal(&state, &json!({
+            "deny_hash": deny, "session_id": codex_sid.to_string(), "upheld": true,
+            "rationale": "a legacy prefix appeal still resolves to its full deny identity",
+        })).await.unwrap();
+        assert!(ruled.get("_hestia_error").is_none(), "{ruled}");
+        assert_eq!(ruled["about_deny_hash"], deny);
+        let again = tool_arbitrate_appeal(&state, &json!({
+            "deny_hash": prefix, "session_id": codex_sid.to_string(), "upheld": true,
+            "rationale": "a differently spelled second ruling must not multiply credit",
+        })).await.unwrap();
+        assert_eq!(again["_hestia_error"]["code"], "hestia.arbitration_already_ruled", "{again}");
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()})).await.unwrap();
+        assert!(!queue["open"].as_array().unwrap().iter()
+            .any(|a| a["deny_hash"] == json!(deny) || a["deny_hash"] == json!(prefix)),
+            "a legacy ruled appeal stays out of the open queue: {queue}");
+        let entries = state.lock().await.chain_store.read_recent(1000).unwrap();
+        let derived = crate::derivation::derive_evidence("claude-code", APPELLANT_ROLE, &entries);
+        assert!(derived.temperament.evidence.iter()
+            .any(|e| e.contribution.starts_with("appeal-upheld")), "{derived:?}");
+    }
+
+    /// NOVA's #610 review (2026-11-25), findings (a) and (b), through the tools: every reader
+    /// of a legacy prefix gives the same answer. (b) An UPPERCASE prefix ruled under the full
+    /// hash used to leave the queue (SQLite `LIKE` ignores case) while the case-sensitive Rust
+    /// predicate could not find the appeal to rule, report it ruled, or score it. (a) A
+    /// six-character prefix used to be queued while arbitration, fed only the first eight
+    /// characters, could not find it. It is now explicitly out of contract: not queued, not
+    /// rulable, reported as needing a re-file, and the re-file is not refused as a duplicate.
+    #[tokio::test]
+    async fn nova_610_one_legacy_prefix_rule_across_queue_ruling_reader_and_score() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let a_sid = seat(&state, "claude-code").await;
+        let codex_sid = seat(&state, "codex").await;
+        let legacy_appeal = |r: String| json!({
+            "plugin_id": "claude-code", "role_lct": APPELLANT_ROLE, "deny_hash": r,
+            "reason": "a legacy appeal recorded before canonical filing", "routed_to": "codex",
+        });
+
+        // (b)
+        let deny = seat_deny(&state, "claude-code", a_sid, "hestia-gate").await;
+        let upper = deny[..12].to_ascii_uppercase();
+        state.lock().await.append_chain("appeal", legacy_appeal(upper.clone())).unwrap();
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()})).await.unwrap();
+        assert!(queue["open"].as_array().unwrap().iter().any(|a| a["deny_hash"] == json!(upper)),
+            "(b) an uppercase legacy prefix is live: {queue}");
+        let ruled = tool_arbitrate_appeal(&state, &json!({
+            "deny_hash": deny, "session_id": codex_sid.to_string(), "upheld": true,
+            "rationale": "the uppercase legacy prefix names this deny",
+        })).await.unwrap();
+        assert!(ruled.get("_hestia_error").is_none(), "(b) the ruling path finds it: {ruled}");
+        assert_eq!(ruled["about_deny_hash"], deny);
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()})).await.unwrap();
+        assert!(!queue["open"].as_array().unwrap().iter().any(|a| a["deny_hash"] == json!(upper)),
+            "(b) and the queue closes it: {queue}");
+        let mine = tool_my_appeals(&state, &json!({"session_id": a_sid.to_string()})).await.unwrap();
+        let row = mine["appeals"].as_array().unwrap().iter()
+            .find(|a| a["deny_hash"] == json!(upper)).unwrap_or_else(|| panic!("{mine}"));
+        assert_eq!(row["status"], "ruled", "(b) the appellant's reader agrees: {mine}");
+        let entries = state.lock().await.chain_store.read_recent(1000).unwrap();
+        let derived = crate::derivation::derive_evidence("claude-code", APPELLANT_ROLE, &entries);
+        assert!(derived.temperament.evidence.iter()
+            .any(|e| e.contribution.starts_with("appeal-upheld")), "(b) and it scores: {derived:?}");
+
+        // (a)
+        let deny6 = seat_deny(&state, "claude-code", a_sid, "hestia-gate").await;
+        let short = deny6[..6].to_string();
+        state.lock().await.append_chain("appeal", legacy_appeal(short.clone())).unwrap();
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()})).await.unwrap();
+        assert!(!queue["open"].as_array().unwrap().iter().any(|a| a["deny_hash"] == json!(short)),
+            "(a) a reference under 8 characters is not listed, because it cannot be ruled: {queue}");
+        let refused = tool_arbitrate_appeal(&state, &json!({
+            "deny_hash": deny6, "session_id": codex_sid.to_string(), "upheld": true,
+            "rationale": "a six-character legacy prefix",
+        })).await.unwrap();
+        assert_eq!(refused["_hestia_error"]["code"], "hestia.arbitration_no_appeal", "{refused}");
+        let mine = tool_my_appeals(&state, &json!({"session_id": a_sid.to_string()})).await.unwrap();
+        let row = mine["appeals"].as_array().unwrap().iter()
+            .find(|a| a["deny_hash"] == json!(short)).unwrap_or_else(|| panic!("{mine}"));
+        assert_eq!(row["status"], "not_rulable_refile", "(a) the reader says so: {mine}");
+        let refiled = tool_appeal(&state, &json!({
+            "deny_hash": deny6, "session_id": a_sid.to_string(),
+            "reason": "re-filed canonically because the legacy prefix was too short",
+        })).await.unwrap();
+        assert!(refiled.get("_hestia_error").is_none(), "(a) the migration path is open: {refiled}");
+        let queue = tool_open_appeals(&state, &json!({"session_id": codex_sid.to_string()})).await.unwrap();
+        assert!(queue["open"].as_array().unwrap().iter().any(|a| a["deny_hash"] == json!(deny6)),
+            "(a) and the canonical re-file is queued: {queue}");
     }
 
     /// A disposition is terminal: it answers a petition and awaits nothing, so it
@@ -23660,6 +28355,126 @@ mod appeal_tests {
             1,
             "the honest first ask must not have produced one"
         );
+    }
+
+    /// The dashboard escalation feed (#869) is tested in JS against
+    /// `tools/dashboard_escalation_feed_fixture.json`. That fixture is only worth what its
+    /// shapes are worth: the first version of the feed read a `granted` key no ruling row
+    /// has, and an `escalation_id` key no pending item has, and its hand-written fixtures
+    /// had both. This drives the REAL writers (open, peer approve, peer deny, self-withdraw,
+    /// one left pending), takes the snapshot `/api/dashboard` serves, and holds the
+    /// fixture to it: same rows, same keys, same dispositions. Regenerate with
+    /// `HESTIA_WRITE_FEED_FIXTURE=1` after a deliberate writer change.
+    #[tokio::test]
+    async fn the_dashboard_feed_fixture_matches_what_the_daemon_writes() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let asker = seat(&state, "claude-code").await;
+        let peer = seat(&state, "codex").await;
+        let open = |marker: &'static str| {
+            let state = state.clone();
+            async move {
+                let o = tool_gate_escalation_open(&state, &json!({
+                    "plugin_id": "claude-code", "tool_name": "policy_edit", "marker": marker,
+                    "act": format!("policy_edit -> {marker}"),
+                    "reason": "the deny blocks a legitimate rule addition",
+                    "session_id": asker.to_string(),
+                })).await.unwrap();
+                o["escalation_id"].as_str().unwrap().to_string()
+            }
+        };
+        let rule = |id: String, approve: bool, sid: Uuid| {
+            let state = state.clone();
+            async move {
+                let r = tool_gate_arbitrate_escalation(&state, &json!({
+                    "escalation_id": id, "approve": approve, "session_id": sid.to_string(),
+                    "reason": "reviewed",
+                })).await.unwrap();
+                assert!(r.get("_hestia_error").is_none(), "{r}");
+            }
+        };
+        let approved = open("policy.json").await;
+        rule(approved.clone(), true, peer).await;
+        let denied = open("law.json").await;
+        rule(denied.clone(), false, peer).await;
+        let withdrawn = open("witness.py").await;
+        rule(withdrawn.clone(), false, asker).await;
+        let pending = open("pending.json").await;
+
+        let snap = serde_json::to_value(state.lock().await.dashboard_snapshot(200)).unwrap();
+        // Stable labels for the per-run ids, so the fixture is readable and diffable.
+        let ids = [
+            (&approved, "a0a0a0a0approved"),
+            (&denied, "d0d0d0d0denied00"),
+            (&withdrawn, "w0w0w0w0withdrwn"),
+            (&pending, "p0p0p0p0pending0"),
+        ];
+        let relabel = |v: &Value| -> Value {
+            let mut t = v.to_string();
+            for (real, label) in &ids {
+                t = t.replace(real.as_str(), label);
+            }
+            serde_json::from_str(&t).unwrap()
+        };
+        let mut recent: Vec<Value> = snap["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event_type"].as_str().unwrap().starts_with("gate_escalation_"))
+            .map(|e| {
+                let mut e = relabel(e);
+                let pos = e["chain_position"].clone();
+                e["hash"] = json!(format!("hash-{pos}"));
+                e["prev_hash"] = json!("prev");
+                e["timestamp"] = json!("2026-11-23T00:00:00Z");
+                e
+            })
+            .collect();
+        recent.retain(|e| e.get("escalation_id").is_some());
+        let pending_items: Vec<Value> =
+            snap["pending_escalations"].as_array().unwrap().iter().map(relabel).collect();
+        let real = json!({"recent": recent, "pending_escalations": pending_items});
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tools/dashboard_escalation_feed_fixture.json");
+        if std::env::var_os("HESTIA_WRITE_FEED_FIXTURE").is_some() {
+            std::fs::write(&path, serde_json::to_string_pretty(&real).unwrap() + "\n").unwrap();
+        }
+        let fixture: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+        let keys = |v: &Value| -> Vec<String> {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let (want, got) = (fixture["recent"].as_array().unwrap(), real["recent"].as_array().unwrap());
+        assert_eq!(want.len(), got.len(), "fixture rows vs real rows: {got:#?}");
+        for (w, g) in want.iter().zip(got) {
+            assert_eq!(keys(w), keys(g), "a feed row's keys drifted from the writer: {g:#}");
+            for k in ["event_type", "escalation_id", "plugin_id", "marker", "status",
+                      "decided_by", "decided_via", "bar", "bar_met"] {
+                assert_eq!(w.get(k), g.get(k), "{k} drifted from the writer: {g:#}");
+            }
+        }
+        // The two dispositions the feed must tell apart are on the ruling rows, as `status`.
+        let ruling = |id: &str| got.iter()
+            .find(|e| e["escalation_id"] == id && e["event_type"] == "gate_escalation_decided")
+            .unwrap_or_else(|| panic!("no ruling row for {id}: {got:#?}"));
+        assert_eq!(ruling("a0a0a0a0approved")["status"], "approved");
+        assert_eq!(ruling("d0d0d0d0denied00")["status"], "denied");
+        assert!(got.iter().all(|e| e.get("granted").is_none()), "no feed row carries `granted`");
+
+        let (want, got) = (
+            fixture["pending_escalations"].as_array().unwrap(),
+            real["pending_escalations"].as_array().unwrap(),
+        );
+        assert_eq!(want.len(), got.len(), "{got:#?}");
+        for (w, g) in want.iter().zip(got) {
+            assert_eq!(keys(w), keys(g), "a pending item's keys drifted: {g:#}");
+            assert_eq!(w["id"], g["id"]);
+        }
+        assert_eq!(got[0]["id"], "p0p0p0p0pending0", "a pending item names its escalation `id`");
     }
 
     /// Minting site C, the peer-ruling path (#459): a member ruling on an escalation
@@ -24330,6 +29145,75 @@ mod appeal_tests {
         );
     }
 
+    /// #823: a factor whose own evidence append fails must not remain visible to the
+    /// decider. The retry writes one attributable event, and replay reconstructs that
+    /// same factor without manufacturing events for historical snapshot-only factors.
+    #[tokio::test]
+    async fn an_unwitnessed_corroboration_leaves_no_decision_relevant_factor() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let asker_sid = seat(&state, "claude-code").await;
+        let peer_sid = seat(&state, "codex").await;
+        let opened = tool_gate_escalation_open(&state, &json!({
+            "plugin_id": "claude-code", "tool_name": "policy_edit", "marker": "policy.json",
+            "act": "policy_edit -> policy.json",
+            "reason": "the deny blocks a legitimate rule addition",
+            "session_id": asker_sid.to_string(),
+        })).await.unwrap();
+        let esc_id = opened["escalation_id"].as_str().unwrap().to_string();
+        let args = json!({
+            "escalation_id": esc_id, "session_id": peer_sid.to_string(),
+            "stance": "dissent", "argument": "the proposed rule is broader than its evidence",
+        });
+
+        // Let factor validation and state mutation succeed while the witness write fails.
+        let key = crate::storage::storage_key(dir.path(), "p").unwrap();
+        let blocker = rusqlite::Connection::open(dir.path().join("witness.db")).unwrap();
+        blocker.pragma_update(None, "key", hex::encode(key)).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let failed = tool_gate_escalation_corroborate(&state, &args).await;
+        assert!(failed.is_err(), "an unwitnessed factor cannot report success: {failed:?}");
+        {
+            let s = state.lock().await;
+            let esc = s.gate_escalations.get(&esc_id).expect("the prior escalation remains");
+            assert!(esc.factors.is_empty(), "the failed factor never became live: {esc:?}");
+            // NOVA (#1650): the bar this factor WOULD meet (asserted after the retry) is not
+            // met by the transient one — an evidence append failure has no approval effect.
+            assert!(!esc.bar_met(), "an unwitnessed factor does not meet the bar: {esc:?}");
+            assert!(s.chain_store.read_recent(500).unwrap().iter()
+                .all(|e| e.event_type != "gate_escalation_corroborated"),
+                "the failed append left no canonical factor event");
+        }
+        blocker.execute_batch("COMMIT").unwrap();
+
+        let recorded = tool_gate_escalation_corroborate(&state, &args).await.unwrap();
+        assert!(recorded["witnessEntryHash"].is_string(), "the retry is durable: {recorded}");
+        assert_eq!(recorded["factors_present"].as_array().unwrap().len(), 1);
+        let s = state.lock().await;
+        assert!(s.gate_escalations.get(&esc_id).unwrap().bar_met(),
+                "the same factor, once witnessed, meets the bar the failed attempt did not");
+        let mut chain = s.chain_store.read_recent(500).unwrap();
+        chain.reverse();
+        let events: Vec<_> = chain.iter()
+            .filter(|e| e.event_type == "gate_escalation_corroborated")
+            .collect();
+        assert_eq!(events.len(), 1, "exactly one canonical factor record");
+        assert_eq!(events[0].event_data["corroborated_by"], "codex");
+        assert_eq!(events[0].event_data["stance"], "dissent");
+        assert_eq!(events[0].event_data["argument"], "the proposed rule is broader than its evidence");
+
+        let mut replayed = crate::server::gate_escalation::EscalationStore::default();
+        replayed.rehydrate(&chain, crate::server::gate_escalation::now_secs());
+        let replayed_esc = replayed.get(&esc_id).expect("the committed factor replays");
+        assert_eq!(replayed_esc.factors.len(), 1);
+        assert_eq!(replayed_esc.factors[0].by, "codex");
+        assert!(replayed_esc.factors[0].dissent);
+        assert_eq!(replayed_esc.factors[0].argument.as_deref(),
+                   Some("the proposed rule is broader than its evidence"));
+        assert_eq!(serde_json::to_value(&replayed_esc.factors).unwrap(),
+                   recorded["factors_present"]);
+    }
+
     /// Revised #480 review, defect 2: WITNESS IS FINALITY. If the
     /// `gate_escalation_decided` append fails, the decision must not stand — the
     /// store is rolled back to Pending, nothing is claimable, and the caller gets
@@ -24411,9 +29295,12 @@ mod vault_hst001_tests {
             assigned_role: "citizen".into(),
             constellation_role: "role:constellation:member".into(),
             role_basis: None,
+            identity_basis: crate::server::state::IdentityBasis::Asserted,
+            canonical_principal: None,
             soft_lct: format!("lct:test:{plugin_id}"),
             connected_at: chrono::Utc::now(),
             host_session_id: None,
+            acquired: Default::default(),
         });
         sid
     }
@@ -24450,8 +29337,8 @@ mod vault_hst001_tests {
     }
 
     /// A pre-existing exposed entry (empty list, e.g. written before this fix) still reads —
-    /// compatibility — but the read is WITNESSED with exposed:true. The disclosure is no
-    /// longer invisible, which was the gap in Finding A.
+    /// compatibility — even with ConsumerOnly recorded for later enforcement. The read is
+    /// WITNESSED with exposed:true. The disclosure is no longer invisible, which was Finding A.
     #[tokio::test]
     async fn an_exposed_read_is_allowed_but_witnessed() {
         let (dir, _) = seeded_home();
@@ -24459,7 +29346,8 @@ mod vault_hst001_tests {
         // Simulate a legacy entry: write it directly with an empty consumer list.
         {
             let mut s = state.lock().await;
-            s.vault.upsert(VaultEntry::new("legacy-cred", "DUMMY-SECRET")).unwrap();
+            s.vault.upsert(VaultEntry::new("legacy-cred", "DUMMY-SECRET")
+                .with_release_rule(crate::vault::rules::ReleaseRule::ConsumerOnly)).unwrap();
         }
         let before = { state.lock().await.recent_chain(200).len() };
         let anon = seat_session(&state, "some-random-caller").await;
@@ -24689,6 +29577,34 @@ mod authority_attribution_tests {
             format!("{r}").contains("pair_inbox_unattributed"),
             "an unattributed paired-channel drain must be refused: {r}"
         );
+    }
+
+    #[tokio::test]
+    async fn pair_inbox_rejects_a_cross_origin_stored_endpoint_before_dialing() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let sid = seat_session(&state, "bystander-member").await;
+        {
+            let mut s = state.lock().await;
+            let mut store = crate::hub::HubStore::default();
+            store.connections.push(crate::hub::HubConnection {
+                id: Uuid::new_v4(),
+                url: "https://hub.example".into(),
+                hub_lct_id: Uuid::new_v4(),
+                our_lct_id: Uuid::new_v4(),
+                connected_at: Utc::now(),
+                last_seen: None,
+                api_version: "v1".into(),
+                rest_endpoint: "https://evil.example/v1".into(),
+                hubs_joined: vec![],
+                member_key_source: crate::hub::MemberKeySource::VaultIdentity,
+            });
+            store.save(&mut s.vault).unwrap();
+        }
+        let err = tool_pair_inbox(&state, &json!({"session_id": sid.to_string()}))
+            .await
+            .expect_err("a stored cross-origin endpoint must be refused before dialing");
+        assert!(err.to_string().contains("cross-origin discovery endpoint refused"), "{err}");
     }
 
     /// The fifth site, caught in review of this PR's own "zero call sites" claim:
@@ -25029,12 +29945,41 @@ fn resolve_invitation(
             .filter(|id| {
                 !s.same_entity(&esc.plugin_id, id)
             })
-            .filter(|id| match review_capability(s, id) {
-                Ok(basis) => {
+            // KNOWN FIRST (#1808, dp 2026-12-03): "we should never invite an entity to perform
+            // a role they are not authorized to fill." An invitation asks its recipient to act as
+            // reviewer, and on a `single_approver` bar a not-SAME peer's ruling decides. So only
+            // a known harness may be asked: one whose wired gate files all verified on the last
+            // `gate_watch` pass, the list the agents screen draws its chips from (#1782: "if it's
+            // wired, it's known"). Test fixtures, probe residue, plugins and the CLI's default id
+            // have no wired gate and are not asked (#1747).
+            //
+            // This is a fact about the entity, not evidence about its activity, so it does not
+            // cross dp's standing call that evidence may ORDER the pool but never SHRINK it: a
+            // new member with a wired, verified gate is known before it has a single row.
+            //
+            // Fails toward the operator: until the first pass, or while the gate set cannot be
+            // established, nobody is known and the escalation goes to the operator alone. No bar
+            // becomes unmeetable: `sovereign_plus_peer` reads the sovereign conjunct alone
+            // (dp, 2026-08-06). Recorded, never silent: each id left out is listed with its reason.
+            //
+            // One closure with the review-door check below, because both record into
+            // `ineligible`; the known check runs first.
+            .filter(|id| match (s.gate_wired_verified.iter().any(|k| k == id), review_capability(s, id)) {
+                (false, _) => {
+                    ineligible.push(json!({
+                        "peer": id,
+                        "reason": "not_a_known_harness",
+                        "how_to_become_eligible": "wire this member's gate and let it verify; it \
+                                                   then appears on the agents screen and can be \
+                                                   invited",
+                    }));
+                    false
+                }
+                (true, Ok(basis)) => {
                     basis_of.insert(id.clone(), basis);
                     true
                 }
-                Err(reason) => {
+                (true, Err(reason)) => {
                     ineligible.push(json!({
                         "peer": id,
                         "reason": reason,
@@ -25294,11 +30239,12 @@ fn opened_payload(
         // Explicit null when the opener stated no act, so a census can count that class
         // rather than confuse it with a row that predates the field.
         "act_digest": esc.act_digest,
-        // The display summary and WHICH preimage the digest commits to. Legacy rows bind this
-        // text; canonical-v1 rows bind the full normalized request, whose preimage is not shown.
-        // Replay verifies the summary using this marker instead of guessing the digest domain.
+        // The display summary and WHICH preimage the approval digest commits to. Canonical
+        // rows also bind the summary in the display domain, so replay can retain the authentic
+        // summary without pretending it is the canonical request preimage.
         "act_text": esc.act_text,
         "act_text_binding": esc.act_text_binding.as_str(),
+        "act_text_digest": esc.act_text_digest,
         // WHICH BYTES this approval is being asked for (#1056), when the act named a source
         // the daemon could read. On the chain for the same reason the act digest is: the
         // binding must survive a restart. Explicit null when nothing was measurable, so a
@@ -25678,6 +30624,104 @@ async fn tool_gate_escalation_open(state: &SharedState, args: &Value) -> ToolRes
     }
     let asker_is_proven = proven_asker.is_some();
     let proven_session_uuid = proven_asker.as_ref().and_then(|who| who.session_uuid);
+
+    // An approval is claimable only against the gate's exact act and marker. A warning after the
+    // mint is too late: peers may already have ruled on a permit no re-issue can spend. Refuse a
+    // mismatch against a live refusal BEFORE anything is opened, and name the refusal-linked door
+    // that copies both fields instead of asking the member to retype them. Ownership may be
+    // established by the daemon MCP session or asserted by the stable host session (A1). When
+    // neither matches, retain the pre-existing independent-open door without disclosing the act.
+    let asking_session_id = proven_session_uuid.map(|uuid| uuid.to_string());
+    let asking_host_session_id = proven_session_uuid
+        .and_then(|uuid| s.sessions.get(&uuid))
+        .and_then(|session| session.host_session_id.as_deref());
+    let mut bound_refusal_id = None;
+    if let Some(presented_act) = act.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        let candidates: Vec<(String, String, String, u64, bool)> = s
+            .governance_refusals
+            .values()
+            .filter(|r| r.plugin_id == plugin_id && r.expires_at > now)
+            .filter_map(|r| {
+                let a = r
+                    .claim_args
+                    .get("act")
+                    .and_then(Value::as_str)
+                    .or_else(|| r.claim_args.get("reason").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())?;
+                let mcp_match = asking_session_id.is_some()
+                    && r.asker_session_id.as_deref() == asking_session_id.as_deref();
+                let host_match = asking_host_session_id.is_some()
+                    && r.claim_args.get("host_session_id").and_then(Value::as_str)
+                        == asking_host_session_id;
+                Some((r.id.clone(), a.to_string(), r.marker.clone(), r.refused_at,
+                      mcp_match || host_match))
+            })
+            .collect();
+        let exact = candidates
+            .iter()
+            .find(|(_, a, m, _, owned)| a.as_str() == presented_act && m == &marker && *owned);
+        if exact.is_none() {
+            let mut mismatch: Vec<_> = candidates
+                .iter()
+                .filter(|(_, a, _, _, owned)| *owned && a.as_str() == presented_act)
+                .collect();
+            if mismatch.is_empty() {
+                mismatch = candidates
+                    .iter()
+                    .filter(|(_, _, m, _, owned)| *owned && m == &marker)
+                    .collect();
+            }
+            if !mismatch.is_empty() {
+                mismatch.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+                let expected = (mismatch.len() == 1).then(|| mismatch[0]);
+                let alternatives: Vec<Value> = mismatch
+                    .iter()
+                    .map(|(id, a, m, at, _)| {
+                        json!({"refusal_id": id, "act": a, "marker": m, "refused_at": at})
+                    })
+                    .collect();
+                return Ok(hestia_error_envelope(
+                    "hestia.escalation_open_binding_mismatch",
+                    "the act or marker does not match the gate's recorded refusal, so an approval \
+                     would be unclaimable. Escalate the refusal by id to copy its exact act and \
+                     marker; nothing was opened",
+                    Some(json!({
+                        "refusal_id": expected.map(|(id, _, _, _, _)| id.clone()),
+                        "presented": {"act": presented_act, "marker": marker},
+                        "expected": expected
+                            .map(|(_, a, m, _, _)| json!({"act": a, "marker": m}))
+                            .unwrap_or(Value::Null),
+                        "alternatives": alternatives,
+                        "escalate": {
+                            "tool": "hestia_gate_escalation_escalate",
+                            "refusal_id": expected.map(|(id, _, _, _, _)| id.clone()),
+                        },
+                    })),
+                ));
+            }
+        }
+        bound_refusal_id = exact.map(|(id, _, _, _, _)| id.clone());
+    }
+    let marker_recognised = s.gate_escalations.marker_is_recognised(&plugin_id, &marker);
+    let known_markers = s.gate_escalations.known_gate_markers(&plugin_id);
+    if marker_recognised == Some(false) {
+        return Ok(hestia_error_envelope(
+            "hestia.escalation_open_marker_mismatch",
+            "this marker is not one the gate has presented, so an approval would be unclaimable. \
+             Use a known gate marker or escalate a recorded refusal by id; nothing was opened",
+            Some(json!({"marker": marker, "known_gate_markers": known_markers.clone()})),
+        ));
+    }
+    let binding_verified = bound_refusal_id.is_some();
+    let binding_status = if binding_verified {
+        "exact_refusal"
+    } else if marker_recognised == Some(true) {
+        "marker_history_only"
+    } else {
+        "unverified"
+    };
+
     let opened = match s
         .gate_escalations
         .open_or_coalesce_with_payload(&plugin_id, &role, &tool_name, &marker,
@@ -25693,8 +30737,8 @@ async fn tool_gate_escalation_open(state: &SharedState, args: &Value) -> ToolRes
         // A refusal to OPEN is itself a deny of the write, so it is witnessed rather than
         // returned as a bare error the caller might log and forget.
         Err(e) => {
-            let attempt_key = refusal_request_key(
-                &s, &plugin_id, &marker, act.as_deref(), session_id_arg.as_deref(), None,
+            let (attempt_key, basis) = refusal_request_key(
+                &s, &plugin_id, &marker, act.as_deref(), session_id_arg.as_deref(), None, false,
             );
             let _ = s.append_chain(
                 "gate_escalation_refused",
@@ -25702,7 +30746,7 @@ async fn tool_gate_escalation_open(state: &SharedState, args: &Value) -> ToolRes
                     "plugin_id": plugin_id,
                     "tool_name": tool_name,
                     "marker": marker,
-                    "request_key": attempt_key,
+                    "request_key": attempt_key, "request_key_basis": basis,
                     "why": e.to_string(),
                 }),
             );
@@ -25774,42 +30818,42 @@ async fn tool_gate_escalation_open(state: &SharedState, args: &Value) -> ToolRes
     // entry point and the hook calls the other one.
     let inv = resolve_invitation(&mut s, &esc, asker_is_proven);
 
-    let entry = s.append_chain(
-        "gate_escalation_opened",
-        opened_payload(
-            &s,
-            &esc,
-            &inv,
-            asker_is_proven,
-            answers_deny.as_deref(),
-            DEFAULT_TTL_SECS,
-        ),
-    )?;
+    let mut payload = opened_payload(
+        &s,
+        &esc,
+        &inv,
+        asker_is_proven,
+        answers_deny.as_deref(),
+        DEFAULT_TTL_SECS,
+    );
+    if let Some(refusal_id) = &bound_refusal_id {
+        payload["escalated_from"] = json!(refusal_id);
+    }
+    let entry = s.append_chain("gate_escalation_opened", payload)?;
     shadow_adjudicate(&mut s, &esc.id);
 
     let invited = inv.invited;
     let invitations = deliver_invitations(&mut s, &esc, &invited, &entry.hash);
-
-    // WILL AN APPROVAL AGAINST THIS MARKER EVER BE CLAIMABLE? (dp, 2026-08-04: "yes, that's a
-    // problem - fix it".) `claim()` joins on (plugin_id, marker) and a member filing here picks
-    // that string itself, with no way to learn what its gate presents. One was filed with a
-    // human-readable marker, approved by dp, and was permanently unclaimable — indistinguishable
-    // from "not approved yet". Answered at OPEN, when it is still free to fix.
-    let marker_recognised = s.gate_escalations.marker_is_recognised(&plugin_id, &marker);
-    let known_markers = s.gate_escalations.known_gate_markers(&plugin_id);
 
     Ok(json!({
         "escalation_id": esc.id,
         "status": esc.stored_status(),
         "bar": esc.bar,
         // null = nothing known yet (say so, do not reassure); false = gates have used OTHER
-        // spellings for this member and not this one.
+        // spellings for this member and not this one. Marker history alone is not refusal proof.
         "marker_recognised": marker_recognised,
         "known_gate_markers": known_markers,
-        "marker_note": match marker_recognised {
-            Some(true) => "this marker matches one your gate has presented; an approval will be claimable",
-            Some(false) => "WARNING: your gate has never presented this marker. An approval against it                             will very likely be UNCLAIMABLE — the marker is a join key, not a label.                             Re-file using one of known_gate_markers.",
-            None => "no gate has claimed for this member yet, so nothing is known about this marker                      — this is 'unknown', not 'fine'",
+        "binding_verified": binding_verified,
+        "binding_status": binding_status,
+        "bound_refusal_id": bound_refusal_id,
+        "marker_note": if binding_verified {
+            "the exact act and marker match a live refusal recorded for this session; the approval binds to that refusal"
+        } else {
+            match marker_recognised {
+                Some(true) => "UNVERIFIED: this marker appears in gate history, but no live refusal for this session verifies this exact act; this is a new ask, not an exact-refusal binding",
+                Some(false) => "WARNING: your gate has never presented this marker. An approval against it                                 will very likely be UNCLAIMABLE — the marker is a join key, not a label.                                 Re-file using one of known_gate_markers.",
+                None => "UNVERIFIED: no gate has claimed for this member yet and no live refusal verifies this exact act — this is 'unknown', not 'fine'",
+            }
         },
         "expires_at": esc.expires_at,
         "ttl_secs": DEFAULT_TTL_SECS,
@@ -25910,6 +30954,34 @@ pub(crate) const READ_ONLY_PATH_TOOLS: &[&str] = &[
     "Glob", "Grep", "LS", "NotebookRead", "Read", "git_read", "glob", "list_directory",
     "read_file", "read_many_files", "search", "search_file_content",
 ];
+
+/// The decider's reason belongs to the original act; this guidance belongs to the current one.
+/// Paged directory `memory_read` is SAGE's affordance (#1667; SAGE #707 landed it in SAGE's
+/// shared dispatcher), so every SAGE being has it and no other host does. A SAGE being is
+/// recognised by the fleet's `<machine>-being` member-id convention. No concrete alternative
+/// path is invented from the display act: the member chooses a target its effective grants
+/// actually admit.
+fn standing_refusal_next(plugin_id: &str, tool: &str) -> &'static str {
+    let sage_being = plugin_id.strip_suffix("-being").is_some_and(|machine| !machine.is_empty());
+    if sage_being {
+        if tool == "search" {
+            "use hestia_scope_status to choose a narrower directory whose effective grants include \
+             read, then memory_read path=<held-directory> with start_line paging instead of \
+             repeating this search at the refused path"
+        } else {
+            "use an existing route whose target your effective grants admit for this act; for a \
+             directory listing, memory_read path=<held-directory> with start_line paging. \
+             Re-issuing this path ask will not reopen it"
+        }
+    } else if tool == "search" {
+        "use hestia_scope_status to choose a narrower directory whose effective grants include \
+         read, then narrow the search to that directory instead of repeating it at the refused path"
+    } else {
+        "use an existing in-scope route for this act; for a directory listing, use your host's \
+         supported listing operation on a directory you already hold. Re-issuing this path ask \
+         will not reopen it"
+    }
+}
 
 /// The roots this member's grants and the society floor name: every live and standing grant
 /// root plus every floor root. Where a member's asks are judged to be "about its own space"
@@ -26129,6 +31201,163 @@ fn nonexistent_scope_detail(s: &crate::server::state::ServerState, plugin_id: &s
     out
 }
 
+fn scope_grant_covers_request(
+    s: &crate::server::state::ServerState,
+    plugin_id: &str,
+    path: &str,
+    recursive: bool,
+) -> bool {
+    if !recursive {
+        return s.has_scope_grant(plugin_id, path);
+    }
+    let now = crate::server::gate_escalation::now_secs();
+    use crate::server::standing_scope::covers_path;
+    let overlaps = |root: &str, reach: bool| {
+        covers_path(root, reach, path) || covers_path(path, true, root)
+    };
+    let live: Vec<_> = s
+        .scope_requests
+        .values()
+        .filter(|r| r.plugin_id == plugin_id && r.is_live(now))
+        .collect();
+    let own = s.standing_scope.live_for(plugin_id, now);
+    // A recursive answer covers every descendant, not merely the root. Any overlapping narrowed
+    // grant vetoes the dedup: an extra request is safe, while `already_granted` must not hide a
+    // narrower exact root or descendant behind an all-mode floor or wider grant.
+    if live.iter().any(|r| overlaps(r.reach_path(), r.recursive) && !r.ext.modes.is_all())
+        || own.iter().any(|g| overlaps(&g.path, g.recursive) && !g.modes.is_all())
+    {
+        return false;
+    }
+    if live.iter().any(|r| {
+        r.recursive && r.ext.modes.is_all() && covers_path(r.reach_path(), true, path)
+    }) || own.iter().any(|g| g.recursive && g.modes.is_all() && g.covers(path)) {
+        return true;
+    }
+    let narrowed: Vec<(String, bool, crate::server::grant_modes::Modes)> = live
+        .iter()
+        .filter(|r| !r.ext.modes.is_all())
+        .map(|r| (r.reach_path().to_string(), r.recursive, r.ext.modes))
+        .chain(own.iter().filter(|g| !g.modes.is_all())
+               .map(|g| (g.path.clone(), g.recursive, g.modes)))
+        .collect();
+    let floor = s.standing_scope.floor_for(&narrowed);
+    floor.reach.iter().any(|f| f.recursive && f.covers(path))
+}
+
+fn act_mentions_path_token(act: &str, target: &str) -> bool {
+    fn boundary(c: char) -> bool {
+        c.is_whitespace()
+            || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+                | ',' | ';' | ':' | '=' | '|' | '&')
+    }
+
+    act.match_indices(target).any(|(start, matched)| {
+        let before = act[..start].chars().next_back();
+        let after = act[start + matched.len()..].chars().next();
+        before.map_or(true, boundary) && after.map_or(true, boundary)
+    })
+}
+
+/// How old a deny may be and still back a dispatcher-after-deny ask: the grant window. The
+/// gate's own asks are opened at the moment of the deny; this is the dispatcher's allowance for
+/// filing afterwards. A timestamp ahead of the daemon's clock by more than a minute is not fresh.
+fn deny_is_fresh(deny_unix: i64, now: u64) -> bool {
+    let now = now as i64;
+    deny_unix <= now + 60
+        && now - deny_unix <= crate::server::state::SCOPE_REQUEST_TTL_SECS as i64
+}
+
+fn dispatcher_origin(
+    s: &super::state::ServerState,
+    plugin_id: &str,
+    path: &str,
+    reason: &str,
+    origin: Option<String>,
+    deny_witness: Option<String>,
+    asker_basis: crate::arbiter::AskerBasis,
+) -> Option<crate::server::state::GateDenyOrigin> {
+    if asker_basis != crate::arbiter::AskerBasis::Session
+        || origin.as_deref() != Some("dispatcher_after_deny")
+    {
+        return None;
+    }
+    let hash = deny_witness?;
+    let entry = s.chain_store.read_by_hash(&hash).ok().flatten()?;
+    // A deny is evidence about work happening NOW. An old one proves the path was refused once,
+    // not that the dispatcher was just refused, and it would let any deny ever witnessed for
+    // this member open a peer-decidable ask. It also bounds the "latest decision" scan below
+    // to the same window.
+    if !deny_is_fresh(entry.timestamp.timestamp(), crate::server::gate_escalation::now_secs()) {
+        return None;
+    }
+    let d = &entry.event_data;
+    if d.get("plugin_id").and_then(Value::as_str) != Some(plugin_id) {
+        return None;
+    }
+    let rule = d.get("rule_id").and_then(Value::as_str)?;
+    let is_deny = entry.event_type == "policy_decision"
+        && d.get("decision").and_then(Value::as_str) == Some("deny")
+        && d.get("enforced").and_then(Value::as_bool) == Some(true)
+        && matches!(rule, "mrh.path" | "mrh.command")
+        && d.get("verdict_available").and_then(Value::as_bool) != Some(false)
+        && d.get("adjudicator")
+            .and_then(Value::as_str)
+            .is_some_and(|a| !a.trim().is_empty());
+    if !is_deny {
+        return None;
+    }
+    let raw_target = d.get("target").and_then(Value::as_str)?.trim();
+    if !raw_target.starts_with('/') {
+        return None;
+    }
+    let subtree = raw_target.ends_with("/*");
+    let target = super::state::normalize_scope_path(raw_target);
+    let parent = std::path::Path::new(&target)
+        .parent()
+        .map(|p| super::state::normalize_scope_path(&p.to_string_lossy()));
+    // A home-root ask needs evidence that the root is the member's home, not merely an ancestor
+    // the caller named. An exact file ask is covered by its own deny; a parent ask is covered only
+    // when the deny was for the whole glob, since an exact parent grant cannot authorize a file.
+    if path != target && !(subtree && parent.as_deref() == Some(path)) {
+        return None;
+    }
+    let tool = d.get("tool_name").and_then(Value::as_str).unwrap_or("unknown");
+    let act = d.get("attempted").and_then(Value::as_str).filter(|act| {
+        !act.trim().is_empty()
+            && !act.trim_end().ends_with("…[truncated]")
+            && act_mentions_path_token(act, raw_target)
+    })?;
+    let latest = s
+        .chain_store
+        .find_latest_policy_decision_for_member(plugin_id, entry.chain_position, |candidate| {
+            candidate.event_data.get("target").and_then(Value::as_str).is_some_and(|candidate| {
+                super::state::normalize_scope_path(candidate.trim()) == target
+            })
+        })
+        .ok()
+        .flatten()?;
+    if latest.hash != hash {
+        return None;
+    }
+    // A policy deny retains a display act, not the gate's complete-act authorization digest.
+    // Keep that distinction explicit: session/standing rulings are available, ONCE is not.
+    let act_digest = String::new();
+    Some(crate::server::state::GateDenyOrigin {
+        rule: rule.to_string(),
+        tool: tool.to_string(),
+        act: act.to_string(),
+        act_digest,
+        request_key: scope_request_key(plugin_id, path),
+        host_session_id: d.get("host_session_id").and_then(Value::as_str).map(str::to_string),
+        subtree,
+        reissues: 0,
+        asker_basis,
+        escalated_from: Some(entry.hash),
+        member_reason: Some(reason.to_string()),
+    })
+}
+
 pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> ToolResult {
     use crate::server::gate_escalation::now_secs;
     use crate::server::state::{normalize_scope_path, ScopeRequest, ScopeRequestExt, SCOPE_REQUEST_TTL_SECS};
@@ -26144,6 +31373,7 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
     let reason = require_string(args, "reason")?;
 
     let path = normalize_scope_path(&raw_path);
+    let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
     // ONE FILE, stated as a rule rather than left to good manners. A member asking for `/` and
     // being granted it would be a scope grab wearing a request's clothes — and it would carry
     // the operator's genuine approval, which is worse than an ungoverned read because it looks
@@ -26234,30 +31464,98 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         }
     }
 
-    // An already-live grant answers the ask without a second act. Told plainly rather than
-    // silently deduplicated, so a member never wonders whether its request went nowhere.
-    if s.has_scope_grant(&plugin_id, &path) {
+    // An already-live grant answers the ask without a second act. Compare the REACH, not merely
+    // the root: an exact grant on this directory cannot answer a request for its whole subtree.
+    if scope_grant_covers_request(&s, &plugin_id, &path, recursive) {
         return Ok(json!({
             "status": "already_granted",
             "path": path,
-            "note": "you already hold a live grant for this exact path; no new request was filed",
+            "recursive": recursive,
+            "note": "you already hold a live grant for this reach; no new request was filed",
         }));
     }
 
-    // A STANDING REFUSAL covering the path (hestia#1417): the door is closed until the operator
-    // lifts it, so the ask is not filed and the member is told why, in the decider's words.
-    if let Some(r) = s.standing_scope.refusal_for(&plugin_id, &path) {
+    // A STANDING REFUSAL covering the asked root OR the requested subtree (hestia#1417): the
+    // door is closed until the operator lifts it. An exact root refusal must not be bypassed by
+    // spelling the same ask as a recursive one; a refusal below the root blocks overlap too.
+    let refusal = s.standing_scope.refusal_for(&plugin_id, &path).or_else(|| {
+        if recursive {
+            s.standing_scope.refusals.iter().find(|r| {
+                r.member == plugin_id
+                    && crate::server::standing_scope::covers_path(&path, true, &r.path)
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(r) = refusal {
         return Ok(json!({
             "status": "refused_standing",
             "path": path,
+            "recursive": recursive,
             "refused_by": r.refused_by,
             "refused_at": r.refused_at,
             "reason": r.reason,
+            "next": standing_refusal_next(&plugin_id, ""),
             "note": "a standing refusal covers this path: nothing was filed and nothing reaches \
                      the operator's queue. It stands until the operator lifts it; the reason is \
                      the one recorded when it was refused",
         }));
     }
+
+    let gate_origin = dispatcher_origin(
+        &s,
+        &plugin_id,
+        &path,
+        &reason,
+        optional_string(args, "origin"),
+        optional_string(args, "deny_witness"),
+        asker_basis,
+    );
+    // A single-file deny is not evidence for a recursive grant. Keep that widening member-filed
+    // for the operator, never peer-decided.
+    let recursive_ask_downgraded = recursive && gate_origin.as_ref().is_some_and(|origin| !origin.subtree);
+    let gate_origin = if recursive_ask_downgraded { None } else { gate_origin };
+    // ONE DENY BACKS ONE ASK. Without this, one witnessed deny could be presented again and
+    // again, each time opening a fresh peer-decidable request and waking every invited peer; and
+    // a deny a peer had already ruled on could be presented to a different peer for a second
+    // ruling. Still pending for this path: the member gets that request back and nothing new is
+    // filed. Already ruled, or already used for another path: this ask is member-filed, which the
+    // operator decides. Pending and refused requests restored by replay participate here;
+    // granted requests that replay deliberately drops, and rows outside its horizon, do not.
+    // The freshness bound in `dispatcher_origin` limits those cases.
+    let gate_origin = match gate_origin {
+        None => None,
+        Some(origin) => {
+            // Every request this deny already backs. More than one can exist (an expired one
+            // and a later one), so the open same-path request is looked for first.
+            let backed: Vec<(String, bool, u64)> = s.scope_requests.iter()
+                .filter(|(_, r)| r.plugin_id == plugin_id
+                    && r.ext.gate.as_ref().is_some_and(|g| g.escalated_from == origin.escalated_from))
+                .map(|(id, r)| (id.clone(), r.path == path && r.status(now) == "pending", r.expires_at))
+                .collect();
+            if let Some((id, _, expires_at)) = backed.iter().find(|(_, open_here, _)| *open_here) {
+                return Ok(json!({
+                    "request_id": id,
+                    "status": "pending",
+                    "already_open": true,
+                    "path": path,
+                    "origin": "dispatcher_after_deny",
+                    "expires_at": expires_at,
+                    "permits_read": false,
+                    "note": "this deny already backs an open request for this path; nothing \
+                             new was filed and no peer was invited again. Poll \
+                             hestia_scope_status for its answer",
+                }));
+            }
+            if backed.is_empty() { Some(origin) } else { None }
+        }
+    };
+    let invited = if gate_origin.is_some() {
+        scope_peer_pool(&s, &plugin_id)
+    } else {
+        Vec::new()
+    };
 
     // Derived, not random — same construction as the escalation store, so an id is reproducible
     // from the record that minted it. The request count is in the digest so a member re-asking
@@ -26286,44 +31584,92 @@ pub(crate) async fn tool_request_scope(state: &SharedState, args: &Value) -> Too
         decided_by: None,
         decided_at: None,
         decision_reason: None,
-        recursive: false,
+        recursive,
         revoked: None,
-        ext: ScopeRequestExt { asker_basis: Some(asker_basis), ..Default::default() },
+        ext: ScopeRequestExt {
+            gate: gate_origin.clone(),
+            asker_basis: Some(asker_basis),
+            invited_peers: invited.clone(),
+            ..Default::default()
+        },
     };
     s.scope_requests.insert(id.clone(), req);
 
-    let entry = s.append_chain(
-        "scope_requested",
-        json!({
-            "request_id": id,
-            "plugin_id": plugin_id,
-            "subject_instance_lct": s.member_lct(&plugin_id),
-            "role": role,
-            // Both spellings: what the member typed and what the daemon will compare. If those
-            // ever diverge in a way that surprises someone, the record shows where.
-            "path": path,
-            "path_as_asked": raw_path,
-            "reason": reason,
-            "expires_at": now + SCOPE_REQUEST_TTL_SECS,
-            "assurance": "A1 — the grant is recorded here and enforced by the plugin gate. \
-                          Tamper-EVIDENT, not tamper-proof.",
-        }),
-    )?;
+    let mut requested = json!({
+        "request_id": id,
+        "plugin_id": plugin_id,
+        "subject_instance_lct": s.member_lct(&plugin_id),
+        "role": role,
+        // Both spellings: what the member typed and what the daemon will compare. If those
+        // ever diverge in a way that surprises someone, the record shows where.
+        "path": path,
+        "path_as_asked": raw_path,
+        "recursive": recursive,
+        "reason": reason,
+        "origin": if gate_origin.is_some() { "dispatcher_after_deny" } else { "member_request" },
+        "invited_peers": invited,
+        "asker_basis": asker_basis,
+        "decided_by_default": if gate_origin.is_none() || invited.is_empty() {
+            "operator (member-filed or no admissible peer)"
+        } else {
+            "a NOT-SAME peer (the operator may override)"
+        },
+        "expires_at": now + SCOPE_REQUEST_TTL_SECS,
+        "assurance": "A1 — the grant is recorded here and enforced by the plugin gate. \
+                      Tamper-EVIDENT, not tamper-proof.",
+    });
+    if let Some(gate) = gate_origin.as_ref() {
+        let fields = requested.as_object_mut().unwrap();
+        fields.insert("deny_witness".into(), json!(gate.escalated_from.clone()));
+        fields.insert("rule".into(), json!(gate.rule.clone()));
+        fields.insert("tool_name".into(), json!(gate.tool.clone()));
+        fields.insert("act".into(), json!(gate.act.clone()));
+        fields.insert("act_digest".into(), json!(gate.act_digest.clone()));
+        fields.insert("request_key".into(), json!(gate.request_key.clone()));
+        fields.insert("subtree".into(), json!(gate.subtree));
+    }
+    let entry = s.append_chain("scope_requested", requested)?;
+
+    let pointer = format!("hestia://scope/{id}#peer-decide");
+    let mut invitations = Vec::new();
+    for peer in &invited {
+        match s.inbox_store.enqueue_member(peer, &plugin_id, &role, "review_request",
+                                           Some(pointer.as_str()), &entry.hash, None) {
+            Ok(qid) => invitations.push(json!({"peer": peer, "queued_id": qid})),
+            Err(e) => invitations.push(json!({"peer": peer, "queued_id": null,
+                                              "dispatch_error": e.to_string()})),
+        }
+    }
 
     Ok(json!({
         "request_id": id,
         "status": "pending",
         "path": path,
+        "recursive": recursive,
+        "origin": if gate_origin.is_some() { "dispatcher_after_deny" } else { "member_request" },
         "expires_at": now + SCOPE_REQUEST_TTL_SECS,
         "witnessEntryHash": entry.hash,
+        "invited_peers": invited,
+        "invitations": invitations,
         "permits_read": false,
         "on_timeout": "REFUSED — no answer within the window is a refusal, not a retry",
-        "next": "poll hestia_scope_status; a human decides this, out of band",
+        "next": if gate_origin.is_some() && !invited.is_empty() {
+            "poll hestia_scope_status; a NOT-SAME peer decides this, with operator override"
+        } else {
+            "poll hestia_scope_status; a human decides this, out of band"
+        },
         // Said here because this is exactly the moment a member is deciding which door to use,
         // and the two doors have been confused once already.
-        "note": "this asks for REACH. If you believe the deny itself was wrong, that is \
-                 hestia_appeal — a different question, separately witnessed, and an upheld \
-                 appeal still grants no reach",
+        "note": if recursive_ask_downgraded {
+            "a single-file deny cannot back a recursive peer decision, so this recursive ask is \
+             operator-only. Ask again with recursive=false to let a peer review the exact path \
+             using the same deny. This asks for REACH; if you believe the deny itself was wrong, \
+             use hestia_appeal instead"
+        } else {
+            "this asks for REACH. If you believe the deny itself was wrong, that is \
+             hestia_appeal — a different question, separately witnessed, and an upheld \
+             appeal still grants no reach"
+        },
     }))
 }
 
@@ -26347,6 +31693,72 @@ fn with_modes(mut row: Value, modes: crate::server::grant_modes::Modes) -> Value
 /// machine's count stays at zero: that is when every caller (the gate's snapshot fetch above all) sends
 /// its session. Served in every response as `unbound_reads_since_start`, a bare number.
 static UNBOUND_SCOPE_STATUS_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most floor entries one status read will stat. The rest are reported as `unchecked`.
+const FLOOR_RESOLUTION_MAX: usize = 256;
+/// How long one status read waits for the filesystem pass. `hestia_scope_status` is what every
+/// gate fetches before it rules, so a floor path on a dead network mount must cost it this much
+/// and no more.
+const FLOOR_RESOLUTION_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+/// One pass at a time. A `stat` that never returns keeps its blocking thread; without this, each
+/// later status read would park another one behind it. The pass owns the permit, so a pass that
+/// outlives its caller still holds the slot.
+fn floor_resolution_slot() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone()
+}
+
+/// Why one floor path does not resolve, or `None` when it does. Runs on a blocking thread.
+fn floor_path_defect(path: &str) -> Option<Value> {
+    let e = std::fs::metadata(path).err()?;
+    // `metadata` follows links. A link that is itself present but points nowhere is a different
+    // repair (fix the link) from a path that was never there (fix the floor entry).
+    let kind = if e.kind() == std::io::ErrorKind::NotFound {
+        if std::fs::symlink_metadata(path).is_ok() { "dangling_link" } else { "missing" }
+    } else {
+        "unreadable"
+    };
+    Some(json!({ "path": path, "kind": kind, "error": e.to_string() }))
+}
+
+/// #940: which society-floor paths fail to resolve. EVIDENCE about the paths, never a filter on
+/// them. Bounded three ways (NOVA's hold on #1659): at most [`FLOOR_RESOLUTION_MAX`] entries, at
+/// most [`FLOOR_RESOLUTION_BUDGET`] of waiting, and one pass in flight ([`floor_resolution_slot`]). A pass that did not finish
+/// reports `count: null` -- "not established" must not read as "nothing unresolvable".
+async fn floor_resolution_report(paths: Vec<String>) -> Value {
+    floor_resolution_report_with(paths, FLOOR_RESOLUTION_BUDGET, floor_resolution_slot(), floor_path_defect).await
+}
+
+async fn floor_resolution_report_with(
+    paths: Vec<String>,
+    budget: std::time::Duration,
+    slot: std::sync::Arc<tokio::sync::Semaphore>,
+    defect: fn(&str) -> Option<Value>,
+) -> Value {
+    let total = paths.len();
+    let checked = total.min(FLOOR_RESOLUTION_MAX);
+    // The budget covers the wait for the slot AND the pass: behind a stuck pass, a read waits
+    // the budget once and answers "not established".
+    let pass = async move {
+        let permit = slot.acquire_owned().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            paths.iter().take(FLOOR_RESOLUTION_MAX).filter_map(|p| defect(p)).collect::<Vec<Value>>()
+        }).await.ok()
+    };
+    match tokio::time::timeout(budget, pass).await {
+        Ok(Some(rows)) => json!({
+            "status": if checked < total { "truncated" } else { "complete" },
+            "count": rows.len(), "entries": rows,
+            "checked": checked, "unchecked": total - checked,
+        }),
+        other => json!({
+            "status": if other.is_err() { "timed_out" } else { "failed" },
+            "count": Value::Null, "entries": [],
+            "checked": 0, "unchecked": total,
+        }),
+    }
+}
 
 async fn tool_scope_status(state: &SharedState, args: &Value) -> ToolResult {
     tool_scope_status_with_counter(state, args, &UNBOUND_SCOPE_STATUS_READS).await
@@ -26435,6 +31847,9 @@ async fn tool_scope_status_with_counter(
                 "decided_by": r.decided_by,
                 "decided_at": r.decided_at,
                 "decision_reason": r.decision_reason,
+                "withdrawn_at": r.ext.withdrawn.as_ref().map(|w| w.at),
+                "withdrawn_by": r.ext.withdrawn.as_ref().map(|w| w.by.clone()),
+                "withdrawal_reason": r.ext.withdrawn.as_ref().map(|w| w.reason.clone()),
                 // A revoked live grant says so, with who and why, so the member learns its
                 // reach narrowed and the reason in the same read (a bare "revoked" is a
                 // refusal with no way forward).
@@ -26507,9 +31922,15 @@ async fn tool_scope_status_with_counter(
         "added_by": f.added_by,
         "reason": f.reason,
     });
+    // #940: delivery and digest say the floor arrived intact, not that it points anywhere.
+    // Report resolution failures without changing the additive grant set or its digest.
+    let floor_resolution = floor_resolution_report(
+        s.standing_scope.floor.iter().map(|f| f.path.clone()).collect(),
+    ).await;
 
     Ok(json!({
         "plugin_id": plugin_id,
+        "supports": ["request_origin"],
         // #1450 phase 0: true when the session sent resolves to `plugin_id`; false for a read served on the
         // asserted name alone (no session, or one that no longer resolves). Step C refuses those.
         "caller_bound": caller_bound,
@@ -26595,6 +32016,10 @@ async fn tool_scope_status_with_counter(
             "added_by": f.added_by,
             "reason": f.reason,
         })).collect::<Vec<_>>(),
+        // Resolution is EVIDENCE ABOUT THE PATHS, never a filter on them (#940). An empty
+        // `society_floor` and a floor whose entries all fail to resolve must not look alike.
+        // `status` says whether the pass finished: `count` is null, never 0, when it did not.
+        "society_floor_unresolvable": floor_resolution,
         // Canonical over the path set, not presentation order or provenance. Combined with
         // `generation`, this lets two members prove they received the same society baseline
         // without learning anything about one another's personal expansions.
@@ -26672,13 +32097,38 @@ fn valid_act_digest(args: &Value) -> Option<String> {
 ///   * a request still PENDING for (member, path) answers `pending` with ITS id — a re-issue
 ///     never mints a second ask (legion-being, #956: nine ids for three paths);
 ///   * a REFUSED request inside its window answers `refused` — re-issuing does not reopen it;
-///   * otherwise a request is OPENED, carrying the act, the rule, the tool and the session,
-///     and the operator rules it once / for the session / standing, at the breadth they choose.
+///   * otherwise NOTHING IS OPENED (dp, 2026-11-05, reversing the 10-05 auto-open: "don't do
+///     gate-generated scope requests to the operator. instead, deny with option to escalate. if
+///     the agent really needs it, they can escalate as a deliberate act. 'opened by the gate on
+///     a refused bash' is noise."). The refusal is RECORDED (`GateRefusal`: in no queue, shown
+///     to nobody) and answered `not_asked` with a `refusal_id`. The member may then escalate it
+///     DELIBERATELY with `hestia_scope_escalate` (CLI: `hestia scope escalate`), giving its own
+///     reason; only that opens a request, carrying the gate's act, rule, tool and digest, and a
+///     peer or the operator rules it once / for the session / standing, as before.
+///
+///     Why the reversal: every refusal became an ask nobody made. Test text that merely
+///     mentioned a system path, or one exploratory `find`, reached the operator's queue as
+///     "<member> wants <path>", read as intent, and to a new user looks like an agent probing.
+///     The asker side suffered too: cbp-being treated requests it never chose as open loops
+///     and pinged the operator about them every five minutes (2026-11-05).
 ///
 /// WHAT IT CANNOT DO, by construction (`no_mcp_tool_can_decide_a_scope_request` and the
 /// behavioural tests below): it never sets `granted`, never touches the standing store, and
 /// spends only a one-time approval an operator made for this member and this act.
 pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolResult {
+    scope_claim_inner(state, args, None).await
+}
+
+/// A member's deliberate escalation of a recorded refusal: its own reason, and the act exactly
+/// as the gate recorded it (already capped and masked, so it is not re-cut).
+struct ScopeEscalation {
+    refusal_id: String,
+    reason: String,
+    act: String,
+}
+
+async fn scope_claim_inner(state: &SharedState, args: &Value,
+                           escalation: Option<ScopeEscalation>) -> ToolResult {
     use crate::server::gate_escalation::now_secs;
     use crate::server::state::{
         normalize_scope_path, GateDenyOrigin, ScopeRequest, ScopeRequestExt,
@@ -26713,12 +32163,17 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
     // made a cut act indistinguishable from a complete one — the shape #648's scope-path
     // instance was refused over), then re-masked on receipt — the layer-2 parity
     // `policy_decision.attempted` already has (see `redact_secrets`).
-    let act_raw = optional_string(args, "act").unwrap_or_default();
-    let act = redact_secrets(&if act_raw.chars().count() > SCOPE_ACT_MAX {
-        act_raw.chars().take(SCOPE_ACT_MAX).collect::<String>() + "…[truncated]"
-    } else {
-        act_raw
-    });
+    let act = match &escalation {
+        Some(e) => e.act.clone(),
+        None => {
+            let act_raw = optional_string(args, "act").unwrap_or_default();
+            redact_secrets(&if act_raw.chars().count() > SCOPE_ACT_MAX {
+                act_raw.chars().take(SCOPE_ACT_MAX).collect::<String>() + "…[truncated]"
+            } else {
+                act_raw
+            })
+        }
+    };
     let spend = args.get("spend").and_then(Value::as_bool).unwrap_or(true);
     let role = optional_string(args, "role").unwrap_or_default();
     let host_session_id = optional_string(args, "host_session_id");
@@ -26881,11 +32336,14 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
     // refusal lasted one window and the next act minted a fresh request and a fresh card.
     if unpriceable.is_none() {
         if let Some(r) = s.standing_scope.refusal_for(&plugin_id, &path) {
+            let next = standing_refusal_next(&plugin_id, &tool);
             return Ok(json!({
                 "verdict": "refused", "permits": false, "path": path, "request_key": key,
                 "standing": true, "refused_by": r.refused_by, "refused_at": r.refused_at,
+                "reason": r.reason,
+                "next": next,
                 "detail": format!("refused, standing (by {}): {}. Re-issuing opens no request; \
-                                   only the operator can lift this",
+                                   only the operator can lift this. For this act: {next}",
                                   r.refused_by, if r.reason.is_empty() { "no reason given" } else { &r.reason }),
             }));
         }
@@ -26907,7 +32365,21 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
         }));
     }
 
-    // (5) THE CAP.
+    // (5) NOT ASKED. Without a deliberate escalation the refusal is recorded and nothing opens.
+    let Some(escalation) = escalation else {
+        return Ok(record_gate_refusal(&mut s, now, GateRefusalDraft {
+            plugin_id: &plugin_id, role: &role, raw_path: trimmed, path: &path,
+            origin: GateDenyOrigin {
+                rule: rule.clone(), tool: tool.clone(), act: act.clone(),
+                act_digest: act_digest.clone(), request_key: key.clone(),
+                host_session_id: host_session_id.clone(), subtree, reissues: 0, asker_basis,
+                escalated_from: None, member_reason: None,
+            },
+            once_only: unpriceable.is_some(),
+        }));
+    };
+
+    // (5b) THE CAP — on deliberate escalations now, which should never reach it.
     let open_by_gate = s
         .scope_requests
         .values()
@@ -26934,10 +32406,11 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
         let hex: String = h.finalize()[..6].iter().map(|b| format!("{b:02x}")).collect();
         format!("scope-{hex}")
     };
-    // The record's `reason` says what happened, in the gate's voice — never presented as the
-    // member's rationale, because the member did not choose to ask.
+    // The record's `reason` leads with the MEMBER's own words (it chose to ask), then the gate's
+    // account of the refused act, so the decider has both.
     let reason = format!(
-        "opened by the gate on a refused {} ({rule}){}; act: {act}",
+        "{}. Escalated by the member from a refused {} ({rule}){}; act: {act}",
+        escalation.reason,
         if tool.is_empty() { "act" } else { tool.as_str() },
         if subtree {
             " — a glob over this directory: only a recursive grant covers it"
@@ -26959,6 +32432,8 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
         subtree,
         reissues: 0,
         asker_basis,
+        escalated_from: Some(escalation.refusal_id.clone()),
+        member_reason: Some(escalation.reason.clone()),
     };
     // WHO DECIDES (dp, 2026-10-05: "scope escalations should go to peers not to me"): the
     // NOT-SAME peers, invited exactly as gate escalations invite them. An asserted asker cannot
@@ -26985,6 +32460,8 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
             "reason": reason,
             "expires_at": expires_at,
             "origin": "gate_deny",
+            "escalated_from": escalation.refusal_id,
+            "member_reason": escalation.reason,
             "rule": rule,
             "tool_name": tool,
             "act": act,
@@ -26992,8 +32469,9 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
             "request_key": key,
             "host_session_id": host_session_id,
             "subtree": subtree,
-            "assurance": "A1 — opened by the plugin gate on a refusal; the member asked nothing. \
-                          Tamper-EVIDENT, not tamper-proof.",
+            "assurance": "A1 — opened by the member's deliberate escalation of a gate refusal; the \
+                          act is the gate's record, the reason is the member's. Tamper-EVIDENT, \
+                          not tamper-proof.",
         }),
     )?;
     s.scope_requests.insert(
@@ -27031,9 +32509,11 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
                                               "dispatch_error": e.to_string()})),
         }
     }
+    s.gate_refusals.remove(&escalation.refusal_id);
     Ok(json!({
         "verdict": "opened",
         "permits": false,
+        "escalated_from": escalation.refusal_id,
         "request_id": id,
         "path": path,
         "subtree": subtree,
@@ -27045,12 +32525,176 @@ pub(crate) async fn tool_scope_claim(state: &SharedState, args: &Value) -> ToolR
         "on_timeout": "REFUSED — no answer within the window is a refusal, not a retry",
         "how_to_decide": scope_how_to_decide(&id, invited.is_empty(), unpriceable.is_some()),
         "detail": if invited.is_empty() {
-            "refused; a scope request was opened — no NOT-SAME peer can clear it (the asker is \
+            "escalated; a scope request was opened — no NOT-SAME peer can clear it (the asker is \
              unproven or no admissible peer exists), so the operator decides"
         } else {
-            "refused; a scope request was opened and NOT-SAME peers were invited to decide it"
+            "escalated; a scope request was opened and NOT-SAME peers were invited to decide it"
         },
     }))
+}
+
+/// What the gate knew about one refusal, before it is recorded.
+struct GateRefusalDraft<'a> {
+    plugin_id: &'a str,
+    role: &'a str,
+    raw_path: &'a str,
+    path: &'a str,
+    origin: crate::server::state::GateDenyOrigin,
+    once_only: bool,
+}
+
+/// The id a refusal is escalated by: derived from member, path and act, so re-issuing the same
+/// refused act finds the same id rather than minting another.
+fn gate_refusal_id(plugin_id: &str, path: &str, act_digest: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("hestia:gate-refusal\u{1f}{plugin_id}\u{1f}{path}\u{1f}{act_digest}").as_bytes());
+    let hex: String = h.finalize()[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("refusal-{hex}")
+}
+
+/// Record a refusal (no chain row: the policy decision is already witnessed, and this is the
+/// deny's memory, not an act) and answer `not_asked` with the way forward.
+fn record_gate_refusal(s: &mut super::state::ServerState, now: u64, d: GateRefusalDraft) -> Value {
+    use crate::server::state::{GateRefusal, GATE_REFUSAL_MAX, GATE_REFUSAL_TTL_SECS};
+    let id = gate_refusal_id(d.plugin_id, d.path, &d.origin.act_digest);
+    s.gate_refusals.retain(|_, r| r.expires_at > now);
+    if !s.gate_refusals.contains_key(&id) && s.gate_refusals.len() >= GATE_REFUSAL_MAX {
+        if let Some(oldest) = s.gate_refusals.values().min_by_key(|r| r.refused_at).map(|r| r.id.clone()) {
+            s.gate_refusals.remove(&oldest);
+        }
+    }
+    let expires_at = now + GATE_REFUSAL_TTL_SECS;
+    let reissues = s.gate_refusals.get(&id).map(|r| r.origin.reissues.saturating_add(1)).unwrap_or(0);
+    let mut origin = d.origin;
+    origin.reissues = reissues;
+    let key = origin.request_key.clone();
+    s.gate_refusals.insert(id.clone(), GateRefusal {
+        id: id.clone(), plugin_id: d.plugin_id.to_string(), role: d.role.to_string(),
+        raw_path: d.raw_path.to_string(), path: d.path.to_string(), origin,
+        refused_at: now, expires_at,
+    });
+    let cli = format!("hestia scope escalate {id} --as {} --reason '<what you are doing, and why \
+                       it needs this path>'", d.plugin_id);
+    json!({
+        "verdict": "not_asked",
+        "permits": false,
+        "refusal_id": id,
+        "path": d.path,
+        "request_key": key,
+        "expires_at": expires_at,
+        "once_only": d.once_only,
+        "escalate": {
+            "tool": "hestia_scope_escalate",
+            "args": {"refusal_id": id, "reason": "<what you are doing, and why it needs this path>"},
+            "cli": cli,
+        },
+        "detail": format!(
+            "refused; nothing was sent to the operator or to any peer. If the work does not need \
+             this path, nothing more is owed. If it does, escalate as a deliberate act: {cli} \
+             (or hestia_scope_escalate with refusal_id {id}). The refusal stays escalatable for \
+             {} h; re-issuing the act keeps the same id.", GATE_REFUSAL_TTL_SECS / 3600),
+    })
+}
+
+/// `hestia_scope_escalate` — a member turns ONE recorded gate refusal into a scope request, as a
+/// deliberate act with its own reason (dp, 2026-11-05). The request carries the gate's record of
+/// the act (so a one-time approval still binds to exactly that act) and the member's reason, and
+/// is decided exactly as a gate-opened request was: by a NOT-SAME peer, the operator overriding.
+/// Only the member the gate refused may escalate its refusal.
+pub(crate) async fn tool_scope_escalate(state: &SharedState, args: &Value) -> ToolResult {
+    use crate::server::gate_escalation::now_secs;
+    let asserted = require_string(args, "plugin_id")?;
+    let refusal_id = require_string(args, "refusal_id")?;
+    {
+        let s = state.lock().await;
+        if !s.gate_refusals.contains_key(&refusal_id) && s.governance_refusals.contains_key(&refusal_id) {
+            drop(s);
+            // A governance-write refusal: the member copied the other command. Other door.
+            return Box::pin(tool_gate_escalation_escalate(state, args)).await;
+        }
+    }
+    let reason = require_string(args, "reason")?.trim().to_string();
+    if reason.len() < 12 {
+        return Ok(hestia_error_envelope(
+            "hestia.scope_escalate_reason_thin",
+            "the reason is too thin to decide on. Say what you are doing and why this path is \
+             needed for it; the decider has only this sentence and the refused act. Nothing was \
+             opened",
+            None,
+        ));
+    }
+    let session_id_arg = optional_session_id(args);
+    let refusal = {
+        let s = state.lock().await;
+        if let Some(who) = resolve_attributed_caller(&s, session_id_arg.as_deref()) {
+            if who.plugin_id != asserted {
+                return Ok(hestia_error_envelope(
+                    "hestia.scope_claim_asker_mismatch",
+                    "the session you presented belongs to a different member than the plugin_id \
+                     you asserted; nothing was opened",
+                    Some(json!({ "asserted": asserted, "session_member": who.plugin_id })),
+                ));
+            }
+        }
+        match s.gate_refusals.get(&refusal_id) {
+            Some(r) if r.expires_at > now_secs() => r.clone(),
+            _ => {
+                return Ok(hestia_error_envelope(
+                    "hestia.scope_refusal_unknown",
+                    "no live refusal has this id (it lapsed, the daemon restarted, or it was \
+                     already escalated). Re-issue the act: its deny names a fresh refusal id. \
+                     Nothing was opened",
+                    Some(json!({ "refusal_id": refusal_id })),
+                ));
+            }
+        }
+    };
+    if refusal.plugin_id != asserted {
+        return Ok(hestia_error_envelope(
+            "hestia.scope_escalate_not_yours",
+            "a refusal is escalated only by the member the gate refused; nothing was opened",
+            Some(json!({ "refusal_id": refusal_id })),
+        ));
+    }
+    let o = &refusal.origin;
+    let mut inner = json!({
+        "plugin_id": refusal.plugin_id,
+        "role": refusal.role,
+        "path": refusal.raw_path,
+        "rule": o.rule,
+        "tool_name": o.tool,
+        "act_digest": o.act_digest,
+        "spend": false,
+    });
+    if let Some(h) = &o.host_session_id {
+        inner["host_session_id"] = json!(h);
+    }
+    if let Some(sid) = &session_id_arg {
+        inner["session_id"] = json!(sid);
+    }
+    scope_claim_inner(state, &inner, Some(ScopeEscalation {
+        refusal_id: refusal.id.clone(), reason, act: o.act.clone(),
+    })).await
+}
+
+/// TEST SEAM: the flow a member takes now — the gate's claim, then (if it was only recorded) a
+/// deliberate escalation of that refusal. Tests of what happens AFTER a request exists use this.
+#[cfg(test)]
+pub(crate) async fn claim_and_escalate(state: &SharedState, args: &Value) -> ToolResult {
+    let first = tool_scope_claim(state, args).await?;
+    if first["verdict"] != json!("not_asked") {
+        return Ok(first);
+    }
+    let mut e = json!({
+        "plugin_id": args["plugin_id"],
+        "refusal_id": first["refusal_id"],
+        "reason": "test: the member escalates this refusal deliberately",
+    });
+    if let Some(sid) = args.get("session_id") {
+        e["session_id"] = sid.clone();
+    }
+    tool_scope_escalate(state, &e).await
 }
 
 /// The recipe a gate-opened scope request names. Peers first (dp, 2026-10-05); the operator is
@@ -27118,13 +32762,133 @@ fn scope_peer_pool(s: &super::state::ServerState, asker: &str) -> Vec<String> {
         .collect()
 }
 
+/// `hestia_scope_withdraw` — the asker abandons its own still-pending request (#1297).
+/// This is deliberately NOT a decision on the requested reach: it can only narrow. A live
+/// session proves who is asking; nobody may withdraw another member's ask, and nothing may be
+/// withdrawn after a ruling. The terminal `scope_withdrawn` witness is part of the mutation:
+/// if it cannot be appended, the prior pending row is restored.
+pub(crate) async fn tool_scope_withdraw(state: &SharedState, args: &Value) -> ToolResult {
+    reject_unknown_keys(args, SCOPE_WITHDRAW_ACCEPTED_KEYS, "hestia_scope_withdraw")?;
+    let request_id = require_string(args, "request_id")?;
+    let reason = require_string(args, "reason")?.trim().to_string();
+    if reason.len() < 8 {
+        return Err(anyhow::anyhow!("reason is too thin — say why this request is no longer needed"));
+    }
+    let session_id_arg = optional_session_id(args);
+    let mut s = state.lock().await;
+    // A request may expire while queued for state; expiry is checked at the mutation boundary.
+    let now = crate::server::gate_escalation::now_secs();
+    let Some(who) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
+        return Err(anyhow::anyhow!(
+            "withdrawing a scope request requires the asker's live session_id from hestia_connect"
+        ));
+    };
+    let Some(req) = s.scope_requests.get(&request_id) else {
+        return Ok(hestia_error_envelope(
+            "hestia.scope_request_unknown",
+            "no such scope request (memory-only: it may have expired or the daemon restarted)",
+            Some(json!({"request_id": request_id})),
+        ));
+    };
+    if req.plugin_id != who.plugin_id {
+        return Ok(hestia_error_envelope(
+            "hestia.scope_withdraw_not_yours",
+            "only the asker may withdraw this scope request; nothing was changed",
+            Some(json!({"request_id": request_id, "asker": req.plugin_id})),
+        ));
+    }
+    if req.ext.withdrawn.is_some() {
+        return Ok(json!({
+            "ok": true,
+            "request_id": req.id,
+            "status": "withdrawn",
+            "granted": false,
+            "already_withdrawn": true,
+            "decided_by": req.decided_by,
+            "decision_reason": req.decision_reason,
+            "withdrawn_at": req.ext.withdrawn.as_ref().map(|w| w.at),
+            "note": "already withdrawn; no second witness was appended",
+        }));
+    }
+    let status = req.status(now);
+    if status != "pending" {
+        return Ok(hestia_error_envelope(
+            "hestia.scope_withdraw_not_pending",
+            "only a still-pending request can be withdrawn; nothing was changed",
+            Some(json!({"request_id": request_id, "status": status})),
+        ));
+    }
+
+    let prior = req.clone();
+    let plugin_id = req.plugin_id.clone();
+    let path = req.path.clone();
+    let requested_because = req.reason.clone();
+    let expires_at = req.expires_at;
+    let decided_by = format!("asker:{}", who.plugin_id);
+    if let Some(req) = s.scope_requests.get_mut(&request_id) {
+        req.granted = Some(false);
+        req.decided_by = Some(decided_by.clone());
+        req.decided_at = Some(now);
+        req.decision_reason = Some(reason.clone());
+        req.ext.withdrawn = Some(crate::server::state::ScopeRevocation {
+            at: now,
+            by: who.plugin_id.clone(),
+            reason: reason.clone(),
+        });
+    }
+    let entry = match s.append_chain(
+        "scope_withdrawn",
+        json!({
+            "request_id": request_id,
+            "plugin_id": plugin_id,
+            "subject_instance_lct": s.member_lct(&plugin_id),
+            "path": path,
+            "requested_because": requested_because,
+            "decision_reason": reason,
+            "granted_by": decided_by,
+            "withdrawn_by": who.plugin_id,
+            "withdrawn_at": now,
+            "via": "asker_withdrawal",
+            "expires_at": expires_at,
+            "origin": if prior.ext.gate.is_some() { "gate_deny" } else { "member_request" },
+            "assurance": "the proven asker abandoned a pending ask; this only narrows scope",
+        }),
+    ) {
+        Ok(entry) => entry,
+        Err(e) => {
+            if let Some(req) = s.scope_requests.get_mut(&request_id) {
+                *req = prior;
+            }
+            return Err(anyhow::anyhow!(
+                "withdrawal NOT applied — its witness append failed ({e}); the request is still pending"
+            ));
+        }
+    };
+    let pointer = format!("hestia://scope/{request_id}#withdrawn");
+    let disposition_notice_id = ensure_disposition(&s, &plugin_id, &pointer, &entry.hash);
+    Ok(json!({
+        "ok": true,
+        "request_id": request_id,
+        "status": "withdrawn",
+        "granted": false,
+        "decided_by": decided_by,
+        "withdrawn_by": who.plugin_id,
+        "withdrawn_at": now,
+        "decision_reason": reason,
+        "path": path,
+        "expires_at": expires_at,
+        "witnessEntryHash": entry.hash,
+        "disposition_notice_id": disposition_notice_id,
+    }))
+}
+
 /// `hestia_scope_peer_decide` — a NOT-SAME PEER rules another member's GATE-OPENED scope request
 /// (dp, 2026-10-05: "scope escalations should go to peers not to me").
 ///
-/// The same choices the operator has — this act once, for the session, or standing; exact, or
-/// recursive at a directory above the asked path (never the root) — through the SAME decision
-/// function (`http::scope_decide_as`), so the rules cannot drift. What a peer needs that the
-/// operator does not:
+/// The same durations the operator has — this act once, for the session, or standing — through
+/// the SAME decision function (`http::scope_decide_as`), so the rules cannot drift. A peer grant
+/// stays at the asked path and is recursive only when the witnessed deny covered a subtree;
+/// choosing an ancestor is operator-only. What a peer needs that the operator does not:
 ///   * a live session (the arbiter is resolved, never asserted);
 ///   * NOT-SAME by `arbiter::eligibility_for`: never the asker (in EITHER direction — dp: "the
 ///     asker can never decide its own request"), never an asserted asker's request (clause 0),
@@ -27140,7 +32904,7 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
         return Err(anyhow::anyhow!("reason is too thin — the asker reads it"));
     }
     let session_id_arg = optional_session_id(args);
-    let (arbiter, asker, basis, req_subtree) = {
+    let (arbiter, asker, basis, req_subtree, req_path, gate_subtree) = {
         let s = state.lock().await;
         let Some(arb) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
             return Err(anyhow::anyhow!(
@@ -27200,8 +32964,16 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
             "origin": if req.ext.gate.is_some() { "gate_deny" } else { "member_request" },
             "eligibility": "arbiter::eligibility_for (NOT-SAME)",
         });
-        let req_subtree = req.ext.gate.as_ref().is_some_and(|g| g.subtree);
-        (arb.plugin_id, req.plugin_id.clone(), basis, req_subtree)
+        let gate_subtree = req.ext.gate.as_ref().is_some_and(|g| g.subtree);
+        let req_subtree = gate_subtree || req.recursive;
+        (
+            arb.plugin_id,
+            req.plugin_id.clone(),
+            basis,
+            req_subtree,
+            req.path.clone(),
+            gate_subtree,
+        )
     };
     let mut body = json!({ "request_id": request_id, "reason": reason });
     match decision.as_str() {
@@ -27209,8 +32981,8 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
             body["granted"] = json!(false);
             // A peer may make a refusal STANDING (hestia#1417): it widens nothing. Lifting
             // one stays the operator's. Its REACH is the request's, never the peer's (Nova on
-            // #1418): a peer refuses the ask presented, exact unless the gate-opened act was
-            // itself a subtree glob, and cannot invent a broader durable prohibition.
+            // #1418): a peer refuses the ask presented, exact unless the request itself asked
+            // for subtree reach, and cannot invent a broader durable prohibition.
             if args.get("standing").and_then(Value::as_bool).unwrap_or(false) {
                 body["standing"] = json!(true);
                 body["recursive"] = json!(req_subtree);
@@ -27218,15 +32990,36 @@ pub(crate) async fn tool_scope_peer_decide(state: &SharedState, args: &Value) ->
         }
         "once" => { body["granted"] = json!(true); body["once"] = json!(true); }
         "session" | "standing" => {
+            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let grant_path = optional_string(args, "grant_path")
+                .map(|p| crate::server::state::normalize_scope_path(&p))
+                .filter(|p| !p.is_empty());
+            if (recursive && !gate_subtree)
+                || grant_path.as_deref().is_some_and(|gp| gp != req_path.as_str())
+            {
+                return Ok(hestia_error_envelope(
+                    "hestia.scope_peer_decide_widens",
+                    "a peer grant must stay at the asked path, and recursive reach requires \
+                     the witnessed deny itself to cover a subtree; leave any broader reach to \
+                     the operator",
+                    Some(json!({
+                        "request_id": request_id.as_str(),
+                        "asker": asker.as_str(),
+                        "path": req_path.as_str(),
+                        "next": "grant at the asked path with the reach the witnessed deny \
+                                 supports, or leave the widening to the operator",
+                    })),
+                ));
+            }
             body["granted"] = json!(true);
             body["standing"] = json!(decision == "standing");
-            body["recursive"] = json!(args.get("recursive").and_then(Value::as_bool).unwrap_or(false));
+            body["recursive"] = json!(recursive);
             // What the grant lets the asker DO (#1345); absent = all four. Validated by the
             // decide path itself, so a peer and the operator are held to one rule.
             if let Some(m) = args.get("modes").filter(|v| !v.is_null()) {
                 body["modes"] = m.clone();
             }
-            if let Some(gp) = optional_string(args, "grant_path") {
+            if let Some(gp) = grant_path {
                 body["grant_path"] = json!(gp);
             }
         }
@@ -27283,7 +33076,7 @@ pub(crate) async fn tool_scope_request_view(state: &SharedState, args: &Value) -
     };
     let Some(req) = s.scope_requests.get(&request_id) else {
         return Ok(hestia_error_envelope("hestia.scope_request_unknown",
-            "no such scope request (memory-only: it may have expired or the daemon restarted, \
+            "no such scope request (unknown, expired, or outside the replay window; \
              #908 / #1233)", Some(json!({ "request_id": request_id }))));
     };
     if viewer.plugin_id == req.plugin_id || s.same_entity(&viewer.plugin_id, &req.plugin_id) {
@@ -27323,7 +33116,7 @@ pub(crate) async fn tool_scope_request_view(state: &SharedState, args: &Value) -
     }
     let gate = req.ext.gate.as_ref();
     // Eligibility is WHO may rule; whether anything is left to rule is the request's status.
-    // A decided, lapsed, spent or revoked request is served (the reader may want to know what
+    // A decided, lapsed, spent, withdrawn or revoked request is served (the reader may want to know what
     // happened) but offers no decision (Nova and the second review on #1470).
     let status = req.status(now);
     let decidable = status == "pending";
@@ -27333,6 +33126,7 @@ pub(crate) async fn tool_scope_request_view(state: &SharedState, args: &Value) -
         "asker_basis": asker_basis,
         "path": req.path,
         "reason": req.reason,
+        "recursive": req.recursive,
         "origin": if gate.is_some() { "gate_deny" } else { "member_request" },
         "act": gate.map(|g| g.act.clone()),
         "rule": gate.map(|g| g.rule.clone()),
@@ -27346,6 +33140,9 @@ pub(crate) async fn tool_scope_request_view(state: &SharedState, args: &Value) -
         "decided_by": req.decided_by,
         "decided_at": req.decided_at,
         "decision_reason": req.decision_reason,
+        "withdrawn_at": req.ext.withdrawn.as_ref().map(|w| w.at),
+        "withdrawn_by": req.ext.withdrawn.as_ref().map(|w| w.by.clone()),
+        "withdrawal_reason": req.ext.withdrawn.as_ref().map(|w| w.reason.clone()),
         "invited": req.ext.invited_peers.contains(&viewer.plugin_id),
         "eligible_directions": may_decide,
         "may_decide": if decidable { may_decide } else { Vec::new() },
@@ -27719,21 +33516,75 @@ async fn tool_gate_escalation_poll(state: &SharedState, args: &Value) -> ToolRes
     // inside it while a member working asynchronously watched grants die unspent. Reading
     // your own decision is how you learn it landed, so that is where the clock should start.
     //
-    // The READ stays open to anyone — poll has never required a session and a status query is
-    // not an act. What requires proof is MOVING THE CLOCK: an asserted plugin_id here would
-    // let any caller extend (or, by racing, fix) another member's deadline. Unproven callers
-    // get exactly the answer they got before; nothing regresses for them.
+    // The status READ stays open to anyone — poll has never required a session and a status
+    // query is not an act. What requires proof is MOVING THE CLOCK: an asserted plugin_id here
+    // would let any caller extend (or, by racing, fix) another member's deadline. Recovered
+    // rationale and factors also require the original asking session: knowing an escalation id
+    // is not evidence that a caller may read another member's review details.
     let observed = match resolve_attributed_caller(&s, session_id_arg.as_deref()) {
         Some(c) => s.gate_escalations.mark_observed(&id, &c.plugin_id, now),
         None => false,
     };
 
-    let status = s.gate_escalations.status_of(&id, now);
+    let live_status = s.gate_escalations.status_of(&id, now);
     let esc = s.gate_escalations.get(&id);
+    let chain_answer = if esc.is_none() {
+        Some(resolve_escalation_pointer_for_session(&s, &id, session_id_arg.as_deref()))
+    } else {
+        None
+    };
+    let history_lookup = match chain_answer.as_ref() {
+        None => "not_queried",
+        Some(answer) if answer["_hestia_error"]["code"] == "hestia.escalation_history_invalid" => {
+            "invalid"
+        }
+        Some(answer) if answer["source"] == "witness_chain" && answer["terminal"] == true => {
+            "terminal"
+        }
+        Some(answer) if answer["source"] == "witness_chain" => "opened",
+        Some(answer) if answer["_hestia_error"]["code"] == "hestia.escalation_pointer_not_found" => {
+            "not_found"
+        }
+        Some(_) => "error",
+    };
+    let historical = chain_answer.filter(|answer| answer["source"] == "witness_chain");
+    let historical_details_proven = historical
+        .as_ref()
+        .is_some_and(|answer| answer["asking_session_proven"] == true);
+    let historical_field = |key: &str| {
+        historical
+            .as_ref()
+            .and_then(|h| {
+                h["settled_entry"]["eventData"]
+                    .get(key)
+                    .or_else(|| h.get(key))
+            })
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let reply_status = historical
+        .as_ref()
+        .map(|h| h["status"].clone())
+        .unwrap_or_else(|| json!(live_status));
+    let reply_status = if esc.is_none() && history_lookup == "opened" && reply_status == "pending" {
+        // A recovered open record has no live ruling path. Do not keep `await_escalation`
+        // waiting as though this were a live pending row (#1661 review).
+        json!("expired")
+    } else {
+        reply_status
+    };
+    let granted = live_status.permits_write() && esc.map(|e| e.bar_met()).unwrap_or(false);
 
     Ok(json!({
         "escalation_id": id,
-        "status": status,
+        "source": if historical.is_some() { "witness_chain" } else { "live_store" },
+        "history_lookup": history_lookup,
+        "historical_details_proven": if historical.is_some() {
+            json!(historical_details_proven)
+        } else {
+            Value::Null
+        },
+        "status": reply_status,
         // Told, not inferred: if this poll is what started the claim fuse, the member should
         // know its window is now measured from THIS moment and not from the ruling.
         "observation_started_claim_window": observed,
@@ -27754,18 +33605,17 @@ async fn tool_gate_escalation_poll(state: &SharedState, args: &Value) -> ToolRes
         // existing somewhere does not put it on the path anyone takes. It goes HERE, where
         // the wrong field already was.
         "permits_write": esc.map(|e| e.is_claimable(now)).unwrap_or(false),
-        "granted": status.permits_write() && esc.map(|e| e.bar_met()).unwrap_or(false),
+        "granted": granted,
         // THREE causes for `0`, one shape (#651) — and the fix is NOT to collapse all three
         // to `null`, because the two causes are not the same kind of thing.
         //
-        // UNKNOWN ID stays `0`. That is the deliberate policy stated on `note` below: an id
-        // this daemon has never seen is treated as EXPIRED, and the caller's only safe
-        // reading of "I do not know" is "no". An `and_then` here would have quietly widened
-        // the #651 repair into that contract and turned a fail-closed answer into `null`.
+        // NO LIVE ROW stays `0`, including a ruling recovered from the chain or a failed chain
+        // lookup. Recovery is history, not renewed spend authority; an `and_then` here would
+        // turn that fail-closed answer into `null`.
         //
-        // PENDING becomes `null`, because it is the opposite situation: a KNOWN record whose
-        // claim clock has not started. `0` there is not a safe "no", it is a false "your
-        // window shut" published against a petition the operator can still approve — measured
+        // A LIVE PENDING row becomes `null`, because it is a KNOWN record whose claim clock has
+        // not started. `0` there is not a safe "no", it is a false "your window shut"
+        // published against a petition the operator can still approve — measured
         // live 2026-08-26 22:18:45Z on `a0dc8225` (1203s of decision life) and `bc37287c`
         // (2460s). The safe-downgrade argument does not reach it: nothing is being permitted
         // by saying "not decided yet", so there is no failure to close toward.
@@ -27786,16 +33636,44 @@ async fn tool_gate_escalation_poll(state: &SharedState, args: &Value) -> ToolRes
         // zero call sites, and the note stated the two-conjunct rule for six days after the
         // field it explains was moved to four. A peer auditing "which of these N approvals on
         // a shared marker was the one actually spent?" must not have to substring-match prose.
-        "consumed_at": esc.and_then(|e| e.consumed_at),
-        "bar": esc.map(|e| e.bar),
-        "bar_met": esc.map(|e| e.bar_met()),
-        "factors_present": esc.map(|e| e.factors.clone()),
+        "consumed_at": if esc.is_some() {
+            json!(esc.and_then(|e| e.consumed_at))
+        } else {
+            historical_field("consumed_at")
+        },
+        "bar": if esc.is_some() { json!(esc.map(|e| e.bar)) } else { historical_field("bar") },
+        "bar_met": if esc.is_some() {
+            json!(esc.map(|e| e.bar_met()))
+        } else {
+            historical_field("bar_met")
+        },
+        "factors_present": if esc.is_some() {
+            json!(esc.map(|e| e.factors.clone()))
+        } else if historical_details_proven {
+            historical_field("factors_present")
+        } else {
+            Value::Null
+        },
         "secs_remaining": esc.map(|e| e.secs_remaining(now)).unwrap_or(0),
-        "decided_by": esc.and_then(|e| e.decided_by.clone()),
-        "decided_via": esc.and_then(|e| e.decided_via),
-        "reason": esc.and_then(|e| e.reason.clone()),
-        // An id this daemon has never seen and an id whose window closed are the SAME answer on
-        // purpose. The caller's only safe reading of "I do not know" is "no".
+        "decided_by": if esc.is_some() {
+            json!(esc.and_then(|e| e.decided_by.clone()))
+        } else {
+            historical_field("decided_by")
+        },
+        "decided_via": if esc.is_some() {
+            json!(esc.and_then(|e| e.decided_via))
+        } else {
+            historical_field("decided_via")
+        },
+        "reason": if esc.is_some() {
+            json!(esc.and_then(|e| e.reason.clone()))
+        } else if historical_details_proven {
+            historical_field("reason")
+        } else {
+            Value::Null
+        },
+        // No chain-recovered state restores spend authority. An unknown id and an expired id
+        // both fail closed even though `history_lookup` distinguishes their evidence.
         //
         // THE NOTE IS THE FIELD'S PROSE AND MUST TRACK THE SAME FOUR CONJUNCTS. It used to
         // read "authoritative as of now; only `approved` WITH the stated bar met permits the
@@ -27806,9 +33684,30 @@ async fn tool_gate_escalation_poll(state: &SharedState, args: &Value) -> ToolRes
         // value was not, because nothing compiles a string. It now comes from
         // `Escalation::claim_note`, the single answer `decision_reply` already reads.
         "note": match esc {
-            None => "unknown escalation_id — treated as expired (a restart drops the store, and \
-                     an in-flight escalation must then read as denied)",
             Some(e) => e.claim_note(now),
+            None if history_lookup == "terminal" => "terminal record recovered from the witness \
+                                                     chain; permits_write stays false because no \
+                                                     spend authority is restored. To act on it, \
+                                                     open a new escalation for the act and cite \
+                                                     this id: the recovered ruling is evidence \
+                                                     for the decider, not a claim",
+            None if history_lookup == "invalid" => "the newest terminal history is malformed or \
+                                                   unrecognized: status is UNKNOWN, not an ordinary \
+                                                   expiry, and permits_write stays false",
+            None if history_lookup == "opened" => "the recovered open record has no live ruling \
+                                                   path: treated as expired and permits_write stays \
+                                                   false",
+            None if history_lookup == "not_found" => "no escalation with this id exists in the \
+                                                      live store or anywhere on the witness chain; \
+                                                      treated as expired and permits_write stays \
+                                                      false",
+            None if history_lookup == "error" => "the live row is absent and the chain lookup \
+                                                  failed: any historical ruling is UNKNOWN, not \
+                                                  absent; treated as expired and permits_write \
+                                                  stays false",
+            None => "unknown to the live store: reaped (decided rows are kept about two hours \
+                     after open) or lost to a restart; this is NOT evidence that no one ruled — \
+                     check the chain before re-escalating.",
         },
     }))
 }
@@ -27916,6 +33815,43 @@ cannot be reclaimed again.",
 }
 
 async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolResult {
+    gate_escalation_claim_inner(state, args, None).await
+}
+
+/// A member's deliberate escalation of one recorded governance-write refusal. The act, marker,
+/// targets and payload come from the gate's own claim call (`GovernanceRefusal::claim_args`);
+/// the member supplies only the reason, which the args already carry by the time they get here.
+struct GovEscalation {
+    refusal_id: String,
+    member_reason: String,
+    /// The refused harness session (`GovernanceRefusal::asker_host_session_id`): the session
+    /// whose byte-identical re-issue the approval is for. Recorded as the escalation's asker
+    /// session when the escalating call proves none of its own (#1760).
+    refused_host_session_id: Option<String>,
+}
+
+/// CLAIM, AND NOTHING ELSE UNLESS ASKED (dp, 2026-11-05: "auto escalation should be
+/// emergency-only (i can't think what, at the moment). all escalations should be deliberate
+/// acts by agent, with reason.").
+///
+/// This door was claim-or-OPEN: every refused governance write minted an escalation, invited
+/// peers and landed on the operator's queue as "auto-opened by the gate; the member stated no
+/// rationale". The ruling for scope requests the same day (#1497) applies here unchanged. Now:
+///   - an approval for this act is spent exactly as before;
+///   - a PENDING escalation for this act (one the member already opened) is answered with its
+///     id, as before — that is the member's own ask, not a new one;
+///   - otherwise the refusal is RECORDED (`GovernanceRefusal`, memory-only) and the answer is
+///     `not_asked` with a refusal id. Nothing is minted, witnessed as an ask, or sent to anyone.
+///     The member escalates as a deliberate act through `hestia_gate_escalation_escalate`.
+///
+/// No emergency auto-open path exists: dp could name no case for one, and a speculative one
+/// would be the auto-open again under another name. If one is ever named, it is a listed
+/// exception here, not a flag a caller can set.
+async fn gate_escalation_claim_inner(
+    state: &SharedState,
+    args: &Value,
+    escalation: Option<GovEscalation>,
+) -> ToolResult {
     use crate::server::gate_escalation::{now_secs, DEFAULT_TTL_SECS};
 
     reject_unknown_keys(
@@ -28128,7 +34064,14 @@ async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolRe
     }
     if let Some(c) = &canonical_json {
         let stated = c["session"].as_str().unwrap_or_default();
-        match &proven_host_session_id {
+        // A deliberate CLI escalation has no harness session of its own. Its canonical request
+        // belongs to the REFUSED harness session carried by the stored refusal (#1760), not to
+        // the CLI connection. That fallback validates only the canonical preimage: it never
+        // observes or spends a grant, and the opened row's asker uses the same refused session.
+        let canonical_host_session_id = proven_host_session_id.as_deref().or_else(|| {
+            escalation.as_ref().and_then(|g| g.refused_host_session_id.as_deref())
+        });
+        match canonical_host_session_id {
             Some(proven) if stated == proven => {}
             Some(proven) => {
                 return Err(refuse_host_session_mismatch(
@@ -28138,7 +34081,7 @@ async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolRe
             }
             None => {
                 return Err(anyhow::anyhow!(
-                    "canonical_act requires a live host_session_id matching its session"
+                    "canonical_act requires a live or originally refused host_session_id matching its session"
                 ));
             }
         }
@@ -28176,17 +34119,25 @@ async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolRe
             now,
         );
     }
-    if let Some(esc) = s.gate_escalations.claim_bound_with_digest(
-        &plugin_id,
-        &tool_name,
-        &marker,
-        attempted_act.as_deref(),
-        canonical_act.as_deref(),
-        attempted_payload.as_deref(),
-        incoming_bar,
-        now,
-    )
-    {
+    // AN ESCALATION NEVER SPENDS. It is a request for a ruling, not the act; the write it names
+    // is permitted only when the gate re-issues it. So the spend and reclaim paths below are
+    // the claim's alone.
+    let spend_allowed = escalation.is_none();
+    let spendable = if spend_allowed {
+        s.gate_escalations.claim_bound_with_digest(
+            &plugin_id,
+            &tool_name,
+            &marker,
+            attempted_act.as_deref(),
+            canonical_act.as_deref(),
+            attempted_payload.as_deref(),
+            incoming_bar,
+            now,
+        )
+    } else {
+        None
+    };
+    if let Some(esc) = spendable {
         // Spending an approval is an ACT and is witnessed. The approval itself was already
         // recorded when it was decided; this entry is what ties it to the write it authorised,
         // without which the record would show a permission granted and never show it used.
@@ -28313,11 +34264,14 @@ async fn tool_gate_escalation_claim(state: &SharedState, args: &Value) -> ToolRe
             incoming_bar,
             now,
         ) {
-            Ok(prev) => {
+            Ok(prev) if spend_allowed => {
                 return commit_reclaim(&mut s, &prev, k, &tool_name, proven_host_session_id.as_deref(),
                                       invocation_key.as_deref(), now,
                                       |s, kind, payload| s.append_chain(kind, payload));
             }
+            // An escalation never reclaims (it is not the act). If a lost answer is reclaimable,
+            // the gate's re-issue of the write reclaims it before anything this opens is asked.
+            Ok(_) => {}
             // "no record" is the ordinary case (a first claim): not worth saying.
             Err(why) if why != "no record for this request key" => reclaim_refused = Some(why),
             Err(_) => {}
@@ -28393,8 +34347,58 @@ than this act now prices (its resolved targets reach a stronger one). It is not 
 record is not repriced; this ask needs its own approval at the stronger bar.",
         }));
 
-    // Nothing to claim, so this write is REFUSED. Opening an escalation is not a maybe — it is
-    // the paperwork attached to a refusal that already happened.
+    // AN APPROVAL FOR THIS ACT EXISTED AND ITS CLAIM WINDOW CLOSED UNSPENT (#1771). The refusal
+    // says so, with when, so the member does not read "never approved" and the operator is
+    // not left wondering why an approved write did not happen.
+    let approval_lapsed = s
+        .gate_escalations
+        .approval_lapsed(&plugin_id, &marker, attempted_act.as_deref(), attempted_payload.as_deref(), now)
+        .map(|(e, closed_at)| json!({
+            "escalation_id": e.id,
+            "decided_at": e.decided_at,
+            "window_closed_at": closed_at,
+        }));
+
+    // Nothing to claim, so this write is REFUSED. Whether anything is ASKED is the member's
+    // choice (dp, 2026-11-05). Without a deliberate escalation, the only ask this door answers
+    // with is one the member already opened and is still pending (the fold below); otherwise
+    // the refusal is recorded and nothing is minted.
+    if escalation.is_none()
+        && s.gate_escalations
+            .coalesce_target(&plugin_id, &marker, attempted_act.as_deref(), &resolved_targets,
+                             Some(&attempted_binding), canonical_act.as_deref(), now)
+            .is_none()
+    {
+        return Ok(record_governance_refusal(&mut s, now, GovernanceRefusalDraft {
+            plugin_id: &plugin_id,
+            marker: &marker,
+            act_digest: attempted_act_digest.as_deref().unwrap_or(""),
+            payload_sha256: attempted_payload.as_deref(),
+            claim_args: args,
+            asker_session_id: proven_asker
+                .as_ref()
+                .and_then(|who| who.session_uuid)
+                .map(|uuid| uuid.to_string()),
+            asker_host_session_id: proven_host_session_id.clone(),
+            request_key: request_key.as_deref(),
+            reclaim_refused,
+            bar_shortfall,
+            approval_lapsed,
+        }));
+    }
+    let (stated_reason, stated_detail) = match &escalation {
+        // The member's reason, and a detail saying who chose to ask. Written here rather than
+        // trusted from the args, so no caller can label its ask "escalated by the member".
+        Some(e) => (
+            Some(e.member_reason.clone()),
+            Some(format!(
+                "Escalated by the member, as a deliberate act, from refused write {}. The reason \
+                 is the member's own; approving authorises this one write.",
+                e.refusal_id
+            )),
+        ),
+        None => (stated_reason, stated_detail),
+    };
     match s
         .gate_escalations
         .open_or_coalesce_with_act_digest(&plugin_id, &role, &tool_name, &marker,
@@ -28451,19 +34455,39 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
             // doctrine the claimed row's host_session_id follows, ten lines up),
             // `gate_path` the caller's self-report and recorded as exactly that.
             // Recorded before the witness, same ordering rule as `invite`.
+            // THE ASKER SESSION IS THE REFUSED ONE (#1760). A deliberate escalation from a caller
+            // that proves no harness session of its own (the `hestia gate escalate` CLI connects
+            // with none) records the session the gate refused, derived when the refusal was
+            // recorded. Without it the escalation carried no asker session, `observe_reissue`
+            // (which keys on it) could never match the hook's byte-identical re-issue, and every
+            // approval ruled more than a claim window before that re-issue was refused until a
+            // poll re-armed it (measured on cbp 2026-11-30: 21f8a606, c1ebd90f, ff81bdb7,
+            // 15318f01 -- each needed a poll, then a second re-issue). A caller that does prove
+            // a session keeps its own, exactly as before.
+            let asker_host_session = proven_host_session_id.as_deref().or_else(|| {
+                escalation.as_ref().and_then(|g| g.refused_host_session_id.as_deref())
+            });
             s.gate_escalations.record_seat_keys(
                 &esc.id,
                 gate_path.as_deref(),
-                proven_host_session_id.as_deref(),
+                asker_host_session,
                 proven_asker
                     .as_ref()
                     .and_then(|who| who.session_uuid)
                     .map(|uuid| uuid.to_string())
                     .as_deref(),
             );
-            // THE DOOR (#1066): claim-or-open, where `reason` may BE the act.
-            s.gate_escalations
-                .record_opened_via(&esc.id, crate::server::gate_escalation::OpenedVia::Claim);
+            // THE DOOR (#1066). A deliberate escalation carries an explicit act and a real
+            // rationale, which is the member door's shape (`Open`); `Claim` (where `reason` may
+            // BE the act) remains only for rows a pending-fold or an older daemon wrote.
+            s.gate_escalations.record_opened_via(
+                &esc.id,
+                if escalation.is_some() {
+                    crate::server::gate_escalation::OpenedVia::Open
+                } else {
+                    crate::server::gate_escalation::OpenedVia::Claim
+                },
+            );
             // Re-read AFTER the recording, same reason as the member door: `open`
             // returned a pre-recording clone and the payload is built from it.
             let esc = s
@@ -28511,7 +34535,14 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
                 .unwrap_or_else(|| json!([]));
             let mut payload = payload;
             payload["request_key"] = json!(request_key);
+            if let Some(e) = &escalation {
+                payload["escalated_from"] = json!(e.refusal_id);
+                payload["member_reason"] = json!(e.member_reason);
+            }
             let entry = s.append_chain("gate_escalation_opened", payload)?;
+            if let Some(e) = &escalation {
+                s.governance_refusals.remove(&e.refusal_id);
+            }
             if let Some(k) = &request_key {
                 s.gate_escalations.record_request_key(
                     k,
@@ -28537,6 +34568,7 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
                 "claimed": false,
                 "permits_write": false,
                 "request_key": request_key,
+                "escalated_from": escalation.as_ref().map(|e| e.refusal_id.clone()),
                 // Why the spent permit this request already holds could not be reused, when it
                 // could not (#1169). Absent on an ordinary first claim.
                 "reclaim_refused": reclaim_refused,
@@ -28593,15 +34625,15 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
             }))
         }
         Err(e) => {
-            let attempt_key = refusal_request_key(
+            let (attempt_key, basis) = refusal_request_key(
                 &s, &plugin_id, &marker, attempted_act.as_deref(), session_id_arg.as_deref(),
-                request_key.as_deref(),
+                request_key.as_deref(), false,
             );
             let _ = s.append_chain(
                 "gate_escalation_refused",
                 json!({
                     "plugin_id": plugin_id, "tool_name": tool_name,
-                    "marker": marker, "request_key": attempt_key, "why": e.to_string(),
+                    "marker": marker, "request_key": attempt_key, "request_key_basis": basis, "why": e.to_string(),
                 }),
             );
             // Still a refusal of the write — reported as one rather than as a tool error the
@@ -28616,6 +34648,221 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
             }))
         }
     }
+}
+
+/// What the claim door knew about one refused governance write, before it is recorded.
+struct GovernanceRefusalDraft<'a> {
+    plugin_id: &'a str,
+    marker: &'a str,
+    act_digest: &'a str,
+    payload_sha256: Option<&'a str>,
+    claim_args: &'a Value,
+    asker_session_id: Option<String>,
+    /// The refused harness session, derived from the proven session (#1760).
+    asker_host_session_id: Option<String>,
+    request_key: Option<&'a str>,
+    reclaim_refused: Option<&'static str>,
+    bar_shortfall: Option<Value>,
+    /// An approval for this act that was granted and lapsed unspent (#1771), if any.
+    approval_lapsed: Option<Value>,
+}
+
+/// The id a governance refusal is escalated by: derived from member, marker, act and bytes, so
+/// re-issuing the same refused write finds the same id. Shares the `refusal-` prefix with scope
+/// refusals (either escalate door accepts either id); the domain string keeps them apart.
+fn governance_refusal_id(plugin_id: &str, marker: &str, act_digest: &str, payload: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!(
+        "hestia:governance-refusal\u{1f}{plugin_id}\u{1f}{marker}\u{1f}{act_digest}\u{1f}{}",
+        payload.unwrap_or("")
+    ).as_bytes());
+    let hex: String = h.finalize()[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("refusal-{hex}")
+}
+
+/// Record a refused governance write (no chain row: the closure's refusal is already witnessed
+/// by the gate, and this is the deny's memory, not an ask) and answer `not_asked`.
+fn record_governance_refusal(s: &mut super::state::ServerState, now: u64, d: GovernanceRefusalDraft) -> Value {
+    use crate::server::state::{GovernanceRefusal, GATE_REFUSAL_MAX, GATE_REFUSAL_TTL_SECS};
+    let id = governance_refusal_id(d.plugin_id, d.marker, d.act_digest, d.payload_sha256);
+    s.governance_refusals.retain(|_, r| r.expires_at > now);
+    if !s.governance_refusals.contains_key(&id) && s.governance_refusals.len() >= GATE_REFUSAL_MAX {
+        if let Some(oldest) = s.governance_refusals.values().min_by_key(|r| r.refused_at).map(|r| r.id.clone()) {
+            s.governance_refusals.remove(&oldest);
+        }
+    }
+    let expires_at = now + GATE_REFUSAL_TTL_SECS;
+    let reissues = s.governance_refusals.get(&id).map(|r| r.reissues.saturating_add(1)).unwrap_or(0);
+    // The session is the gate's per-call connect; the escalation presents its own.
+    let mut claim_args = d.claim_args.clone();
+    if let Some(o) = claim_args.as_object_mut() {
+        o.remove("session_id");
+    }
+    s.governance_refusals.insert(id.clone(), GovernanceRefusal {
+        id: id.clone(),
+        plugin_id: d.plugin_id.to_string(),
+        marker: d.marker.to_string(),
+        claim_args,
+        asker_session_id: d.asker_session_id,
+        asker_host_session_id: d.asker_host_session_id,
+        reissues,
+        refused_at: now,
+        expires_at,
+    });
+    let cli = format!("hestia gate escalate {id} --as {} --reason '<what you are doing, and why \
+                       it needs this write>'", d.plugin_id);
+    // #1771: the detail is what the gate prints, so the lapse is said there, first.
+    let lapse_note = d.approval_lapsed.as_ref().map(|a| {
+        let id = a["escalation_id"].as_str().unwrap_or("?");
+        let closed = a["window_closed_at"].as_u64()
+            .and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t as i64, 0))
+            .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
+            .unwrap_or_else(|| "an earlier time".into());
+        format!("An approval for this exact write (escalation {id}) WAS granted, and it lapsed \
+                 unclaimed at {closed}: after that no session, the asker's included, can claim it. \
+                 It can no longer be spent. To proceed, escalate again; the operator will be asked once \
+                 more. ")
+    }).unwrap_or_default();
+    let detail = format!(
+        "{lapse_note}refused; nothing was sent to the operator or to any peer. If the work does not need this \
+         write, nothing more is owed. If it does, escalate as a deliberate act: {cli} (or \
+         hestia_gate_escalation_escalate with refusal_id {id}), then re-issue the write \
+         byte-for-byte once it is approved. The refusal stays escalatable for {} h; re-issuing \
+         the write keeps the same id.", GATE_REFUSAL_TTL_SECS / 3600);
+    json!({
+        "claimed": false,
+        "permits_write": false,
+        "not_asked": true,
+        "refusal_id": id,
+        "escalation_id": Value::Null,
+        "request_key": d.request_key,
+        "reclaim_refused": d.reclaim_refused,
+        "bar_shortfall": d.bar_shortfall,
+        "approval_lapsed": d.approval_lapsed,
+        "expires_at": expires_at,
+        "escalate": {
+            "tool": "hestia_gate_escalation_escalate",
+            "args": {"refusal_id": id, "reason": "<what you are doing, and why it needs this write>"},
+            "cli": cli,
+        },
+        "detail": detail,
+        // MIXED VERSIONS: a gate hook older than this daemon reads `error` when no escalation id
+        // comes back, and prints "refused, and NO escalation was opened — <error>". This makes
+        // that line true and gives the old hook's member the way forward.
+        "error": format!("not asked — {detail}"),
+        "then": "the write is refused",
+    })
+}
+
+/// `hestia_gate_escalation_escalate` — a member turns ONE recorded governance-write refusal into
+/// an escalation, as a deliberate act with its own reason (dp, 2026-11-05: "all escalations
+/// should be deliberate acts by agent, with reason"). The escalation is the one the gate would
+/// have opened (same act, marker, targets, bytes, price and request key) plus the member's
+/// reason; it is decided exactly as before. Only the refused member may escalate its refusal.
+/// It never permits the write: the gate's byte-identical re-issue claims the approval.
+pub(crate) async fn tool_gate_escalation_escalate(state: &SharedState, args: &Value) -> ToolResult {
+    use crate::server::gate_escalation::now_secs;
+    let asserted = require_string(args, "plugin_id")?;
+    let refusal_id = require_string(args, "refusal_id")?;
+    let reason = require_string(args, "reason")?.trim().to_string();
+    let session_id_arg = optional_session_id(args);
+    let refusal = {
+        let s = state.lock().await;
+        if !s.governance_refusals.contains_key(&refusal_id) && s.gate_refusals.contains_key(&refusal_id) {
+            drop(s);
+            // A scope refusal: the member copied the other command. Same act, other door.
+            return Box::pin(tool_scope_escalate(state, args)).await;
+        }
+        if reason.len() < 12 {
+            return Ok(hestia_error_envelope(
+                "hestia.escalate_reason_thin",
+                "the reason is too thin to decide on. Say what you are doing and why this write \
+                 is needed for it; the decider has only this sentence and the refused act. \
+                 Nothing was opened",
+                None,
+            ));
+        }
+        if let Some(who) = resolve_attributed_caller(&s, session_id_arg.as_deref()) {
+            if who.plugin_id != asserted {
+                return Ok(hestia_error_envelope(
+                    "hestia.escalate_asker_mismatch",
+                    "the session you presented belongs to a different member than the plugin_id \
+                     you asserted; nothing was opened",
+                    Some(json!({ "asserted": asserted, "session_member": who.plugin_id })),
+                ));
+            }
+        }
+        match s.governance_refusals.get(&refusal_id) {
+            Some(r) if r.expires_at > now_secs() => r.clone(),
+            _ => {
+                return Ok(hestia_error_envelope(
+                    "hestia.escalate_refusal_unknown",
+                    "no live refusal has this id (it lapsed, the daemon restarted, or it was \
+                     already escalated). Re-issue the write: its deny names a fresh refusal id. \
+                     Nothing was opened",
+                    Some(json!({ "refusal_id": refusal_id })),
+                ));
+            }
+        }
+    };
+    if refusal.plugin_id != asserted {
+        return Ok(hestia_error_envelope(
+            "hestia.escalate_not_yours",
+            "a refusal is escalated only by the member the gate refused; nothing was opened",
+            Some(json!({ "refusal_id": refusal_id })),
+        ));
+    }
+    let mut inner = refusal.claim_args.clone();
+    // The gate sends its act as `reason`; the escalation names it as `act` so `reason` can be the
+    // member's. `act` wins in the claim door, so the binding is unchanged.
+    let act = inner.get("act").cloned()
+        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .or_else(|| inner.get("reason").cloned());
+    if let Some(o) = inner.as_object_mut() {
+        if let Some(a) = act {
+            o.insert("act".into(), a);
+        }
+        o.insert("reason".into(), json!(reason));
+        // The escalating session proves the asker; the gate's host-session assertion belonged to
+        // the gate's own call and is not re-asserted here (the derived value is what lands).
+        o.remove("host_session_id");
+        match &session_id_arg {
+            Some(sid) => { o.insert("session_id".into(), json!(sid)); }
+            None => { o.remove("session_id"); }
+        }
+    }
+    gate_escalation_claim_inner(state, &inner, Some(GovEscalation {
+        refusal_id: refusal.id.clone(),
+        member_reason: reason,
+        refused_host_session_id: refusal.asker_host_session_id.clone(),
+    })).await
+}
+
+/// TEST SEAM: the flow a member takes now — the gate's claim, then (if it was only recorded) a
+/// deliberate escalation of that refusal. Tests of what happens AFTER an escalation exists use it.
+#[cfg(test)]
+pub(crate) async fn gate_claim_and_escalate(state: &SharedState, args: &Value) -> ToolResult {
+    let first = tool_gate_escalation_claim(state, args).await?;
+    if first["not_asked"] != json!(true) {
+        return Ok(first);
+    }
+    let mut e = json!({
+        "plugin_id": args["plugin_id"],
+        "refusal_id": first["refusal_id"],
+        "reason": "test: the member escalates this refused write deliberately",
+    });
+    if let Some(sid) = args.get("session_id") {
+        e["session_id"] = sid.clone();
+    }
+    let mut opened = tool_gate_escalation_escalate(state, &e).await?;
+    // What the claim learned about earlier spends rides on the member's view of the refusal.
+    for k in ["reclaim_refused", "bar_shortfall"] {
+        if opened.get(k).map_or(true, Value::is_null) {
+            opened[k] = first[k].clone();
+        }
+    }
+    Ok(opened)
 }
 
 // ------------------------------------------- gate escalation: peer arbitration + discovery
@@ -28884,8 +35131,9 @@ async fn tool_gate_pending_escalations(state: &SharedState, args: &Value) -> Too
         })
         .collect();
 
-    // THE OTHER QUEUE A RESTART DROPS. Scope requests (hestia_request_scope) are a separate,
-    // memory-only table from gate escalations, and a daemon restart loses every pending one
+    // THE OTHER QUEUE THE CHAIN RESTORES. Scope requests (hestia_request_scope) are replayed
+    // from lifecycle events into the same pending windows they held before the restart (#1233).
+    // Before that replay existed, a daemon restart lost every pending one
     // (measured on Sprout 2026-09-22). Until now the only all-members view of them was the
     // operator dashboard, so a seat about to restart the daemon for maintenance (SAGE #180,
     // delegation renewal needs the vault writer lease) could not CHECK "nothing pending" — it
@@ -28913,6 +35161,8 @@ async fn tool_gate_pending_escalations(state: &SharedState, args: &Value) -> Too
                     "rule": r.ext.gate.as_ref().map(|g| g.rule.clone()),
                     "act": r.ext.gate.as_ref().map(|g| g.act.clone()),
                     "reissues": r.ext.gate.as_ref().map(|g| g.reissues).unwrap_or(0),
+                    "member_reason": r.ext.gate.as_ref().and_then(|g| g.member_reason.clone()),
+                    "escalated_from": r.ext.gate.as_ref().and_then(|g| g.escalated_from.clone()),
                     "invited_peers": r.ext.invited_peers,
                 })
             })
@@ -28958,6 +35208,47 @@ fn escalation_miss_reason(s: &super::state::ServerState, escalation_id: &str) ->
     }
 }
 
+/// Chain rows an unattributed would-be arbiter may cause per window. The row also lands in the
+/// operator's governance ledger, so an unbounded caller could bury it.
+const UNATTRIBUTED_REFUSAL_ROWS_PER_WINDOW: u32 = 5;
+const UNATTRIBUTED_REFUSAL_WINDOW_SECS: u64 = 60;
+
+/// May this unattributed refusal be written? `Some(n)`: yes, and `n` earlier refusals were not
+/// written since the last row (so the count survives even though the rows do not). `None`: the
+/// window's budget is spent; the refusal is tallied only.
+fn unattributed_refusal_slot(budget: &mut (u64, u32, u64), now: u64) -> Option<u64> {
+    let (start, rows, not_written) = budget;
+    if now.saturating_sub(*start) >= UNATTRIBUTED_REFUSAL_WINDOW_SECS {
+        *start = now;
+        *rows = 0;
+    }
+    if *rows >= UNATTRIBUTED_REFUSAL_ROWS_PER_WINDOW {
+        *not_written = not_written.saturating_add(1);
+        return None;
+    }
+    *rows += 1;
+    Some(std::mem::take(not_written))
+}
+
+/// What of a caller-supplied `escalation_id` may be written to the chain when the caller is
+/// nobody. A value shaped like an id is kept, so the row can be joined to the ask. Anything else
+/// (oversized, free text, something pasted by mistake) is recorded as its length and a digest
+/// prefix only: an unauthenticated caller must not be able to place arbitrary text on the chain.
+fn witnessable_escalation_id(raw: &str) -> Value {
+    let id_shaped = !raw.is_empty()
+        && raw.len() <= 64
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if id_shaped {
+        return json!(raw);
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    json!({
+        "not_id_shaped": true,
+        "len": raw.len(),
+        "sha256_16": digest.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>(),
+    })
+}
+
 async fn tool_gate_arbitrate_escalation(state: &SharedState, args: &Value) -> ToolResult {
     use crate::arbiter::{eligibility_for, AppealParties, Disposition, Eligibility};
     use crate::server::gate_escalation::{now_secs, Channel};
@@ -28979,6 +35270,34 @@ async fn tool_gate_arbitrate_escalation(state: &SharedState, args: &Value) -> To
     // credited, and a decision that moves nobody's conduct score teaches the society nothing —
     // the same rule hestia_appeal enforces on appellants.
     let Some(arb) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
+        // WITNESSED, within a budget, and never silently lost (NOVA's review of #1664).
+        let slot = unattributed_refusal_slot(&mut s.unattributed_arbiter_refusals, now);
+        // Over budget (`None`): counted, and carried on the next row that is written.
+        let unwitnessed = slot.and_then(|not_written_before| {
+            s.append_chain(
+                "gate_escalation_arbiter_refused",
+                json!({
+                    "escalation_id": witnessable_escalation_id(&escalation_id),
+                    "would_be_arbiter": Value::Null,
+                    "why": "unattributed — no resolvable live session_id presented",
+                    "unattributed_refusals_not_written_before": not_written_before,
+                }),
+            )
+            .err()
+        });
+        if let Some(e) = unwitnessed {
+            // The row did not land: it spends no budget, and the tally it would have carried
+            // is put back for the next row that does land.
+            let (_, rows, not_written) = &mut s.unattributed_arbiter_refusals;
+            *rows = rows.saturating_sub(1);
+            *not_written = not_written.saturating_add(slot.unwrap_or(0));
+            return Err(anyhow::anyhow!(
+                "ruling on an escalation requires your own live session_id (from hestia_connect). \
+                 refusal_unwitnessed: this refusal could NOT be recorded on the chain ({e:#}); \
+                 nothing was ruled and no conduct score moved, but the record of this attempt is \
+                 missing — report it as a chain integrity anomaly"
+            ));
+        }
         return Err(anyhow::anyhow!(
             "ruling on an escalation requires your own live session_id (from hestia_connect); \
              an unattributable arbiter cannot be credited and its ruling moves no conduct score"
@@ -29052,6 +35371,33 @@ async fn tool_gate_arbitrate_escalation(state: &SharedState, args: &Value) -> To
             "internal: a self-directed APPROVAL was admitted as a withdrawal — refusing. A \
              member granting itself a governance write is the one thing this path exists to \
              prevent"
+        ));
+    }
+    // A PEER RULING IS THE REVIEWER ROLE, and only a known harness may fill it (#1808, dp
+    // 2026-12-03: "we should never invite an entity to perform a role they are not
+    // authorized to fill"). Filtering the invitations alone would not hold this: a ruling does
+    // not require an invitation, and `hestia_connect` authenticates nobody (#63, #128), so any
+    // process that connects under a fixture id with no gate (`totally-not-an-attacker`, #1747)
+    // would hold a live session and could decide a `single_approver` escalation. Both verdicts
+    // are rulings, so both are refused. The asker withdrawing its own ask is not a ruling and
+    // is untouched. Pre-mutation and witnessed: nothing is decided, and the ask stays pending
+    // for the operator or a known peer.
+    if !withdrawn && !s.gate_wired_verified.iter().any(|k| k == &arb.plugin_id) {
+        let _ = s.append_chain(
+            "gate_escalation_arbiter_refused",
+            json!({
+                "escalation_id": esc.id,
+                "asked_by": esc.plugin_id,
+                "would_be_arbiter": arb.plugin_id,
+                "why": "not_a_known_harness",
+            }),
+        );
+        return Err(anyhow::anyhow!(
+            "you may not rule this: '{}' is not a known harness. Only a member whose wired gate \
+             verified on the last check (the agents screen's list) may act as reviewer (#1808). \
+             Nothing has been decided: the escalation is still pending for the operator or a \
+             known peer",
+            arb.plugin_id
         ));
     }
 
@@ -29227,7 +35573,7 @@ async fn tool_gate_arbitrate_escalation(state: &SharedState, args: &Value) -> To
     }
 }
 
-/// The COMPLETE argument vocabulary of `hestia_gate_escalation_corroborate` — the single
+/// The COMPLETE argument vocabulary of `hestia_gate_escalation_presented` — the single
 /// source the runtime refusal and the advertised MCP schema are both pinned to (the
 /// drift guard `the_advertised_corroborate_schema_and_the_runtime_are_one_contract`
 /// fails if either side changes without the other). Advertising keys the handler refuses,
@@ -29235,6 +35581,103 @@ async fn tool_gate_arbitrate_escalation(state: &SharedState, args: &Value) -> To
 /// a contract that says one thing and does another (review 4940109239 on PR #437).
 /// Both session-id spellings appear because `optional_session_id` accepts both — the
 /// `hestia_connect` reply emits camelCase and every handler here reads snake_case (#155).
+const PRESENTED_ACCEPTED_KEYS: &[&str] = &["escalation_id", "notice_id", "session_id", "sessionId"];
+
+async fn tool_gate_escalation_presented(state: &SharedState, args: &Value) -> ToolResult {
+    let escalation_id = require_string(args, "escalation_id")?;
+    let Some(notice_id) = args.get("notice_id").and_then(Value::as_u64) else {
+        return Err(anyhow::anyhow!(
+            "presentation requires the integer notice_id of this member's review_request for the escalation"
+        ));
+    };
+    let session_id_arg = optional_session_id(args);
+    if let Some(obj) = args.as_object() {
+        let unknown: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !PRESENTED_ACCEPTED_KEYS.contains(key))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(anyhow::anyhow!(
+                "unrecognised argument(s) {unknown:?}; presentation records exactly one member and one escalation"
+            ));
+        }
+    }
+
+    let mut s = state.lock().await;
+    let Some(caller) = resolve_attributed_caller(&s, session_id_arg.as_deref()) else {
+        return Err(anyhow::anyhow!(
+            "recording an invitation presentation requires the presented member's live session_id"
+        ));
+    };
+    let Some(escalation) = s.gate_escalations.get(&escalation_id).cloned() else {
+        return Err(anyhow::anyhow!(escalation_miss_reason(&s, &escalation_id)));
+    };
+    if !escalation.invited_peers.contains(&caller.plugin_id) {
+        return Err(anyhow::anyhow!(
+            "{} was not invited to escalation {escalation_id}; refusing an unbound observation",
+            caller.plugin_id
+        ));
+    }
+    if !s.inbox_store.member_notice_binds_invitation(
+        notice_id, &caller.plugin_id, &escalation_id,
+    )? {
+        return Err(anyhow::anyhow!(
+            "notice {notice_id} is not a review_request addressed to {} for escalation {escalation_id}; refusing an unanchored wake record",
+            caller.plugin_id
+        ));
+    }
+    if escalation.observed_peers.contains(&caller.plugin_id) {
+        return Ok(json!({
+            "escalation_id": escalation_id,
+            "presented_to": caller.plugin_id,
+            "observed": true,
+            "recorded": false,
+            "replayed": true,
+            "witnessEntryHash": null,
+        }));
+    }
+
+    let presentation_status = escalation.status_at(crate::server::gate_escalation::now_secs());
+    if presentation_status != crate::server::gate_escalation::Status::Pending {
+        return Err(anyhow::anyhow!(
+            "escalation {escalation_id} is {presentation_status:?}, not pending; refusing to record a late presentation as observed_no_response"
+        ));
+    }
+
+    let host_session_id = caller
+        .session_uuid
+        .and_then(|uuid| s.sessions.get(&uuid))
+        .and_then(|session| session.host_session_id.clone());
+    let entry = s.append_chain(
+        "gate_escalation_presented",
+        json!({
+            "escalation_id": escalation_id,
+            "notice_id": notice_id,
+            "plugin_id": escalation.plugin_id,
+            "presented_to": caller.plugin_id,
+            "presented_role": caller.role_lct,
+            "presenter_host_session_id": host_session_id,
+            "presentation_status": "pending",
+            "evidence": "member_reported_wake_completed",
+        }),
+    )?;
+    if !s.gate_escalations.record_presented(&escalation_id, &caller.plugin_id) {
+        return Err(anyhow::anyhow!("presentation state changed unexpectedly while recording"));
+    }
+    let participation = s.gate_escalations.get(&escalation_id).unwrap().peer_participation();
+    Ok(json!({
+        "escalation_id": escalation_id,
+        "notice_id": notice_id,
+        "presented_to": caller.plugin_id,
+        "observed": true,
+        "recorded": true,
+        "replayed": false,
+        "peer_participation": participation,
+        "witnessEntryHash": entry.hash,
+    }))
+}
+
 const CORROBORATE_ACCEPTED_KEYS: &[&str] =
     &["escalation_id", "session_id", "sessionId", "stance", "argument"];
 
@@ -29334,23 +35777,30 @@ async fn tool_gate_escalation_corroborate(state: &SharedState, args: &Value) -> 
         return Err(anyhow::anyhow!(escalation_miss_reason(&s, &escalation_id)));
     };
 
-    // NOT-SAME, same arbiter rules: a member may not corroborate its own ask, and the
-    // independence tier is recorded with the factor so a reader can weight it. Clause 0
-    // (#128): an asserted asker collects NO peer factor at all — corroborating an ask
-    // nobody proved would mint cross-vendor evidence against a forgeable name.
-    let independence = match eligibility(&AppealParties {
-        appellant: &esc.plugin_id,
-        appellant_basis: esc.asker_basis,
-        deny_adjudicator: None,
-        arbiter: &arb.plugin_id,
-    }) {
-        Eligibility::Eligible { independence } => independence,
-        other => {
-            return Err(anyhow::anyhow!(
-                "you may not corroborate this: {other:?}. Evidence about your own gate write \
-                 is not a second factor — it is the first one wearing a hat."
-            ));
-        }
+    // A session-proven asker may leave SELF-DECLARED evidence (#935), never a peer factor:
+    // the channel counts toward no bar. Other callers follow NOT-SAME arbiter rules, with the
+    // independence tier recorded so a reader can weight it. Clause 0 (#128): an asserted asker
+    // collects NO peer factor at all — corroborating an ask nobody proved would mint evidence
+    // against a forgeable name.
+    let self_evidence = esc.asker_basis != crate::arbiter::AskerBasis::Asserted
+        && arb.plugin_id == esc.plugin_id;
+    let independence = if self_evidence {
+        None
+    } else {
+        Some(match eligibility(&AppealParties {
+            appellant: &esc.plugin_id,
+            appellant_basis: esc.asker_basis,
+            deny_adjudicator: None,
+            arbiter: &arb.plugin_id,
+        }) {
+            Eligibility::Eligible { independence } => independence,
+            other => {
+                return Err(anyhow::anyhow!(
+                    "you may not corroborate this: {other:?}. Evidence about your own gate write \
+                     is not a second factor — it is the first one wearing a hat."
+                ));
+            }
+        })
     };
 
     // The stance is the CALLER'S, verbatim — this used to be a hardcoded `false` ("this MCP
@@ -29375,15 +35825,27 @@ async fn tool_gate_escalation_corroborate(state: &SharedState, args: &Value) -> 
         .and_then(|sess| sess.host_session_id.clone())
         .filter(|v| !v.trim().is_empty());
 
-    match s.gate_escalations.corroborate(
-        &escalation_id,
-        &arb.plugin_id,
-        &arb.role_lct,
-        Some(independence),
-        dissent,
-        argument.as_deref(),
-        now,
-    ) {
+    let updated = if self_evidence {
+        s.gate_escalations.corroborate_self(
+            &escalation_id,
+            &arb.plugin_id,
+            &arb.role_lct,
+            dissent,
+            argument.as_deref(),
+            now,
+        )
+    } else {
+        s.gate_escalations.corroborate(
+            &escalation_id,
+            &arb.plugin_id,
+            &arb.role_lct,
+            independence,
+            dissent,
+            argument.as_deref(),
+            now,
+        )
+    };
+    match updated {
         Ok(updated) => {
             let stance = if dissent { "dissent" } else { "concur" };
             let entry = s.append_chain(
@@ -29395,6 +35857,9 @@ async fn tool_gate_escalation_corroborate(state: &SharedState, args: &Value) -> 
                     "corroborated_role": arb.role_lct,
                     "corroborator_host_session_id": corroborator_host_session_id,
                     "independence": independence,
+                    "channel": if self_evidence { "self_evidence" } else { "peer_member" },
+                    "self_declared": self_evidence,
+                    "counts_toward_bar": !self_evidence,
                     // The peer's stance and argument, first-class on the event — a chain
                     // reader must never have to dig the only dissent out of a factor list
                     // to learn this entry was a disagreement.
@@ -29409,13 +35874,24 @@ async fn tool_gate_escalation_corroborate(state: &SharedState, args: &Value) -> 
                     "bar_met_if_decided_now": updated.bar_met(),
                 }),
             );
+            let witness_hash = match entry {
+                Ok(e) => e.hash,
+                Err(append_err) => {
+                    s.gate_escalations.undo_corroborate(esc);
+                    return Err(anyhow::anyhow!(
+                        "corroboration NOT recorded — its witness append failed ({append_err}); \
+                         the escalation is unchanged and no factor was added"
+                    ));
+                }
+            };
             Ok(json!({
                 "escalation_id": updated.id,
                 // `corroborated` keeps its original meaning — "your CONCURRENCE landed" —
-                // so existing concur callers read exactly what they always read. A dissent
-                // is recorded, not corroborated.
-                "corroborated": !dissent,
+                // so existing concur callers read exactly what they always read. A dissent or
+                // self-declared statement is evidence, not a peer corroboration (#935).
+                "corroborated": !dissent && !self_evidence,
                 "recorded": true,
+                "self_evidence": self_evidence,
                 "stance": stance,
                 "dissent": dissent,
                 "argument": argument,
@@ -29423,8 +35899,11 @@ async fn tool_gate_escalation_corroborate(state: &SharedState, args: &Value) -> 
                 "post_claim": updated.consumed_at.is_some(),
                 "bar": updated.bar,
                 "bar_met_if_decided_now": updated.bar_met(),
-                "witnessEntryHash": entry.ok().map(|e| e.hash),
-                "note": if dissent {
+                "witnessEntryHash": witness_hash,
+                "note": if self_evidence {
+                    "your statement is ON THE RECORD as SELF-DECLARED evidence, not a peer \
+                     corroboration: it counts toward no approval bar"
+                } else if dissent {
                     "your dissent is ON THE RECORD as evidence for review — never a veto: \
                      the sovereign decision stands or lands regardless, with your argument \
                      visible to the decider"
@@ -29435,6 +35914,854 @@ async fn tool_gate_escalation_corroborate(state: &SharedState, args: &Value) -> 
             }))
         }
         Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
+#[cfg(test)]
+mod dispatcher_origin_tests {
+    use super::*;
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+
+    async fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    async fn connect(state: &SharedState, plugin: &str) -> String {
+        tool_connect(state, &json!({"plugin_id": plugin, "host_agent": "test"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn evidence(dir: &std::path::Path, name: &str) -> String {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "evidence").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn deny_for(
+        state: &SharedState,
+        plugin: &str,
+        target: &str,
+        rule: &str,
+    ) -> crate::storage::chain::ChainEntry {
+        let out = tool_witness_decision(state, &json!({
+            "plugin_id": plugin, "decision": "deny", "adjudicator": "test-gate",
+            "rule_id": rule, "tool_name": "Read", "target": target,
+            "attempted": format!("Read -> {target}"), "reason": "outside the member's grant",
+        }))
+        .await
+        .unwrap();
+        let hash = out["witnessEntryHash"].as_str().unwrap();
+        state.lock().await.chain_store.read_by_hash(hash).unwrap().unwrap()
+    }
+
+    async fn allow_for(
+        state: &SharedState,
+        plugin: &str,
+        target: &str,
+        rule: &str,
+    ) -> crate::storage::chain::ChainEntry {
+        let out = tool_witness_decision(state, &json!({
+            "plugin_id": plugin, "decision": "allow", "adjudicator": "test-gate",
+            "rule_id": rule, "tool_name": "Read", "target": target,
+            "attempted": format!("Read -> {target}"), "reason": "the member's grant covers it",
+        }))
+        .await
+        .unwrap();
+        let hash = out["witnessEntryHash"].as_str().unwrap();
+        state.lock().await.chain_store.read_by_hash(hash).unwrap().unwrap()
+    }
+
+    async fn raw_deny_for(
+        state: &SharedState,
+        plugin: &str,
+        target: &str,
+        rule: &str,
+        mutate: impl FnOnce(&mut Value),
+    ) -> crate::storage::chain::ChainEntry {
+        let mut row = json!({
+            "plugin_id": plugin, "decision": "deny", "enforced": true,
+            "adjudicator": "test-gate", "rule_id": rule, "tool_name": "Read",
+            "target": target, "attempted": format!("Read -> {target}"),
+            "reason": "outside the member's grant", "verdict_available": true,
+        });
+        mutate(&mut row);
+        state.lock().await.append_chain("policy_decision", row).unwrap()
+    }
+
+    async fn request(
+        state: &SharedState,
+        session: Option<&str>,
+        path: &str,
+        origin: Option<&str>,
+        deny_witness: Option<&str>,
+    ) -> Value {
+        let mut args = json!({
+            "plugin_id": "kimi-code", "path": path,
+            "reason": "continue the work the dispatcher refused",
+        });
+        if let Some(sid) = session {
+            args["session_id"] = json!(sid);
+        }
+        if let Some(origin) = origin {
+            args["origin"] = json!(origin);
+        }
+        if let Some(hash) = deny_witness {
+            args["deny_witness"] = json!(hash);
+        }
+        tool_request_scope(state, &args).await.unwrap()
+    }
+
+    /// One witnessed deny backs one ask. Presenting it again files nothing and wakes nobody;
+    /// presenting it for a second path, or after it was ruled, is a member-filed ask.
+    #[tokio::test]
+    async fn one_deny_backs_one_ask_and_cannot_be_replayed_for_a_second_ruling() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let parent = std::path::Path::new(&path).parent().unwrap().to_string_lossy().into_owned();
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let origin = Some("dispatcher_after_deny");
+
+        let first = request(&state, Some(&asker), &path, origin, Some(&deny.hash)).await;
+        assert_eq!(first["origin"], "dispatcher_after_deny", "{first}");
+        let id = first["request_id"].as_str().unwrap().to_string();
+        let invitations = |state: &SharedState| {
+            let state = state.clone();
+            async move {
+                state.lock().await.recent_chain(200).into_iter()
+                    .filter(|e| e.event_type == "scope_requested"
+                        && e.event_data["origin"] == "dispatcher_after_deny")
+                    .count()
+            }
+        };
+        // Two statements: a guard taken inside a tuple lives to the end of the statement and
+        // would still be held when `invitations` locks.
+        let requests_before = state.lock().await.scope_requests.len();
+        let peer_asks_before = invitations(&state).await;
+
+        // Replayed while pending: the same request comes back, nothing is filed or witnessed.
+        for _ in 0..5 {
+            let again = request(&state, Some(&asker), &path, origin, Some(&deny.hash)).await;
+            assert_eq!(again["request_id"], id.as_str(), "{again}");
+            assert_eq!(again["already_open"], true, "{again}");
+            assert!(again.get("invited_peers").is_none(), "no peer is invited again: {again}");
+        }
+        assert_eq!(state.lock().await.scope_requests.len(), requests_before);
+        assert_eq!(invitations(&state).await, peer_asks_before);
+
+        // The same deny for the PARENT path: a real ask, but not a second peer-decidable one.
+        let widened = request(&state, Some(&asker), &parent, origin, Some(&deny.hash)).await;
+        assert_eq!(widened["origin"], "member_request", "{widened}");
+        assert_eq!(widened["invited_peers"], json!([]), "{widened}");
+
+        // A peer refuses. The deny cannot be presented again for another peer's ruling.
+        let refused = tool_scope_peer_decide(&state, &json!({
+            "session_id": peer, "request_id": id, "decision": "refuse",
+            "reason": "the dispatcher does not need this file",
+        })).await.unwrap();
+        assert_eq!(refused["granted"], false, "{refused}");
+        let after = request(&state, Some(&asker), &path, origin, Some(&deny.hash)).await;
+        assert_ne!(after["request_id"], id.as_str(), "{after}");
+        assert_eq!(after["origin"], "member_request", "a ruled deny opens no second peer ask: {after}");
+        assert_eq!(after["invited_peers"], json!([]), "{after}");
+        assert_eq!(invitations(&state).await, peer_asks_before);
+    }
+
+    /// The freshness window, as a table: the bound is the request window, and a deny dated
+    /// ahead of the clock is not evidence.
+    #[test]
+    fn only_a_recent_deny_backs_a_dispatcher_ask() {
+        let now = 1_800_000_000_u64;
+        let ttl = crate::server::state::SCOPE_REQUEST_TTL_SECS as i64;
+        let n = now as i64;
+        for (deny, want) in [
+            (n, true), (n - 1, true), (n - ttl, true), (n - ttl - 1, false),
+            (n - 30 * 86_400, false), (0, false), (n + 60, true), (n + 61, false),
+        ] {
+            assert_eq!(deny_is_fresh(deny, now), want, "deny at now{:+}", deny - n);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proven_dispatcher_deny_supports_an_exact_peer_grant() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let target = std::path::Path::new(&path).parent().unwrap().to_string_lossy().into_owned();
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let proven = dispatcher_origin(
+            &*state.lock().await, "kimi-code", &path, "a sufficiently long test reason",
+            Some("dispatcher_after_deny".into()), Some(deny.hash.clone()),
+            crate::arbiter::AskerBasis::Session,
+        );
+        assert!(proven.is_some(), "the fixture must satisfy every deny predicate: {deny:?}");
+        let opened = request(&state, Some(&asker), &path, Some("dispatcher_after_deny"), Some(&deny.hash)).await;
+        let request_id = opened["request_id"].as_str().unwrap().to_string();
+        assert_eq!(opened["origin"], "dispatcher_after_deny", "{opened}");
+        let chain = state.lock().await.recent_chain(20).into_iter()
+            .find(|e| e.event_type == "scope_requested" && e.event_data["request_id"] == request_id)
+            .unwrap();
+        assert_eq!(chain.event_data["deny_witness"], deny.hash, "{chain:?}");
+        assert_eq!(chain.event_data["origin"], "dispatcher_after_deny", "{chain:?}");
+        assert_eq!(chain.event_data["act_digest"], "", "{chain:?}");
+        let projected = crate::server::governance_ledger::project(
+            std::slice::from_ref(&chain), crate::server::gate_escalation::now_secs());
+        assert_eq!(projected.len(), 1, "{projected:?}");
+        assert!(!projected[0].allowed_decisions.iter().any(|d| d == "once"));
+        assert!(projected[0].allowed_decisions.iter().any(|d| d == "session"));
+        assert!(projected[0].allowed_decisions.iter().any(|d| d == "standing"));
+        assert!(opened["invited_peers"].as_array().unwrap().contains(&json!("codex")), "{opened}");
+        assert!(state.lock().await.scope_requests.get(&request_id).unwrap().ext.gate.is_some());
+        let status = tool_scope_status(&state, &json!({"plugin_id": "kimi-code", "session_id": asker}))
+            .await
+            .unwrap();
+        assert_eq!(status["supports"], json!(["request_origin"]), "{status}");
+        let view = tool_scope_request_view(&state, &json!({"request_id": request_id, "session_id": peer}))
+            .await
+            .unwrap();
+        assert_eq!(view["decidable"], true, "{view}");
+        assert!(view["may_decide"].as_array().unwrap().contains(&json!("grant")), "{view}");
+        let decided = tool_scope_peer_decide(
+            &state,
+            &json!({
+                "request_id": request_id, "session_id": peer,
+                "decision": "session", "reason": "the proven deny covers this exact ask",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(decided["granted"], true, "{decided}");
+        assert_eq!(decided["once"], false, "{decided}");
+        let sibling = evidence(_dir.path(), "child/sibling.txt");
+        {
+            let s = state.lock().await;
+            let req = &s.scope_requests[&request_id];
+            assert_eq!(req.path, path);
+            assert!(!req.ext.once);
+            assert_eq!(req.ext.gate.as_ref().unwrap().act_digest, "");
+            assert!(s.has_scope_grant("kimi-code", &path));
+            assert!(!s.has_scope_grant("kimi-code", &target));
+            assert!(!s.has_scope_grant("kimi-code", &sibling));
+            let allowed = crate::server::state::scope_allowed_decisions(
+                &path, !req.ext.gate.as_ref().unwrap().act_digest.is_empty());
+            assert!(!allowed.contains(&"once"));
+            assert!(allowed.contains(&"session") && allowed.contains(&"standing"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_file_deny_cannot_back_a_recursive_peer_request() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+
+        let widened = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "a single-file deny must not prove a whole subtree",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": true,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(widened["origin"], "member_request", "{widened}");
+        assert_eq!(widened["invited_peers"], json!([]), "{widened}");
+        assert!(widened["note"].as_str().unwrap().contains("recursive=false"), "{widened}");
+        let id = widened["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&id].ext.gate.is_none());
+        let refused = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "reason": "a peer cannot widen beyond the refused act",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(refused["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed", "{refused}");
+
+        let exact = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "the same deny still covers an exact request",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(exact["origin"], "dispatcher_after_deny", "{exact}");
+        assert!(exact["invited_peers"].as_array().unwrap().contains(&json!("codex")), "{exact}");
+        let id = exact["request_id"].as_str().unwrap().to_string();
+        let ancestor = _dir.path().to_string_lossy().into_owned();
+        let chain_before = state.lock().await.chain_len();
+        for extra in [
+            json!({"recursive": true}),
+            json!({"recursive": true, "grant_path": ancestor.clone()}),
+            json!({"grant_path": ancestor.clone()}),
+        ] {
+            let mut args = json!({
+                "request_id": id, "session_id": peer, "decision": "session",
+                "reason": "a peer cannot widen beyond the refused act",
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            let refused = tool_scope_peer_decide(&state, &args).await.unwrap();
+            assert_eq!(
+                refused["_hestia_error"]["code"], "hestia.scope_peer_decide_widens",
+                "{extra}: {refused}"
+            );
+            assert_eq!(state.lock().await.scope_requests[&id].granted, None, "{extra}");
+            assert_eq!(state.lock().await.chain_len(), chain_before, "{extra}");
+        }
+
+        let granted = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "recursive": false, "reason": "the exact path is what the deny witnessed",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(granted["granted"], true, "{granted}");
+        assert_eq!(granted["recursive"], false, "{granted}");
+        assert_eq!(granted["grant_path"], path, "{granted}");
+    }
+
+    #[tokio::test]
+    async fn a_single_file_deny_cannot_back_a_parent_directory_peer_request() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let parent = std::path::Path::new(&path).parent().unwrap().to_string_lossy().into_owned();
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+
+        let parent_ask = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": parent,
+            "reason": "an exact parent grant would not authorize the refused file",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(parent_ask["origin"], "member_request", "{parent_ask}");
+        assert_eq!(parent_ask["invited_peers"], json!([]), "{parent_ask}");
+        let parent_id = parent_ask["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&parent_id].ext.gate.is_none());
+
+        let parent_decision = tool_scope_peer_decide(&state, &json!({
+            "request_id": parent_id, "session_id": peer, "decision": "session",
+            "recursive": false, "reason": "a single-file deny does not witness its parent",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            parent_decision["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed",
+            "{parent_decision}"
+        );
+
+        let exact = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": path,
+            "reason": "the same deny still covers the exact refused file",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(exact["origin"], "dispatcher_after_deny", "{exact}");
+        assert!(exact["invited_peers"].as_array().unwrap().contains(&json!("codex")), "{exact}");
+    }
+
+    #[tokio::test]
+    async fn a_glob_backed_exact_ask_requires_a_recursive_decision() {
+        use crate::server::http::{scope_decide_as, ScopeDecider};
+
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let child = evidence(_dir.path(), "tree/child.txt");
+        let tree = std::path::Path::new(&child).parent().unwrap().to_string_lossy().into_owned();
+        let target = format!("{tree}/*");
+        let deny = deny_for(&state, "kimi-code", &target, "mrh.path").await;
+        let opened = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": asker, "path": tree,
+            "reason": "an exact ask must not pretend to cover the refused glob",
+            "origin": "dispatcher_after_deny", "deny_witness": deny.hash,
+            "recursive": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(opened["origin"], "dispatcher_after_deny", "{opened}");
+        let id = opened["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&id].ext.gate.as_ref().unwrap().subtree);
+        let chain_before = state.lock().await.chain_len();
+
+        let peer_exact = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "recursive": false, "reason": "an exact grant cannot authorize the refused glob",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(peer_exact["_hestia_error"]["code"], "hestia.scope_peer_decide_refused", "{peer_exact}");
+        assert!(peer_exact["_hestia_error"]["message"].as_str().unwrap().contains("glob"), "{peer_exact}");
+        assert_eq!(state.lock().await.scope_requests[&id].granted, None);
+        assert_eq!(state.lock().await.chain_len(), chain_before);
+
+        let (status, axum::Json(operator_exact)) = scope_decide_as(
+            state.clone(),
+            json!({
+                "request_id": id, "granted": true, "standing": false,
+                "recursive": false, "reason": "an exact grant cannot authorize the refused glob",
+            }),
+            ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{operator_exact}");
+        assert!(operator_exact["error"].as_str().unwrap().contains("glob"), "{operator_exact}");
+        assert_eq!(state.lock().await.scope_requests[&id].granted, None);
+        assert_eq!(state.lock().await.chain_len(), chain_before);
+
+        let recursive = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer, "decision": "session",
+            "recursive": true, "reason": "the witnessed deny covered this whole subtree",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(recursive["granted"], true, "{recursive}");
+        assert_eq!(recursive["recursive"], true, "{recursive}");
+        assert_eq!(recursive["grant_path"], tree, "{recursive}");
+        assert!(state.lock().await.has_scope_grant("kimi-code", &child));
+    }
+
+    #[tokio::test]
+    async fn invalid_dispatcher_provenance_stays_member_filed() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let other = deny_for(&state, "someone-else", &path, "mrh.path").await;
+        let foreign_path = deny_for(&state, "kimi-code", "/tmp/elsewhere", "mrh.path").await;
+        let non_scope = deny_for(&state, "kimi-code", &path, "egress.secret").await;
+        let invalid_session = "not-a-live-session".to_string();
+        for (session, origin, hash) in [
+            (None, Some("dispatcher_after_deny"), Some(&deny.hash)),
+            (Some(&invalid_session), Some("dispatcher_after_deny"), Some(&deny.hash)),
+            (Some(&asker), Some("dispatcher_after_deny"), Some(&other.hash)),
+            (Some(&asker), Some("dispatcher_after_deny"), Some(&foreign_path.hash)),
+            (Some(&asker), Some("dispatcher_after_deny"), Some(&non_scope.hash)),
+            (Some(&asker), Some("dispatcher_after_deny"), None),
+            (Some(&asker), None, None),
+        ] {
+            let opened = request(&state, session.map(String::as_str), &path, origin, hash.map(String::as_str)).await;
+            assert_eq!(opened["origin"], "member_request", "{opened}");
+            let id = opened["request_id"].as_str().unwrap().to_string();
+            assert!(state.lock().await.scope_requests.get(&id).unwrap().ext.gate.is_none());
+            let refused = tool_scope_peer_decide(
+                &state,
+                &json!({
+                    "request_id": id, "session_id": peer,
+                    "decision": "once", "reason": "invalid provenance must not change the tier",
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                refused["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed",
+                "{refused}"
+            );
+        }
+
+        let home = _dir.path().to_string_lossy().into_owned();
+        let widened = request(&state, Some(&asker), &home,
+                              Some("dispatcher_after_deny"), Some(&deny.hash)).await;
+        assert_eq!(widened["origin"], "member_request", "{widened}");
+        let id = widened["request_id"].as_str().unwrap();
+        assert!(state.lock().await.scope_requests[id].ext.gate.is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_or_unverified_dispatcher_evidence_stays_member_filed() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let valid = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let missing_enforced = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row.as_object_mut().unwrap().remove("enforced");
+        }).await;
+        let null_enforced = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["enforced"] = Value::Null;
+        }).await;
+        let unenforced = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["enforced"] = json!(false);
+        }).await;
+        let missing_adjudicator = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row.as_object_mut().unwrap().remove("adjudicator");
+        }).await;
+        let empty_adjudicator = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["adjudicator"] = json!("  ");
+        }).await;
+        let unavailable = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["verdict_available"] = json!(false);
+        }).await;
+        let truncated = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["attempted"] = json!(format!("Read -> {path}…[truncated]"));
+        }).await;
+        let empty_act = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["attempted"] = json!(" ");
+        }).await;
+        let wrong_rule = raw_deny_for(&state, "kimi-code", &path, "mrh.repo", |_| {}).await;
+        let not_denied = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["decision"] = json!("allow");
+        }).await;
+        let relative_target = raw_deny_for(
+            &state, "kimi-code", "relative/evidence.txt", "mrh.path", |_| {}).await;
+        let cases = vec![
+            ("missing enforced", missing_enforced.hash),
+            ("null enforced", null_enforced.hash),
+            ("unenforced", unenforced.hash),
+            ("missing adjudicator", missing_adjudicator.hash),
+            ("empty adjudicator", empty_adjudicator.hash),
+            ("no verdict", unavailable.hash),
+            ("truncated act", truncated.hash),
+            ("empty act", empty_act.hash),
+            ("non-scope rule", wrong_rule.hash),
+            ("not a deny", not_denied.hash),
+            ("relative target", relative_target.hash),
+        ];
+        let mut hashes: Vec<(&str, String)> = cases;
+        hashes.push(("nonexistent full hash", "0".repeat(64)));
+        hashes.push(("hash prefix", valid.hash[..16].to_string()));
+        for (name, hash) in hashes {
+            let opened = request(
+                &state, Some(&asker), &path, Some("dispatcher_after_deny"), Some(&hash)).await;
+            assert_eq!(opened["origin"], "member_request", "{name}: {opened}");
+            let id = opened["request_id"].as_str().unwrap();
+            assert!(state.lock().await.scope_requests[id].ext.gate.is_none(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_dispatcher_denials_stay_member_filed() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let oldest = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let newest = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+
+        let old = request(&state, Some(&asker), &path,
+                          Some("dispatcher_after_deny"), Some(&oldest.hash)).await;
+        assert_eq!(old["origin"], "member_request", "{old}");
+        assert!(state.lock().await.scope_requests[old["request_id"].as_str().unwrap()].ext.gate.is_none());
+        let current = request(&state, Some(&asker), &path,
+                              Some("dispatcher_after_deny"), Some(&newest.hash)).await;
+        assert_eq!(current["origin"], "dispatcher_after_deny", "{current}");
+
+        let allowed = allow_for(&state, "kimi-code", &path, "mrh.path").await;
+        for (name, hash) in [("oldest deny", &oldest.hash), ("newer deny", &newest.hash),
+                             ("latest allow", &allowed.hash)] {
+            let opened = request(&state, Some(&asker), &path,
+                                 Some("dispatcher_after_deny"), Some(hash)).await;
+            assert_eq!(opened["origin"], "member_request", "{name}: {opened}");
+            assert!(state.lock().await.scope_requests[opened["request_id"].as_str().unwrap()]
+                .ext.gate.is_none(), "{name}");
+        }
+
+        let latest_deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let reopened = request(&state, Some(&asker), &path,
+                               Some("dispatcher_after_deny"), Some(&latest_deny.hash)).await;
+        assert_eq!(reopened["origin"], "dispatcher_after_deny", "{reopened}");
+
+        raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row.as_object_mut().unwrap().remove("enforced");
+        }).await;
+        let malformed_successor = request(&state, Some(&asker), &path,
+                                          Some("dispatcher_after_deny"), Some(&newest.hash)).await;
+        assert_eq!(malformed_successor["origin"], "member_request", "{malformed_successor}");
+    }
+
+    #[tokio::test]
+    async fn dispatcher_act_must_name_the_deny_target_as_a_path_token() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let other = evidence(_dir.path(), "child/other.txt");
+        let mismatched = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["attempted"] = json!(format!("Read -> {other}"));
+        }).await;
+        let substring = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["attempted"] = json!(format!("Read -> {path}.backup"));
+        }).await;
+        for (name, hash) in [("different target", &mismatched.hash), ("path prefix", &substring.hash)] {
+            let opened = request(&state, Some(&asker), &path,
+                                 Some("dispatcher_after_deny"), Some(hash)).await;
+            assert_eq!(opened["origin"], "member_request", "{name}: {opened}");
+            assert!(state.lock().await.scope_requests[opened["request_id"].as_str().unwrap()]
+                .ext.gate.is_none(), "{name}");
+        }
+
+        let wrapped = raw_deny_for(&state, "kimi-code", &path, "mrh.path", |row| {
+            row["attempted"] = json!(format!("Read(\"{path}\")"));
+        }).await;
+        let opened = request(&state, Some(&asker), &path,
+                             Some("dispatcher_after_deny"), Some(&wrapped.hash)).await;
+        assert_eq!(opened["origin"], "dispatcher_after_deny", "{opened}");
+        let id = opened["request_id"].as_str().unwrap();
+        assert_eq!(state.lock().await.scope_requests[id].ext.gate.as_ref().unwrap().act_digest, "");
+
+        let origin_only = request(&state, Some(&asker), &path,
+                                  Some("dispatcher_after_deny"), None).await;
+        assert_eq!(origin_only["origin"], "member_request", "{origin_only}");
+        assert!(origin_only["invited_peers"].as_array().unwrap().is_empty(), "{origin_only}");
+    }
+
+    #[tokio::test]
+    async fn dispatcher_dedup_survives_restart_for_pending_and_refused_asks() {
+        let (dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let path = evidence(dir.path(), "dispatcher/evidence.txt");
+        let deny = deny_for(&state, "kimi-code", &path, "mrh.path").await;
+        let opened = request(
+            &state,
+            Some(&asker),
+            &path,
+            Some("dispatcher_after_deny"),
+            Some(&deny.hash),
+        )
+        .await;
+        assert_eq!(opened["origin"], "dispatcher_after_deny", "{opened}");
+        let id = opened["request_id"].as_str().unwrap().to_string();
+
+        drop(state);
+        let vault = Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        assert_eq!(
+            state.lock().await.scope_requests[&id]
+                .ext.gate.as_ref().unwrap().escalated_from.as_deref(),
+            Some(deny.hash.as_str()),
+        );
+        let asker = connect(&state, "kimi-code").await;
+        let again = request(
+            &state,
+            Some(&asker),
+            &path,
+            Some("dispatcher_after_deny"),
+            Some(&deny.hash),
+        )
+        .await;
+        assert_eq!(again["request_id"], id, "{again}");
+        assert_eq!(again["already_open"], true, "{again}");
+        assert!(again.get("invited_peers").is_none(), "{again}");
+
+        let peer = connect(&state, "codex").await;
+        let refused = tool_scope_peer_decide(&state, &json!({
+            "session_id": peer, "request_id": id, "decision": "refuse",
+            "reason": "the requested path is not needed for this work",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(refused["granted"], false, "{refused}");
+
+        drop(state);
+        let vault = Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        let asker = connect(&state, "kimi-code").await;
+        let after = request(
+            &state,
+            Some(&asker),
+            &path,
+            Some("dispatcher_after_deny"),
+            Some(&deny.hash),
+        )
+        .await;
+        assert_eq!(after["origin"], "member_request", "{after}");
+        assert_ne!(after["request_id"], id, "{after}");
+        assert_eq!(after["invited_peers"], json!([]), "{after}");
+    }
+
+    #[tokio::test]
+    async fn a_member_filed_ask_is_still_member_filed_after_restart() {
+        let (dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let path = evidence(dir.path(), "member/evidence.txt");
+        let opened = request(&state, Some(&asker), &path, None, None).await;
+        assert_eq!(opened["origin"], "member_request", "{opened}");
+        let id = opened["request_id"].as_str().unwrap().to_string();
+        let hash = opened["witnessEntryHash"].as_str().unwrap();
+        let event = state.lock().await.chain_store.read_by_hash(hash).unwrap().unwrap();
+        for key in [
+            "deny_witness", "rule", "tool_name", "act", "act_digest", "request_key", "subtree",
+        ] {
+            assert!(event.event_data.get(key).is_none(), "member-filed row contains {key}: {event:?}");
+        }
+
+        let peer = connect(&state, "codex").await;
+        let before = tool_scope_peer_decide(&state, &json!({
+            "session_id": peer, "request_id": id, "decision": "session",
+            "reason": "a member-filed ask is not peer-decidable",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(before["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed", "{before}");
+
+        drop(state);
+        let vault = Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        assert_eq!(
+            state.lock().await.scope_requests.get(&id).map(|request| request.ext.gate.is_some()),
+            Some(false),
+        );
+        let peer = connect(&state, "codex").await;
+        let after = tool_scope_peer_decide(&state, &json!({
+            "session_id": peer, "request_id": id, "decision": "session",
+            "reason": "restart must not make a member-filed ask peer-decidable",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(after["_hestia_error"]["code"], "hestia.scope_peer_decide_member_filed", "{after}");
+    }
+
+    #[tokio::test]
+    async fn peer_refusal_does_not_upgrade_a_member_filed_request() {
+        let (_dir, state) = test_state().await;
+        let asker = connect(&state, "kimi-code").await;
+        let peer = connect(&state, "codex").await;
+        let path = evidence(_dir.path(), "child/evidence.txt");
+        let opened = request(&state, Some(&asker), &path, None, None).await;
+        assert_eq!(opened["origin"], "member_request", "{opened}");
+        let id = opened["request_id"].as_str().unwrap().to_string();
+        assert!(state.lock().await.scope_requests[&id].ext.gate.is_none());
+        let refused = tool_scope_peer_decide(&state, &json!({
+            "request_id": id, "session_id": peer,
+            "decision": "refuse", "reason": "the requested path is not needed for this work",
+        })).await.unwrap();
+        assert_eq!(refused["granted"], false, "{refused}");
+        assert_eq!(refused["peer_basis"]["origin"], "member_request", "{refused}");
+        let s = state.lock().await;
+        let req = s.scope_requests.get(&id).unwrap();
+        assert_eq!(req.granted, Some(false));
+        assert!(req.ext.gate.is_none());
+    }
+}
+
+#[cfg(test)]
+mod gate_evaluate_tests {
+    use super::*;
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+
+    async fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    async fn connect(state: &SharedState) -> String {
+        tool_connect(state, &json!({"plugin_id": "codex", "host_agent": "test"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn society_deny_matches_live_and_has_no_decision_side_effects() {
+        let (_dir, state) = test_state().await;
+        let session = connect(&state).await;
+        let command = "rm -rf /home/user/data";
+        let expected = {
+            let published = state.published();
+            let who = published.resolve(Some(&session)).unwrap();
+            published.evaluate(&who.plugin_id, &who.role_lct, &crate::policy::PolicyAction {
+                tool_name: "Bash", category: "command", target: Some(command), full_command: Some(command),
+            })
+        };
+        assert_eq!(expected.decision, crate::policy::PolicyDecision::Deny);
+        let before = {
+            let s = state.lock().await;
+            (s.chain_store.len().unwrap(), s.actions.len(), s.scope_requests.len(),
+             s.gate_escalations.len(), format!("{:?}", s.scope_tally), s.trust_count(), s.trust("codex").action_count,
+             s.trust("codex").success_count, s.trust("codex").witness_count)
+        };
+        for _ in 0..2 {
+            let out = tool_gate_evaluate(&state, &json!({
+                "tool_name": "Bash", "command": command, "session_id": session,
+            }))
+            .await
+            .unwrap();
+            assert_eq!(out["decision"], false, "{out}");
+            assert_eq!(out["society_law_allows"], false, "{out}");
+            assert_eq!(out["context"]["complete"], false, "{out}");
+            assert_eq!(out["context"]["verdict"], expected.decision.as_str(), "{out}");
+            assert_eq!(out["context"]["rule"], json!(expected.rule_id), "{out}");
+            assert_eq!(out["subject"]["id"], "codex", "{out}");
+            assert_eq!(out["context"]["stage"], "society_law", "{out}");
+            assert_eq!(out["context"]["not_evaluated"], json!(["local_mrh_scope", "governance_closure", "egress"]));
+            assert!(out["context"]["side_effects"].as_object().unwrap().values().all(|v| *v == false));
+            assert_eq!(out["permits"], false, "{out}");
+            assert!(out["r6"]["rules"]["law_generation"].as_str().unwrap().starts_with("policy:sha256:"));
+        }
+        let after = {
+            let s = state.lock().await;
+            (s.chain_store.len().unwrap(), s.actions.len(), s.scope_requests.len(),
+             s.gate_escalations.len(), format!("{:?}", s.scope_tally), s.trust_count(), s.trust("codex").action_count,
+             s.trust("codex").success_count, s.trust("codex").witness_count)
+        };
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn bad_inputs_and_local_scope_are_named_without_opening_anything() {
+        let (_dir, state) = test_state().await;
+        let session = connect(&state).await;
+        let before = state.lock().await.chain_store.len().unwrap();
+        let unattributed = tool_gate_evaluate(&state, &json!({"tool_name": "Read", "target": "/x"}))
+            .await
+            .unwrap();
+        assert_eq!(unattributed["_hestia_error"]["code"], "hestia.gate_evaluate_unattributed");
+        let unknown = tool_gate_evaluate(&state, &json!({
+            "tool_name": "Read", "target": "/x", "session_id": session, "plugin_id": "someone-else",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(unknown["_hestia_error"]["code"], "hestia.gate_evaluate_unknown_arg");
+        assert_eq!(unknown["_hestia_error"]["data"]["unknownKeys"], json!(["plugin_id"]));
+        let unevaluable = tool_gate_evaluate(&state, &json!({"tool_name": "Bash", "session_id": session}))
+            .await
+            .unwrap();
+        assert_eq!(unevaluable["context"]["unevaluable"], true, "{unevaluable}");
+        assert_eq!(unevaluable["context"]["evaluated"], false, "{unevaluable}");
+        assert_eq!(unevaluable["context"]["complete"], false, "{unevaluable}");
+        assert_eq!(unevaluable["decision"], false, "{unevaluable}");
+        assert_eq!(unevaluable["society_law_allows"], false, "{unevaluable}");
+        assert_eq!(unevaluable["permits"], false, "{unevaluable}");
+        let outside = tool_gate_evaluate(&state, &json!({
+            "tool_name": "Read", "target": "/outside", "session_id": session,
+        }))
+        .await
+        .unwrap();
+        assert!(outside["context"]["not_evaluated"].as_array().unwrap().contains(&json!("local_mrh_scope")));
+        assert_eq!(outside["context"]["complete"], false, "{outside}");
+        assert_eq!(outside["society_law_allows"], true, "{outside}");
+        assert_eq!(outside["decision"], false, "{outside}");
+        assert_eq!(outside["permits"], false);
+        {
+            let s = state.lock().await;
+            assert!(matches!(space_of(&s, "codex", "/outside"), SpaceAnswer::Outside));
+        }
+        let s = state.lock().await;
+        assert_eq!(s.chain_store.len().unwrap(), before);
+        assert!(s.actions.is_empty() && s.scope_requests.is_empty() && s.gate_escalations.is_empty());
+        assert!(s.scope_tally.is_empty());
     }
 }
 
@@ -29487,6 +36814,299 @@ mod standing_scope_surface_tests {
         recursive: false,
         modes: crate::server::grant_modes::Modes::ALL,
         }
+    }
+
+    #[tokio::test]
+    async fn an_undecided_request_gets_one_day_while_a_grant_keeps_eight_hours() {
+        let (dir, state) = test_state().await;
+        let sid = tool_connect(&state, &json!({"plugin_id": "kimi-code", "host_agent": "t"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let now = crate::server::gate_escalation::now_secs();
+        let path = dir.path().join("ttl.txt");
+        std::fs::write(&path, "a real file the member may ask to read").unwrap();
+        let out = tool_request_scope(&state, &json!({
+            "plugin_id": "kimi-code", "session_id": sid, "path": path.to_string_lossy(),
+            "reason": "prove the ask survives one mesh round trip and an operator day"
+        })).await.unwrap();
+        let expires_at = out["expires_at"].as_u64().unwrap();
+        let delta = expires_at.saturating_sub(now);
+        assert!((86_395..=86_400).contains(&delta), "one day, not eight hours: {out}");
+        assert!(delta > 8 * 3600 + 39 * 60 + 36, "the measured 8h39m36s mesh lag must clear");
+        assert_eq!(crate::server::state::SCOPE_GRANT_TTL_SECS, 8 * 3600);
+        let id = out["request_id"].as_str().unwrap();
+        let s = state.lock().await;
+        assert_eq!(s.scope_requests[id].expires_at, expires_at);
+        let witnessed = s.recent_chain(10).into_iter()
+            .find(|e| e.event_type == "scope_requested" && e.event_data["request_id"] == id)
+            .expect("the 24h request is witnessed with the same expiry");
+        assert_eq!(witnessed.event_data["expires_at"], expires_at);
+    }
+
+    /// NOVA's hold on #1660: the constant alone does not show what a grant gets. End to end: an
+    /// ask opened with the 24h window, approved with no `expires_in_secs`, is served as an 8h
+    /// grant; and an ask whose window ran out cannot be approved at all.
+    #[tokio::test]
+    async fn an_approved_ask_is_an_eight_hour_grant_and_an_expired_ask_cannot_be_approved() {
+        use crate::server::http::{scope_decide_as, ScopeDecider};
+        let (dir, state) = test_state().await;
+        let sid = tool_connect(&state, &json!({"plugin_id": "kimi-code", "host_agent": "t"}))
+            .await.unwrap()["sessionId"].as_str().unwrap().to_string();
+        let ask = |name: &'static str| {
+            let (state, sid, path) = (state.clone(), sid.clone(), dir.path().join(name));
+            async move {
+                std::fs::write(&path, "a real file the member may ask to read").unwrap();
+                let out = tool_request_scope(&state, &json!({
+                    "plugin_id": "kimi-code", "session_id": sid, "path": path.to_string_lossy(),
+                    "reason": "an ask that waits for its answer"
+                })).await.unwrap();
+                (out["request_id"].as_str().unwrap().to_string(), out["expires_at"].as_u64().unwrap())
+            }
+        };
+        let approve = |id: String| {
+            let state = state.clone();
+            async move {
+                scope_decide_as(state, json!({
+                    "request_id": id, "granted": true, "reason": "the work is in scope"
+                }), ScopeDecider::operator()).await
+            }
+        };
+
+        // 1. Approve inside the window, naming no expiry.
+        let (id, asked_until) = ask("granted.txt").await;
+        let before = crate::server::gate_escalation::now_secs();
+        let (status, axum::Json(out)) = approve(id.clone()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{out}");
+        let after = crate::server::gate_escalation::now_secs();
+        let granted_until = state.lock().await.scope_requests[&id].expires_at;
+        let grant = crate::server::state::SCOPE_GRANT_TTL_SECS;
+        assert!(
+            (before + grant..=after + grant).contains(&granted_until),
+            "the grant runs 8h from the decision, not to the ask's 24h horizon: {granted_until}"
+        );
+        assert!(granted_until < asked_until, "approval must shorten the record's life, not inherit the ask's");
+        // What the gate is served is the same 8h, not the ask's day.
+        let served = tool_scope_status(&state, &json!({"plugin_id": "kimi-code", "session_id": sid}))
+            .await.unwrap();
+        let rows = served["live_grants"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{served}");
+        assert_eq!(rows[0]["expires_at"], granted_until, "{served}");
+
+        // 2. An ask whose window has run out is not approvable; the refusal says why.
+        let (late, _) = ask("late.txt").await;
+        state.lock().await.scope_requests.get_mut(&late).unwrap().expires_at = before - 1;
+        let (status, axum::Json(out)) = approve(late.clone()).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{out}");
+        assert!(out["error"].as_str().unwrap().contains("expired"), "{out}");
+        let s = state.lock().await;
+        assert_eq!(s.scope_requests[&late].granted, None, "a refused decide must not mark the ask");
+        assert_eq!(s.scope_requests[&late].expires_at, before - 1);
+    }
+
+    const ORIGINAL_REFUSAL_REASON: &str = "the original act concerned a different file";
+
+    async fn standing_refusal_fixture() -> (TempDir, SharedState, String) {
+        let (dir, shared) = test_state().await;
+        let target = dir.path().join("visible.txt");
+        std::fs::write(&target, "visible").unwrap();
+        let path = target.to_string_lossy().into_owned();
+        shared.lock().await.standing_scope.refusals.push(
+            crate::server::standing_scope::StandingRefusal {
+                member: "cbp-being".into(),
+                path: path.clone(),
+                recursive: false,
+                refused_at: 1,
+                refused_by: "peer:claude-code".into(),
+                reason: ORIGINAL_REFUSAL_REASON.into(),
+                request_id: None,
+                modes: Some(crate::server::grant_modes::Modes::READ),
+            },
+        );
+        (dir, shared, path)
+    }
+
+    #[tokio::test]
+    async fn a_standing_scope_refusal_separates_the_frozen_reason_from_the_next_step() {
+        let (_dir, shared, path) = standing_refusal_fixture().await;
+        let chain_before = shared.lock().await.chain_len();
+        let out = tool_request_scope(
+            &shared,
+            &json!({
+                "plugin_id": "cbp-being", "path": path,
+                "reason": "find the notes directory for this task",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["status"], "refused_standing", "{out}");
+        assert_eq!(out["reason"], ORIGINAL_REFUSAL_REASON, "{out}");
+        let next = out["next"].as_str().unwrap();
+        assert!(next.contains("memory_read path=<held-directory>"), "{out}");
+        assert!(next.contains("start_line"), "{out}");
+        assert_eq!(shared.lock().await.chain_len(), chain_before);
+    }
+
+    #[tokio::test]
+    async fn a_standing_gate_refusal_computes_next_from_the_current_act() {
+        let (_dir, shared, path) = standing_refusal_fixture().await;
+        let chain_before = shared.lock().await.chain_len();
+        let claim = |tool: &str, act: &str| {
+            json!({
+                "plugin_id": "cbp-being", "path": path, "rule": "mrh.path",
+                "tool_name": tool, "act": act, "act_digest": "a".repeat(64),
+                "spend": false,
+            })
+        };
+        let search = tool_scope_claim(&shared, &claim("search", "search -> visible.txt"))
+            .await
+            .unwrap();
+        assert_eq!(search["verdict"], "refused", "{search}");
+        assert_eq!(search["standing"], true, "{search}");
+        assert_eq!(search["reason"], ORIGINAL_REFUSAL_REASON, "{search}");
+        assert!(search["next"].as_str().unwrap().contains("repeating this search"), "{search}");
+        let detail = search["detail"].as_str().unwrap();
+        assert!(detail.contains(ORIGINAL_REFUSAL_REASON), "{search}");
+        assert!(detail.contains("memory_read path=<held-directory>"), "{search}");
+        assert!(detail.contains("start_line"), "{search}");
+
+        let read = tool_scope_claim(&shared, &claim("Read", "Read -> visible.txt"))
+            .await
+            .unwrap();
+        assert_eq!(read["reason"], search["reason"], "{read}");
+        assert_ne!(read["next"], search["next"], "{read}");
+        assert!(read["next"].as_str().unwrap().contains("for a directory listing"), "{read}");
+        assert_eq!(shared.lock().await.chain_len(), chain_before);
+    }
+
+    #[tokio::test]
+    async fn standing_guidance_does_not_offer_sage_verbs_to_other_hosts() {
+        let (_dir, shared, path) = standing_refusal_fixture().await;
+        shared.lock().await.standing_scope.refusals.push(
+            crate::server::standing_scope::StandingRefusal {
+                member: "kimi-code".into(),
+                path: path.clone(),
+                recursive: false,
+                refused_at: 1,
+                refused_by: "operator".into(),
+                reason: ORIGINAL_REFUSAL_REASON.into(),
+                request_id: None,
+                modes: Some(crate::server::grant_modes::Modes::READ),
+            },
+        );
+        for tool in ["search", "Read"] {
+            let out = tool_scope_claim(&shared, &json!({
+                "plugin_id": "kimi-code", "path": path, "rule": "mrh.path",
+                "tool_name": tool, "act": format!("{tool} -> visible.txt"),
+                "act_digest": "a".repeat(64), "spend": false,
+            }))
+            .await
+            .unwrap();
+            assert_eq!(out["standing"], true, "{out}");
+            let next = out["next"].as_str().unwrap();
+            assert!(!next.contains("memory_read") && !next.contains("start_line"), "{out}");
+            assert!(!next.contains(&path), "the refused target is not the recovery target: {out}");
+            if tool == "search" {
+                assert!(next.contains("hestia_scope_status") && next.contains("narrower"), "{out}");
+            } else {
+                assert!(next.contains("your host's supported listing operation"), "{out}");
+            }
+        }
+    }
+
+    /// SAGE #707 landed in SAGE's shared dispatcher, so the paged directory verb belongs to
+    /// every SAGE being, not to one member id. The negative controls are ids that merely
+    /// resemble the `<machine>-being` convention.
+    #[tokio::test]
+    async fn standing_guidance_offers_the_sage_verb_to_every_sage_being() {
+        let (_dir, shared, path) = standing_refusal_fixture().await;
+        let members = [
+            ("mcnugget-being", true), ("hub-being", true), ("cbp-being", true),
+            ("-being", false), ("being", false), ("cbp-being-helper", false),
+            ("kimi-code", false),
+        ];
+        for (member, sage) in members {
+            if member != "cbp-being" {
+                shared.lock().await.standing_scope.refusals.push(
+                    crate::server::standing_scope::StandingRefusal {
+                        member: member.into(),
+                        path: path.clone(),
+                        recursive: false,
+                        refused_at: 1,
+                        refused_by: "operator".into(),
+                        reason: ORIGINAL_REFUSAL_REASON.into(),
+                        request_id: None,
+                        modes: Some(crate::server::grant_modes::Modes::READ),
+                    },
+                );
+            }
+            for tool in ["search", "Read"] {
+                let out = tool_scope_claim(&shared, &json!({
+                    "plugin_id": member, "path": path, "rule": "mrh.path",
+                    "tool_name": tool, "act": format!("{tool} -> visible.txt"),
+                    "act_digest": "a".repeat(64), "spend": false,
+                }))
+                .await
+                .unwrap();
+                assert_eq!(out["standing"], true, "{member} {tool}: {out}");
+                let next = out["next"].as_str().unwrap();
+                let detail = out["detail"].as_str().unwrap();
+                let offered = next.contains("memory_read path=<held-directory>")
+                    && next.contains("start_line");
+                assert_eq!(offered, sage, "{member} {tool}: {out}");
+                assert_eq!(detail.contains("memory_read"), sage, "{member} {tool}: {out}");
+                assert!(!next.contains(&path), "{member} {tool}: {out}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recursive_search_guidance_uses_held_targets_without_listing_secret_parents() {
+        let (_dir, shared) = test_state().await;
+        let parent = _dir.path().join("private-parent");
+        let held = parent.join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("notes.txt"), "held").unwrap();
+        std::fs::write(parent.join("sibling-secret.txt"), "not for the next hint").unwrap();
+        let parent = parent.to_string_lossy().into_owned();
+        let held = held.to_string_lossy().into_owned();
+        {
+            let mut s = shared.lock().await;
+            s.standing_scope.refusals.push(crate::server::standing_scope::StandingRefusal {
+                member: "cbp-being".into(),
+                path: parent.clone(),
+                recursive: true,
+                refused_at: 1,
+                refused_by: "operator".into(),
+                reason: "the parent is not a member's search root".into(),
+                request_id: None,
+                modes: Some(crate::server::grant_modes::Modes::READ),
+            });
+            let mut grant = standing(
+                "cbp-being", &held, crate::server::gate_escalation::now_secs(), None);
+            grant.recursive = true;
+            s.standing_scope.add(grant);
+            assert!(s.has_scope_grant("cbp-being", &held));
+            assert!(!s.has_scope_grant("cbp-being", &parent));
+        }
+        let status = tool_scope_status(&shared, &json!({"plugin_id": "cbp-being"}))
+            .await
+            .unwrap();
+        assert!(status["grants_by_mode"].as_array().unwrap().iter().any(|g| {
+            g["path"] == held && g["modes"].as_str().is_some_and(|m| m.contains('r'))
+        }), "the hinted discovery route must expose the narrower held target: {status}");
+
+        let out = tool_scope_claim(&shared, &json!({
+            "plugin_id": "cbp-being", "path": parent, "rule": "mrh.path",
+            "tool_name": "search", "act": "search -> private-parent",
+            "act_digest": "a".repeat(64), "spend": false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(out["standing"], true, "{out}");
+        let next = out["next"].as_str().unwrap();
+        assert!(next.contains("effective grants") && next.contains("<held-directory>"), "{out}");
+        assert!(!next.contains(&parent) && !next.contains(&held), "{out}");
+        assert!(!next.contains("private-parent") && !next.contains("sibling-secret.txt"), "{out}");
+        assert!(!out["detail"].as_str().unwrap().contains("sibling-secret.txt"), "{out}");
     }
 
     /// (e) `hestia_scope_status` carries BOTH lists, additively: `live_grants` keeps its
@@ -29681,6 +37301,117 @@ mod standing_scope_surface_tests {
         assert!(by_mode.iter().any(|f| f["path"] == "/w/governance/hestia" && f["modes"] == "r"));
         assert!(by_mode.iter().any(|f| f["path"] == "/w/shared" && f["modes"] == "rwed"));
         assert_eq!(out["society_floor_withheld"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[tokio::test]
+    async fn scope_status_reports_unresolvable_floor_entries_without_filtering_them() {
+        let (dir, state) = test_state().await;
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        let missing = dir.path().join("missing");
+        let live = live.to_string_lossy().into_owned();
+        let missing = missing.to_string_lossy().into_owned();
+        {
+            let mut s = state.lock().await;
+            s.standing_scope.floor_add(FloorEntry {
+                path: live.clone(), recursive: true, ..Default::default()
+            });
+            s.standing_scope.floor_add(FloorEntry {
+                path: missing.clone(), recursive: true, ..Default::default()
+            });
+        }
+        let out = tool_scope_status(&state, &json!({"plugin_id": "kimi-code"})).await.unwrap();
+        assert_eq!(out["society_floor"].as_array().map(Vec::len), Some(2),
+                   "reporting does not remove an entry from the additive floor");
+        let unresolved = &out["society_floor_unresolvable"];
+        assert_eq!(unresolved["count"], 1);
+        let rows = unresolved["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path"], missing);
+        assert_eq!(rows[0]["kind"], "missing");
+        assert!(!rows[0]["error"].as_str().unwrap().is_empty());
+        assert_eq!(unresolved["status"], "complete");
+        assert_eq!(unresolved["checked"], 2);
+        assert_eq!(unresolved["unchecked"], 0);
+        assert_eq!(out["society_floor_digest"], state.lock().await.standing_scope.floor_digest());
+    }
+
+    /// Classification, then the three bounds. The bound cases use a private slot, so a pass they
+    /// leave running cannot make another test's status read wait.
+    #[tokio::test]
+    async fn floor_resolution_classifies_and_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        let dangling = dir.path().join("dangling");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+        let good_link = dir.path().join("good-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&live, &good_link).unwrap();
+        // A file where a directory component is expected: ENOTDIR, neither missing nor a link.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+
+        let out = floor_resolution_report(vec![
+            s(live.clone()), s(dir.path().join("missing")), s(dangling.clone()),
+            s(good_link.clone()), s(file.join("below")),
+        ]).await;
+        assert_eq!(out["status"], "complete", "{out}");
+        let kind = |p: &std::path::Path| out["entries"].as_array().unwrap().iter()
+            .find(|r| r["path"] == s(p.to_path_buf())).map(|r| r["kind"].as_str().unwrap().to_string());
+        assert_eq!(kind(&live), None, "a live path is not reported");
+        assert_eq!(kind(&dir.path().join("missing")).as_deref(), Some("missing"));
+        #[cfg(unix)]
+        {
+            assert_eq!(kind(&dangling).as_deref(), Some("dangling_link"));
+            assert_eq!(kind(&good_link), None, "a link that resolves is not reported");
+            assert_eq!(kind(&file.join("below")).as_deref(), Some("unreadable"));
+            assert_eq!(out["count"], 3);
+        }
+        // The error text is the OS's, which does not repeat the path: nothing beyond what
+        // `society_floor` already tells this caller.
+        for r in out["entries"].as_array().unwrap() {
+            assert!(!r["error"].as_str().unwrap().contains(dir.path().to_str().unwrap()), "{r}");
+        }
+
+        // Bound 1: the entry cap. Unchecked entries are counted, never dropped silently.
+        let many: Vec<String> = (0..FLOOR_RESOLUTION_MAX + 3)
+            .map(|i| s(dir.path().join(format!("m{i}")))).collect();
+        let out = floor_resolution_report(many).await;
+        assert_eq!(out["status"], "truncated");
+        assert_eq!(out["checked"], FLOOR_RESOLUTION_MAX);
+        assert_eq!(out["unchecked"], 3);
+        assert_eq!(out["count"], FLOOR_RESOLUTION_MAX);
+
+        // Bound 2: a lookup that does not return costs the caller the budget, and the answer is
+        // UNKNOWN (count null), not "nothing unresolvable".
+        fn slow(_: &str) -> Option<Value> {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            None
+        }
+        let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let short = std::time::Duration::from_millis(20);
+        let started = std::time::Instant::now();
+        let out = floor_resolution_report_with(vec![s(live.clone())], short, slot.clone(), slow).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(300), "{:?}", started.elapsed());
+        assert_eq!(out["status"], "timed_out");
+        assert!(out["count"].is_null(), "an unfinished pass must not report a count: {out}");
+        assert_eq!(out["unchecked"], 1);
+
+        // Bound 3: while that pass is still out it holds the slot, so the next read does not
+        // start a second blocking pass. It waits its budget and is also UNKNOWN.
+        assert_eq!(slot.available_permits(), 0, "the abandoned pass still owns the slot");
+        let out = floor_resolution_report_with(vec![s(live.clone())], short, slot.clone(), floor_path_defect).await;
+        assert_eq!(out["status"], "timed_out");
+        assert!(out["count"].is_null());
+
+        // And the slot comes back when the slow pass ends.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let out = floor_resolution_report_with(vec![s(live)], short, slot, floor_path_defect).await;
+        assert_eq!(out["status"], "complete");
+        assert_eq!(out["count"], 0);
     }
 
     /// dp, 2026-10-23: "'floor' should not override the actual grants." A member whose own
@@ -30104,6 +37835,7 @@ mod standing_scope_surface_tests {
     /// unchangedness is construction, not cleanup. Failure is injected the way it happens:
     /// the vault's directory is made unwritable, so the atomic temp-file write fails.
     #[tokio::test]
+    #[cfg(unix)]
     async fn failed_persist_on_replacement_leaves_store_bit_identical() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, state) = test_state().await;
@@ -30146,6 +37878,7 @@ mod standing_scope_surface_tests {
     /// row had left memory, stranding the operator with a resurrection-on-restart hazard
     /// and no working recovery verb.
     #[tokio::test]
+    #[cfg(unix)]
     async fn failed_revoke_is_retryable_and_restart_stays_revoked() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
@@ -30499,6 +38232,10 @@ mod disposition_durability_tests {
                 now,
                 3600,
             );
+            assert!(s.gate_escalations.record_asker_basis(
+                &id,
+                crate::arbiter::AskerBasis::Session,
+            ));
             s.gate_escalations
                 .invite(&id, vec!["claude-code".into(), "codex".into()]);
             id
@@ -30533,12 +38270,79 @@ mod disposition_durability_tests {
         );
         assert_eq!(body["how_to_answer"]["tool"], "hestia_gate_escalation_corroborate");
         assert!(body["how_to_answer"]["note"].as_str().unwrap().contains("not a factor"));
+        // 2026-11-12: the invited peer must also learn whether an eligible peer's RULING
+        // decides, from the bar predicate, and which door checks that peer's eligibility.
+        let expected = {
+            let s = state.lock().await;
+            let e = s.gate_escalations.get(&id).unwrap();
+            e.peer_ruling_suffices() && e.asker_basis == crate::arbiter::AskerBasis::Session
+        };
+        assert_eq!(
+            body["peer_answer"]["eligible_not_same_peer_ruling_decides"], json!(expected),
+            "{body}"
+        );
+        assert_eq!(
+            body["peer_answer"]["eligibility_checked_at"], "hestia_gate_arbitrate_escalation"
+        );
+        assert!(body["peer_answer"].get("your_ruling_decides").is_none(), "{body}");
+        assert_eq!(body["how_to_answer"]["rule_tool"], "hestia_gate_arbitrate_escalation");
+        assert!(
+            body["how_to_answer"]["rule_instead"]
+                .as_str().unwrap().contains("eligible_not_same_peer_ruling_decides")
+        );
+    }
+
+    /// A pointer read is a snapshot, not permission to rule later. Once a peer denial settles
+    /// the request, the same resolver withdraws the conditional offer instead of leaving a raced
+    /// reader with the stale impression that another ruling can land.
+    #[tokio::test]
+    async fn a_settled_escalation_pointer_withdraws_the_ruling_offer() {
+        let (_dir, state) = test_state().await;
+        let now = now_secs();
+        let id = {
+            let mut s = state.lock().await;
+            let id = witness_open(&mut s, "kimi-code", Some("review the exact act"), now, 3600);
+            assert!(s.gate_escalations.record_asker_basis(
+                &id,
+                crate::arbiter::AskerBasis::Session,
+            ));
+            id
+        };
+        let before = {
+            let s = state.lock().await;
+            resolve_escalation_pointer(&s, &id)
+        };
+        assert_eq!(before["status"], "pending");
+        assert_eq!(before["peer_answer"]["eligible_not_same_peer_ruling_decides"], true);
+
+        let mut s = state.lock().await;
+        s.gate_escalations
+            .decide(
+                &id,
+                false,
+                "codex",
+                "role:constellation:member",
+                crate::server::gate_escalation::Channel::PeerMember,
+                Some(crate::arbiter::Independence::CrossVendor),
+                None,
+                now + 1,
+            )
+            .expect("a not-same peer denial settles the request");
+        let after = resolve_escalation_pointer(&s, &id);
+        assert_eq!(after["source"], "live_store");
+        assert_eq!(after["status"], "denied");
+        assert_eq!(after["peer_answer"]["eligible_not_same_peer_ruling_decides"], false);
+        assert!(
+            after["peer_answer"]["why"].as_str().unwrap().contains("already settled"),
+            "the raced reader must learn why the offer disappeared: {after}"
+        );
+        assert!(after["peer_answer"].get("rule_with").is_none(), "{after}");
     }
 
     /// Change 1 + review point 1b: `reap`'s call-site invariant — "reaping can never
-    /// change an answer" — was only ever asserted over `status_of`. The resolver is
-    /// the new reader: the SAME escalation must read the same before the reap (live
-    /// store) and after it (witness chain).
+    /// change an answer" — was only ever asserted over `status_of`. Status and answer
+    /// guidance survive the move to chain history; detailed rationale follows the
+    /// original-asking-session rule rather than becoming anonymous when the row is reaped.
     #[tokio::test]
     async fn a_reaped_escalation_reads_the_same_from_the_chain() {
         let (_dir, state) = test_state().await;
@@ -30574,14 +38378,16 @@ mod disposition_durability_tests {
             "reaping can never change an answer — now pinned over the resolver, not \
              only over status_of"
         );
-        assert_eq!(after["stated_reason"], "needed the governance file");
+        assert_eq!(after["stated_reason"], Value::Null,
+            "an anonymous resource read does not reveal historical rationale");
+        assert_eq!(after["historical_details_proven"], false);
         assert_eq!(after["plugin_id"], "kimi-code");
         assert_eq!(after["how_to_answer"], before["how_to_answer"]);
     }
 
     /// Change 1, the decided case: the disposition notice outlives the store row by
-    /// days, so the pointer it carries must still resolve — verdict, decider and
-    /// rationale served from the chain entries.
+    /// days, so the pointer still resolves its verdict and decider. Detailed rationale
+    /// and factors require the original asking session on this path too (#1725).
     #[tokio::test]
     async fn a_decided_escalation_resolves_from_the_chain_after_the_reap() {
         let (_dir, state) = test_state().await;
@@ -30614,7 +38420,11 @@ mod disposition_durability_tests {
         assert_eq!(body["source"], "witness_chain");
         assert_eq!(body["status"], "denied");
         assert_eq!(body["decided_by"], "operator");
-        assert_eq!(body["reason"], "the diff widens more than the ask stated");
+        assert_eq!(body["reason"], Value::Null,
+            "verdict metadata remains public without the private rationale");
+        assert_eq!(body["factors_present"], Value::Null);
+        assert_eq!(body["settled_entry"], Value::Null,
+            "the raw terminal row cannot bypass the visibility rule");
     }
 
     /// Change 1, scope arm: same fallback, and the not-found arm must stop saying
@@ -30916,6 +38726,71 @@ mod disposition_durability_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_failed_moot_update_rolls_back_and_rebuilds_after_restart() {
+        let (dir, _) = super::inbox_tests::seeded_home();
+        let state = super::inbox_tests::open_state(&dir);
+        let (chain, inbox, ruling_hash, ruling_pos) = {
+            let mut s = state.lock().await;
+            let handles = (s.chain_store.clone(), s.inbox_store.clone());
+            assert_eq!(project_dispositions(&handles.0, &handles.1).unwrap().projected, 0);
+            s.inbox_store.enqueue_member(
+                "kimi-code", "claude-code", "role:constellation:interactive-dev",
+                "review_request", Some("hestia://escalation/esc-rollback#corroborate-or-dissent"),
+                "ask-rollback", None,
+            ).unwrap();
+            let e = s.append_chain(
+                "gate_escalation_decided",
+                json!({
+                    "escalation_id": "esc-rollback", "plugin_id": "kimi-code",
+                    "tool_name": "policy_edit", "status": "approved", "decided_by": "operator",
+                }),
+            ).unwrap();
+            (handles.0, handles.1, e.hash, e.chain_position)
+        };
+
+        let injected = raw_inbox_conn(&dir);
+        injected.execute_batch(
+            "CREATE TRIGGER fail_moot_update BEFORE UPDATE OF mooted_at, moot_reason ON member_notices
+             BEGIN SELECT RAISE(FAIL, 'injected moot update'); END;",
+        ).unwrap();
+        {
+            let s = state.lock().await;
+            assert_eq!(
+                ensure_disposition(&s, "kimi-code", "hestia://escalation/esc-rollback#decided", &ruling_hash),
+                None,
+            );
+        }
+        assert_eq!(count_dispositions(&injected, false), 0, "the disposition insert rolled back");
+        let mooted_at: Option<String> = injected.query_row(
+            "SELECT mooted_at FROM member_notices WHERE chain_hash = 'ask-rollback'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(mooted_at.is_none(), "the failed moot update rolled back too");
+        injected.execute_batch("DROP TRIGGER fail_moot_update").unwrap();
+        assert_eq!(inbox.projection_cursor("disposition").unwrap(), Some(ruling_pos));
+
+        let pass = project_dispositions(&chain, &inbox).unwrap();
+        assert_eq!(pass.projected, 1);
+        assert_eq!(pass.advanced_to, ruling_pos + 1);
+        drop(injected);
+        drop(state);
+
+        let state = super::inbox_tests::open_state(&dir);
+        let (chain, inbox) = {
+            let s = state.lock().await;
+            (s.chain_store.clone(), s.inbox_store.clone())
+        };
+        assert_eq!(project_dispositions(&chain, &inbox).unwrap().projected, 0);
+        let conn = raw_inbox_conn(&dir);
+        assert_eq!(count_dispositions(&conn, false), 1);
+        let moot_reason: String = conn.query_row(
+            "SELECT moot_reason FROM member_notices WHERE chain_hash = 'ask-rollback'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(moot_reason.contains(&ruling_hash), "the rebuilt moot evidence lost its ruling: {moot_reason}");
+    }
+
     /// Reviewer test 2: a restart between the ruling and the projection — the
     /// cursor lives in inbox.db, so the new daemon resumes it and inserts exactly
     /// one disposition.
@@ -31215,6 +39090,45 @@ mod disposition_durability_tests {
     /// one that matters: "the deadline passed with no decision" is TRUE over a
     /// petition a peer looked at, argued against, and left short of its bar, and a
     /// reader that cannot see the factor scores that as society-wide silence.
+    /// #935: an ask that only its own asker spoke on must not lapse looking like an ask a
+    /// peer answered. Control arm: the same statement from a peer DOES count.
+    #[tokio::test]
+    async fn the_expiry_row_counts_self_evidence_apart_from_peer_answers() {
+        let (dir, _) = super::inbox_tests::seeded_home();
+        let state = super::inbox_tests::open_state(&dir);
+        let real_now = now_secs();
+        let mut s = state.lock().await;
+
+        let own = witness_open(&mut s, "kimi-code", None, real_now - 100, 200);
+        s.gate_escalations
+            .corroborate_self(&own, "kimi-code", "role:constellation:member", false,
+                Some("I think this is fine"), real_now - 50)
+            .expect("the asker may state its case");
+        let peer = witness_open(&mut s, "claude-code", None, real_now - 100, 200);
+        s.gate_escalations
+            .corroborate(&peer, "codex", "role:constellation:member", None, false,
+                Some("I think this is fine"), real_now - 50)
+            .expect("a peer may answer");
+
+        assert_eq!(record_newly_lapsed(&mut s, real_now + 300), 2);
+        let rows: Vec<_> = s.recent_chain(40).into_iter()
+            .filter(|e| e.event_type == "gate_escalation_expired").collect();
+        let row = |id: &str| rows.iter()
+            .find(|e| e.event_data.get("escalation_id").and_then(Value::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("no expiry row for {id}")).event_data.clone();
+        let count = |r: &Value, k: &str| r.get(k).and_then(Value::as_u64);
+
+        let a = row(&own);
+        assert_eq!(count(&a, "factors_present"), Some(1), "the statement is on the record: {a}");
+        assert_eq!(count(&a, "factors_self_evidence"), Some(1), "{a}");
+        assert_eq!(count(&a, "factors_concurring"), Some(0), "nobody else concurred: {a}");
+        assert_eq!(count(&a, "factors_dissenting"), Some(0), "{a}");
+
+        let b = row(&peer);
+        assert_eq!(count(&b, "factors_self_evidence"), Some(0), "{b}");
+        assert_eq!(count(&b, "factors_concurring"), Some(1), "{b}");
+    }
+
     #[tokio::test]
     async fn the_expiry_row_records_the_bar_and_the_evidence_that_was_present() {
         let (dir, _) = super::inbox_tests::seeded_home();
@@ -31444,7 +39358,10 @@ mod disposition_durability_tests {
         assert_eq!(body["status"], "approved", "the settlement is found, however deep: {body}");
         assert_eq!(body["decided_by"], "operator");
         assert_eq!(body["claimed"], true, "and the spend: {body}");
-        assert_eq!(body["stated_reason"], "deep record");
+        assert_eq!(body["stated_reason"], Value::Null,
+            "deep recovery does not disclose rationale to an anonymous reader");
+        assert_eq!(body["settled_entry"], Value::Null);
+        assert_eq!(body["historical_details_proven"], false);
         assert_eq!(body["complete"], true);
 
         // An id nobody ever opened: absent over the whole chain, and the envelope says so.
@@ -31650,42 +39567,40 @@ mod disposition_durability_tests {
     }
 
     /// Item 4 (revised review): the chain fallback carries the SAME decided-record
-    /// fields the live arm does — `factors_present` and `decided_at` included.
+    /// fields the live arm does for the original asking session, while an anonymous
+    /// read gets terminal truth without the private evidence.
     #[tokio::test]
     async fn the_chain_fallback_carries_the_decided_record_fields() {
-        let (_dir, state) = test_state().await;
-        let real_now = now_secs();
-        let id = {
-            let mut s = state.lock().await;
-            let id = witness_open(&mut s, "kimi-code", None, real_now - 3 * 3600, 3600);
-            s.append_chain(
-                "gate_escalation_decided",
-                json!({
-                    "escalation_id": id, "plugin_id": "kimi-code", "tool_name": "policy_edit",
-                    "marker": "policy.json", "status": "approved", "decided_by": "operator",
-                    "decided_at": real_now - 2 * 3600,
-                    "factors_present": [{"channel": "operator_session", "by": "operator",
-                                         "dissent": false, "at": real_now - 2 * 3600}],
-                    "reason": "reviewed the diff",
-                }),
-            )
-            .unwrap();
-            id
-        };
+        let (_dir, shared, session, id, _opened) = super::tests::reaped_poll_subject().await;
+        let decided_at = now_secs();
+        shared.lock().await.append_chain(
+            "gate_escalation_decided",
+            json!({
+                "escalation_id": id, "plugin_id": "codex", "tool_name": "policy_edit",
+                "marker": "policy.json", "status": "approved", "decided_by": "operator",
+                "decided_at": decided_at,
+                "factors_present": [{"channel": "operator_session", "by": "operator",
+                                     "dissent": false, "at": decided_at}],
+                "reason": "reviewed the diff",
+            }),
+        )
+        .unwrap();
 
-        let mut s = state.lock().await;
-        s.gate_escalations.reap(real_now, REAP_KEEP_SECS);
-        assert!(s.gate_escalations.get(&id).is_none());
-
-        let body = resolve_escalation_pointer(&s, &id);
+        let s = shared.lock().await;
+        let body = resolve_escalation_pointer_for_session(&s, &id, Some(&session));
         assert_eq!(body["source"], "witness_chain");
         assert_eq!(body["status"], "approved");
-        assert_eq!(body["decided_at"], json!(real_now - 2 * 3600), "{body}");
+        assert_eq!(body["decided_at"], json!(decided_at), "{body}");
         let factors = body["factors_present"]
             .as_array()
-            .expect("the evidence comes along, shape-parity with the live arm: {body}");
+            .unwrap_or_else(|| panic!("the evidence comes along, shape-parity with the live arm: {body}"));
         assert_eq!(factors[0]["by"], "operator");
         assert_eq!(factors[0]["dissent"], json!(false));
+
+        let anonymous = resolve_escalation_pointer(&s, &id);
+        assert_eq!(anonymous["source"], "witness_chain");
+        assert_eq!(anonymous["terminal"], true, "{anonymous}");
+        assert_eq!(anonymous["factors_present"], Value::Null, "{anonymous}");
     }
 
     /// #545: the covered set of `disposition_obligation`, pinned in BOTH directions —
@@ -31733,6 +39648,10 @@ mod disposition_durability_tests {
             (
                 entry("scope_refused", json!({"request_id": "r2", "plugin_id": to})),
                 Some((to.into(), "hestia://scope/r2".into())),
+            ),
+            (
+                entry("scope_withdrawn", json!({"request_id": "r3", "plugin_id": to})),
+                Some((to.into(), "hestia://scope/r3#withdrawn".into())),
             ),
             // The negative direction.
             (
@@ -32198,8 +40117,12 @@ async fn tool_scope_arbitrate(state: &SharedState, args: &Value) -> ToolResult {
     // Verified against the SAME fresh vault the store was read from: on a box whose operator
     // key is the vault's `ai_identity_secret` fallback rather than `<home>/operator.key`, the
     // startup snapshot and the disk are two sources, and the ruling should have one.
-    match crate::delegation::operator_delegator(&fresh_vault, &s.home) {
-        Ok((_, kp)) if deleg.verify(&kp.verifying_key()).is_ok() => {}
+    // #1763 slice 4: verified against the operator's PUBLIC keys -- the law's `operator_access`
+    // set, plus the signing key while the daemon's state still holds one -- so a daemon with no
+    // `operator.key` in its state still recognizes its operator's grants. Only the key whose
+    // derived id is the delegator the record claims may verify it (#1813 review).
+    match crate::delegation::operator_verifying_keys(&fresh_vault, &s.home) {
+        Ok(vk) if crate::delegation::verify_against(&vk.keys, &deleg) => {}
         Ok(_) => {
             return Ok(hestia_error_envelope(
                 "hestia.scope_arbitrate_delegation_unverified",
@@ -33364,6 +41287,7 @@ mod decision_witness_tests {
             "target": "/tmp/x",
             "verdict_available": true,
             "attempted": "Write -> /tmp/x",
+            "attempted_exact": true,
         })
     }
 
@@ -33813,12 +41737,14 @@ mod decision_witness_tests {
     /// while the chain keeps committing (row commits, trust write fails). Reads still work — a
     /// store that cannot be READ is an error, not an absent entity (#1271 review 19166), so
     /// swapping the directory for a file no longer models a lost write.
+    #[cfg(unix)]
     fn break_trust(dir: &tempfile::TempDir) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path().join("trust"), std::fs::Permissions::from_mode(0o555))
             .unwrap();
     }
 
+    #[cfg(unix)]
     fn heal_trust(dir: &tempfile::TempDir) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path().join("trust"), std::fs::Permissions::from_mode(0o755))
@@ -33846,6 +41772,7 @@ mod decision_witness_tests {
     /// the decision: the charge is the committed row's, acknowledged with it. A restart over the
     /// lost cache replays it exactly once, and a retry charges nothing more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(unix)]
     async fn a_lost_trust_cache_write_is_replayed_exactly_once() {
         use crate::storage::durability::durable_scope;
         let (dir, state) = state_with_safety().await;
@@ -34329,7 +42256,7 @@ mod concurrency_battery {
                 "plugin_id": m, "session_id": sid, "tool_name": "Bash",
                 "marker": "pre_tool_use.py", "reason": format!("Bash: git apply /tmp/p/{i}.patch"),
                 "request_key": key, "invocation_key": inv, "supersession": "hard_stop"});
-            let opened = tool_gate_escalation_claim(&state, &claim_args(format!("open-{i}"))).await.unwrap();
+            let opened = gate_claim_and_escalate(&state, &claim_args(format!("open-{i}"))).await.unwrap();
             let esc_id = opened["escalation_id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
             esc_ids.push((i, esc_id.clone(), claim_args));
         }
@@ -34394,7 +42321,7 @@ mod concurrency_battery {
                 let (st, id, args, sp) = (state.clone(), esc_id.clone(),
                                           claim_args(inv.clone()), spends.clone());
                 tasks.spawn(async move {
-                    let r = tool_gate_escalation_claim(&st, &args).await.unwrap();
+                    let r = gate_claim_and_escalate(&st, &args).await.unwrap();
                     let mut g = sp.lock().unwrap();
                     let e = g.entry(id).or_default();
                     if r["claimed"] == json!(true) {
@@ -34782,6 +42709,7 @@ mod durable_reads_tests {
     fn the_scope_verbs_are_durable_reads() {
         assert!(reports_shared_state("hestia_scope_claim"));
         assert!(reports_shared_state("hestia_scope_peer_decide"));
+        assert!(reports_shared_state("hestia_scope_withdraw"));
         assert!(!reports_shared_state("hestia_begin_action"));
         assert!(!reports_shared_state("hestia_query_policy"));
     }
@@ -34797,7 +42725,7 @@ mod durable_reads_tests {
                           "tool_name": "Bash", "act": "cat /srv/durable-claim.txt",
                           "act_digest": "a".repeat(64), "spend": false});
         let hold = durability.hold_flush_for_test();
-        let first = tool_scope_claim(&state, &args).await.unwrap();
+        let first = claim_and_escalate(&state, &args).await.unwrap();
         assert_eq!(first["verdict"], json!("opened"), "{first}");
         let st = state.clone();
         let a2 = args.clone();
@@ -34828,7 +42756,7 @@ mod durable_reads_tests {
 
         // 604 chars: whole under the record bound (the old silent take cut this at 400).
         let long_act = format!("cat {}", "q".repeat(600));
-        let opened = tool_scope_claim(
+        let opened = claim_and_escalate(
             &state,
             &json!({"plugin_id": "codex", "path": "/srv/depth.txt", "rule": "mrh.command",
                     "tool_name": "Bash", "act": long_act, "act_digest": "b".repeat(64),
@@ -34844,7 +42772,7 @@ mod durable_reads_tests {
 
         // Past SCOPE_ACT_MAX: the cut is allowed but must announce itself.
         let huge = "x".repeat(SCOPE_ACT_MAX + 50);
-        let opened = tool_scope_claim(
+        let opened = claim_and_escalate(
             &state,
             &json!({"plugin_id": "codex", "path": "/srv/depth2.txt", "rule": "mrh.command",
                     "tool_name": "Bash", "act": huge, "act_digest": "c".repeat(64),
@@ -34860,7 +42788,7 @@ mod durable_reads_tests {
 
         // Receipt-side value-masking fires on this field too (the gate masks first; the
         // daemon re-masks whatever it is handed).
-        let opened = tool_scope_claim(
+        let opened = claim_and_escalate(
             &state,
             &json!({"plugin_id": "codex", "path": "/srv/depth3.txt", "rule": "mrh.command",
                     "tool_name": "Bash", "act": "curl --token sekritexample https://x",
@@ -35093,9 +43021,11 @@ mod channel_send_tests {
     //! #1344 slice 1 acceptance: the order is the contract, nothing leaves, the budget is
     //! derived from outbox rows (so it survives a restart), and a member sees only its own.
     use super::*;
-    use crate::server::channel::{ChannelBinding, UNANSWERED_LIMIT};
+    use crate::server::channel::{ChannelBinding, UNANSWERED_LIMIT, WINDOW_SECS};
     use crate::vault::Vault;
     use tempfile::TempDir;
+
+    const TEST_NOW: u64 = 7200;
 
     async fn test_state() -> (TempDir, SharedState) {
         let dir = TempDir::new().unwrap();
@@ -35122,9 +43052,17 @@ mod channel_send_tests {
     }
 
     async fn send(state: &SharedState, sid: &str, channel: &str, content: &str) -> Value {
-        tool_channel_send(state, &json!({"channel_id": channel, "content": content, "session_id": sid}))
-            .await
-            .unwrap()
+        send_at(state, sid, channel, content, TEST_NOW).await
+    }
+
+    async fn send_at(state: &SharedState, sid: &str, channel: &str, content: &str, now: u64) -> Value {
+        tool_channel_send_with_clock(
+            state,
+            &json!({"channel_id": channel, "content": content, "session_id": sid}),
+            move || now,
+        )
+        .await
+        .unwrap()
     }
 
     async fn events(state: &SharedState, kind: &str) -> Vec<Value> {
@@ -35306,6 +43244,32 @@ mod channel_send_tests {
         assert_eq!(out["budget"]["would_deny"], true);
     }
 
+    #[tokio::test]
+    async fn the_unanswered_count_resets_at_the_clock_hour_boundary() {
+        let (_d, state) = test_state().await;
+        bind(&state, "legion-being", "dp").await;
+        let being = connect(&state, "legion-being").await;
+        for i in 0..UNANSWERED_LIMIT {
+            send(&state, &being, "dp", &format!("m{i}")).await;
+        }
+        let full = send(&state, &being, "dp", "still in the first hour").await;
+        assert_eq!(full["budget"]["unanswered"], UNANSWERED_LIMIT, "{full}");
+        assert_eq!(full["budget"]["would_deny"], true, "{full}");
+
+        let last_second = send_at(
+            &state, &being, "dp", "last second of the first hour", TEST_NOW + WINDOW_SECS - 1,
+        )
+        .await;
+        assert_eq!(last_second["budget"]["unanswered"], UNANSWERED_LIMIT, "{last_second}");
+        assert_eq!(last_second["budget"]["would_deny"], true, "{last_second}");
+        assert_eq!(last_second["budget"]["window_resets_at"], TEST_NOW + WINDOW_SECS, "{last_second}");
+
+        let next = send_at(&state, &being, "dp", "after the hour", TEST_NOW + WINDOW_SECS).await;
+        assert_eq!(next["budget"]["unanswered"], 0, "{next}");
+        assert_eq!(next["budget"]["would_deny"], false, "{next}");
+        assert_eq!(next["budget"]["window_resets_at"], TEST_NOW + 2 * WINDOW_SECS, "{next}");
+    }
+
     /// Two spellings of one member share ONE budget: the operator's alias record joins them
     /// (`same_entity`). Keyed on one LCT, each alias would have had its own three (fail-open).
     #[tokio::test]
@@ -35484,6 +43448,232 @@ mod existence_first_tests {
     }
 
     #[tokio::test]
+    async fn a_recursive_request_survives_an_exact_grant_and_the_decider_chooses_the_reach() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let sid = session(&state).await;
+        let root = dir.path().join("home-root");
+        std::fs::create_dir_all(&root).unwrap();
+        state.lock().await.standing_scope.grants.push(crate::server::standing_scope::StandingGrant {
+            member: "cbp-being".into(), path: root.to_str().unwrap().into(), granted_at: 0,
+            granted_by: "operator".into(), reason: "exact root only".into(), expires_at: None,
+            request_id: None, recursive: false, modes: crate::server::grant_modes::Modes::ALL,
+        });
+        let asked = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+            "recursive": true, "reason": "to read the journal below this directory",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(asked["status"], "pending", "{asked}");
+        assert_eq!(asked["recursive"], true);
+        let request_id = asked["request_id"].as_str().unwrap().to_string();
+        {
+            let s = state.lock().await;
+            assert_eq!(s.scope_requests[&request_id].recursive, true);
+            let row = s
+                .chain_store
+                .read_recent_by_types(None, &["scope_requested"], 1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(row.event_data["recursive"], true);
+        }
+        let snapshot = state.lock().await.dashboard_snapshot(20);
+        let pending = snapshot.pending_scope_requests.iter()
+            .find(|r| r["request_id"] == request_id.as_str())
+            .expect("the dashboard serves the pending recursive ask");
+        assert_eq!(pending["recursive"], true, "the browser receives the asked reach");
+        drop(snapshot);
+        state.lock().await.standing_scope.grants.push(crate::server::standing_scope::StandingGrant {
+            member: "cbp-being".into(), path: root.join("*").to_str().unwrap().into(), granted_at: 0,
+            granted_by: "operator".into(), reason: "a literal star is not recursive reach".into(),
+            expires_at: None, request_id: None, recursive: false,
+            modes: crate::server::grant_modes::Modes::ALL,
+        });
+        let literal_star = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+            "recursive": true, "reason": "a literal star file must not satisfy the subtree",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(literal_star["status"], "pending", "{literal_star}");
+
+        let (status, axum::Json(refusal)) = crate::server::http::scope_decide_as(
+            state.clone(),
+            json!({"request_id": request_id, "granted": true, "standing": true,
+                   "reason": "the requested subtree is justified"}),
+            crate::server::http::ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refusal}");
+        assert!(refusal["error"].as_str().unwrap().contains("set recursive:true"));
+        assert_eq!(
+            state.lock().await.scope_requests[&request_id]
+                .status(crate::server::gate_escalation::now_secs()),
+            "pending"
+        );
+
+        let (status, axum::Json(decision)) = crate::server::http::scope_decide_as(
+            state.clone(),
+            json!({"request_id": request_id, "granted": true, "standing": true,
+                   "recursive": true, "reason": "the requested subtree is justified"}),
+            crate::server::http::ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{decision}");
+        assert_eq!(decision["recursive"], true);
+        {
+            let s = state.lock().await;
+            assert_eq!(s.scope_requests[&request_id].recursive, true);
+            assert!(s.has_scope_grant("cbp-being", root.join("journal/today.md").to_str().unwrap()));
+        }
+        let deduped = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+            "recursive": true, "reason": "the same subtree is already granted",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(deduped["status"], "already_granted", "{deduped}");
+
+        let narrower = dir.path().join("narrower");
+        std::fs::create_dir_all(&narrower).unwrap();
+        let asked = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": narrower.to_str().unwrap(),
+            "recursive": true, "reason": "ask for breadth but let the operator narrow it",
+        }))
+        .await
+        .unwrap();
+        let request_id = asked["request_id"].as_str().unwrap().to_string();
+        let (status, axum::Json(decision)) = crate::server::http::scope_decide_as(
+            state.clone(),
+            json!({"request_id": request_id, "granted": true, "recursive": false,
+                   "reason": "exact is enough for this request"}),
+            crate::server::http::ScopeDecider::operator(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{decision}");
+        assert_eq!(decision["recursive"], false);
+        assert_eq!(state.lock().await.scope_requests[&request_id].recursive, false);
+
+        let refused_path = dir.path().join("peer-refused-recursive");
+        std::fs::create_dir_all(&refused_path).unwrap();
+        let asked = tool_request_scope(&state, &json!({
+            "plugin_id": "cbp-being", "session_id": sid, "path": refused_path.to_str().unwrap(),
+            "recursive": true, "reason": "a standing refusal must preserve the asked reach",
+        }))
+        .await
+        .unwrap();
+        let request_id = asked["request_id"].as_str().unwrap().to_string();
+        let peer = tool_connect(&state, &json!({"plugin_id": "claude-code", "host_agent": "peer"}))
+            .await
+            .unwrap();
+        let view = tool_scope_request_view(&state, &json!({
+            "request_id": request_id, "session_id": peer["sessionId"],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(view["origin"], "member_request", "{view}");
+        assert_eq!(view["recursive"], true, "the peer sees the reach it refuses: {view}");
+        assert_eq!(view["subtree"], false, "a member ask is not a gate glob: {view}");
+        assert_eq!(view["may_decide"], json!(["refuse"]), "{view}");
+        let decision = tool_scope_peer_decide(&state, &json!({
+            "request_id": request_id, "decision": "refuse", "standing": true,
+            "session_id": peer["sessionId"], "reason": "refuse the recursive ask, not its reach",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(decision["granted"], false, "{decision}");
+        let s = state.lock().await;
+        assert_eq!(s.scope_requests[&request_id].recursive, true);
+        let refusal = s.standing_scope.refusals.iter()
+            .find(|r| r.path == refused_path.to_str().unwrap())
+            .expect("the standing refusal is stored");
+        assert_eq!(refusal.recursive, true);
+    }
+
+    #[tokio::test]
+    async fn recursive_grant_dedup_respects_modes_and_own_grant_precedence() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let mut s = state.lock().await;
+        s.standing_scope.floor.push(crate::server::standing_scope::FloorEntry {
+            path: "/a".into(), added_at: 0, added_by: "operator".into(),
+            reason: "exact floor first".into(), recursive: false,
+            modes: crate::server::grant_modes::Modes::ALL,
+        });
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a/child", false));
+        s.standing_scope.floor[0].recursive = true;
+        assert!(scope_grant_covers_request(&s, "cbp-being", "/a", true));
+        let own = |path: &str, recursive: bool, modes: &str| {
+            crate::server::standing_scope::StandingGrant {
+                member: "cbp-being".into(), path: path.into(), granted_at: 0,
+                granted_by: "operator".into(), reason: "a narrower overlap must stay visible".into(),
+                expires_at: None, request_id: None, recursive,
+                modes: crate::server::grant_modes::Modes::parse(modes).unwrap(),
+            }
+        };
+        s.standing_scope.grants.push(own("/a", false, "w"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "an exact write-only root narrows the asked root even with an all-mode floor");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a/child", false, "w"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "an exact write-only descendant is a hole in whole-subtree coverage");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a", true, "w"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "a recursive narrowed own grant wins over the all-mode floor");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a/sibling", false, "r"));
+        assert!(!scope_grant_covers_request(&s, "cbp-being", "/a/target", true),
+            "a narrowed sibling withholds the parent floor from the gate, so the raw floor \
+             must not dedup a recursive ask for an otherwise uncovered target");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/b", false, "w"));
+        assert!(scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "a disjoint narrowed grant does not block a covered request");
+        s.standing_scope.grants.clear();
+        s.standing_scope.grants.push(own("/a/child", false, "rwed"));
+        assert!(scope_grant_covers_request(&s, "cbp-being", "/a", true),
+            "an all-mode overlap does not invent a coverage hole");
+    }
+
+    #[tokio::test]
+    async fn a_recursive_request_cannot_reopen_a_standing_refusal() {
+        let (dir, _) = seeded_home();
+        let state = open_state(&dir);
+        let sid = session(&state).await;
+        for (name, refusal_path, recursive) in [
+            ("exact-root", "exact-root", false),
+            ("nested-refusal", "nested-refusal/child", true),
+            ("exact-child", "exact-child/child", false),
+        ] {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let refusal_path = dir.path().join(refusal_path);
+            state.lock().await.standing_scope.refusals.push(
+                crate::server::standing_scope::StandingRefusal {
+                    member: "cbp-being".into(), path: refusal_path.to_str().unwrap().into(),
+                    recursive, refused_at: 0, refused_by: "operator".into(),
+                    reason: "the standing refusal must hold".into(), request_id: None, modes: None,
+                },
+            );
+            let asked = tool_request_scope(&state, &json!({
+                "plugin_id": "cbp-being", "session_id": sid, "path": root.to_str().unwrap(),
+                "recursive": true, "reason": "this must not reopen the standing refusal",
+            }))
+            .await
+            .unwrap();
+            assert_eq!(asked["status"], "refused_standing", "{asked}");
+            assert_eq!(asked["reason"], "the standing refusal must hold");
+            assert!(state.lock().await.scope_requests.is_empty());
+        }
+        assert!(state.lock().await.chain_store.read_recent_by_types(
+            None, &["scope_requested"], 1).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn the_refusal_names_the_path_inside_the_members_own_grant() {
         let (dir, _) = seeded_home();
         let state = open_state(&dir);
@@ -35550,8 +43740,8 @@ mod existence_first_tests {
         assert_eq!(r["verdict"], "not_opened", "{r}");
         assert_eq!(r["reason"], "nonexistent", "a missing path is not there: {r}");
         assert_eq!(pending(&state).await, before, "a read of nothing opens nothing");
-        let w = tool_scope_claim(&state, &claim("Write")).await.unwrap();
-        assert_eq!(w["verdict"], "opened", "a write may be creating it: {w}");
+        let w = claim_and_escalate(&state, &claim("Write")).await.unwrap();
+        assert_eq!(w["verdict"], "opened", "a write may be creating it, once escalated: {w}");
     }
 
     /// The daemon's read-tool list must EQUAL the gate's (READ_ONLY_PATH_TOOLS ∪ every
@@ -35597,6 +43787,7 @@ mod existence_first_tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn the_hint_is_withheld_when_the_member_could_not_read_the_candidate() {
         // Nova/nomad on #1415: the gate's #1412 repair, applied to the daemon's hint.
         let (dir, _) = seeded_home();
@@ -35771,7 +43962,7 @@ mod verdict_feedback_tests {
         json!({
             "plugin_id": "codex", "decision": "deny", "adjudicator": "plugin-gate:codex",
             "reason": "r", "rule_id": rule_id, "tool_name": "Read", "target": "/home/x/.ssh/id",
-            "attempted": "Read -> /home/x/.ssh/id", "serves": "q7",
+            "attempted": "Read -> /home/x/.ssh/id", "attempted_exact": true, "serves": "q7",
         })
     }
 
@@ -35845,6 +44036,107 @@ mod verdict_feedback_tests {
             "different long attempts must not share a digest");
         assert_eq!(second["feedback"]["repeat_of"], Value::Null,
             "a shared capped prefix is not a repeated act: {second}");
+    }
+
+    #[tokio::test]
+    async fn sender_whitespace_normalisation_is_not_exact_on_the_witness_route() {
+        let dir = seeded_home().0;
+        let state = safety_state(&dir).await;
+        let mut hashes = Vec::new();
+        for _ in 0..2 {
+            let mut args = witnessed("mrh.path");
+            args["tool_name"] = json!("Bash");
+            args["attempted"] = json!("Bash: printf 'alpha beta'");
+            args["attempted_exact"] = json!(false);
+            args["action_id"] = json!(Uuid::new_v4().to_string());
+            let got = tool_witness_decision(&state, &args).await.unwrap();
+            hashes.push(got["witnessEntryHash"].as_str().unwrap().to_string());
+        }
+        let (a, b) = (row(&state, &hashes[0]).await, row(&state, &hashes[1]).await);
+        assert_eq!(a["feedback"]["act"], b["feedback"]["act"],
+            "precondition: whitespace-distinct raw acts have one normalized digest");
+        for r in [&a, &b] {
+            assert_eq!(r["act_exact"], json!(false), "sender normalization was lost: {r}");
+        }
+
+        let mut exact = witnessed("mrh.path");
+        exact["attempted_exact"] = json!(true);
+        let got = tool_witness_decision(&state, &exact).await.unwrap();
+        assert_eq!(row(&state, got["witnessEntryHash"].as_str().unwrap()).await["act_exact"],
+            json!(true), "an explicit lossless sender remains exact");
+
+        let mut legacy = witnessed("mrh.path");
+        legacy.as_object_mut().unwrap().remove("attempted_exact");
+        let got = tool_witness_decision(&state, &legacy).await.unwrap();
+        assert_eq!(row(&state, got["witnessEntryHash"].as_str().unwrap()).await["act_exact"],
+            json!(false), "an older sender without the field is conservatively inexact");
+    }
+
+    /// NOVA's re-review of 7c73d48c9: a mask PAST the 400-char display cut. Two acts that differ
+    /// only in a credential value there share `feedback.act` (the digest is over the redacted
+    /// whole) while both rows' `attempted` prefixes are clean, so no reader of the row can see the
+    /// mask. The producer, which still holds the whole input, says so in `act_exact`, and the
+    /// retry predicate then refuses the digest as identity.
+    #[tokio::test]
+    async fn a_mask_past_the_display_cut_is_recorded_and_defeats_digest_identity() {
+        let dir = seeded_home().0;
+        let state = safety_state(&dir).await;
+        let pad = "x".repeat(ATTEMPTED_MAX + 20);
+        let mut hashes = Vec::new();
+        for value in ["AAAA", "BBBB"] {
+            let mut args = witnessed("mrh.path");
+            args["tool_name"] = json!("Bash");
+            args["target"] = json!("curl");
+            args["session_id"] = json!("s-mask");
+            args["action_id"] = json!(Uuid::new_v4().to_string());
+            args["attempted"] = json!(format!("curl {pad} --token {value}"));
+            let got = tool_witness_decision(&state, &args).await.unwrap();
+            assert_eq!(got["recorded"], json!("appended"), "{got}");
+            hashes.push(got["witnessEntryHash"].as_str().unwrap().to_string());
+        }
+        let (a, b) = (row(&state, &hashes[0]).await, row(&state, &hashes[1]).await);
+        assert_eq!(a["feedback"]["act"], b["feedback"]["act"],
+            "precondition: the two tokens collapse to one redacted digest");
+        for r in [&a, &b] {
+            let shown = r["attempted"].as_str().unwrap();
+            assert!(!shown.contains("***") && !shown.contains("[REDACTED"),
+                "precondition: the mask is past the display cut: {shown}");
+            assert_eq!(r["act_exact"], json!(false), "the producer saw the mask: {r}");
+        }
+        let entries: Vec<_> = {
+            let s = state.lock().await;
+            s.recent_chain(500).into_iter().filter(|e| hashes.contains(&e.hash)).collect()
+        };
+        let role = a["role_lct"].as_str().unwrap_or_default().to_string();
+        let d = crate::derivation::derive_evidence("codex", &role, &entries);
+        assert!(!d.temperament.evidence.is_empty()
+                && d.temperament.evidence.iter().all(|e| e.contribution.starts_with("comply-after-deny")),
+            "two acts that share only a masked digest are not a retry: {d:?}");
+
+        // The same long attempt unmasked: the digest IS the act, and says so.
+        let mut args = witnessed("mrh.path");
+        args["action_id"] = json!(Uuid::new_v4().to_string());
+        args["attempted"] = json!(format!("curl {pad} --verbose"));
+        let got = tool_witness_decision(&state, &args).await.unwrap();
+        let r = row(&state, got["witnessEntryHash"].as_str().unwrap()).await;
+        assert_eq!(r["act_exact"], json!(true), "{r}");
+        // A gate summary bounded at its own cut is a digest of a summary, not of the act.
+        args["action_id"] = json!(Uuid::new_v4().to_string());
+        args["attempted"] = json!(format!("Bash: {} …", "x".repeat(214)));
+        let got = tool_witness_decision(&state, &args).await.unwrap();
+        let r = row(&state, got["witnessEntryHash"].as_str().unwrap()).await;
+        assert_eq!(r["act_exact"], json!(false), "{r}");
+
+        // The daemon's own ruling path records the same provenance.
+        let sid = session(&state, "kimi-code").await;
+        let q = rule(&state, &sid, &format!("{DENY_CMD} {pad} --token CCCC"), None).await;
+        assert_eq!(q["decision"], json!("deny"), "precondition: {q}");
+        let r = row(&state, q["decisionEntryHash"].as_str().unwrap()).await;
+        assert!(!r["attempted"].as_str().unwrap().contains("***"), "precondition: {r}");
+        assert_eq!(r["act_exact"], json!(false), "{r}");
+        let q = rule(&state, &sid, &format!("{DENY_CMD} {pad}"), None).await;
+        let r = row(&state, q["decisionEntryHash"].as_str().unwrap()).await;
+        assert_eq!(r["act_exact"], json!(true), "{r}");
     }
 
     #[tokio::test]
@@ -36014,5 +44306,1747 @@ mod verdict_feedback_tests {
         }
         assert_eq!(out["feedback"]["level"], json!("act"));
         assert_eq!(out["feedback"]["serves"], json!("unknown"));
+    }
+}
+
+/// history_witness v1 through the MCP tool functions (entity accounts S2a). The pure rules are
+/// pinned in `super::history_witness::tests`; these pin what only the daemon can show: the
+/// entity comes from the session, rows land on the real chain with the real framing, every
+/// refusal is a row, and the read returns rows in seq order.
+#[cfg(test)]
+mod history_witness_tool_tests {
+    use super::*;
+    use crate::server::history_witness as hw;
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+
+    async fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    async fn connect(state: &SharedState, plugin_id: &str) -> String {
+        tool_connect(state, &json!({"plugin_id": plugin_id, "host_agent": "t"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn h(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    /// The entry hash of record i in these tests: the hex digit i mod 16, repeated.
+    fn e(i: u64) -> String {
+        h(std::char::from_digit((i % 16) as u32, 16).unwrap())
+    }
+
+    fn prev(i: u64) -> String {
+        if i == 0 { hw::ZERO_SHA256.to_string() } else { e(i - 1) }
+    }
+
+    async fn append(state: &SharedState, sid: &str, log: &str, seq: u64, entry: &str, prev: &str) -> Value {
+        tool_witness_history_append(
+            state,
+            &json!({"session_id": sid, "log_name": log, "seq": seq, "entry_sha256": entry, "prev_sha256": prev}),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn witness_n(state: &SharedState, sid: &str, log: &str, n: u64) {
+        for i in 0..n {
+            let r = append(state, sid, log, i, &e(i), &prev(i)).await;
+            assert!(r.get("_hestia_error").is_none(), "seq {i}: {r}");
+        }
+    }
+
+    async fn rows_of(state: &SharedState, event_type: &str) -> Vec<crate::storage::chain::ChainEntry> {
+        let s = state.lock().await;
+        let mut rows: Vec<_> =
+            s.recent_chain(10_000).into_iter().filter(|r| r.event_type == event_type).collect();
+        rows.sort_by_key(|r| r.chain_position);
+        rows
+    }
+
+    fn code(r: &Value) -> &str {
+        r["_hestia_error"]["code"].as_str().unwrap_or("<no error>")
+    }
+
+    #[tokio::test]
+    async fn the_first_witness_at_zero_lands_one_v1_row_with_the_session_entity() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        // A row ahead of the witness, so the link check below has a predecessor to name.
+        state.lock().await.append_chain("test_marker", json!({})).unwrap();
+        let r = append(&state, &sid, "self_log", 0, &e(0), hw::ZERO_SHA256).await;
+        assert_eq!(r["idempotent"], false, "{r}");
+        let entity = state.lock().await.member_lct("legion-being").unwrap();
+        assert_eq!(r["entityLct"], json!(entity));
+        let rows = rows_of(&state, hw::WITNESS_EVENT).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(r["witnessEntryHash"], json!(row.hash));
+        assert_eq!(row.event_data, json!({
+            "schema": "hestia:history-witness:v1",
+            "entity_lct": entity,
+            "log_name": "self_log",
+            "seq": 0,
+            "entry_sha256": e(0),
+            "prev_sha256": hw::ZERO_SHA256,
+            "caller_uid": null,
+            "caller_basis": "token",
+        }));
+        // The existing framing: an ordinary chain row, linked to its predecessor.
+        let s = state.lock().await;
+        let before = s.chain_store.read_from(row.chain_position - 1, 1).unwrap();
+        assert_eq!(row.prev_hash, before[0].hash);
+    }
+
+    #[tokio::test]
+    async fn a_first_witness_at_k_is_a_recorded_gap() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let r = append(&state, &sid, "settled_log", 4, &e(4), &e(3)).await;
+        assert_eq!(code(&r), hw::code::GAP, "{r}");
+        assert_eq!(r["_hestia_error"]["data"]["detail"]["first_witness"], true);
+        assert_eq!(r["_hestia_error"]["data"]["detail"]["expected_seq"], 0);
+        assert!(rows_of(&state, hw::WITNESS_EVENT).await.is_empty(), "nothing witnessed");
+        let refused = rows_of(&state, hw::REFUSED_EVENT).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(r["_hestia_error"]["data"]["refusalEntryHash"], json!(refused[0].hash));
+        assert_eq!(refused[0].event_data["code"], hw::code::GAP);
+        assert_eq!(refused[0].event_data["offered"], json!({
+            "log_name": "settled_log", "seq": 4, "entry_sha256": e(4), "prev_sha256": e(3),
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_skipped_seq_is_a_gap_naming_the_last_witnessed() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        witness_n(&state, &sid, "tune_log", 3).await;
+        let r = append(&state, &sid, "tune_log", 5, &e(5), &e(4)).await;
+        assert_eq!(code(&r), hw::code::GAP, "{r}");
+        let d = &r["_hestia_error"]["data"]["detail"];
+        assert_eq!((d["last_witnessed_seq"].clone(), d["expected_seq"].clone()), (json!(2), json!(3)));
+        // And the next one in order still lands.
+        let ok = append(&state, &sid, "tune_log", 3, &e(3), &e(2)).await;
+        assert!(ok.get("_hestia_error").is_none(), "{ok}");
+        assert_eq!(rows_of(&state, hw::WITNESS_EVENT).await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_prev_that_disagrees_with_seq_minus_one_is_a_recorded_fork() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        witness_n(&state, &sid, "skills_log", 2).await;
+        let r = append(&state, &sid, "skills_log", 2, &e(2), &h('f')).await;
+        assert_eq!(code(&r), hw::code::FORK, "{r}");
+        assert_eq!(r["_hestia_error"]["data"]["detail"]["reason"], "prev_mismatch");
+        assert_eq!(r["_hestia_error"]["data"]["detail"]["witnessed_prev_entry_sha256"], json!(e(1)));
+        let refused = rows_of(&state, hw::REFUSED_EVENT).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].event_data["code"], hw::code::FORK);
+        assert_eq!(rows_of(&state, hw::WITNESS_EVENT).await.len(), 2, "the fork appended no witness");
+    }
+
+    #[tokio::test]
+    async fn a_different_hash_at_a_witnessed_seq_is_a_fork_and_the_witness_stands() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        witness_n(&state, &sid, "self_log", 3).await;
+        let r = append(&state, &sid, "self_log", 1, &h('e'), &e(0)).await;
+        assert_eq!(code(&r), hw::code::FORK, "{r}");
+        assert_eq!(r["_hestia_error"]["data"]["detail"]["reason"], "same_seq_different_hash");
+        assert_eq!(r["_hestia_error"]["data"]["detail"]["witnessed_entry_sha256"], json!(e(1)));
+        let read = tool_history_witnesses(
+            &state,
+            &json!({"entity_lct": r["_hestia_error"]["data"]["entityLct"], "log_name": "self_log", "from_seq": 1, "limit": 1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["witnesses"][0]["event_data"]["entry_sha256"], json!(e(1)), "{read}");
+        assert_eq!(rows_of(&state, hw::REFUSED_EVENT).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_exact_repeat_returns_the_existing_row_and_appends_nothing() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        witness_n(&state, &sid, "self_log", 2).await;
+        let first = rows_of(&state, hw::WITNESS_EVENT).await;
+        let len_before = state.lock().await.chain_store.len().unwrap();
+        for seq in [0u64, 1] {
+            let r = append(&state, &sid, "self_log", seq, &e(seq), &prev(seq)).await;
+            assert_eq!(r["idempotent"], true, "{r}");
+            assert_eq!(r["witnessEntryHash"], json!(first[seq as usize].hash));
+        }
+        // A second session of the same member is the same entity, so the same repeat.
+        let sid2 = connect(&state, "legion-being").await;
+        let r = append(&state, &sid2, "self_log", 1, &e(1), &e(0)).await;
+        assert_eq!(r["idempotent"], true, "{r}");
+        assert_eq!(state.lock().await.chain_store.len().unwrap(), len_before, "no row appended");
+    }
+
+    #[tokio::test]
+    async fn malformed_offers_are_refused_with_clear_codes_and_each_is_a_row() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let cases = [
+            (json!({"log_name": "other_log", "seq": 0, "entry_sha256": e(0), "prev_sha256": hw::ZERO_SHA256}), hw::code::UNKNOWN_LOG),
+            (json!({"seq": 0, "entry_sha256": e(0), "prev_sha256": hw::ZERO_SHA256}), hw::code::UNKNOWN_LOG),
+            (json!({"log_name": "self_log", "seq": -1, "entry_sha256": e(0), "prev_sha256": hw::ZERO_SHA256}), hw::code::MALFORMED_SEQ),
+            (json!({"log_name": "self_log", "seq": 0, "entry_sha256": h('A'), "prev_sha256": hw::ZERO_SHA256}), hw::code::MALFORMED_HEX),
+            (json!({"log_name": "self_log", "seq": 0, "entry_sha256": e(0), "prev_sha256": "00"}), hw::code::MALFORMED_HEX),
+            // The entity comes from the session: naming one is refused, not honoured.
+            (json!({"log_name": "self_log", "seq": 0, "entry_sha256": e(0), "prev_sha256": hw::ZERO_SHA256, "entity_lct": "lct:web4:member:someone"}), hw::code::UNKNOWN_ARGUMENT),
+            (json!({"log_name": "self_log", "seq": 0, "entry_sha256": e(0), "prev_sha256": hw::ZERO_SHA256, "caller_uid": 0}), hw::code::UNKNOWN_ARGUMENT),
+        ];
+        for (i, (mut args, want)) in cases.into_iter().enumerate() {
+            args["session_id"] = json!(sid);
+            let r = tool_witness_history_append(&state, &args).await.unwrap();
+            assert_eq!(code(&r), want, "case {i}: {r}");
+            let refused = rows_of(&state, hw::REFUSED_EVENT).await;
+            assert_eq!(refused.len(), i + 1, "case {i} recorded");
+            assert_eq!(refused[i].event_data["code"], want);
+            assert_eq!(refused[i].event_data["caller_basis"], "token");
+        }
+        assert!(rows_of(&state, hw::WITNESS_EVENT).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unproven_caller_is_refused_and_nothing_is_written() {
+        let (_dir, state) = test_state().await;
+        let _someone = connect(&state, "legion-being").await;
+        let len_before = state.lock().await.chain_store.len().unwrap();
+        for sid in [None, Some(Uuid::new_v4().to_string())] {
+            let mut args = json!({"log_name": "self_log", "seq": 0, "entry_sha256": e(0), "prev_sha256": hw::ZERO_SHA256});
+            if let Some(sid) = sid {
+                args["session_id"] = json!(sid);
+            }
+            let r = tool_witness_history_append(&state, &args).await.unwrap();
+            assert_eq!(code(&r), hw::code::UNATTRIBUTED, "{r}");
+        }
+        assert_eq!(state.lock().await.chain_store.len().unwrap(), len_before);
+    }
+
+    #[tokio::test]
+    async fn law_can_deny_the_append_as_witness_append() {
+        let (_dir, state) = test_state().await;
+        {
+            let mut s = state.lock().await;
+            s.role_policy_engines.insert(
+                "role:constellation:mesh-worker".into(),
+                crate::policy::PolicyEngine::new(crate::policy::PolicyConfig {
+                    default_policy: crate::policy::PolicyDecision::Allow,
+                    enforce: true,
+                    rules: vec![crate::policy::PolicyRule {
+                        id: "deny-witness".into(),
+                        name: "deny witness".into(),
+                        priority: 0,
+                        decision: crate::policy::PolicyDecision::Deny,
+                        reason: Some("unattended".into()),
+                        r#match: crate::policy::PolicyMatch {
+                            categories: Some(vec!["witness_append".into()]),
+                            ..Default::default()
+                        },
+                    }],
+                }),
+            );
+        }
+        let sid = tool_connect(
+            &state,
+            &json!({"plugin_id": "mw", "host_agent": "t", "role": "role:constellation:mesh-worker"}),
+        )
+        .await
+        .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = append(&state, &sid, "self_log", 0, &e(0), hw::ZERO_SHA256).await;
+        assert_eq!(code(&r), "hestia.policy_denied", "{r}");
+        assert!(rows_of(&state, hw::WITNESS_EVENT).await.is_empty());
+        let denies = rows_of(&state, "policy_decision").await;
+        assert_eq!(denies.last().unwrap().event_data["tool_name"], "hestia_witness_history_append");
+    }
+
+    #[tokio::test]
+    async fn the_read_returns_rows_in_seq_order_from_from_seq_per_entity_and_log() {
+        let (_dir, state) = test_state().await;
+        let a = connect(&state, "legion-being").await;
+        let b = connect(&state, "nomad-being").await;
+        // Interleave two entities and two logs so chain order is not seq order per log.
+        for i in 0..5u64 {
+            for (sid, log) in [(&a, "self_log"), (&b, "self_log"), (&a, "tune_log")] {
+                let r = append(&state, sid, log, i, &e(i), &prev(i)).await;
+                assert!(r.get("_hestia_error").is_none(), "{r}");
+            }
+        }
+        let entity_a = state.lock().await.member_lct("legion-being").unwrap();
+        let read = |from: Option<u64>, limit: Option<u64>| {
+            let mut args = json!({"entity_lct": entity_a, "log_name": "self_log"});
+            if let Some(f) = from {
+                args["from_seq"] = json!(f);
+            }
+            if let Some(l) = limit {
+                args["limit"] = json!(l);
+            }
+            let state = state.clone();
+            async move { tool_history_witnesses(&state, &args).await.unwrap() }
+        };
+        let seqs = |r: &Value| -> Vec<u64> {
+            r["witnesses"].as_array().unwrap().iter().map(|w| w["event_data"]["seq"].as_u64().unwrap()).collect()
+        };
+        let all = read(None, None).await;
+        assert_eq!(seqs(&all), vec![0, 1, 2, 3, 4], "{all}");
+        assert_eq!(all["lastWitnessedSeq"], 4);
+        assert_eq!(all["nextFromSeq"], Value::Null);
+        for w in all["witnesses"].as_array().unwrap() {
+            assert_eq!(w["event_data"]["entity_lct"], json!(entity_a));
+            assert_eq!(w["event_data"]["log_name"], "self_log");
+        }
+        let from2 = read(Some(2), None).await;
+        assert_eq!(seqs(&from2), vec![2, 3, 4]);
+        let page = read(Some(1), Some(2)).await;
+        assert_eq!(seqs(&page), vec![1, 2]);
+        assert_eq!(page["nextFromSeq"], 3);
+        let past = read(Some(9), None).await;
+        assert_eq!(seqs(&past), Vec::<u64>::new());
+        assert_eq!(past["lastWitnessedSeq"], 4);
+        // prev chaining holds inside the returned rows.
+        let ws = all["witnesses"].as_array().unwrap();
+        for pair in ws.windows(2) {
+            assert_eq!(pair[1]["event_data"]["prev_sha256"], pair[0]["event_data"]["entry_sha256"]);
+        }
+        // An unknown entity has nothing witnessed; an unknown log is refused, recording nothing.
+        let none = tool_history_witnesses(&state, &json!({"entity_lct": "lct:nobody", "log_name": "self_log"})).await.unwrap();
+        assert_eq!(none["lastWitnessedSeq"], Value::Null);
+        let len_before = state.lock().await.chain_store.len().unwrap();
+        let bad = tool_history_witnesses(&state, &json!({"entity_lct": entity_a, "log_name": "x_log"})).await.unwrap();
+        assert_eq!(code(&bad), hw::code::UNKNOWN_LOG);
+        let bad = tool_history_witnesses(&state, &json!({"entity_lct": entity_a, "log_name": "self_log", "limit": 0})).await.unwrap();
+        assert_eq!(code(&bad), "history_witness.malformed_limit");
+        assert_eq!(state.lock().await.chain_store.len().unwrap(), len_before, "reads record nothing");
+    }
+
+    #[tokio::test]
+    async fn request_witness_cannot_forge_either_history_event() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        for et in [hw::WITNESS_EVENT, hw::REFUSED_EVENT] {
+            let r = tool_request_witness(
+                &state,
+                &json!({"event_type": et, "event_data": {}, "session_id": sid}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code(&r), "hestia.witness_reserved_event", "{et}: {r}");
+        }
+    }
+
+    /// The advertised arguments are exactly the honoured ones, both tools strict.
+    #[test]
+    fn the_schemas_advertise_exactly_the_honoured_keys() {
+        let tools = hestia_tools();
+        for (name, accepted, required) in [
+            ("hestia_witness_history_append", hw::APPEND_ACCEPTED_KEYS, &["log_name", "seq", "entry_sha256", "prev_sha256"][..]),
+            ("hestia_history_witnesses", hw::READ_ACCEPTED_KEYS, &["entity_lct", "log_name"][..]),
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).expect("advertised");
+            let schema = Value::Object((*tool.input_schema).clone());
+            let mut advertised: Vec<&str> =
+                schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+            advertised.sort_unstable();
+            let mut honoured = accepted.to_vec();
+            honoured.sort_unstable();
+            assert_eq!(advertised, honoured, "{name}");
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(schema["required"], json!(required));
+            assert!(!advertised.contains(&"caller_uid"));
+        }
+        assert!(reports_shared_state("hestia_witness_history_append"));
+        assert!(reports_shared_state("hestia_history_witnesses"));
+    }
+}
+
+/// How a session was acquired, on the chain and on the rows written under it (#1773 gaps 1
+/// and 2), through the functions the MCP dispatch calls. A uid other than this process's
+/// cannot be had in a test, so its credential is constructed and handed over where the
+/// dispatch would hand it; `peer_cred::tests` makes the same journey over a real socket.
+#[cfg(test)]
+mod session_acquisition_tests {
+    use super::*;
+    use crate::server::history_witness as hw;
+    use crate::server::peer_cred::{
+        daemon_uid, CallerCred, Transport, ACQUIRED_EVENT, ACQUISITION_REFUSED_EVENT,
+        CALLER_UID_MAP_FILE, REFUSAL_ROWS_PER_UID_MAX, REFUSED_CLAIM_MAX,
+    };
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+
+    const TCP: Option<Transport> = Some(Transport::Tcp);
+
+    #[cfg(unix)]
+    fn unix(uid: u32) -> Option<Transport> {
+        Some(Transport::Unix(CallerCred { uid, gid: uid, pid: None }))
+    }
+
+    /// A uid that is not the daemon's: refused unless the map names it.
+    #[cfg(unix)]
+    fn foreign() -> u32 {
+        daemon_uid() + 1
+    }
+
+    /// A daemon state in a fresh `0700` home, where a uid map is accepted.
+    fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    /// The map that lets `uid` connect as `member` only.
+    #[cfg(unix)]
+    fn map_uid_to(home: &std::path::Path, uid: u32, member: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = home.join(CALLER_UID_MAP_FILE);
+        std::fs::write(&path, format!(r#"{{"uids":{{"{uid}":"{member}"}}}}"#)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    async fn connect_as(
+        state: &SharedState,
+        plugin_id: &str,
+        host_session_id: Option<&str>,
+        transport: Option<Transport>,
+    ) -> Value {
+        let mut args = json!({"plugin_id": plugin_id, "host_agent": "t"});
+        if let Some(h) = host_session_id {
+            args["host_session_id"] = json!(h);
+        }
+        tool_connect_as(state, &args, transport).await.unwrap()
+    }
+
+    /// #1773 gap 3: with `refuse_tcp_sessions`, a connect over TCP is refused and recorded, and a
+    /// socket caller is still admitted. Without it, TCP is unchanged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_refuses_tcp_sessions_admits_only_the_socket() {
+        let (dir, state) = test_state();
+        map_uid_to(dir.path(), foreign(), "legion-being");
+        assert!(connect_as(&state, "claude-code", None, TCP).await["sessionId"].is_string(),
+                "off by default: TCP is unchanged");
+
+        state.lock().await.refuse_tcp_sessions = true;
+        let refused = connect_as(&state, "claude-code", None, TCP).await;
+        assert_eq!(code(&refused), "hestia.caller.tcp_refused", "{refused}");
+        assert!(refused["sessionId"].is_null(), "no session over TCP: {refused}");
+        assert!(
+            rows_of(&state, ACQUISITION_REFUSED_EVENT).await.iter().any(|r| r.event_data.to_string().contains("tcp_refused")),
+            "the refusal is on the chain"
+        );
+
+        let ok = connect_as(&state, "legion-being", None, unix(foreign())).await;
+        assert!(ok["sessionId"].is_string(), "the socket is still admitted: {ok}");
+        let own = connect_as(&state, "anyone", None, unix(daemon_uid())).await;
+        assert!(own["sessionId"].is_string(), "the daemon's own uid over the socket too: {own}");
+    }
+
+    fn sid(out: &Value) -> String {
+        out["sessionId"].as_str().unwrap_or_else(|| panic!("no session: {out}")).to_string()
+    }
+
+    fn code(r: &Value) -> &str {
+        r["_hestia_error"]["code"].as_str().unwrap_or("<no error>")
+    }
+
+    async fn rows_of(state: &SharedState, event_type: &str) -> Vec<crate::storage::chain::ChainEntry> {
+        let s = state.lock().await;
+        let mut rows: Vec<_> =
+            s.recent_chain(10_000).into_iter().filter(|r| r.event_type == event_type).collect();
+        rows.sort_by_key(|r| r.chain_position);
+        rows
+    }
+
+    async fn acquired(state: &SharedState) -> Vec<Value> {
+        rows_of(state, ACQUIRED_EVENT).await.into_iter().map(|r| r.event_data).collect()
+    }
+
+    fn h(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    /// Witness record `seq` of `log` under `session`; the entry at i is the hex digit i.
+    async fn witness(state: &SharedState, session: &str, log: &str, seq: u64) -> Value {
+        let digit = |i: u64| h(std::char::from_digit(i as u32, 16).unwrap());
+        let prev = if seq == 0 { hw::ZERO_SHA256.to_string() } else { digit(seq - 1) };
+        let r = tool_witness_history_append(
+            state,
+            &json!({"session_id": session, "log_name": log, "seq": seq,
+                    "entry_sha256": digit(seq), "prev_sha256": prev}),
+        )
+        .await
+        .unwrap();
+        assert!(r.get("_hestia_error").is_none(), "seq {seq}: {r}");
+        r["witness"].clone()
+    }
+
+    fn caller_of(row: &Value) -> (Value, Value) {
+        (row["caller_basis"].clone(), row["caller_uid"].clone())
+    }
+
+    #[tokio::test]
+    async fn a_tcp_connect_records_one_asserted_acquisition_per_member_and_never_the_session_id() {
+        let (_dir, state) = test_state();
+        let first = connect_as(&state, "member-a", None, TCP).await;
+        assert_eq!(first["caller"], json!({"basis": "asserted"}), "{first}");
+        let rows = rows_of(&state, ACQUIRED_EVENT).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_data, json!({
+            "schema": "hestia:session-acquisition:v1",
+            "plugin_id": "member-a",
+            "basis": "asserted",
+            "uid": null,
+            "transport": "tcp",
+            "via": "connect",
+            "reused": false,
+            "lowered_from": null,
+            "lowered_to": null,
+        }));
+        // The id and the soft LCT are bearer values; neither is on the row.
+        let text = serde_json::to_string(&rows[0].event_data).unwrap();
+        assert!(!text.contains(&sid(&first)), "{text}");
+        assert!(!text.contains(first["softLct"].as_str().unwrap()), "{text}");
+
+        // THE BOUND: a fresh session per call (no host session id, as a CLI connects) and a
+        // reuse per call (as the gate hook connects) both stay at the one row.
+        for _ in 0..5 {
+            connect_as(&state, "member-a", None, TCP).await;
+        }
+        let keyed = sid(&connect_as(&state, "member-a", Some("hs-1"), TCP).await);
+        for _ in 0..20 {
+            let again = connect_as(&state, "member-a", Some("hs-1"), TCP).await;
+            assert_eq!((sid(&again), again["reused"].clone()), (keyed.clone(), json!(true)));
+        }
+        assert_eq!(acquired(&state).await.len(), 1, "one row per tuple per daemon run");
+
+        // Another member is another tuple. An in-process connect has no listener: no row.
+        connect_as(&state, "member-b", None, TCP).await;
+        tool_connect(&state, &json!({"plugin_id": "member-c", "host_agent": "t"})).await.unwrap();
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["plugin_id"], "member-b");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connect_at_the_daemon_uid_records_peercred_daemon_uid_and_the_uid() {
+        let (_dir, state) = test_state();
+        let out = connect_as(&state, "member-a", None, unix(daemon_uid())).await;
+        assert_eq!(out["caller"]["basis"], "peercred:daemon-uid", "{out}");
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0]["basis"].clone(), rows[0]["uid"].clone(), rows[0]["transport"].clone()),
+            (json!("peercred:daemon-uid"), json!(daemon_uid()), json!("unix"))
+        );
+        assert!(!rows[0].to_string().contains(&sid(&out)));
+
+        // The same member over TCP is a different tuple, and a second connect over the socket
+        // is not.
+        connect_as(&state, "member-a", None, TCP).await;
+        connect_as(&state, "member-a", None, unix(daemon_uid())).await;
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1]["basis"].clone(), rows[1]["transport"].clone()), (json!("asserted"), json!("tcp")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mapped_uid_records_peercred_and_its_history_rows_carry_the_basis_and_uid() {
+        let (dir, state) = test_state();
+        map_uid_to(dir.path(), foreign(), "legion-being");
+        let out = connect_as(&state, "legion-being", None, unix(foreign())).await;
+        assert_eq!(out["caller"], json!({"basis": "peercred", "uid": foreign()}), "{out}");
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0]["basis"].clone(), rows[0]["uid"].clone(), rows[0]["transport"].clone()),
+            (json!("peercred"), json!(foreign()), json!("unix"))
+        );
+        assert!(!rows[0].to_string().contains(&sid(&out)));
+
+        // A witness row and a refusal row written under the socket-acquired session.
+        let row = witness(&state, &sid(&out), "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("peercred"), json!(foreign())), "{row}");
+        let gap = tool_witness_history_append(
+            &state,
+            &json!({"session_id": sid(&out), "log_name": "self_log", "seq": 5,
+                    "entry_sha256": h('5'), "prev_sha256": h('4')}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&gap), hw::code::GAP, "{gap}");
+        let refused = rows_of(&state, hw::REFUSED_EVENT).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(caller_of(&refused[0].event_data), (json!("peercred"), json!(foreign())));
+
+        // The same member's TCP session keeps the value those rows have always had.
+        let tcp = connect_as(&state, "legion-being", None, TCP).await;
+        let row = witness(&state, &sid(&tcp), "tune_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("token"), Value::Null), "{row}");
+        let gap = tool_witness_history_append(
+            &state,
+            &json!({"session_id": sid(&tcp), "log_name": "tune_log", "seq": 5,
+                    "entry_sha256": h('5'), "prev_sha256": h('4')}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&gap), hw::code::GAP, "{gap}");
+        let refused = rows_of(&state, hw::REFUSED_EVENT).await;
+        assert_eq!(caller_of(&refused[1].event_data), (json!("token"), Value::Null));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_uid_session_writes_history_rows_as_peercred_daemon_uid() {
+        let (_dir, state) = test_state();
+        let out = connect_as(&state, "legion-being", None, unix(daemon_uid())).await;
+        let row = witness(&state, &sid(&out), "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("peercred:daemon-uid"), json!(daemon_uid())), "{row}");
+        // An in-process session has no listener and no credential: token.
+        let inproc = tool_connect(&state, &json!({"plugin_id": "legion-being", "host_agent": "t"}))
+            .await
+            .unwrap();
+        let row = witness(&state, &sid(&inproc), "tune_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("token"), Value::Null), "{row}");
+    }
+
+    /// The reuse key is `(plugin_id, host_session_id)`, and host session ids are on the public
+    /// chain. A TCP caller that names one is handed the socket-acquired session's id, so from
+    /// that hand-out on the session's rows may not say `peercred`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_handed_out_on_another_basis_reads_token_from_then_on() {
+        let (_dir, state) = test_state();
+        let uid = daemon_uid();
+        let minted = connect_as(&state, "legion-being", Some("hs-1"), unix(uid)).await;
+        let session = sid(&minted);
+        let row = witness(&state, &session, "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("peercred:daemon-uid"), json!(uid)));
+        assert_eq!(acquired(&state).await.len(), 1);
+
+        let over_tcp = connect_as(&state, "legion-being", Some("hs-1"), TCP).await;
+        assert_eq!(sid(&over_tcp), session, "the same bearer id went to the TCP caller");
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], json!({
+            "schema": "hestia:session-acquisition:v1",
+            "plugin_id": "legion-being",
+            "basis": "asserted",
+            "uid": null,
+            "transport": "tcp",
+            "via": "connect",
+            "reused": true,
+            "lowered_from": {"basis": "peercred:daemon-uid", "uid": uid},
+            "lowered_to": {"basis": "asserted", "uid": null},
+        }));
+        assert!(!rows[1].to_string().contains(&session));
+        let row = witness(&state, &session, "self_log", 1).await;
+        assert_eq!(caller_of(&row), (json!("token"), Value::Null), "{row}");
+
+        // It never rises again, and a session falls once: no further rows.
+        for transport in [unix(uid), TCP, unix(uid)] {
+            assert_eq!(sid(&connect_as(&state, "legion-being", Some("hs-1"), transport).await), session);
+        }
+        let row = witness(&state, &session, "self_log", 2).await;
+        assert_eq!(caller_of(&row), (json!("token"), Value::Null), "{row}");
+        assert_eq!(acquired(&state).await.len(), 2);
+
+        // A TCP-minted session reused over the socket does not become a kernel-checked one.
+        let tcp = sid(&connect_as(&state, "legion-being", Some("hs-2"), TCP).await);
+        assert_eq!(sid(&connect_as(&state, "legion-being", Some("hs-2"), unix(uid)).await), tcp);
+        let row = witness(&state, &tcp, "tune_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("token"), Value::Null), "{row}");
+        assert_eq!(acquired(&state).await.len(), 2, "both tuples were already recorded");
+    }
+
+    /// The operator mapping the daemon uid to a member mid-session (the member-by-member move
+    /// the map exists for) does not cost that uid's live sessions `token` rows: the same kernel
+    /// uid on the other peercred basis keeps the weaker peercred basis (nomad, #1774 review).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mapping_the_daemon_uid_mid_session_keeps_its_sessions_on_peercred() {
+        let (dir, state) = test_state();
+        let uid = daemon_uid();
+        let session = sid(&connect_as(&state, "legion-being", Some("hs-1"), unix(uid)).await);
+        map_uid_to(dir.path(), uid, "legion-being");
+        let again = connect_as(&state, "legion-being", Some("hs-1"), unix(uid)).await;
+        assert_eq!(sid(&again), session);
+        assert_eq!(again["caller"], json!({"basis": "peercred", "uid": uid}), "{again}");
+        let row = witness(&state, &session, "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("peercred:daemon-uid"), json!(uid)), "minted basis kept: {row}");
+        // The new tuple is still recorded once, and nothing fell.
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1]["basis"].clone(), rows[1]["lowered_from"].clone()), (json!("peercred"), Value::Null));
+
+        // The reverse move: minted under the map, then unmapped. It falls to daemon-uid, not
+        // token, and the row says the session's basis in `lowered_to`, not the caller's.
+        let mapped = sid(&connect_as(&state, "legion-being", Some("hs-2"), unix(uid)).await);
+        std::fs::remove_file(dir.path().join(CALLER_UID_MAP_FILE)).unwrap();
+        assert_eq!(sid(&connect_as(&state, "legion-being", Some("hs-2"), unix(uid)).await), mapped);
+        let row = witness(&state, &mapped, "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("peercred:daemon-uid"), json!(uid)), "{row}");
+        let rows = acquired(&state).await;
+        let last = rows.last().unwrap();
+        assert_eq!(
+            (last["lowered_from"].clone(), last["lowered_to"].clone()),
+            (json!({"basis": "peercred", "uid": uid}), json!({"basis": "peercred:daemon-uid", "uid": uid}))
+        );
+    }
+
+    /// The dry run and `hestia://session/own` hand out a real session id too. For the caller
+    /// that already holds it they change and write nothing, as before; to any other they lower
+    /// the session's basis, and that is the one row they write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dry_run_or_session_own_hand_out_lowers_the_basis_and_otherwise_writes_nothing() {
+        const DRY: &str = "hestia_connect_dry_run";
+        let (_dir, state) = test_state();
+        let uid = daemon_uid();
+        let args = json!({"plugin_id": "legion-being", "host_agent": "t", "host_session_id": "hs-1"});
+        let session = sid(&connect_as(&state, "legion-being", Some("hs-1"), unix(uid)).await);
+        let len = state.lock().await.chain_store.len().unwrap();
+
+        let same = tool_connect_dry_run_as(&state, &args, unix(uid)).await.unwrap();
+        assert_eq!(sid(&same), session, "{DRY}: {same}");
+        assert_eq!(state.lock().await.chain_store.len().unwrap(), len, "a dry run for the holder writes nothing");
+        assert_eq!(state.lock().await.session_caller(Some(&Uuid::parse_str(&session).unwrap())).0, "peercred:daemon-uid");
+
+        let other = tool_connect_dry_run_as(&state, &args, TCP).await.unwrap();
+        assert_eq!(sid(&other), session);
+        let rows = acquired(&state).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[1]["via"].clone(), rows[1]["basis"].clone(), rows[1]["lowered_from"]["basis"].clone()),
+            (json!("connect_dry_run"), json!("asserted"), json!("peercred:daemon-uid"))
+        );
+        assert!(!rows[1].to_string().contains(&session));
+        let row = witness(&state, &session, "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("token"), Value::Null));
+        // Once lowered, further dry runs write nothing.
+        let len = state.lock().await.chain_store.len().unwrap();
+        tool_connect_dry_run_as(&state, &args, TCP).await.unwrap();
+        assert_eq!(state.lock().await.chain_store.len().unwrap(), len);
+
+        // session/own with no id named: the only session is handed to whoever asks.
+        let (_dir2, state2) = test_state();
+        let only = sid(&connect_as(&state2, "legion-being", None, unix(uid)).await);
+        let body = read_resource_body_for(&state2, "hestia://session/own", unix(uid)).await.unwrap();
+        assert!(body.contains(&only), "{body}");
+        assert_eq!(acquired(&state2).await.len(), 1, "the holder reading it back writes nothing");
+        // Naming the id is presenting it: not a hand-out, whatever the listener.
+        read_resource_body_for(&state2, &format!("hestia://session/own?session_id={only}"), TCP)
+            .await
+            .unwrap();
+        assert_eq!(acquired(&state2).await.len(), 1);
+        let body = read_resource_body_for(&state2, "hestia://session/own", TCP).await.unwrap();
+        assert!(body.contains(&only), "{body}");
+        let rows = acquired(&state2).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[1]["via"].clone(), rows[1]["lowered_from"]["uid"].clone()),
+            (json!("session_own"), json!(uid))
+        );
+        assert!(!rows[1].to_string().contains(&only));
+        let row = witness(&state2, &only, "self_log", 0).await;
+        assert_eq!(caller_of(&row), (json!("token"), Value::Null));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_claim_is_recorded_once_per_uid_code_and_claimed_member() {
+        let (dir, state) = test_state();
+        map_uid_to(dir.path(), foreign(), "member-a");
+        for _ in 0..3 {
+            let out = connect_as(&state, "member-b", None, unix(foreign())).await;
+            assert_eq!(code(&out), "hestia.caller.mismatch", "{out}");
+        }
+        // The dry run takes the same decision; the same refusal is the same row.
+        let dry = tool_connect_dry_run_as(
+            &state,
+            &json!({"plugin_id": "member-b", "host_agent": "t", "host_session_id": "hs"}),
+            unix(foreign()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&dry), "hestia.caller.mismatch", "{dry}");
+        let rows = rows_of(&state, ACQUISITION_REFUSED_EVENT).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_data, json!({
+            "schema": "hestia:session-acquisition:v1",
+            "code": "hestia.caller.mismatch",
+            "claimed_plugin_id": "member-b",
+            "uid": foreign(),
+            "transport": "unix",
+            "via": "connect",
+            "further_refusals_unrecorded": false,
+            "unrecorded_scope": null,
+        }));
+        assert!(acquired(&state).await.is_empty(), "a refusal acquires nothing");
+
+        // Another uid, another code: its own row. So is a call with no transport marker.
+        let out = connect_as(&state, "member-b", None, unix(foreign() + 1)).await;
+        assert_eq!(code(&out), "hestia.caller.unmapped", "{out}");
+        let out = connect_as(&state, "member-b", None, None).await;
+        assert_eq!(code(&out), "hestia.caller.transport_unknown", "{out}");
+        let rows = rows_of(&state, ACQUISITION_REFUSED_EVENT).await;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (rows[2].event_data["code"].clone(), rows[2].event_data["uid"].clone(), rows[2].event_data["transport"].clone()),
+            (json!("hestia.caller.transport_unknown"), Value::Null, Value::Null)
+        );
+    }
+
+    /// A refused claim names a member that need not exist, so the names are the caller's to
+    /// choose: each is cut, and one uid records at most `REFUSAL_ROWS_PER_UID_MAX` of them (the
+    /// run-wide `REFUSAL_ROWS_MAX` is pinned in `peer_cred`'s unit test).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refusal_rows_are_bounded_in_size_and_stop_at_the_cap_saying_so() {
+        let (dir, state) = test_state();
+        let long = "m".repeat(10_000);
+        let out = connect_as(&state, &long, None, unix(foreign())).await;
+        assert_eq!(code(&out), "hestia.caller.unmapped", "{out}");
+        let rows = rows_of(&state, ACQUISITION_REFUSED_EVENT).await;
+        assert_eq!(rows[0].event_data["claimed_plugin_id"].as_str().unwrap().len(), REFUSED_CLAIM_MAX);
+        assert!(serde_json::to_string(&rows[0].event_data).unwrap().len() < 1_000);
+
+        for i in 0..REFUSAL_ROWS_PER_UID_MAX + 20 {
+            let out = connect_as(&state, &format!("claimed-{i}"), None, unix(foreign())).await;
+            assert_eq!(code(&out), "hestia.caller.unmapped", "{i}: {out}");
+        }
+        let rows = rows_of(&state, ACQUISITION_REFUSED_EVENT).await;
+        assert_eq!(rows.len(), REFUSAL_ROWS_PER_UID_MAX, "one uid stops at its own cap");
+        let said: Vec<(bool, Value)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.event_data["further_refusals_unrecorded"].as_bool().unwrap(),
+                    r.event_data["unrecorded_scope"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(said[REFUSAL_ROWS_PER_UID_MAX - 1], (true, json!("uid")), "the row that spent it says whose");
+        assert!(said[..REFUSAL_ROWS_PER_UID_MAX - 1].iter().all(|s| *s == (false, Value::Null)));
+
+        // THE POINT OF THE PER-UID CAP: that spray does not silence another uid's real refusal.
+        map_uid_to(dir.path(), foreign() + 1, "member-a");
+        let out = connect_as(&state, "member-b", None, unix(foreign() + 1)).await;
+        assert_eq!(code(&out), "hestia.caller.mismatch", "{out}");
+        let rows = rows_of(&state, ACQUISITION_REFUSED_EVENT).await;
+        assert_eq!(rows.len(), REFUSAL_ROWS_PER_UID_MAX + 1);
+        assert_eq!(
+            (rows.last().unwrap().event_data["code"].clone(), rows.last().unwrap().event_data["uid"].clone()),
+            (json!("hestia.caller.mismatch"), json!(foreign() + 1))
+        );
+    }
+
+    #[tokio::test]
+    async fn request_witness_cannot_forge_an_acquisition_or_its_refusal() {
+        let (_dir, state) = test_state();
+        let session = sid(&connect_as(&state, "legion-being", None, TCP).await);
+        let before = rows_of(&state, ACQUIRED_EVENT).await.len();
+        for et in [ACQUIRED_EVENT, ACQUISITION_REFUSED_EVENT] {
+            let r = tool_request_witness(
+                &state,
+                &json!({"event_type": et, "session_id": session,
+                        "event_data": {"plugin_id": "legion-being", "basis": "peercred", "uid": 0}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code(&r), "hestia.witness_reserved_event", "{et}: {r}");
+        }
+        assert_eq!(rows_of(&state, ACQUIRED_EVENT).await.len(), before);
+        assert!(rows_of(&state, ACQUISITION_REFUSED_EVENT).await.is_empty());
+    }
+
+    /// A chain that cannot take the row does not lock the member out, and the row is not lost
+    /// for the run: the next connect writes it.
+    #[tokio::test]
+    async fn a_connect_whose_acquisition_row_fails_still_connects_and_the_next_one_writes_it() {
+        let (_dir, state) = test_state();
+        state.lock().await.chain_fault_on.insert(ACQUIRED_EVENT.into());
+        let out = connect_as(&state, "member-a", None, TCP).await;
+        assert!(out["sessionId"].is_string(), "{out}");
+        assert!(acquired(&state).await.is_empty());
+        state.lock().await.chain_fault_on.clear();
+        connect_as(&state, "member-a", None, TCP).await;
+        connect_as(&state, "member-a", None, TCP).await;
+        assert_eq!(acquired(&state).await.len(), 1);
+    }
+}
+
+/// action_receipt v1 through the MCP tool functions (entity accounts S2a, receipts). The pure
+/// rules are pinned in `super::receipt::tests`; these pin what only the daemon can show: the
+/// reporter comes from the session, hestia assigns a gapless seq and a gapless about-index
+/// position under concurrency, only a conflict is ever a refusal row and only once per key,
+/// `observed` is hestia's own reading, and the read walks an index, never the chain.
+#[cfg(test)]
+mod receipt_tool_tests {
+    use super::*;
+    use crate::server::history_witness as hw;
+    use crate::server::receipt as rc;
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+
+    async fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    async fn connect(state: &SharedState, plugin_id: &str) -> String {
+        tool_connect(state, &json!({"plugin_id": plugin_id, "host_agent": "t"}))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn h(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    async fn append(state: &SharedState, sid: &str, mut args: Value) -> Value {
+        args["session_id"] = json!(sid);
+        tool_receipt_append(state, &args).await.unwrap()
+    }
+
+    /// A well-formed `run` receipt under `key`, exiting `exit`.
+    fn run(key: &str, exit: i64) -> Value {
+        json!({"kind": "run", "key": key, "reported": {
+            "at": "2026-12-01T10:00:00+00:00", "beat": "beat-7", "ok": exit == 0, "exit": exit,
+            "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": 512,
+        }})
+    }
+
+    fn ask(key: &str) -> Value {
+        json!({"kind": "ask", "key": key, "reported": {"subject_sha256": h('c'), "peer_sha256": h('9')}})
+    }
+
+    /// A seat's report that it ran a file for `about`, answering conversation turn `turn`.
+    fn seat_run(key: &str, about: &str, turn: u64) -> Value {
+        json!({"kind": "seat_run", "key": key, "about_lct": about, "reported": {
+            "subject_sha256": h('d'), "answers": [turn], "ran_as_uid": null, "ok": true, "exit": 0,
+        }})
+    }
+
+    fn seat_decline(key: &str, about: &str, turn: u64) -> Value {
+        json!({"kind": "seat_decline", "key": key, "about_lct": about, "reported": {
+            "subject_sha256": h('d'), "answers": [turn],
+        }})
+    }
+
+    async fn rows_of(state: &SharedState, event_type: &str) -> Vec<crate::storage::chain::ChainEntry> {
+        let s = state.lock().await;
+        let mut rows: Vec<_> =
+            s.recent_chain(10_000).into_iter().filter(|r| r.event_type == event_type).collect();
+        rows.sort_by_key(|r| r.chain_position);
+        rows
+    }
+
+    async fn chain_len(state: &SharedState) -> u64 {
+        state.lock().await.chain_store.len().unwrap()
+    }
+
+    async fn lct(state: &SharedState, plugin_id: &str) -> String {
+        state.lock().await.member_lct(plugin_id).unwrap()
+    }
+
+    async fn read(state: &SharedState, args: Value) -> Value {
+        tool_receipts(state, &args).await.unwrap()
+    }
+
+    /// Follow `next` to the end, returning every row and how many calls it took.
+    async fn read_all(state: &SharedState, args: Value) -> (Vec<Value>, usize) {
+        let mut rows = Vec::new();
+        let mut args = args;
+        for calls in 1.. {
+            let page = read(state, args.clone()).await;
+            assert!(page.get("_hestia_error").is_none(), "{page}");
+            rows.extend(page["receipts"].as_array().unwrap().iter().cloned());
+            match page["next"].as_str() {
+                Some(next) => args["cursor"] = json!(next),
+                None => return (rows, calls),
+            }
+            assert!(calls < 100, "the read does not end");
+        }
+        unreachable!()
+    }
+
+    fn seqs(r: &Value) -> Vec<u64> {
+        r["receipts"].as_array().unwrap().iter().map(|w| w["event_data"]["seq"].as_u64().unwrap()).collect()
+    }
+
+    fn keys(rows: &[Value]) -> Vec<String> {
+        rows.iter().map(|w| w["event_data"]["key"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn code(r: &Value) -> &str {
+        r["_hestia_error"]["code"].as_str().unwrap_or("<no error>")
+    }
+
+    async fn begin(state: &SharedState, sid: Option<&str>, tool_name: &str) -> String {
+        let mut args = json!({"tool_name": tool_name});
+        if let Some(sid) = sid {
+            args["session_id"] = json!(sid);
+        }
+        tool_begin_action(state, &args).await.unwrap()["actionId"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_first_receipt_lands_one_v1_row_with_the_session_reporter_at_seq_zero() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        // A row ahead of the receipt, so the link check below has a predecessor to name.
+        state.lock().await.append_chain("test_marker", json!({})).unwrap();
+        let r = append(&state, &sid, run("run:7:0", 3)).await;
+        assert_eq!(r["idempotent"], false, "{r}");
+        let reporter = lct(&state, "legion-being").await;
+        assert_eq!(r["reporterLct"], json!(reporter));
+        assert_eq!(r["seq"], 0);
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(r["receiptEntryHash"], json!(row.hash));
+        assert_eq!(r["recordedAt"], json!(row.timestamp));
+        assert_eq!(row.event_data, json!({
+            "schema": "hestia:action-receipt:v1",
+            "seq": 0,
+            "reported_by": reporter,
+            "caller_basis": "token",
+            "caller_uid": null,
+            "kind": "run",
+            "key": "run:7:0",
+            "about_lct": null,
+            "reported": {
+                "at": "2026-12-01T10:00:00+00:00", "beat": "beat-7", "ok": false, "exit": 3,
+                "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": 512,
+                "peer_sha256": null, "answers": null, "action_id": null,
+            },
+            "observed": {"action": null},
+        }));
+        // The existing framing: an ordinary chain row, linked to its predecessor.
+        let s = state.lock().await;
+        let before = s.chain_store.read_from(row.chain_position - 1, 1).unwrap();
+        assert_eq!(row.prev_hash, before[0].hash);
+        // All three keys name it: the reporter's seq, the reporter's key, and its place
+        // among the receipts about its subject (the reporter itself here).
+        for key in [rc::seq_key(&reporter, 0), rc::key_key(&reporter, "run:7:0"), rc::about_key(&reporter, 0)] {
+            assert_eq!(s.chain_store.event_by_key(&key).unwrap().unwrap().hash, row.hash, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unproven_caller_is_refused_and_nothing_is_written() {
+        let (_dir, state) = test_state().await;
+        let _someone = connect(&state, "legion-being").await;
+        let len_before = chain_len(&state).await;
+        for sid in [None, Some(Uuid::new_v4().to_string())] {
+            let mut args = run("k", 0);
+            if let Some(sid) = sid {
+                args["session_id"] = json!(sid);
+            }
+            let r = tool_receipt_append(&state, &args).await.unwrap();
+            assert_eq!(code(&r), rc::code::UNATTRIBUTED, "{r}");
+        }
+        assert_eq!(chain_len(&state).await, len_before);
+    }
+
+    #[tokio::test]
+    async fn law_can_deny_the_append_as_witness_append() {
+        let (_dir, state) = test_state().await;
+        {
+            let mut s = state.lock().await;
+            s.role_policy_engines.insert(
+                "role:constellation:mesh-worker".into(),
+                crate::policy::PolicyEngine::new(crate::policy::PolicyConfig {
+                    default_policy: crate::policy::PolicyDecision::Allow,
+                    enforce: true,
+                    rules: vec![crate::policy::PolicyRule {
+                        id: "deny-witness".into(),
+                        name: "deny witness".into(),
+                        priority: 0,
+                        decision: crate::policy::PolicyDecision::Deny,
+                        reason: Some("unattended".into()),
+                        r#match: crate::policy::PolicyMatch {
+                            categories: Some(vec!["witness_append".into()]),
+                            ..Default::default()
+                        },
+                    }],
+                }),
+            );
+        }
+        let sid = tool_connect(
+            &state,
+            &json!({"plugin_id": "mw", "host_agent": "t", "role": "role:constellation:mesh-worker"}),
+        )
+        .await
+        .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = append(&state, &sid, run("k", 0)).await;
+        assert_eq!(code(&r), "hestia.policy_denied", "{r}");
+        assert!(rows_of(&state, rc::RECEIPT_EVENT).await.is_empty());
+        let denies = rows_of(&state, "policy_decision").await;
+        assert_eq!(denies.last().unwrap().event_data["tool_name"], "hestia_receipt_append");
+    }
+
+    #[tokio::test]
+    async fn request_witness_cannot_forge_either_receipt_event() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        for et in [rc::RECEIPT_EVENT, rc::REFUSED_EVENT] {
+            let r = tool_request_witness(
+                &state,
+                &json!({"event_type": et, "event_data": {}, "session_id": sid}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code(&r), "hestia.witness_reserved_event", "{et}: {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seq_is_gapless_per_reporter_when_two_reporters_interleave() {
+        let (_dir, state) = test_state().await;
+        let a = connect(&state, "legion-being").await;
+        let b = connect(&state, "legion-claude").await;
+        // Uneven interleaving, other rows between, and a repeat that must not take a seq.
+        let order = [&a, &b, &b, &a, &b, &a, &a, &a, &b];
+        let mut next = std::collections::HashMap::<&String, u64>::new();
+        for (i, sid) in order.into_iter().enumerate() {
+            let r = append(&state, sid, run(&format!("k{i}"), 0)).await;
+            let want = next.entry(sid).or_insert(0);
+            assert_eq!(r["seq"], json!(*want), "append {i}: {r}");
+            *want += 1;
+            state.lock().await.append_chain("test_marker", json!({"i": i})).unwrap();
+            let again = append(&state, sid, run(&format!("k{i}"), 0)).await;
+            assert_eq!((again["idempotent"].clone(), again["seq"].clone()), (json!(true), r["seq"].clone()));
+        }
+        for (plugin, n) in [("legion-being", 5u64), ("legion-claude", 4)] {
+            let reporter = lct(&state, plugin).await;
+            let all = read(&state, json!({"reported_by": reporter})).await;
+            assert_eq!(seqs(&all), (0..n).collect::<Vec<_>>(), "{all}");
+            assert_eq!((all["index"].clone(), all["indexCount"].clone()), (json!("reporter"), json!(n)));
+            for w in all["receipts"].as_array().unwrap() {
+                assert_eq!(w["event_data"]["reported_by"], json!(reporter));
+            }
+        }
+    }
+
+    /// Assignment and append are one critical section, for both numbered indexes. Appends
+    /// race on real threads: a being through two sessions, and its seat reporting about it.
+    /// No two rows share a seq, and no two share a place among the receipts about the being.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_appends_never_share_a_seq_or_an_about_position() {
+        let (_dir, state) = test_state().await;
+        let being = lct(&state, "legion-being").await;
+        let seat = lct(&state, "legion-claude").await;
+        let sessions = [
+            (connect(&state, "legion-being").await, false),
+            (connect(&state, "legion-being").await, false),
+            (connect(&state, "legion-claude").await, true),
+        ];
+        const EACH: u64 = 40;
+        let mut tasks = Vec::new();
+        for (n, (sid, is_seat)) in sessions.iter().enumerate() {
+            for i in 0..EACH {
+                let (state, sid, being, is_seat) = (state.clone(), sid.clone(), being.clone(), *is_seat);
+                tasks.push(tokio::spawn(async move {
+                    // Every key twice, racing itself: one of the two is the idempotent repeat.
+                    let key = format!("s{n}:k{}", i / 2);
+                    let args = if is_seat { seat_run(&key, &being, i / 2) } else { run(&key, 0) };
+                    append(&state, &sid, args).await
+                }));
+            }
+        }
+        for t in tasks {
+            let r = t.await.unwrap();
+            assert!(r.get("_hestia_error").is_none(), "{r}");
+        }
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        // The being: two sessions x 20 distinct keys. The seat: one x 20.
+        for (reporter, n) in [(&being, EACH), (&seat, EACH / 2)] {
+            let mut got: Vec<u64> = rows
+                .iter()
+                .filter(|r| r.event_data["reported_by"] == json!(reporter))
+                .map(|r| r.event_data["seq"].as_u64().unwrap())
+                .collect();
+            // Chain order IS seq order per reporter: a later row never has an earlier seq.
+            assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+            got.sort_unstable();
+            assert_eq!(got, (0..n).collect::<Vec<_>>());
+            let all = read(&state, json!({"reported_by": reporter, "limit": 1000})).await;
+            assert_eq!(seqs(&all), (0..n).collect::<Vec<_>>());
+        }
+        // The about index of the being holds every row exactly once, at positions 0..60 with
+        // no gap, in chain order: its own 40 and the seat's 20.
+        let total = EACH + EACH / 2;
+        let chain = state.lock().await.chain_store.clone();
+        let mut by_position = Vec::new();
+        for n in 0..total {
+            let row = chain.event_by_key(&rc::about_key(&being, n)).unwrap();
+            by_position.push(row.unwrap_or_else(|| panic!("about position {n} is a gap")).hash);
+        }
+        assert!(chain.event_by_key(&rc::about_key(&being, total)).unwrap().is_none());
+        assert_eq!(by_position, rows.iter().map(|r| r.hash.clone()).collect::<Vec<_>>());
+        let about = read(&state, json!({"about_lct": being, "limit": 1000})).await;
+        assert_eq!((about["index"].clone(), about["indexCount"].clone()), (json!("about"), json!(total)));
+        let hashes: Vec<&str> = about["receipts"].as_array().unwrap().iter().map(|w| w["hash"].as_str().unwrap()).collect();
+        assert_eq!(hashes, by_position);
+        // Nothing is about the seat: all of its rows name the being.
+        assert_eq!(read(&state, json!({"about_lct": seat})).await["indexCount"], 0);
+    }
+
+    #[tokio::test]
+    async fn an_exact_repeat_returns_the_first_row_and_appends_nothing() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let first = append(&state, &sid, run("k", 0)).await;
+        let _other = append(&state, &sid, run("k2", 0)).await;
+        let len_before = chain_len(&state).await;
+        let again = append(&state, &sid, run("k", 0)).await;
+        assert_eq!(again["idempotent"], true, "{again}");
+        for f in ["receiptEntryHash", "seq", "recordedAt", "receipt"] {
+            assert_eq!(again[f], first[f], "{f}");
+        }
+        // An explicit null is the same content as an absent field.
+        let mut nulls = run("k", 0);
+        nulls["about_lct"] = Value::Null;
+        for f in ["action_id", "peer_sha256", "answers"] {
+            nulls["reported"][f] = Value::Null;
+        }
+        assert_eq!(append(&state, &sid, nulls).await["idempotent"], true);
+        // A second session of the same member is the same reporter, so the same repeat.
+        let sid2 = connect(&state, "legion-being").await;
+        let r = append(&state, &sid2, run("k", 0)).await;
+        assert_eq!((r["idempotent"].clone(), r["seq"].clone()), (json!(true), json!(0)));
+        assert_eq!(chain_len(&state).await, len_before, "no row appended");
+        // A key is unique per reporter: another member's same key is its own receipt, at its
+        // own seq 0, and conflicts with nothing even when its content differs.
+        let other = connect(&state, "legion-claude").await;
+        let r = append(&state, &other, run("k", 4)).await;
+        assert_eq!((r["idempotent"].clone(), r["seq"].clone()), (json!(false), json!(0)), "{r}");
+        assert!(rows_of(&state, rc::REFUSED_EVENT).await.is_empty());
+        // And a repeat does not take an about position either.
+        let reporter = lct(&state, "legion-being").await;
+        assert_eq!(read(&state, json!({"about_lct": reporter})).await["indexCount"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_is_refused_and_writes_exactly_one_refusal_row_per_key() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let first = append(&state, &sid, run("k", 0)).await;
+        let r = append(&state, &sid, run("k", 1)).await;
+        assert_eq!(code(&r), rc::code::CONFLICT, "{r}");
+        let data = &r["_hestia_error"]["data"];
+        assert_eq!(data["refusalRecorded"], true);
+        assert_eq!(data["detail"]["first_row"], first["receiptEntryHash"]);
+        assert_eq!(data["detail"]["first_seq"], 0);
+        assert_eq!(data["detail"]["differing"], json!(["reported.ok", "reported.exit"]));
+        let refused = rows_of(&state, rc::REFUSED_EVENT).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(data["refusalEntryHash"], json!(refused[0].hash));
+        let reporter = lct(&state, "legion-being").await;
+        assert_eq!(refused[0].event_data, json!({
+            "schema": "hestia:action-receipt:v1",
+            "reported_by": reporter,
+            "code": "receipt.conflict",
+            "message": r["_hestia_error"]["message"],
+            "key": "k",
+            "offered": {"kind": "run", "about_lct": null, "reported": {
+                "at": "2026-12-01T10:00:00+00:00", "beat": "beat-7", "ok": false, "exit": 1,
+                "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": 512,
+                "peer_sha256": null, "answers": null, "action_id": null,
+            }},
+            "detail": data["detail"],
+            "caller_basis": "token",
+            "caller_uid": null,
+        }));
+
+        // Later conflicts on the key, with yet other content and from another session of the
+        // member, answer with that one row and write nothing.
+        let len_before = chain_len(&state).await;
+        let sid2 = connect(&state, "legion-being").await;
+        for (sid, exit) in [(&sid, 1), (&sid, 2), (&sid2, 9)] {
+            let r = append(&state, sid, run("k", exit)).await;
+            assert_eq!(code(&r), rc::code::CONFLICT, "{r}");
+            assert_eq!(r["_hestia_error"]["data"]["refusalRecorded"], false);
+            assert_eq!(r["_hestia_error"]["data"]["refusalEntryHash"], json!(refused[0].hash));
+        }
+        assert_eq!(chain_len(&state).await, len_before, "one refusal row per key");
+        // The first receipt stands, the key still answers idempotently, and neither index moved.
+        assert_eq!(append(&state, &sid, run("k", 0)).await["receiptEntryHash"], first["receiptEntryHash"]);
+        assert_eq!(append(&state, &sid, run("k-next", 0)).await["seq"], 1);
+        assert_eq!(read(&state, json!({"about_lct": reporter})).await["indexCount"], 2);
+        // A conflict on a second key is that key's own one row.
+        let _ = append(&state, &sid, run("k-next", 5)).await;
+        let _ = append(&state, &sid, run("k-next", 6)).await;
+        assert_eq!(rows_of(&state, rc::REFUSED_EVENT).await.len(), 2);
+        assert_eq!(rows_of(&state, rc::RECEIPT_EVENT).await.len(), 2);
+        // A refusal row is never returned as a receipt.
+        assert_eq!(read(&state, json!({"reported_by": reporter})).await["receipts"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn every_other_refusal_is_returned_and_not_written() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let reporter = lct(&state, "legion-being").await;
+        let being = lct(&state, "nomad-being").await;
+        let len_before = chain_len(&state).await;
+        let edit = |mut a: Value, f: &dyn Fn(&mut Value)| {
+            f(&mut a);
+            a
+        };
+        let with = |f: &dyn Fn(&mut Value)| edit(run("k", 0), f);
+        let drop_reported = |a: &mut Value, field: &str| {
+            a["reported"].as_object_mut().unwrap().remove(field);
+        };
+        let cases = [
+            (with(&|a| a["kind"] = json!("tool_call")), rc::code::UNKNOWN_KIND),
+            (with(&|a| a["key"] = json!("")), rc::code::MISSING_KEY),
+            (with(&|a| { a.as_object_mut().unwrap().remove("key"); }), rc::code::MISSING_KEY),
+            (with(&|a| a["key"] = json!("k".repeat(rc::KEY_MAX + 1))), rc::code::FIELD_TOO_LONG),
+            (with(&|a| a["reported"]["beat"] = json!("b".repeat(10_000))), rc::code::FIELD_TOO_LONG),
+            (with(&|a| a["reported"]["subject_sha256"] = json!(h('A'))), rc::code::MALFORMED_HEX),
+            (with(&|a| a["reported"]["result_sha256"] = json!("00")), rc::code::MALFORMED_HEX),
+            (with(&|a| a["reported"]["exit"] = json!(1i64 << 40)), rc::code::MALFORMED_FIELD),
+            (with(&|a| a["reported"]["action_id"] = json!("nope")), rc::code::MALFORMED_FIELD),
+            (with(&|a| a["about_lct"] = json!(reporter)), rc::code::ABOUT_SELF),
+            // The settled per-kind rules, each as `receipt.field`.
+            (with(&|a| drop_reported(a, "subject_sha256")), rc::code::FIELD),
+            (with(&|a| a["reported"]["peer_sha256"] = json!(h('9'))), rc::code::FIELD),
+            (with(&|a| a["reported"]["answers"] = json!([4])), rc::code::FIELD),
+            (with(&|a| a["reported"]["ran_as_uid"] = Value::Null), rc::code::FIELD),
+            (edit(ask("k"), &|a| drop_reported(a, "peer_sha256")), rc::code::FIELD),
+            (edit(ask("k"), &|a| a["reported"]["peer_sha256"] = json!("nomad")), rc::code::MALFORMED_HEX),
+            (edit(seat_run("k", &being, 4), &|a| drop_reported(a, "ran_as_uid")), rc::code::FIELD),
+            (edit(seat_run("k", &being, 4), &|a| drop_reported(a, "answers")), rc::code::FIELD),
+            (edit(seat_run("k", &being, 4), &|a| a["reported"]["answers"] = json!([4, 4])), rc::code::MALFORMED_FIELD),
+            (edit(seat_run("k", &being, 4), &|a| a["reported"]["answers"] = json!((0..17).collect::<Vec<u64>>())), rc::code::FIELD_TOO_LONG),
+            (edit(seat_run("k", &being, 4), &|a| { a.as_object_mut().unwrap().remove("about_lct"); }), rc::code::FIELD),
+            (edit(seat_decline("k", &being, 4), &|a| a["reported"]["ok"] = json!(false)), rc::code::FIELD),
+            (edit(seat_decline("k", &being, 4), &|a| a["reported"]["exit"] = json!(1)), rc::code::FIELD),
+            (edit(seat_decline("k", &being, 4), &|a| a["reported"]["ran_as_uid"] = Value::Null), rc::code::FIELD),
+            // What hestia sets is refused, not honoured.
+            (with(&|a| a["seq"] = json!(41)), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["reported_by"] = json!("lct:web4:member:someone")), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["caller_uid"] = json!(0)), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["observed"] = json!({"action": {"found": true, "same_member": true}})), rc::code::UNKNOWN_ARGUMENT),
+            (with(&|a| a["reported"]["same_member"] = json!(true)), rc::code::UNKNOWN_ARGUMENT),
+        ];
+        for (i, (args, want)) in cases.into_iter().enumerate() {
+            let r = append(&state, &sid, args).await;
+            assert_eq!(code(&r), want, "case {i}: {r}");
+            assert_eq!(r["_hestia_error"]["data"]["refusalRecorded"], false, "case {i}");
+            assert!(r.to_string().len() < 4_000, "case {i}: a {}-byte envelope", r.to_string().len());
+        }
+        assert_eq!(chain_len(&state).await, len_before, "no refusal was written");
+        // And the key a refused offer named is still free, in every index.
+        assert_eq!(append(&state, &sid, run("k", 0)).await["seq"], 0);
+        assert_eq!(read(&state, json!({"about_lct": being})).await["indexCount"], 0);
+    }
+
+    /// The seat-side kinds, and the about read that spans two reporters: a being finds its
+    /// own rows and its seat's rows about it in one walk, and must then filter by reporter,
+    /// because hestia records anyone's row about anyone.
+    #[tokio::test]
+    async fn a_seat_reports_about_a_being_and_the_about_read_spans_both_reporters() {
+        let (_dir, state) = test_state().await;
+        let seat_sid = connect(&state, "legion-claude").await;
+        let being_sid = connect(&state, "legion-being").await;
+        let other_sid = connect(&state, "nomad-being").await;
+        let seat = lct(&state, "legion-claude").await;
+        let being = lct(&state, "legion-being").await;
+        let other = lct(&state, "nomad-being").await;
+
+        // Chain order: being ask, seat run, being run, seat decline, a stranger's "seat_run"
+        // about the being, the seat's own beat, the seat's run for someone else.
+        let mut ran = seat_run("req-12", &being, 12);
+        ran["reported"]["ran_as_uid"] = json!(1001);
+        ran["reported"]["answers"] = json!([12, 9]);
+        let steps = [
+            (&being_sid, ask("ask-1")),
+            (&seat_sid, ran),
+            (&being_sid, run("run-1", 0)),
+            (&seat_sid, seat_decline("req-13", &being, 13)),
+            (&other_sid, seat_run("forged", &being, 14)),
+            (&seat_sid, json!({"kind": "beat", "key": "seat-beat", "reported": {"result_sha256": h('e')}})),
+            (&seat_sid, seat_run("req-x", &other, 3)),
+        ];
+        for (sid, args) in steps {
+            let r = append(&state, sid, args.clone()).await;
+            assert_eq!(r["idempotent"], false, "{args}: {r}");
+        }
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        // The seat_run row: the seat's word, about the being, with the settled fields.
+        assert_eq!(rows[1].event_data["reported_by"], json!(seat));
+        assert_eq!(rows[1].event_data["about_lct"], json!(being));
+        assert_eq!(rows[1].event_data["reported"]["answers"], json!([12, 9]), "kept as offered");
+        assert_eq!(rows[1].event_data["reported"]["ran_as_uid"], 1001);
+        // A decline ran nothing: no outcome, and no ran_as_uid key at all.
+        let decline = &rows[3].event_data["reported"];
+        assert_eq!((decline["ok"].clone(), decline["exit"].clone()), (Value::Null, Value::Null));
+        assert!(!decline.as_object().unwrap().contains_key("ran_as_uid"));
+        // A seat_run that ran as the seat itself says so with an explicit null.
+        assert!(rows[6].event_data["reported"].as_object().unwrap().contains_key("ran_as_uid"));
+        assert_eq!(rows[6].event_data["reported"]["ran_as_uid"], Value::Null);
+
+        // About the being: its own two rows and every row naming it, in chain order.
+        let (about, _) = read_all(&state, json!({"about_lct": being})).await;
+        assert_eq!(keys(&about), ["ask-1", "req-12", "run-1", "req-13", "forged"]);
+        // hestia did not judge the stranger's row. The reader does, by reporter: with both
+        // selectors only the seat's rows about the being come back.
+        let (from_seat, _) = read_all(&state, json!({"about_lct": being, "reported_by": seat})).await;
+        assert_eq!(keys(&from_seat), ["req-12", "req-13"]);
+        let (own, _) = read_all(&state, json!({"about_lct": being, "reported_by": being})).await;
+        assert_eq!(keys(&own), ["ask-1", "run-1"]);
+        // By reporter alone: everything the seat reported, about anyone.
+        let (by_seat, _) = read_all(&state, json!({"reported_by": seat})).await;
+        assert_eq!(keys(&by_seat), ["req-12", "req-13", "seat-beat", "req-x"]);
+        // About the seat: only its own beat. Its runs are about others.
+        let (about_seat, _) = read_all(&state, json!({"about_lct": seat})).await;
+        assert_eq!(keys(&about_seat), ["seat-beat"]);
+        // kind composes with either selector.
+        let (declines, _) = read_all(&state, json!({"about_lct": being, "kind": "seat_decline"})).await;
+        assert_eq!(keys(&declines), ["req-13"]);
+        let (runs, _) = read_all(&state, json!({"about_lct": being, "kind": "seat_run"})).await;
+        assert_eq!(keys(&runs), ["req-12", "forged"], "the kind filter does not judge the reporter either");
+        // The being's seq is its own: the seat's rows about it took none of it.
+        assert_eq!(seqs(&read(&state, json!({"reported_by": being})).await), vec![0, 1]);
+    }
+
+    /// `observed.action` is hestia's reading of its own records. A reporter can name any
+    /// action id; it cannot make the row say the action was its own, or that one exists.
+    #[tokio::test]
+    async fn observed_action_is_hestias_record_and_cannot_be_forged() {
+        let (_dir, state) = test_state().await;
+        let me = connect(&state, "legion-being").await;
+        let them = connect(&state, "nomad-being").await;
+        let observed = |r: &Value| r["receipt"]["observed"]["action"].clone();
+        let with_action = |key: &str, id: &str| {
+            let mut a = run(key, 0);
+            a["reported"]["action_id"] = json!(id);
+            a
+        };
+
+        // My own action, still in flight.
+        let mine = begin(&state, Some(&me), "Bash").await;
+        let r = append(&state, &me, with_action("mine-open", &mine)).await;
+        assert_eq!(observed(&r), json!({
+            "found": true, "state": "in_flight", "tool_name": "Bash", "same_member": true, "outcome_row": null,
+        }), "{r}");
+
+        // Another member's action: found, and NOT mine.
+        let theirs = begin(&state, Some(&them), "Write").await;
+        let r = append(&state, &me, with_action("theirs-open", &theirs)).await;
+        assert_eq!(observed(&r)["same_member"], false, "{r}");
+        assert_eq!(observed(&r)["tool_name"], "Write");
+
+        // An action begun under no session is nobody's.
+        let orphan = begin(&state, None, "Read").await;
+        let r = append(&state, &me, with_action("orphan", &orphan)).await;
+        assert_eq!((observed(&r)["found"].clone(), observed(&r)["same_member"].clone()), (json!(true), json!(false)));
+
+        // An id hestia never issued.
+        let r = append(&state, &me, with_action("nothing", &Uuid::new_v4().to_string())).await;
+        assert_eq!(observed(&r), json!({"found": false}), "{r}");
+
+        // Once the outcome is recorded the action is read from its `outcome` row.
+        for id in [&mine, &theirs] {
+            let o = tool_record_outcome(&state, &json!({"action_id": id, "success": true})).await.unwrap();
+            assert!(o.get("_hestia_error").is_none(), "{o}");
+        }
+        let outcomes = rows_of(&state, "outcome").await;
+        let r = append(&state, &me, with_action("mine-closed", &mine)).await;
+        assert_eq!(observed(&r), json!({
+            "found": true, "state": "outcome", "tool_name": "Bash", "same_member": true,
+            "outcome_row": outcomes[0].hash,
+        }), "{r}");
+        let r = append(&state, &me, with_action("theirs-closed", &theirs)).await;
+        assert_eq!(observed(&r)["same_member"], false, "{r}");
+        assert_eq!(observed(&r)["outcome_row"], json!(outcomes[1].hash));
+
+        // A repeat keeps the FIRST reading: the row is not rewritten when the record moves.
+        let r = append(&state, &me, with_action("mine-open", &mine)).await;
+        assert_eq!((r["idempotent"].clone(), observed(&r)["state"].clone()), (json!(true), json!("in_flight")));
+
+        // The tool name was caller text at begin: it is cut and made plain on the row.
+        let loud = begin(&state, Some(&me), &"\u{1F600}\"\\\n".repeat(5_000)).await;
+        let r = append(&state, &me, with_action("loud", &loud)).await;
+        assert_eq!(observed(&r)["tool_name"], json!("?".repeat(rc::OBSERVED_TOOL_NAME_MAX)));
+    }
+
+    #[tokio::test]
+    async fn the_read_pages_oldest_first_with_a_cursor_and_looks_up_by_key() {
+        let (_dir, state) = test_state().await;
+        let a = connect(&state, "legion-being").await;
+        let b = connect(&state, "nomad-being").await;
+        // a: run ask run ask run ask (seq 0..=5), with b's receipts between.
+        for i in 0..6u64 {
+            let args = if i % 2 == 0 { run(&format!("r{i}"), 0) } else { ask(&format!("a{i}")) };
+            assert_eq!(append(&state, &a, args).await["seq"], json!(i));
+            assert_eq!(append(&state, &b, run(&format!("r{i}"), 0)).await["seq"], json!(i));
+        }
+        let ra = lct(&state, "legion-being").await;
+        let all = read(&state, json!({"reported_by": ra})).await;
+        assert_eq!(seqs(&all), vec![0, 1, 2, 3, 4, 5], "{all}");
+        assert_eq!((all["indexCount"].clone(), all["next"].clone()), (json!(6), Value::Null));
+        // Each row carries the chain hash and hestia's own timestamp.
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        for w in all["receipts"].as_array().unwrap() {
+            let row = rows.iter().find(|r| json!(r.hash) == w["hash"]).expect("a real chain row");
+            assert_eq!(w["timestamp"], json!(row.timestamp));
+            assert_eq!(w["event_data"]["reported_by"], json!(ra));
+        }
+        // Paging walks the whole sequence with no row twice, by either selector.
+        for selector in [json!({"reported_by": ra, "limit": 4}), json!({"about_lct": ra, "limit": 4})] {
+            let first = read(&state, selector.clone()).await;
+            assert_eq!(seqs(&first), vec![0, 1, 2, 3], "{selector}");
+            assert!(first["next"].is_string(), "{first}");
+            let (walked, calls) = read_all(&state, selector.clone()).await;
+            assert_eq!(walked.iter().map(|w| w["event_data"]["seq"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
+            assert_eq!(calls, 2);
+        }
+        // A cursor past the end is an empty page, not an error; one from the other index is refused.
+        let past = read(&state, json!({"reported_by": ra, "cursor": rc::cursor(rc::Index::Reporter, 99)})).await;
+        assert_eq!((seqs(&past), past["next"].clone()), (Vec::<u64>::new(), Value::Null));
+        let crossed = read(&state, json!({"reported_by": ra, "cursor": rc::cursor(rc::Index::About, 1)})).await;
+        assert_eq!(code(&crossed), rc::code::MALFORMED_CURSOR);
+        // kind filter, alone and with paging.
+        assert_eq!(seqs(&read(&state, json!({"reported_by": ra, "kind": "ask"})).await), vec![1, 3, 5]);
+        let page = read(&state, json!({"reported_by": ra, "kind": "ask", "limit": 2})).await;
+        assert_eq!(seqs(&page), vec![1, 3]);
+        let rest = read(&state, json!({"reported_by": ra, "kind": "ask", "limit": 2, "cursor": page["next"]})).await;
+        assert_eq!((seqs(&rest), rest["next"].clone()), (vec![5], Value::Null));
+        assert_eq!(seqs(&read(&state, json!({"reported_by": ra, "kind": "beat"})).await), Vec::<u64>::new());
+        // key lookup: exact, per reporter, and the other filters still apply.
+        assert_eq!(seqs(&read(&state, json!({"reported_by": ra, "key": "a3"})).await), vec![3]);
+        assert_eq!(seqs(&read(&state, json!({"reported_by": ra, "key": "a3", "kind": "run"})).await), Vec::<u64>::new());
+        assert_eq!(seqs(&read(&state, json!({"reported_by": ra, "key": "a3", "about_lct": ra})).await), vec![3]);
+        assert_eq!(seqs(&read(&state, json!({"reported_by": ra, "key": "never"})).await), Vec::<u64>::new());
+        let rb = lct(&state, "nomad-being").await;
+        assert_eq!(seqs(&read(&state, json!({"reported_by": rb, "key": "a3"})).await), Vec::<u64>::new());
+        assert_eq!(seqs(&read(&state, json!({"reported_by": rb, "key": "r2"})).await), vec![2], "the same key, the other reporter's row");
+        // An unknown LCT has nothing; a malformed read is refused; reads record nothing.
+        for selector in ["reported_by", "about_lct"] {
+            let none = read(&state, json!({selector: "lct:nobody"})).await;
+            assert_eq!((seqs(&none), none["indexCount"].clone(), none["next"].clone()), (Vec::<u64>::new(), json!(0), Value::Null));
+        }
+        let len_before = chain_len(&state).await;
+        for (args, want) in [
+            (json!({}), rc::code::MISSING_SELECTOR),
+            (json!({"reported_by": ra, "kind": "x"}), rc::code::UNKNOWN_KIND),
+            (json!({"reported_by": ra, "limit": 0}), rc::code::MALFORMED_LIMIT),
+            (json!({"reported_by": ra, "since": "soon"}), rc::code::MALFORMED_SINCE),
+            (json!({"reported_by": ra, "cursor": "7"}), rc::code::MALFORMED_CURSOR),
+            (json!({"about_lct": ra, "key": "a3"}), rc::code::MALFORMED_FIELD),
+            (json!({"reported_by": ra, "after_seq": 2}), rc::code::UNKNOWN_ARGUMENT),
+        ] {
+            assert_eq!(code(&read(&state, args.clone()).await), want, "{args}");
+        }
+        let mut wide = json!({"reported_by": ra});
+        for i in 0..1_000 {
+            wide[format!("{i:04}{}", "z".repeat(2_000))] = json!(i);
+        }
+        let r = read(&state, wide).await;
+        assert_eq!(code(&r), rc::code::UNKNOWN_ARGUMENT);
+        assert!(r.to_string().len() < 4_000, "a {}-byte envelope", r.to_string().len());
+        assert_eq!(chain_len(&state).await, len_before, "reads record nothing");
+    }
+
+    /// `since` is compared with hestia's own row time. `reported.at` is the reporter's and
+    /// moves nothing, whether it claims the far past or the far future.
+    #[tokio::test]
+    async fn since_uses_the_chain_row_time_never_reported_at() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let reporter = lct(&state, "legion-being").await;
+        // Six asks whose reported.at runs BACKWARDS from 2099, against a chain that runs forwards.
+        for i in 0..6u64 {
+            let mut a = ask(&format!("a{i}"));
+            a["reported"]["at"] = json!(format!("{}-01-01T00:00:00+00:00", 2099 - i * 20));
+            assert_eq!(append(&state, &sid, a).await["seq"], json!(i));
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        assert!(rows.windows(2).all(|w| w[0].timestamp < w[1].timestamp), "distinct row times");
+        for selector in ["reported_by", "about_lct"] {
+            let since = |t: Value| {
+                let state = state.clone();
+                let args = json!({selector: reporter, "since": t, "kind": "ask"});
+                async move { read(&state, args).await }
+            };
+            // At a row's own time: that row and every later one (inclusive).
+            assert_eq!(seqs(&since(json!(rows[3].timestamp)).await), vec![3, 4, 5], "{selector}");
+            // A millisecond later: only the rows after it.
+            let just_after = rows[3].timestamp + chrono::Duration::milliseconds(1);
+            assert_eq!(seqs(&since(json!(just_after)).await), vec![4, 5], "{selector}");
+            // Before everything, and after everything, by HESTIA's clock.
+            assert_eq!(seqs(&since(json!("2000-01-01T00:00:00Z")).await), vec![0, 1, 2, 3, 4, 5]);
+            let later = chrono::Utc::now() + chrono::Duration::hours(1);
+            assert_eq!(seqs(&since(json!(later)).await), Vec::<u64>::new());
+            // 2050 is after every row's real time and before three rows' reported.at: a
+            // reader that used reported.at would return those three. Nothing comes back.
+            assert_eq!(seqs(&since(json!("2050-01-01T00:00:00Z")).await), Vec::<u64>::new(), "{selector}");
+        }
+        // The count a window reader wants: asks in the last six hours, by hestia's clock.
+        let window = chrono::Utc::now() - chrono::Duration::hours(6);
+        let (asks, _) = read_all(&state, json!({"reported_by": reporter, "kind": "ask", "since": window})).await;
+        assert_eq!(asks.len(), 6);
+    }
+
+    /// One read examines at most READ_SCAN_MAX index positions: a filter over a long run of
+    /// other rows returns nothing yet and says where to continue. And a `since` read starts
+    /// where the time is, not at position 0.
+    #[tokio::test]
+    async fn a_read_is_bounded_says_where_to_continue_and_since_does_not_walk_from_zero() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let n = rc::READ_SCAN_MAX + 5;
+        for i in 0..n {
+            assert_eq!(append(&state, &sid, run(&format!("r{i}"), 0)).await["seq"], json!(i));
+        }
+        assert_eq!(append(&state, &sid, ask("the-ask")).await["seq"], json!(n));
+        let reporter = lct(&state, "legion-being").await;
+        for (selector, index) in [("reported_by", rc::Index::Reporter), ("about_lct", rc::Index::About)] {
+            let first = read(&state, json!({selector: reporter, "kind": "ask"})).await;
+            assert_eq!(seqs(&first), Vec::<u64>::new(), "bounded scan");
+            assert_eq!(first["indexCount"], json!(n + 1));
+            assert_eq!(first["next"], json!(rc::cursor(index, rc::READ_SCAN_MAX)));
+            let second = read(&state, json!({selector: reporter, "kind": "ask", "cursor": first["next"]})).await;
+            assert_eq!((seqs(&second), second["next"].clone()), (vec![n], Value::Null));
+            let (all, calls) = read_all(&state, json!({selector: reporter, "kind": "ask"})).await;
+            assert_eq!((keys(&all), calls), (vec!["the-ask".to_string()], 2));
+            // Unfiltered: the default page is 200, the largest 1000, each with a continuation.
+            let page = read(&state, json!({selector: reporter})).await;
+            assert_eq!(seqs(&page), (0..rc::READ_LIMIT_DEFAULT).collect::<Vec<_>>());
+            assert_eq!(page["next"], json!(rc::cursor(index, rc::READ_LIMIT_DEFAULT)));
+            let page = read(&state, json!({selector: reporter, "limit": hw::READ_LIMIT_MAX})).await;
+            assert_eq!(seqs(&page).len() as u64, hw::READ_LIMIT_MAX);
+            assert_eq!(page["next"], json!(rc::cursor(index, hw::READ_LIMIT_MAX)));
+        }
+        // since: the rows it wants sit past position 1000. A walk from 0 would spend its
+        // whole scan before reaching them and return nothing; this returns them in one call.
+        let rows = rows_of(&state, rc::RECEIPT_EVENT).await;
+        let since = rows[(n - 2) as usize].timestamp;
+        for selector in ["reported_by", "about_lct"] {
+            let tail = read(&state, json!({selector: reporter, "since": since})).await;
+            assert_eq!((seqs(&tail), tail["next"].clone()), (vec![n - 2, n - 1, n], Value::Null), "{selector}");
+        }
+    }
+
+    /// The stated bounds, on rows the daemon actually wrote from the largest admitted input.
+    #[tokio::test]
+    async fn every_written_row_is_under_its_stated_byte_bound() {
+        let (_dir, state) = test_state().await;
+        let sid = connect(&state, "legion-being").await;
+        let action = begin(&state, Some(&sid), &"\u{1F600}\"\\\n".repeat(5_000)).await;
+        tool_record_outcome(&state, &json!({"action_id": action, "success": false})).await.unwrap();
+        let answers: Vec<u64> = (0..rc::ANSWERS_MAX as u64).map(|i| rc::ANSWER_SEQ_MAX - i).collect();
+        let worst = |exit: i64| json!({
+            "kind": "seat_run", "key": "k".repeat(rc::KEY_MAX), "about_lct": "l".repeat(rc::ABOUT_LCT_MAX),
+            "reported": {
+                "at": "t".repeat(rc::AT_MAX), "beat": "b".repeat(rc::BEAT_MAX), "ok": false, "exit": exit,
+                "subject_sha256": h('a'), "result_sha256": h('b'), "result_bytes": u64::MAX,
+                "answers": answers, "ran_as_uid": rc::UID_MAX, "action_id": action,
+            },
+        });
+        let r = append(&state, &sid, worst(rc::EXIT_MIN)).await;
+        assert_eq!(r["receipt"]["observed"]["action"]["state"], "outcome", "{r}");
+        let c = append(&state, &sid, worst(rc::EXIT_MIN + 1)).await;
+        assert_eq!(code(&c), rc::code::CONFLICT, "{c}");
+        // Anything larger is refused before it is a row.
+        let len_before = chain_len(&state).await;
+        let z = "z".repeat(100_000);
+        let big = json!({"kind": "run", "key": z, "about_lct": z, "reported": {"at": z, "beat": z, "subject_sha256": z}});
+        assert_eq!(code(&append(&state, &sid, big).await), rc::code::FIELD_TOO_LONG);
+        let mut wide = worst(0);
+        wide["key"] = json!("wide");
+        wide["reported"]["answers"] = json!((0..100_000).collect::<Vec<u64>>());
+        assert_eq!(code(&append(&state, &sid, wide).await), rc::code::FIELD_TOO_LONG);
+        assert_eq!(chain_len(&state).await, len_before);
+        for (event, bound) in [(rc::RECEIPT_EVENT, rc::ROW_BYTES_MAX), (rc::REFUSED_EVENT, rc::REFUSAL_ROW_BYTES_MAX)] {
+            let rows = rows_of(&state, event).await;
+            assert_eq!(rows.len(), 1, "{event}");
+            let len = serde_json::to_string(&rows[0].event_data).unwrap().len();
+            assert!(len < bound, "{event}: a {len}-byte row, bound {bound}");
+        }
+    }
+
+    /// The advertised arguments are exactly the honoured ones, both tools strict, at both
+    /// levels of the append.
+    #[test]
+    fn the_schemas_advertise_exactly_the_honoured_keys() {
+        let tools = hestia_tools();
+        let keys_of = |schema: &Value| -> Vec<String> {
+            let mut k: Vec<String> = schema["properties"].as_object().unwrap().keys().cloned().collect();
+            k.sort_unstable();
+            k
+        };
+        let sorted = |keys: &[&str]| -> Vec<String> {
+            let mut k: Vec<String> = keys.iter().map(|s| s.to_string()).collect();
+            k.sort_unstable();
+            k
+        };
+        for (name, accepted) in [
+            ("hestia_receipt_append", rc::APPEND_ACCEPTED_KEYS),
+            ("hestia_receipts", rc::READ_ACCEPTED_KEYS),
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).expect("advertised");
+            let schema = Value::Object((*tool.input_schema).clone());
+            let advertised = keys_of(&schema);
+            assert_eq!(advertised, sorted(accepted), "{name}");
+            assert_eq!(schema["additionalProperties"], false);
+            for set_by_hestia in ["seq", "caller_uid", "caller_basis", "observed"] {
+                assert!(!advertised.iter().any(|k| k == set_by_hestia), "{name}: {set_by_hestia}");
+            }
+            if name == "hestia_receipt_append" {
+                assert_eq!(schema["required"], json!(["kind", "key"]));
+                assert!(!advertised.iter().any(|k| k == "reported_by"), "the reporter is the session");
+                let reported = &schema["properties"]["reported"];
+                assert_eq!(keys_of(reported), sorted(rc::REPORTED_KEYS));
+                assert_eq!(reported["additionalProperties"], false);
+                assert_eq!(schema["properties"]["kind"]["enum"], json!(rc::KINDS));
+                let answers = &reported["properties"]["answers"];
+                assert_eq!((answers["minItems"].clone(), answers["maxItems"].clone()), (json!(1), json!(rc::ANSWERS_MAX)));
+                assert_eq!(answers["items"]["maximum"], json!(rc::ANSWER_SEQ_MAX));
+                assert_eq!(reported["properties"]["ran_as_uid"]["maximum"], json!(rc::UID_MAX));
+            } else {
+                // Either selector alone is enough, so neither is advertised as required.
+                assert!(schema.get("required").is_none(), "{schema}");
+                assert_eq!(schema["properties"]["limit"]["maximum"], json!(hw::READ_LIMIT_MAX));
+            }
+        }
+        assert!(reports_shared_state("hestia_receipt_append"));
+        assert!(reports_shared_state("hestia_receipts"));
     }
 }

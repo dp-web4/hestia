@@ -123,6 +123,21 @@ check("the refusal carries the escalation id", esc == "abc123" and "abc123" in h
 check("a daemon with no escalation channel refuses", v == "no-channel", f"{v}: {d}")
 check("and says NO escalation was opened", "NO escalation" in d, d)
 
+# --- canonical binding is daemon-first, never a compatibility downgrade -------------------------
+_CANONICAL = json.dumps({"v": 1, "tool": "Edit", "input": {"file_path": "/w/policy.json"},
+                         "cwd": "/w", "session": "host-sess-7"}, sort_keys=True, separators=(",", ":"))
+_OLD_DAEMON = {"error": "hestia_gate_escalation_claim: unknown argument key(s): canonical_act"}
+(v, d, esc, how), _ = claim_with(_OLD_DAEMON, canonical_act=_CANONICAL, refusal_rule="mrh.path")
+check("an old daemon's unknown canonical_act key refuses closed", v == "no-channel", f"{v}: {d}")
+check("version skew names daemon-first rollout, not a weaker retry",
+      "Upgrade the daemon BEFORE" in d and "NOT retried without its canonical binding" in d, d)
+_old_calls = [r["params"]["arguments"] for r in _Stub.seen
+              if (r.get("params") or {}).get("name") == "hestia_gate_escalation_claim"]
+check("the old-daemon path sends exactly one canonical claim, never a fallback",
+      len(_old_calls) == 1 and _old_calls[0].get("canonical_act") == _CANONICAL, _old_calls)
+check("canonical_act and the main-line refusal_rule coexist on one claim",
+      _old_calls and "mrh.path" in _old_calls[0].get("detail", ""), _old_calls)
+
 # --- the branches a member would attack -------------------------------------------------------------
 (v, *_), _ = claim_with({"claimed": True, "permits_write": False, "escalation_id": "x"})
 check("claimed without permits_write does NOT permit", v != "approved", v)

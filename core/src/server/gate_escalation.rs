@@ -234,6 +234,10 @@ pub enum Channel {
     /// approval was looked at by something that is not the asker, and the record says how
     /// different that something is.
     PeerMember,
+    /// THE ASKER'S OWN statement about its request (#935). This is self-declared evidence,
+    /// never second-party review: `bar_met` counts it toward no bar and `peer_participation`
+    /// reports it separately rather than leaving "offered" indistinguishable from "silent".
+    SelfEvidence,
     /// THE ASKER ITSELF, refusing its own request. Not a review of any kind — the weakest
     /// thing in this enum, and deliberately its own name rather than a `PeerMember` with an
     /// absent `independence`.
@@ -374,6 +378,8 @@ pub const MEMBER_GATE_ENTRIES: &[MemberGateEntry] = &[
     MemberGateEntry { plugin: "gemini", dest: "~/.gemini/hestia-plugins/gemini/hooks",
                       entry: "hooks/before_tool.py" },
     MemberGateEntry { plugin: "kimi", dest: "~/.kimi-code/hooks", entry: "hooks/pre_tool_use.py" },
+    MemberGateEntry { plugin: "antigravity", dest: "~/.gemini/hestia-plugins/antigravity/hooks",
+                      entry: "hooks/pre_tool_use.py" },
 ];
 
 /// Path segments, NORMALISED LEXICALLY: repeated slashes collapse, `.` drops, `..` removes the
@@ -844,6 +850,14 @@ pub struct Factor {
     /// never something that could have informed the decision. Older factors default false.
     #[serde(default)]
     pub post_claim: bool,
+    /// True when a ruling already existed at acceptance. This distinguishes retrospective
+    /// review from decision-relevant evidence; `post_claim` separately means the permit
+    /// was already spent. Historical factors default false rather than being reclassified.
+    /// So `false` on a REPLAYED legacy factor (written before this field existed) means
+    /// "not recorded", NOT "came before the ruling": it does not prove pre-ruling provenance,
+    /// and no reader may infer from it that the factor informed the decision.
+    #[serde(default)]
+    pub post_decision: bool,
 }
 
 /// Where an invoked factor came from. `by` on the `Factor` names the filler's durable
@@ -1007,13 +1021,17 @@ pub struct Escalation {
     /// one TTL, and failing closed for that hour is the safe direction for a permit.
     #[serde(default)]
     pub act_digest: Option<String>,
-    /// The display summary retained at open. For `Display`, it is also the digest preimage.
-    /// For `CanonicalV1`, the full normalized request is the preimage and is not persisted.
-    /// `act_text_binding` makes that distinction explicit; replay verifies using its domain.
+    /// The display summary retained at open. For `Display`, it is also the `act_digest`
+    /// preimage. For `CanonicalV1`, `act_digest` binds the full normalized request instead.
     #[serde(default)]
     pub act_text: Option<String>,
     #[serde(default)]
     pub act_text_binding: ActTextBinding,
+    /// Display-domain digest of `act_text`. Canonical rows need this separate binding:
+    /// their approval digest commits to the full request, not to the retained summary.
+    /// Display and legacy rows authenticate the summary with `act_digest` instead.
+    #[serde(default)]
+    pub act_text_digest: Option<String>,
     /// WHICH DOOR opened this row, on the struct and not only on the chain row (#1066). The
     /// door says what `stated_reason` MEANS — a rationale on `open`, possibly the act itself on
     /// `claim` — so a reader of the struct must not have to guess it from which fields happen
@@ -1072,6 +1090,10 @@ pub struct Escalation {
     /// reads as "every reading succeeded" — the direction that under-claims this finding.
     #[serde(default)]
     pub invited_reader_unknown: Vec<String>,
+    /// Invited members with a session-attributed record that this exact escalation was presented
+    /// by their completed member CLI wake. Mailbox reads and generic member activity never add to it.
+    #[serde(default)]
+    pub observed_peers: Vec<String>,
     /// The member asking. Recorded as claimed — `plugin_id` is caller-asserted (HST-005), and
     /// this field inherits that weakness rather than laundering it.
     pub plugin_id: String,
@@ -1387,6 +1409,34 @@ impl Escalation {
         )
     }
 
+    /// Would a NOT-SAME peer's approval, ON ITS OWN, carry this escalation over its bar?
+    ///
+    /// The peer-side twin of `operator_alone_suffices`, asked by the INVITED PEER rather than
+    /// by the operator's button, and derived the same way: the real predicate over the factor
+    /// set as it would stand once `hestia_gate_arbitrate_escalation` appends its
+    /// `PeerMember` factor. So it cannot drift from what the ruling actually does.
+    ///
+    /// WHY IT EXISTS, measured 2026-11-12 (dp: "make sure that not-same peer review can work
+    /// without waiting on a human"): kimi-code routed four escalations to claude-code
+    /// overnight; claude-code answered every one with `corroborate` (evidence, never a
+    /// ruling), so none was approved and all expired, including a `single_approver` test-file
+    /// write that the peer's RULING alone would have granted. The invitation pointer says
+    /// `#corroborate-or-dissent` on every bar and the law text only describes corroboration,
+    /// so a peer had no way to learn from what it reads that its ruling would decide.
+    ///
+    /// Answers the BAR question only. Whether this peer may rule at all (NOT-SAME, the asker
+    /// basis clause #128, an open status) is the arbitrate door's to enforce, and the
+    /// invitation reports those separately.
+    pub fn peer_ruling_suffices(&self) -> bool {
+        Self::bar_met_over(
+            self.bar,
+            self.factors
+                .iter()
+                .map(|f| f.channel)
+                .chain(std::iter::once(Channel::PeerMember)),
+        )
+    }
+
     /// Stated positively so a UI never has to infer a remedy from a false boolean: what is
     /// still missing, in the operator's terms, or `None` when nothing is.
     pub fn still_needs(&self) -> Option<&'static str> {
@@ -1406,15 +1456,9 @@ impl Escalation {
 
     /// What the invited peers actually did — the half of the bar that survives.
     ///
-    /// Under blocker semantics a missing peer was indistinguishable from a peer that
-    /// looked and declined, because both rendered as `bar_met: false`. Under invitation
-    /// semantics those are different facts about different seats, and only one of them
-    /// says anything about the decision.
-    ///
-    /// Reported rather than enforced, and reported for MORE THAN ONE PEER — dp, on whether
-    /// the invitation should go to several seats: *"i think yes."* One invited seat that
-    /// happens to be asleep is an availability accident; three invited seats that all
-    /// declined to look is a finding.
+    /// A missing factor is `unanswered`, not a decline. Only a session-attributed record bound
+    /// to this exact invitation can move a peer to `observed_no_response`; mailbox and generic
+    /// actor liveness cannot. Explicit factors remain the only concurrence/dissent evidence.
     pub fn peer_participation(&self) -> PeerParticipation {
         let concurred = self
             .factors
@@ -1462,50 +1506,59 @@ impl Escalation {
             .filter(|f| f.channel == Channel::PeerMember)
             .map(|f| f.by.as_str())
             .collect();
-        // Three exclusions, not two. A seat whose reading FAILED is not silent-after-seeing:
-        // nobody knows whether it saw. Counting it in `absent` is the defect this closes —
-        // an unreadable store became affirmative conduct evidence about a peer.
-        //
-        // ALL THREE ARE KEYED ON THE MAILBOX, AND THE MAILBOX IS THE WATCHER (CBP 2026-08-31,
-        // measured). `member_inbox_touch` is written by `touch_inbox` from `drain_member` on
-        // whoever DRAINS the box; the mesh watcher drains into a primer before firing the
-        // member's CLI, so a seat whose agent never runs keeps a touch seconds old and reads
-        // `live`. It is therefore in neither `invited_without_reader` (it has a row, and a
-        // fresh one, so the TTL window does not catch it) nor `invited_reader_unknown` (the
-        // read succeeded), and it falls straight through into `absent` — published as a peer
-        // that saw the ask and declined, which is the ONE distinction this function exists to
-        // make. On the live mesh that day both real peers were in exactly this state: `codex`
-        // (78 s touch, 29,783 reads, newest act 3.4 h old) and `kimi-code` (42 s touch, 21,870
-        // reads, no act in 15.7 h), both out of credits, 148 notices queued against them,
-        // while this seat was live with an act 36 s old.
-        //
-        // The signal that answers the conduct question is `actor_liveness` — the member's own
-        // chain acts, which no watcher can write — and `resolve_invitation` already ranks the
-        // invitation pool by it. Deliberately NOT changed here: whether `absent` should key on
-        // acts rather than the mailbox decides what conduct evidence the daemon publishes
-        // about a peer, which is dp's call. Until it is made, read `absent` as "did not
-        // answer", never as "declined". Driver:
-        // `tools/liveness_is_the_watcher_not_the_member.py`.
         let reader_unknown = self
             .invited_peers
             .iter()
             .filter(|p| self.invited_reader_unknown.contains(p))
             .count();
-        let absent = self
+        let peer_states: Vec<InvitationPeerState> = self
             .invited_peers
             .iter()
-            .filter(|p| !self.invited_without_reader.contains(p))
-            .filter(|p| !self.invited_reader_unknown.contains(p))
-            .filter(|p| !answered.contains(p.as_str()))
+            .map(|peer| {
+                let state = if answered.contains(peer.as_str()) {
+                    if self.factors.iter().any(|f| {
+                        f.channel == Channel::PeerMember && f.by == peer.as_str() && f.dissent
+                    }) {
+                        PeerEvidenceState::Dissented
+                    } else {
+                        PeerEvidenceState::Concurred
+                    }
+                } else if self.observed_peers.contains(peer) {
+                    PeerEvidenceState::ObservedNoResponse
+                } else if self.invited_reader_unknown.contains(peer) {
+                    PeerEvidenceState::ReaderUnknown
+                } else if self.invited_without_reader.contains(peer) {
+                    PeerEvidenceState::Unreachable
+                } else {
+                    PeerEvidenceState::Unanswered
+                };
+                InvitationPeerState { peer: peer.clone(), state }
+            })
+            .collect();
+        let unanswered = peer_states
+            .iter()
+            .filter(|row| matches!(row.state, PeerEvidenceState::Unanswered))
             .count();
+        let observed_no_response = peer_states
+            .iter()
+            .filter(|row| matches!(row.state, PeerEvidenceState::ObservedNoResponse))
+            .count();
+        // Compatibility: `absent` remains the no-factor population, never a decline judgment.
+        let absent = unanswered + observed_no_response;
         let invoked = self
             .factors
             .iter()
             .filter(|f| f.channel == Channel::Invoked)
             .count();
+        let self_evidence = self
+            .factors
+            .iter()
+            .filter(|f| f.channel == Channel::SelfEvidence)
+            .count();
         PeerParticipation {
             invited: self.invited_peers.clone(),
             invoked,
+            self_evidence,
             concurred,
             dissented,
             // Absent is derived, never stored: a seat that has not answered YET is not the
@@ -1513,6 +1566,9 @@ impl Escalation {
             // verdict. Post-decision participation is expressly allowed, so this number
             // can fall after a decision — which is the mechanism working, not drift.
             absent,
+            unanswered,
+            observed_no_response,
+            peer_states,
             invited_without_reader: no_reader,
             invited_reader_unknown: reader_unknown,
         }
@@ -1699,6 +1755,25 @@ impl Escalation {
         let one_window_after_death = self.expires_at.saturating_add(APPROVAL_CLAIM_WINDOW_SECS);
         one_window_after_grant.min(one_window_after_death)
     }
+
+    /// The instant after which NO re-issue can claim this approval, by any session (#1771, #1785).
+    ///
+    /// Not `decided_horizon()`. For an OBSERVED grant the two agree: observation is one-way, so
+    /// once its window shuts nothing re-arms it. For a NEVER-observed grant they differ: the
+    /// ruling-anchored window shuts at `decided_at + 600`, but the asker session's exact re-issue
+    /// (#366/#1760, `observe_reissue`) or its own claimable poll still observes it and claims,
+    /// up to the outer cap `expires_at + 600`. A sibling session or an unattributed call cannot
+    /// observe it, so it sees the window shut while the asker can still spend the grant. Telling
+    /// that caller "it can no longer be spent; escalate again" was false, and following it minted
+    /// the duplicate petition #1760 removed (mcnugget-claude and kimi-code on #1785). So a
+    /// never-observed grant is terminal only at the outer cap.
+    fn claim_finally_closed_at(&self) -> u64 {
+        if self.observed_at.is_some() {
+            self.decided_horizon()
+        } else {
+            self.expires_at.saturating_add(APPROVAL_CLAIM_WINDOW_SECS)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1720,7 +1795,20 @@ pub enum DecideError {
     /// An invoked factor arrived with a blank backend, model, or prompt digest. Provenance is
     /// the positive obligation that makes the lean path recordable at all.
     InvokedWithoutProvenance,
+    /// The asker already has this exact self-declared statement (same stance, same argument)
+    /// on this escalation. Recording it again would add a factor and a chain row that say
+    /// nothing new (#935).
+    SelfEvidenceRepeated,
+    /// The asker has reached `SELF_EVIDENCE_MAX` self-declared statements on this escalation.
+    SelfEvidenceLimit,
 }
+
+/// How many `Channel::SelfEvidence` factors one escalation holds (#935, NOVA's review of
+/// PR #1658). Each corroboration row carries the whole factor set, so N statements cost
+/// O(N^2) chain bytes, and nothing else bounds what one proven asker can append to its own
+/// ask. The number is a judgement, not a measurement: enough to state a case, correct it and
+/// answer a peer; small enough that self statements cannot bury the peers' factors.
+pub const SELF_EVIDENCE_MAX: usize = 4;
 
 impl std::fmt::Display for DecideError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1741,6 +1829,17 @@ impl std::fmt::Display for DecideError {
                 f,
                 "a decision must name its decider — an anonymous approval in an attribution \
                  record is worse than no record"
+            ),
+            DecideError::SelfEvidenceRepeated => write!(
+                f,
+                "this exact statement is already on the record for this escalation; nothing \
+                 was added. A different argument or stance is recorded as a new statement"
+            ),
+            DecideError::SelfEvidenceLimit => write!(
+                f,
+                "this escalation already holds {SELF_EVIDENCE_MAX} self-declared statements \
+                 from its asker, which is the limit; nothing was added. Your earlier \
+                 statements stay on the record"
             ),
             DecideError::InvokedCannotRule => write!(
                 f,
@@ -1819,6 +1918,23 @@ impl Opened {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerEvidenceState {
+    Unreachable,
+    ReaderUnknown,
+    Unanswered,
+    ObservedNoResponse,
+    Concurred,
+    Dissented,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InvitationPeerState {
+    pub peer: String,
+    pub state: PeerEvidenceState,
+}
+
 #[derive(Default)]
 /// The outcome of an invitation, as a record rather than a gate.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1828,15 +1944,17 @@ pub struct PeerParticipation {
     pub invited: Vec<String>,
     pub concurred: usize,
     pub dissented: usize,
-    /// Invited seats that HAD A MAILBOX READER and have not answered — counted by identity,
-    /// not by subtracting `concurred + dissented`. Derived, not stored; see
-    /// `peer_participation` for why the difference is load-bearing.
-    ///
-    /// Does NOT complete a partition with the fields above it: `concurred`/`dissented` count
-    /// every peer factor, including one from a seat that was never invited, while this counts
-    /// only invited seats. `absent + invited_without_reader <= invited.len()` is the invariant;
-    /// equality holds exactly while no invited seat has answered.
+    /// Compatibility count of invited seats without a factor. It means UNANSWERED, never
+    /// "saw it and declined". `peer_states` carries the distinct evidence for each invitee.
     pub absent: usize,
+    /// Invited seats with no factor and no exact presentation evidence. Generic liveness and
+    /// mailbox activity do not change this state; it is not conduct evidence.
+    pub unanswered: usize,
+    /// Invited seats with exact member-side presentation evidence and no subsequent factor.
+    pub observed_no_response: usize,
+    /// One state per invited member. Explicit factors take precedence over presentation,
+    /// and presentation takes precedence over generic mailbox or actor liveness.
+    pub peer_states: Vec<InvitationPeerState>,
     /// Invited seats no watcher had ever read a mailbox for at invite time. Held out of
     /// `absent` because they cannot have looked, and reported beside it because they were
     /// still asked: a reader must be able to see that the invitation went somewhere nobody
@@ -1851,6 +1969,9 @@ pub struct PeerParticipation {
     /// "who looked at this" sees the filler's answer as the plane's own custodial act and
     /// not as a second party. Zero on every row written before the lean path existed.
     pub invoked: usize,
+    /// `Channel::SelfEvidence` factors present — the asker's own statements, preserved without
+    /// being counted as peer participation or as satisfying any approval bar (#935).
+    pub self_evidence: usize,
 }
 
 #[derive(Default)]
@@ -2111,6 +2232,11 @@ impl EscalationStore {
                 }
             }
             match e.event_type.as_str() {
+                "gate_escalation_presented" => {
+                    if let Some(peer) = s(d, "presented_to") {
+                        self.record_presented(&id, &peer);
+                    }
+                }
                 "gate_escalation_opened" => {
                     let (Some(plugin_id), Some(marker), Some(expires_at)) =
                         (s(d, "plugin_id"), s(d, "marker"), u(d, "expires_at"))
@@ -2220,6 +2346,7 @@ impl EscalationStore {
                                         .collect()
                                 })
                                 .unwrap_or_default(),
+                            observed_peers: Vec::new(),
                             plugin_id,
                             // Restored from the entry when present — the open writer emits
                             // `asker_basis` on every `gate_escalation_opened`. Absent fails
@@ -2239,16 +2366,20 @@ impl EscalationStore {
                             // Restored from the entry, so a restart keeps the binding.
                             // Absent on legacy rows opened before #539 -> None -> unspendable.
                             act_digest: s(d, "act_digest"),
-                            // The display summary is verified in the digest domain recorded at
-                            // open. Canonical rows do not claim the summary is the preimage.
-                            // Rows without a marker use the legacy display digest.
+                            // Canonical rows authenticate the summary against act_text_digest;
+                            // display rows and rows without a marker use the legacy act_digest.
                             act_text_binding: ActTextBinding::parse(
                                 s(d, "act_text_binding").as_deref()),
+                            act_text_digest: s(d, "act_text_digest"),
                             act_text: s(d, "act_text").filter(|t| {
                                 let binding = ActTextBinding::parse(
                                     s(d, "act_text_binding").as_deref());
-                                s(d, "act_digest").as_deref()
-                                    == Some(binding.digest_of(t).as_str())
+                                let recorded_digest = match binding {
+                                    ActTextBinding::CanonicalV1 => s(d, "act_text_digest"),
+                                    ActTextBinding::Display => s(d, "act_digest"),
+                                };
+                                recorded_digest.as_deref()
+                                    == Some(ActTextBinding::Display.digest_of(t).as_str())
                             }),
                             opened_via: OpenedVia::parse(s(d, "opened_via").as_deref()),
                             stated_reason: s(d, "stated_reason"),
@@ -2525,6 +2656,7 @@ impl EscalationStore {
             // The same string, kept (#1066). Not re-derived anywhere: one source for both.
             act_text: act.map(str::to_string),
             act_text_binding: ActTextBinding::Display,
+            act_text_digest: None,
             // The door records itself via `record_opened_via`; `open` takes no view of it.
             opened_via: OpenedVia::Unknown,
             payload_sha256: binding.and_then(|b| b.sha256.clone()),
@@ -2532,6 +2664,7 @@ impl EscalationStore {
             payload_stated_but_not_measured: binding
                 .and_then(|b| b.stated_but_not_measured.clone()),
             invited_reader_unknown: Vec::new(),
+            observed_peers: Vec::new(),
             plugin_id: plugin_id.to_string(),
             // Fail closed: every `open` caller is unproven until the handler records
             // otherwise via `record_asker_basis`. An asserted-by-default asker can be
@@ -2655,6 +2788,38 @@ impl EscalationStore {
                                            stated_reason, stated_detail, None, now, ttl_secs)
     }
 
+    /// The pending escalation an ask for this act would FOLD into, if one exists: the twin
+    /// `open_or_coalesce_with_payload` hands back instead of minting. Read-only, so the claim
+    /// door can tell "already asked, still pending" (answer with that id) from "never asked"
+    /// (record the refusal and open nothing) before anything is minted.
+    pub fn coalesce_target(
+        &self,
+        plugin_id: &str,
+        marker: &str,
+        act: Option<&str>,
+        resolved_targets: &[String],
+        binding: Option<&PayloadBinding>,
+        canonical_act: Option<&str>,
+        now: u64,
+    ) -> Option<&Escalation> {
+        let a = act.map(str::trim).filter(|v| !v.is_empty())?;
+        let digest = canonical_act
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(Self::canonical_act_digest_of)
+            .unwrap_or_else(|| Self::act_digest_of(a));
+        // A FOLD MUST NOT LOWER THE PRICE. The twin was priced from what ITS ask carried; an
+        // ask for the same act that prices HIGHER (a resolved target the first ask lacked —
+        // an old hook then a new one, across an upgrade) is not folded into the weaker row,
+        // or coalescing would be the one path on which the target could not strengthen.
+        let (asked_bar, _) = price(
+            marker.trim(), Some(a),
+            &normalize_resolved_targets(resolved_targets.iter().map(String::as_str)));
+        self.pending_twin_bound(
+            plugin_id.trim(), marker.trim(), &digest,
+            binding.and_then(|b| b.sha256.as_deref()), now, asked_bar)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open_or_coalesce_with_payload(
         &mut self,
@@ -2693,22 +2858,10 @@ impl EscalationStore {
         ttl_secs: u64,
     ) -> Result<Opened, OpenError> {
         let canonical_act = canonical_act.map(str::trim).filter(|v| !v.is_empty());
-        if let Some(a) = act.map(str::trim).filter(|v| !v.is_empty()) {
-            let digest = canonical_act.map(Self::canonical_act_digest_of)
-                .unwrap_or_else(|| Self::act_digest_of(a));
-            // A FOLD MUST NOT LOWER THE PRICE. The twin was priced from what ITS ask carried; an
-            // ask for the same act that prices HIGHER (a resolved target the first ask lacked —
-            // an old hook then a new one, across an upgrade) is not folded into the weaker row,
-            // or coalescing would be the one path on which the target could not strengthen.
-            let (asked_bar, _) = price(
-                marker.trim(), Some(a),
-                &normalize_resolved_targets(resolved_targets.iter().map(String::as_str)));
-            if let Some(twin) = self.pending_twin_bound(
-                plugin_id.trim(), marker.trim(), &digest,
-                binding.and_then(|b| b.sha256.as_deref()), now, asked_bar)
-            {
-                return Ok(Opened::Coalesced(twin.clone()));
-            }
+        if let Some(twin) = self.coalesce_target(
+            plugin_id, marker, act, resolved_targets, binding, canonical_act, now,
+        ) {
+            return Ok(Opened::Coalesced(twin.clone()));
         }
         let opened = self.open_with_payload(plugin_id, role, tool_name, marker, act, resolved_targets,
                                stated_reason, stated_detail, binding, now, ttl_secs)
@@ -2718,6 +2871,7 @@ impl EscalationStore {
                 let mut bound = esc;
                 bound.act_digest = Some(Self::canonical_act_digest_of(canonical_act));
                 bound.act_text_binding = ActTextBinding::CanonicalV1;
+                bound.act_text_digest = bound.act_text.as_deref().map(Self::act_digest_of);
                 self.by_id.insert(bound.id.clone(), bound.clone());
                 return Ok(Opened::Minted(bound));
             }
@@ -2759,6 +2913,21 @@ impl EscalationStore {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Record invitation-specific member presentation. Uninvited members and duplicates change
+    /// nothing; a later explicit factor supersedes this state in `peer_participation`.
+    pub fn record_presented(&mut self, id: &str, peer: &str) -> bool {
+        match self.by_id.get_mut(id) {
+            Some(e) if e.invited_peers.iter().any(|p| p == peer) => {
+                if e.observed_peers.iter().any(|p| p == peer) {
+                    return false;
+                }
+                e.observed_peers.push(peer.to_string());
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3453,6 +3622,50 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
             .min_by(|a, b| a.opened_at.cmp(&b.opened_at).then_with(|| a.id.cmp(&b.id)))
     }
 
+    /// An approval for THIS act (same member, marker, act digest, payload rule) that was granted,
+    /// never spent, and can no longer be claimed by ANY session: the one a late re-issue would
+    /// have claimed. "No longer" is `claim_finally_closed_at`, not the ruling-anchored window: a
+    /// never-observed grant stays revivable by its asker until the outer cap, and in between the
+    /// caller gets the ordinary refusal rather than a false "it can no longer be spent" (#1785).
+    ///
+    /// #1771: the operator approved, the asker was idle, and the byte-identical re-issue arrived
+    /// after the window. It got the ordinary refusal, which said nothing about an approval having
+    /// existed, so the member could not tell "never approved" from "approved and lapsed". Named
+    /// so the refusal can say which, and when. Returns the escalation and the instant its window
+    /// closed; the most recently decided one if there are several.
+    pub fn approval_lapsed(
+        &self,
+        plugin_id: &str,
+        marker: &str,
+        attempted_act: Option<&str>,
+        attempted_payload: Option<&str>,
+        now: u64,
+    ) -> Option<(&Escalation, u64)> {
+        let want_digest = attempted_act
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(Self::act_digest_of)?;
+        let want_payload = Self::normalize_payload(attempted_payload);
+        self.by_id
+            .values()
+            .filter(|e| {
+                e.plugin_id == plugin_id.trim()
+                    && e.marker == marker.trim()
+                    && e.act_digest.as_deref() == Some(want_digest.as_str())
+                    && match (&e.payload_sha256, &want_payload) {
+                        (Some(bound), Some(asked)) => bound == asked,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    }
+                    && e.status == Status::Approved
+                    && e.bar_met()
+                    && e.consumed_at.is_none()
+                    && now >= e.claim_finally_closed_at()
+            })
+            .max_by(|a, b| a.decided_at.cmp(&b.decided_at).then_with(|| a.id.cmp(&b.id)))
+            .map(|e| (e, e.claim_finally_closed_at()))
+    }
+
     /// A claimable approval for THIS act whose bound payload is not the one being presented.
     ///
     /// Without this, a substituted payload is indistinguishable from no approval at all, and
@@ -3751,12 +3964,20 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
             by: decided_by.trim().to_string(),
             role: esc.decided_role.clone(),
             independence,
-            // A decision is concurrence with itself. Dissent is a PEER verb, and the
-            // decision's own rationale already lives on `reason`.
-            dissent: false,
+            // A decision is concurrence with itself, for the operator's channels. Dissent is
+            // a PEER verb, and the decision's own rationale already lives on `reason`.
+            //
+            // BUT A PEER CAN NOW BE THE DECIDER (#1578, `peer_answer`), and its factor rides
+            // `Channel::PeerMember`, which `peer_participation()` counts. Hardcoded `false`
+            // published a peer's DENY as `concurred` (#1633). Measured three times on
+            // 2026-11-21: codex dissented, claude-code peer-ruled deny, and the record read
+            // `concurred: 1, dissented: 1`, a split where both peers refused. A peer's ruling
+            // is its stance, so a peer deny is a dissent and a peer approval a concurrence.
+            dissent: via == Channel::PeerMember && !approve,
             argument: None,
             invocation: None,
             post_claim: false,
+            post_decision: false,
             at: now,
         });
         Ok(esc.clone())
@@ -3775,6 +3996,13 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
         self.by_id.insert(prior.id.clone(), prior);
     }
 
+    /// Restore the exact pre-corroboration row when the factor's witness append fails.
+    /// The caller holds the state lock across mutation, append, and rollback, so no reader
+    /// or decider can observe the unwitnessed factor in between.
+    pub fn undo_corroborate(&mut self, prior: Escalation) {
+        self.by_id.insert(prior.id.clone(), prior);
+    }
+
     /// Add a peer's evidence to an escalation without deciding it.
     ///
     /// This is the accumulation half of the constellation model: approval is not a boolean
@@ -3789,8 +4017,9 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
     /// A late factor still cannot dress up a ruling — `bar_met` is unmoved by it (see
     /// `a_late_factor_cannot_move_the_bar_on_the_surface_where_it_could`) — so the protection
     /// the deleted sentence claimed comes from the PREDICATE, not from refusing the peer.
-    /// A factor created after `consumed_at` is explicitly `post_claim`, so preserved late
-    /// commentary cannot be misread as evidence that informed the already-spent ruling.
+    /// A factor created after the ruling is explicitly `post_decision`; one created after
+    /// `consumed_at` is also `post_claim`. Retrospective review and spent-permit commentary
+    /// therefore remain distinct from evidence that informed the original decision.
     ///
     /// The deleted sentence said the opposite ("it freezes the moment a decision lands").
     /// It outlived the 2026-08-06 cutover by 25 days and was filed twice (#510, and codex's
@@ -3805,6 +4034,47 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
         by: &str,
         role: &str,
         independence: Option<crate::arbiter::Independence>,
+        dissent: bool,
+        argument: Option<&str>,
+        now: u64,
+    ) -> Result<Escalation, DecideError> {
+        self.corroborate_with_channel(id, by, role, independence, dissent, argument, now, Channel::PeerMember)
+    }
+
+    /// Preserve the asker's own statement without manufacturing a peer factor (#935).
+    pub fn corroborate_self(
+        &mut self,
+        id: &str,
+        by: &str,
+        role: &str,
+        dissent: bool,
+        argument: Option<&str>,
+        now: u64,
+    ) -> Result<Escalation, DecideError> {
+        // Bounded and de-duplicated BEFORE any mutation, so a refused repeat leaves neither a
+        // factor nor a chain row. Compared on the trimmed argument, which is what is stored.
+        if let Some(esc) = self.by_id.get(id) {
+            let wanted = argument.map(str::trim).filter(|a| !a.is_empty());
+            let mut held = 0usize;
+            for f in esc.factors.iter().filter(|f| f.channel == Channel::SelfEvidence) {
+                if f.dissent == dissent && f.argument.as_deref() == wanted {
+                    return Err(DecideError::SelfEvidenceRepeated);
+                }
+                held += 1;
+            }
+            if held >= SELF_EVIDENCE_MAX {
+                return Err(DecideError::SelfEvidenceLimit);
+            }
+        }
+        self.corroborate_with_channel(id, by, role, None, dissent, argument, now, Channel::SelfEvidence)
+    }
+
+    fn corroborate_with_channel(
+        &mut self,
+        id: &str,
+        by: &str,
+        role: &str,
+        independence: Option<crate::arbiter::Independence>,
         // A peer that looked and DISAGREED. Recorded, surfaced, and never a veto — dp's
         // ruling makes dissent evidence for review rather than a brake on the sovereign.
         dissent: bool,
@@ -3812,6 +4082,7 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
         // (the MCP door requires it for dissent); the store records what it is handed.
         argument: Option<&str>,
         now: u64,
+        channel: Channel,
     ) -> Result<Escalation, DecideError> {
         if by.trim().is_empty() {
             return Err(DecideError::AnonymousDecider);
@@ -3830,7 +4101,7 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
             return Err(DecideError::Expired);
         }
         esc.factors.push(Factor {
-            channel: Channel::PeerMember,
+            channel,
             by: by.trim().to_string(),
             role: Some(role.trim().to_string()).filter(|r| !r.is_empty()),
             independence,
@@ -3840,6 +4111,7 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
                 .filter(|a| !a.is_empty()),
             invocation: None,
             post_claim: esc.consumed_at.is_some(),
+            post_decision: esc.decided_at.is_some(),
             at: now,
         });
         Ok(esc.clone())
@@ -3904,6 +4176,7 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
                 prompt_digest: invocation.prompt_digest.trim().to_string(),
             }),
             post_claim: false,
+            post_decision: esc.decided_at.is_some(),
             at: now,
         });
         Ok(esc.clone())
@@ -4226,12 +4499,15 @@ mod tests {
         };
         assert_ne!(a.id, b.id);
         assert_ne!(a.act_digest, b.act_digest);
+        let summary_digest = Some(EscalationStore::act_digest_of("Bash -> /repo/policy.json"));
+        assert_eq!(a.act_text_digest, summary_digest);
+        assert_eq!(b.act_text_digest, summary_digest);
     }
 
     #[test]
-    fn replay_uses_the_recorded_act_text_binding() {
+    fn replay_verifies_display_text_separately_from_the_canonical_act() {
         let request = r#"{"cwd":"/repo","input":{"content":"one","file_path":"/repo/policy.json"},"session":"wake-1","tool":"Write","v":1}"#;
-        let opened = |id, binding, text, digest| {
+        let opened = |id, binding, text, digest, text_digest| {
             chain_entry_at(
                 "gate_escalation_opened",
                 serde_json::json!({
@@ -4239,35 +4515,56 @@ mod tests {
                     "tool_name": "Write", "marker": "policy.json", "opened_at": T0,
                     "expires_at": T0 + 3600, "act_digest": digest,
                     "act_text": text, "act_text_binding": binding,
+                    "act_text_digest": text_digest,
                 }),
                 T0,
             )
         };
+        let canonical_digest = EscalationStore::canonical_act_digest_of(request);
+        let summary_digest = EscalationStore::act_digest_of("Write -> summary");
         let rows = vec![
             opened(
-                "canonical",
-                "canonical-v1",
+                "canonical-summary",
+                Some("canonical-v1"),
                 "Write -> summary",
-                EscalationStore::canonical_act_digest_of(request),
-            ),
-            opened(
-                "display",
-                "display",
-                "Write -> summary",
-                EscalationStore::act_digest_of("Write -> summary"),
+                &canonical_digest,
+                Some(&summary_digest),
             ),
             opened(
                 "tampered",
-                "canonical-v1",
+                Some("canonical-v1"),
                 "a different summary",
-                EscalationStore::canonical_act_digest_of(request),
+                &canonical_digest,
+                Some(&summary_digest),
+            ),
+            opened(
+                "display",
+                Some("display"),
+                "Write -> summary",
+                &summary_digest,
+                None::<&String>,
+            ),
+            opened(
+                "legacy",
+                None,
+                "Write -> summary",
+                &summary_digest,
+                None::<&String>,
+            ),
+            opened(
+                "canonical-without-text-digest",
+                Some("canonical-v1"),
+                "Write -> summary",
+                &canonical_digest,
+                None::<&String>,
             ),
         ];
         let mut store = EscalationStore::default();
-        assert_eq!(store.rehydrate(&rows, T0 + 10), 3);
-        let canonical = store.get("canonical").unwrap();
+        assert_eq!(store.rehydrate(&rows, T0 + 10), 5);
+        let canonical = store.get("canonical-summary").unwrap();
         assert_eq!(canonical.act_text_binding, ActTextBinding::CanonicalV1);
         assert_eq!(canonical.act_text.as_deref(), Some("Write -> summary"));
+        assert_eq!(store.get("tampered").unwrap().act_text, None);
         assert_eq!(
             store.get("display").unwrap().act_text_binding,
             ActTextBinding::Display
@@ -4276,7 +4573,14 @@ mod tests {
             store.get("display").unwrap().act_text.as_deref(),
             Some("Write -> summary")
         );
-        assert_eq!(store.get("tampered").unwrap().act_text, None);
+        assert_eq!(
+            store.get("legacy").unwrap().act_text.as_deref(),
+            Some("Write -> summary")
+        );
+        assert_eq!(
+            store.get("canonical-without-text-digest").unwrap().act_text,
+            None
+        );
     }
 
     #[test]
@@ -4782,6 +5086,62 @@ mod tests {
         assert!(!esc.is_claimable(T0 + 60));
         assert_eq!(esc.peer_participation().invoked, 1);
         assert_eq!(esc.peer_participation().concurred, 0);
+    }
+
+    /// NOVA 11-22: an old `gate_escalation_corroborated` event, written before
+    /// `post_decision` existed, replays as `false` even when its own `at` is AFTER the
+    /// ruling. That is "not recorded", not "pre-ruling" (see the field's doc). A current
+    /// event that carries the key is believed.
+    #[test]
+    fn replay_of_a_legacy_corroboration_without_post_decision_loads_false_not_reclassified() {
+        let opened = chain_entry(
+            "gate_escalation_opened",
+            serde_json::json!({
+                "escalation_id": "old1", "plugin_id": "claude-code",
+                "role": "role:constellation:member", "tool_name": "Edit",
+                "marker": "law_inject.py", "opened_at": T0, "expires_at": T0 + 3600,
+            }),
+        );
+        let decided = chain_entry(
+            "gate_escalation_decided",
+            serde_json::json!({
+                "escalation_id": "old1", "status": "denied", "decided_by": "operator",
+                "decided_via": "operator_session",
+                "factors_present": [{"channel": "operator_session", "by": "operator",
+                                     "role": null, "independence": null, "at": T0 + 10}],
+            }),
+        );
+        let factors = |with_key: bool| {
+            let mut late = serde_json::json!({
+                "channel": "peer_member", "by": "codex", "role": "role:constellation:member",
+                "independence": "cross_vendor", "at": T0 + 20, "dissent": true,
+                "argument": "after the fact", "post_claim": false,
+            });
+            if with_key {
+                late["post_decision"] = serde_json::json!(true);
+            }
+            serde_json::json!([
+                {"channel": "operator_session", "by": "operator", "role": null,
+                 "independence": null, "at": T0 + 10},
+                late,
+            ])
+        };
+        let corroborated = |with_key: bool| chain_entry(
+            "gate_escalation_corroborated",
+            serde_json::json!({"escalation_id": "old1", "factors_present": factors(with_key)}),
+        );
+
+        let mut legacy = EscalationStore::default();
+        legacy.rehydrate(&[opened.clone(), decided.clone(), corroborated(false)], T0 + 60);
+        let row = legacy.get("old1").expect("restored");
+        assert_eq!(row.factors.len(), 2, "the legacy factor must still load, not be dropped");
+        assert!(row.factors[1].at > row.decided_at.unwrap(), "fixture: the factor is late");
+        assert!(!row.factors[1].post_decision, "missing history is not reclassified on replay");
+        assert!(row.factors[1].dissent, "the rest of the legacy factor survives");
+
+        let mut current = EscalationStore::default();
+        current.rehydrate(&[opened, decided, corroborated(true)], T0 + 60);
+        assert!(current.get("old1").unwrap().factors[1].post_decision, "a recorded key is believed");
     }
 
     /// #128, the restore half. A `gate_escalation_opened` entry written before `asker_basis`
@@ -5575,6 +5935,107 @@ mod tests {
         assert_eq!(p.concurred, 0);
         assert_eq!(p.dissented, 0);
         assert_eq!(p.absent, 0, "nobody was invited, so nobody is absent — absent is DERIVED");
+    }
+
+    #[test]
+    fn invitation_states_require_exact_presentation_not_generic_liveness() {
+        let mut s = EscalationStore::default();
+        let e = s
+            .open("claude-code", "r", "Bash", "pre_tool_use.py", Some(TEST_ACT), None, None, T0, DEFAULT_TTL_SECS)
+            .unwrap();
+        let invited: Vec<String> = [
+            "watcher-live", "acting-elsewhere", "presented", "concurring", "dissenting",
+            "readerless", "unreadable",
+        ].iter().map(|name| name.to_string()).collect();
+        s.invite(&e.id, invited.clone());
+        let evidence = vec![
+            serde_json::json!({"peer": "watcher-live", "mailbox_reader": true}),
+            serde_json::json!({"peer": "acting-elsewhere", "mailbox_reader": true}),
+            serde_json::json!({"peer": "presented", "mailbox_reader": true}),
+            serde_json::json!({"peer": "concurring", "mailbox_reader": true}),
+            serde_json::json!({"peer": "dissenting", "mailbox_reader": true}),
+            serde_json::json!({"peer": "readerless", "mailbox_reader": false}),
+            serde_json::json!({"peer": "unreadable", "mailbox_reader": null}),
+        ];
+        assert!(s.record_invitee_readers(&e.id, &evidence));
+
+        assert!(s.record_presented(&e.id, "presented"));
+        assert!(!s.record_presented(&e.id, "presented"), "presentation is idempotent");
+        assert!(!s.record_presented(&e.id, "never-invited"), "an invitation id binds the observation");
+        s.corroborate(&e.id, "concurring", "role:constellation:member", None, false, None, T0 + 1)
+            .unwrap();
+        s.corroborate(&e.id, "dissenting", "role:constellation:member", None, true, Some("why"), T0 + 2)
+            .unwrap();
+
+        let p = s.get(&e.id).unwrap().peer_participation();
+        let state = |name: &str| p.peer_states.iter().find(|row| row.peer == name).unwrap().state;
+        assert_eq!(state("watcher-live"), PeerEvidenceState::Unanswered);
+        assert_eq!(state("acting-elsewhere"), PeerEvidenceState::Unanswered);
+        assert_eq!(state("presented"), PeerEvidenceState::ObservedNoResponse);
+        assert_eq!(state("concurring"), PeerEvidenceState::Concurred);
+        assert_eq!(state("dissenting"), PeerEvidenceState::Dissented);
+        assert_eq!(state("readerless"), PeerEvidenceState::Unreachable);
+        assert_eq!(state("unreadable"), PeerEvidenceState::ReaderUnknown);
+        assert_eq!(p.unanswered, 2);
+        assert_eq!(p.observed_no_response, 1);
+        assert_eq!(p.absent, 3, "the compatibility count includes both no-factor states");
+        assert_eq!(p.concurred, 1);
+        assert_eq!(p.dissented, 1);
+    }
+
+    #[test]
+    fn exact_presentation_can_follow_an_initially_unreachable_mailbox() {
+        let mut s = EscalationStore::default();
+        let e = s
+            .open("claude-code", "r", "Bash", "pre_tool_use.py", Some(TEST_ACT), None, None, T0, DEFAULT_TTL_SECS)
+            .unwrap();
+        s.invite(&e.id, vec!["late-reader".into()]);
+        let evidence = vec![serde_json::json!({"peer": "late-reader", "mailbox_reader": false})];
+        assert!(s.record_invitee_readers(&e.id, &evidence));
+        assert_eq!(s.get(&e.id).unwrap().peer_participation().peer_states[0].state,
+                   PeerEvidenceState::Unreachable);
+        assert!(s.record_presented(&e.id, "late-reader"));
+        let p = s.get(&e.id).unwrap().peer_participation();
+        assert_eq!(p.peer_states[0].state, PeerEvidenceState::ObservedNoResponse);
+        assert_eq!(p.invited_without_reader, 1, "the original delivery measurement is not rewritten");
+    }
+
+    #[test]
+    fn invitation_observation_survives_rehydration_without_state_drift() {
+        let mut live = EscalationStore::default();
+        let e = live
+            .open("claude-code", "r", "Edit", "m.py", Some("Edit -> m.py"), None, None, T0, 3600)
+            .unwrap();
+        live.invite(&e.id, vec!["presented".into(), "unanswered".into()]);
+        let evidence = vec![
+            serde_json::json!({"peer": "presented", "mailbox_reader": true}),
+            serde_json::json!({"peer": "unanswered", "mailbox_reader": true}),
+        ];
+        assert!(live.record_invitee_readers(&e.id, &evidence));
+        assert!(live.record_presented(&e.id, "presented"));
+        let expected = live.get(&e.id).unwrap().peer_participation();
+
+        let opened = chain_entry(
+            "gate_escalation_opened",
+            serde_json::json!({
+                "escalation_id": e.id, "plugin_id": "claude-code",
+                "role": "role:constellation:member", "tool_name": "Edit", "marker": "m.py",
+                "opened_at": T0, "expires_at": T0 + 3600,
+                "act_digest": null, "invited_peers": ["presented", "unanswered"],
+                "invitation_evidence": evidence,
+            }),
+        );
+        let presented = chain_entry(
+            "gate_escalation_presented",
+            serde_json::json!({"escalation_id": e.id, "presented_to": "presented"}),
+        );
+        let mut replayed = EscalationStore::default();
+        replayed.rehydrate(&[opened, presented], T0 + 10);
+        let actual = replayed.get(&e.id).unwrap().peer_participation();
+        assert_eq!(actual.peer_states, expected.peer_states);
+        assert_eq!(actual.unanswered, expected.unanswered);
+        assert_eq!(actual.observed_no_response, expected.observed_no_response);
+        assert_eq!(actual.absent, expected.absent);
     }
 
     /// An UNREADABLE mailbox is not a silent peer (GPT review, 2026-08-20).
@@ -6703,6 +7164,89 @@ mod tests {
         assert_eq!(ids, vec![new.id.as_str()]);
     }
 
+    /// #1771: a re-issue after the claim window can name the approval it missed, and nothing else.
+    #[test]
+    fn a_lapsed_approval_for_this_act_is_named_and_a_live_spent_or_other_one_is_not() {
+        let (mut s, id) = store_with_one_simple_marker();
+        assert!(s.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "never approved: nothing lapsed, and saying so would invent a ruling");
+        s.decide(&id, true, "operator", "role:constellation:sovereign",
+                 Channel::OperatorSession, None, Some("yes"), T0 + 10)
+            .expect("approve");
+        assert!(s.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 20).is_none(),
+                "a live approval is claimable, not lapsed");
+        // Observed at T0+20, so its window shut at T0+620 and nothing can re-arm it.
+        assert!(s.mark_observed(&id, "claude-code", T0 + 20), "fixture: the asker observed the ruling");
+        let (e, closed_at) = s
+            .approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700)
+            .expect("approved, observed, unspent, window closed: named");
+        assert_eq!(e.id, id);
+        assert_eq!(closed_at, T0 + 20 + APPROVAL_CLAIM_WINDOW_SECS, "the instant the window closed");
+        assert!(s.approval_lapsed("claude-code", "law_inject.py", Some("Bash -> some other act"), None, T0 + 700).is_none(),
+                "a different act did not miss this approval");
+        assert!(s.approval_lapsed("codex", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "another member did not miss it either");
+
+        let (mut spent, spent_id) = store_with_one_simple_marker();
+        spent.decide(&spent_id, true, "operator", "role:constellation:sovereign",
+                     Channel::OperatorSession, None, Some("yes"), T0 + 10)
+            .expect("approve");
+        assert!(spent.claim("claude-code", "law_inject.py", Some(TEST_ACT), T0 + 20).is_some());
+        assert!(spent.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "a spent approval did not lapse");
+
+        let (mut denied, denied_id) = store_with_one_simple_marker();
+        denied.decide(&denied_id, false, "operator", "role:constellation:sovereign",
+                      Channel::OperatorSession, None, Some("no"), T0 + 10)
+            .expect("deny");
+        assert!(denied.approval_lapsed("claude-code", "law_inject.py", Some(TEST_ACT), None, T0 + 700).is_none(),
+                "a denial is not an approval that lapsed");
+    }
+
+    /// #1785 (mcnugget-claude, kimi-code): a NEVER-observed grant past its ruling window is still
+    /// revivable by the asker session's exact re-issue until `expires_at + 600`. Until that cap it
+    /// is not "lapsed" for anyone, so a sibling or unattributed caller gets the ordinary refusal,
+    /// never "it can no longer be spent; escalate again". At the cap it is, and the instant named
+    /// is the cap. The asker can still revive and claim it one second before.
+    #[test]
+    fn a_never_observed_grant_is_not_called_lapsed_while_its_asker_can_still_revive_it() {
+        let ruled_never_observed = || {
+            let mut s = EscalationStore::default();
+            let id = s
+                .open("claude-code", "r", "Bash", "pre_tool_use.py", Some(TEST_ACT), None, None, T0, DEFAULT_TTL_SECS)
+                .unwrap()
+                .id;
+            assert!(s.record_seat_keys(&id, None, Some("hs-asker"), None));
+            s.decide(&id, true, "operator", "role:constellation:sovereign",
+                     Channel::OperatorSession, None, Some("k"), T0 + 10)
+                .unwrap();
+            (s, id)
+        };
+        let (s, id) = ruled_never_observed();
+        let cap = s.get(&id).unwrap().expires_at + APPROVAL_CLAIM_WINDOW_SECS;
+        let past_ruling_window = T0 + 10 + APPROVAL_CLAIM_WINDOW_SECS + 90; // decided_at + 700
+        assert!(past_ruling_window < cap, "fixture: the record outlives the ruling window");
+        assert!(!s.get(&id).unwrap().is_claimable(past_ruling_window), "precondition: ruling window shut");
+
+        for t in [past_ruling_window, cap - 1] {
+            assert!(s.approval_lapsed("claude-code", "pre_tool_use.py", Some(TEST_ACT), None, t).is_none(),
+                    "never observed, before the outer cap: revivable by the asker, so not lapsed at {t}");
+        }
+        let (e, closed_at) = s
+            .approval_lapsed("claude-code", "pre_tool_use.py", Some(TEST_ACT), None, cap)
+            .expect("at the outer cap no session can revive it: lapsed");
+        assert_eq!((e.id.as_str(), closed_at), (id.as_str(), cap));
+
+        // The same grant, revived by its asker one second before the cap, is claimed.
+        let (mut live, live_id) = ruled_never_observed();
+        assert!(live.observe_reissue("claude-code", "hs-sibling", "pre_tool_use.py", Some(TEST_ACT), cap - 1).is_empty(),
+                "a sibling observes nothing");
+        assert_eq!(live.observe_reissue("claude-code", "hs-asker", "pre_tool_use.py", Some(TEST_ACT), cap - 1),
+                   vec![live_id.clone()], "the asker's exact re-issue revives it");
+        assert_eq!(live.claim("claude-code", "pre_tool_use.py", Some(TEST_ACT), cap - 1).map(|e| e.id.clone()),
+                   Some(live_id), "and claims it");
+    }
+
     #[test]
     fn newly_lapsed_selects_approved_unclaimed_but_neither_live_nor_spent_permits() {
         let (pending, pending_id) = store_with_one_simple_marker();
@@ -6957,6 +7501,58 @@ mod bar_factor_tests {
     }
 
     #[test]
+    fn the_peer_is_told_truly_whether_its_ruling_decides() {
+        // The peer-side twin of the operator promise above, pinned the same way: as a
+        // property over the markers `bar_for` routes, never as a transcription of today's
+        // bar. `peer_ruling_suffices()` is what the invitation's `peer_answer` shows about
+        // an eligible NOT-SAME peer; that peer then rules through the arbitrate door, which
+        // appends a `PeerMember` decision. Whatever the prediction said must be what happens.
+        for marker in ["law_inject.py", "pre_tool_use.py", "witness.py", "hestia_gate_mechanism.py",
+                       "seat_gate_boundary_test.py"]
+        {
+            let (mut s, id) = open_with(marker);
+            let promised = s.get(&id).unwrap().peer_ruling_suffices();
+            let e = s
+                .decide(&id, true, "claude-code", "role:constellation:member", Channel::PeerMember,
+                        Some(crate::arbiter::Independence::CrossVendor), Some("reviewed"), T0 + 5)
+                .expect("a not-same peer rules");
+            assert_eq!(
+                e.bar_met(),
+                promised,
+                "{marker}: told the peer `peer_ruling_suffices = {promised}`, then its ruling \
+                 produced bar_met = {}",
+                e.bar_met()
+            );
+            assert_eq!(e.is_claimable(T0 + 6), promised, "{marker}: and the write follows it");
+        }
+        // The two cases the overnight escalations of 2026-11-12 actually hit, by name.
+        let (s, id) = open_with("seat_gate_boundary_test.py");
+        assert!(s.get(&id).unwrap().peer_ruling_suffices(),
+                "a single-approver test file: the peer's ruling alone decides");
+        let (s, id) = open_with("hestia_single_gate.py");
+        assert!(!s.get(&id).unwrap().peer_ruling_suffices(),
+                "the common gate is sovereign_plus_peer: no peer ruling meets it");
+
+        // A peer DENIAL is a terminal ruling too. Its factor meets the evidence bar on a
+        // single-approver ask, but a denied status never becomes a grant, and a later approval
+        // cannot rewrite it after a reader has acted on the earlier answer.
+        let (mut s, id) = open_with("seat_gate_boundary_test.py");
+        assert!(s.get(&id).unwrap().peer_ruling_suffices());
+        let denied = s
+            .decide(&id, false, "codex", "role:constellation:member", Channel::PeerMember,
+                    Some(crate::arbiter::Independence::CrossVendor), None, T0 + 5)
+            .expect("a not-same peer may deny");
+        assert_eq!(denied.stored_status(), Status::Denied);
+        assert!(denied.bar_met(), "the peer factor still meets the single-approver evidence bar");
+        assert!(!denied.is_claimable(T0 + 6), "a denial is never a grant");
+        let raced = s
+            .decide(&id, true, "codex", "role:constellation:member", Channel::PeerMember,
+                    Some(crate::arbiter::Independence::CrossVendor), Some("too late"), T0 + 6)
+            .expect_err("a settled denial cannot be upgraded by a raced approval");
+        assert_eq!(raced, DecideError::AlreadyDecided(Status::Denied));
+    }
+
+    #[test]
     fn relaxing_a_bar_cannot_leave_the_operator_surface_asserting_the_old_one() {
         // The regression test for the CAUSE, not just the symptom. Both operator-facing
         // fields are derived from `bar_met_over`, so there is no second copy of the bar to
@@ -7128,6 +7724,101 @@ mod bar_factor_tests {
     }
 
     #[test]
+    fn post_decision_review_is_typed_separately_from_post_claim_commentary() {
+        let (mut s, id) = open_with("law_inject.py");
+        let pending = s.corroborate(&id, "codex", "role:constellation:member", None,
+                                    false, Some("before the ruling"), T0 + 1).unwrap();
+        assert!(!pending.factors[0].post_decision);
+        assert!(!pending.factors[0].post_claim);
+
+        let decided = s.decide(&id, true, "dp", "role:constellation:sovereign",
+                               Channel::OperatorSession, None, Some("reviewed"), T0 + 2).unwrap();
+        assert!(!decided.factors[0].post_decision, "the pending factor keeps its temporal meaning");
+        assert!(!decided.factors[1].post_decision, "the decider's own factor is not retrospective");
+
+        let reviewed = s.corroborate(&id, "codex", "role:constellation:member", None,
+                                     true, Some("retrospective disagreement"), T0 + 3).unwrap();
+        let review = reviewed.factors.last().unwrap();
+        assert!(review.post_decision);
+        assert!(!review.post_claim, "decided need not mean spent");
+
+        let invoked = s.attach_invoked(
+            &id,
+            "lct:web4:filler:ollama-qwen3",
+            "role:constellation:classifier",
+            crate::arbiter::Independence::CrossVendor,
+            false,
+            Some("retrospective classification"),
+            invocation(),
+            T0 + 4,
+        ).unwrap();
+        let classification = invoked.factors.last().unwrap();
+        assert!(classification.post_decision);
+        assert!(!classification.post_claim);
+
+        s.claim("claude-code", "law_inject.py", Some("Edit -> act"), T0 + 5)
+            .expect("the approved act is spent before the final comment");
+        let commented = s.corroborate(&id, "codex", "role:constellation:member", None,
+                                      false, Some("after the spend"), T0 + 6).unwrap();
+        let comment = commented.factors.last().unwrap();
+        assert!(comment.post_decision);
+        assert!(comment.post_claim);
+
+        let mut legacy = serde_json::to_value(comment).unwrap();
+        legacy.as_object_mut().unwrap().remove("post_decision");
+        let historical: Factor = serde_json::from_value(legacy).unwrap();
+        assert!(!historical.post_decision, "missing history is not reclassified");
+        assert!(historical.post_claim, "the independent older field is preserved");
+    }
+
+    /// NOVA 11-22: the same-second ruling boundary. `post_decision` is keyed on whether the
+    /// ruling EXISTED when the factor was accepted, not on comparing seconds, so a factor
+    /// filed in the ruling's own second reads by order: before the ruling false, after true.
+    #[test]
+    fn a_factor_in_the_same_second_as_the_ruling_is_labelled_by_order_not_by_clock() {
+        let (mut s, id) = open_with("law_inject.py");
+        let ruling_second = T0 + 2;
+        s.corroborate(&id, "codex", "role:constellation:member", None,
+                      false, Some("just before"), ruling_second).unwrap();
+        s.decide(&id, true, "dp", "role:constellation:sovereign",
+                 Channel::OperatorSession, None, Some("ok"), ruling_second).unwrap();
+        let after = s.corroborate(&id, "codex", "role:constellation:member", None,
+                                  true, Some("just after"), ruling_second).unwrap();
+        assert_eq!(after.decided_at, Some(ruling_second));
+        assert!(!after.factors[0].post_decision, "filed before the ruling, same second");
+        assert!(after.factors[2].post_decision, "filed after the ruling, same second");
+        assert!(!after.factors[2].post_claim);
+    }
+
+    /// NOVA 11-22: a late `attach_invoked` on a DENIED row (operator deny, and a
+    /// self-withdrawal, which is a deny via `SelfWithdrawn`) lands, is typed
+    /// `post_decision`, is not `post_claim` (nothing was spent), and moves nothing.
+    #[test]
+    fn a_late_invoked_factor_on_a_denied_or_withdrawn_row_is_post_decision_and_inert() {
+        for via in [Channel::OperatorSession, Channel::SelfWithdrawn] {
+            let (mut s, id) = open_with("law_inject.py");
+            s.decide(&id, false, "claude-code", "role:constellation:member",
+                     via, None, Some("no"), T0 + 2).unwrap();
+            let late = s.attach_invoked(
+                &id,
+                "lct:web4:filler:ollama-qwen3",
+                "role:constellation:classifier",
+                crate::arbiter::Independence::CrossVendor,
+                false,
+                Some("late classification"),
+                invocation(),
+                T0 + 3,
+            ).unwrap_or_else(|e| panic!("{via:?}: a denied row takes late evidence: {e:?}"));
+            let f = late.factors.last().unwrap();
+            assert_eq!(f.channel, Channel::Invoked);
+            assert!(f.post_decision, "{via:?}: late invoked factor not typed post_decision");
+            assert!(!f.post_claim, "{via:?}: a denied row was never spent");
+            assert_eq!(late.stored_status(), Status::Denied, "{via:?}: the ruling is untouched");
+            assert!(!late.is_claimable(T0 + 3), "{via:?}: nothing became claimable");
+        }
+    }
+
+    #[test]
     fn a_late_factor_cannot_move_the_bar_on_the_surface_where_it_could() {
         // The sibling test above uses a `law_inject.py` fixture, which `bar_for` maps to
         // SingleApprover — where `sovereign || peer` is already true from the decider's own
@@ -7158,6 +7849,48 @@ mod bar_factor_tests {
             "and it MUST NOT turn an unclaimable approval into a claimable one"
         );
         assert_eq!(after.peer_participation().concurred, 1, "but it is on the record");
+    }
+
+    #[test]
+    fn a_peer_deny_is_counted_as_dissent_not_concurrence() {
+        // #1633. `law_inject.py` is SingleApprover, the bar on which a NOT-SAME peer's ruling
+        // decides. codex dissents first, then a second peer rules DENY. Both refused, so the
+        // record must show two dissents. Before the fix it read `concurred: 1, dissented: 1`.
+        let (mut s, id) = open_with("law_inject.py");
+        assert_eq!(s.get(&id).unwrap().bar, Bar::SingleApprover);
+        s.corroborate(&id, "codex", "role:constellation:member", None, true, Some("cannot see the act"), T0 + 2)
+            .expect("peer dissent lands while pending");
+        let e = s
+            .decide(&id, false, "claude-code", "role:constellation:member", Channel::PeerMember, None, Some("refused"), T0 + 4)
+            .expect("a peer may rule on single_approver");
+        assert_eq!(e.stored_status(), Status::Denied);
+        let decider = e.factors.last().expect("the decider's factor is recorded");
+        assert_eq!(decider.channel, Channel::PeerMember);
+        assert!(decider.dissent, "a peer's deny is its dissent");
+        let p = e.peer_participation();
+        assert_eq!((p.concurred, p.dissented), (0, 2), "both peers refused; the record must say so");
+    }
+
+    #[test]
+    fn a_peer_approval_still_counts_as_concurrence_and_operator_rulings_are_unchanged() {
+        // The other three cells of (channel x ruling). A peer approve concurs. An operator
+        // ruling (approve OR deny) keeps `dissent: false` and is not a peer factor at all.
+        let (mut s, id) = open_with("law_inject.py");
+        let e = s
+            .decide(&id, true, "kimi-code", "role:constellation:member", Channel::PeerMember, None, Some("ok"), T0 + 4)
+            .expect("peer approve");
+        assert!(!e.factors.last().unwrap().dissent);
+        assert_eq!((e.peer_participation().concurred, e.peer_participation().dissented), (1, 0));
+
+        for approve in [true, false] {
+            let (mut s, id) = open_with("law_inject.py");
+            let e = s
+                .decide(&id, approve, "dp", "role:constellation:sovereign", Channel::OperatorSession, None, None, T0 + 4)
+                .expect("operator ruling");
+            assert!(!e.factors.last().unwrap().dissent, "operator factors stay dissent:false (approve={approve})");
+            let p = e.peer_participation();
+            assert_eq!(p.concurred + p.dissented, 0, "an operator ruling is not peer participation");
+        }
     }
 
     #[test]

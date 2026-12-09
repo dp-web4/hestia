@@ -223,8 +223,22 @@ done
 # One address for the whole set: the build directory's name IS the digests of its contents.
 build_digest="$(printf '%s' "$set_fingerprint" | sha256sum | cut -c1-16)"
 builds_dir="$HESTIA_HOME/shared.builds"
+# SYSTEM MODE (#1763 slice 2): with HESTIA_HOOKS_ROOT set, the engine and every gate entry file
+# under that root are installed by the root step (deploy/system/hestia-system-install.py), and
+# this account cannot write there. This run then VERIFIES them and writes nothing under the root.
+HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-}"
+# THE GATES' HOME IS NOT THE OPERATOR'S (Nova's review of #1788). On a system host the gates read
+# their engine, projections and telemetry from the client tree (HESTIA_CLIENT_HOME, /opt/hestia),
+# while this run's own state (the authority record, logs) stays in the operator's HESTIA_HOME.
+# The engine is verified at the client tree's link, and the registrar renders the client tree onto
+# every gate line. Unset, both are HESTIA_HOME, exactly as before.
+CLIENT_HOME="${HESTIA_CLIENT_HOME:-$HESTIA_HOME}"
 build_dir="$builds_dir/$build_digest"
-shared_link="$HESTIA_HOME/shared"
+if [ -n "$HOOKS_ROOT" ]; then
+  shared_link="$CLIENT_HOME/shared"
+else
+  shared_link="$HESTIA_HOME/shared"
+fi
 
 # Every declared file present in $1, each hashing to its declared digest. Applied to the
 # STAGED set before it may become active, and to an existing build before it may be reused.
@@ -254,6 +268,17 @@ shared_engine_json="$shared_engine_json]"
 engine_active=0
 activate_shared_engine() {
   [ "$engine_active" = 1 ] && return 0
+  if [ -n "$HOOKS_ROOT" ]; then
+    local active
+    active="$(readlink -f "$shared_link" 2>/dev/null || true)"
+    if [ -n "$active" ] && engine_build_ok "$active"; then
+      log "  ok    shared -> $(readlink "$shared_link") (installed by the root step, verified)"
+    else
+      die "system mode: the active engine at $shared_link is not this checkout's build $build_digest; run the root install step (hestia-system-install) for this release first"
+    fi
+    engine_active=1
+    return 0
+  fi
   # Bash variables are global unless declared. The caller is mid-loop over member files
   # with $base bound to the hook it is about to install and RECORD; this body's own loop
   # over engine names reused the name and the first probe run ledgered hook.py as
@@ -353,7 +378,7 @@ if [ "${HESTIA_SKIP_REGISTER:-0}" != "1" ]; then
   # HESTIA_HOME is passed explicitly: the registrar renders it onto every gate and witness line
   # (@HESTIA_HOME@, resolved to an absolute path) and refuses when it is unset, and this script's
   # env-first-else-standard resolution above does not export a defaulted value.
-  plan_out="$(HESTIA_HOME="$HESTIA_HOME" python3 "$REPO_ROOT/deploy/register-members.py" --plan 2>&1)" || plan_rc=$?
+  plan_out="$(HESTIA_HOME="$CLIENT_HOME" python3 "$REPO_ROOT/deploy/register-members.py" --plan 2>&1)" || plan_rc=$?
   if [ "$plan_rc" != "0" ]; then
     log "  WARN register-members.py --plan failed (rc=$plan_rc): ${plan_out:0:200}"
     any_skipped=1
@@ -429,6 +454,9 @@ seen = set()
 for tok in tokens:
     # A hook command is `ENV=v python3 /abs/path/hook.py`; the target is the token that is
     # an absolute path, and its DIRECTORY is where the harness actually invokes from.
+    # A separator written flush against it (`/x/witness.py; printf '{}'`) is not part of the
+    # path (#1815): stripped exactly as register-members.py's target_path() strips it.
+    tok = tok.rstrip(";&|")
     if tok.startswith("/") and os.path.basename(tok) not in seen:
         seen.add(os.path.basename(tok))
         print(f"{os.path.basename(tok)}\t{tok}")
@@ -527,7 +555,14 @@ print(os.path.expanduser(p) if p else "")' "$expects")"
     # re-verified) before its bytes are touched or confirmed current. Once per run, lazily.
     activate_shared_engine
     src_hash="$(sha256sum "$src" | cut -d' ' -f1)"
-    if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
+    if [ -n "$HOOKS_ROOT" ] && [ "${target#"$HOOKS_ROOT"/}" != "$target" ]; then
+      # Under the root: the root step installed it. Verify; never write.
+      if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
+        log "  ok    $base (installed by the root step) -> $target_dir"
+      else
+        die "system mode: $target is not this checkout's $member/$base; run the root install step (hestia-system-install) for this release first"
+      fi
+    elif [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
       log "  ok    $base (already current) -> $target_dir"
     elif [ "$DRY_RUN" = "1" ]; then
       log "  would $base -> $target_dir"
@@ -661,7 +696,11 @@ print((json.load(open(sys.argv[1])).get("install") or {}).get("mesh_member") or 
   # manifest's `identity_seeds` as installed or present, and never digested as a governed byte: a
   # seed is continuity, not law.
   seed_src="$REPO_ROOT/plugins/$member/instance/identity.seed.json"
-  if [ -f "$seed_src" ] && [ -n "$seed_anchor" ]; then
+  if [ -n "$HOOKS_ROOT" ] && [ -n "$seed_anchor" ] && [ "${seed_anchor#"$HOOKS_ROOT"/}" != "$seed_anchor" ]; then
+    # The seed lands in <hook dir>/../instance, which under the root is shared by every member and
+    # is root's. Not placed in system mode yet (#1763 slice 2 open item); said, not skipped silently.
+    [ -f "$seed_src" ] && log "  skip  identity seed for $member: system mode does not place it yet"
+  elif [ -f "$seed_src" ] && [ -n "$seed_anchor" ]; then
     seed_dir="$(dirname "$seed_anchor")/instance"
     seed_dst="$seed_dir/identity.seed.json"
     seed_hash="$(sha256sum "$seed_src" | cut -d' ' -f1)"
@@ -725,7 +764,7 @@ log ""
 if [ "${HESTIA_SKIP_REGISTER:-0}" != "1" ]; then
   log "REGISTER (deploy/register-members.py)"
   reg_rc=0
-  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$HESTIA_HOME" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
+  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$CLIENT_HOME" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
   printf '%s\n' "$reg_log" | sed 's/^/  /'
   case "$reg_rc" in
     0) ;;
@@ -851,9 +890,10 @@ PY
 mv "$tmp" "$AUTHORITY"
 log "authority written: $AUTHORITY (build_id=$build_id)"
 log ""
-log "The daemon reads this via HESTIA_CURRENT_BUILD_FILE. If the dashboard still says"
-log "'deployment authority is not configured', the INSTALLED unit is missing that"
-log "Environment= line — deploy/templates/hestia.service carries it, so the unit is stale."
+log "The daemon defaults to current-build.json under its server home;"
+log "HESTIA_CURRENT_BUILD_FILE overrides that default. If the dashboard reports"
+log "unknown deployment authority, compare the daemon's server home with the"
+log "HESTIA_HOME used by this installer ($HESTIA_HOME)."
 
 # --------------------------------------------------------------------------------
 # CERTIFY THE INSTALLED GATES AGAINST THE VAULT — or say plainly that we did not.

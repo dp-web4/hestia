@@ -24,12 +24,13 @@
 //! downgrade and fails authenticity, and this store refuses to append one.
 
 use anyhow::{Context, Result};
+use crate::server::decision_witness::{ALLOW_EVENT, DECISION_EVENT};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -132,6 +133,159 @@ const MAX_LISTED_FAILURES: usize = 50;
 /// external verifier from the chain alone. Two chains share it only if they share genesis.
 pub fn chain_id_for_genesis(genesis_hash: &str) -> String {
     format!("{CHAIN_ID_PREFIX}{genesis_hash}")
+}
+
+const META_SUBJECTS_BACKFILLED_THROUGH: &str = "subjects_backfilled_through";
+const META_SUBJECTS_DEFINITION_SHA256: &str = "subjects_definition_sha256";
+/// Bump this on ANY change to what `derivation_subjects` extracts that the lists below do not
+/// express: the digest covers the type and key lists, not the extraction logic (the `data.`
+/// nesting and the `requested_by.plugin_id` paths). Without a bump, rows indexed under the old
+/// logic keep a current watermark and are never re-indexed, so they silently drop out of
+/// subject windows. `subject_index_definition_digest_is_a_versioned_ratchet` pins both.
+const SUBJECT_INDEX_DEFINITION_VERSION: u64 = 1;
+const DERIVATION_SUBJECT_KEYS: &[&str] = &["plugin_id", "subject_plugin_id"];
+const DERIVATION_GLOBAL_EVENT_TYPES: &[&str] = &["identity_alias", "amnesty", "exoneration"];
+
+fn subject_index_definition_digest() -> String {
+    let definition = serde_json::to_vec(&(
+        SUBJECT_INDEX_DEFINITION_VERSION,
+        crate::derivation::DERIVATION_EVENT_TYPES,
+        DERIVATION_SUBJECT_KEYS,
+        DERIVATION_GLOBAL_EVENT_TYPES,
+    ))
+    .expect("static subject-index definition serializes");
+    hex::encode(Sha256::digest(&definition))
+}
+
+fn derivation_subjects(event_data: &serde_json::Value) -> Vec<String> {
+    let mut subjects = Vec::new();
+    let mut push = |value: Option<&serde_json::Value>| {
+        if let Some(id) = value.and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()) {
+            if !subjects.iter().any(|subject| subject == id) {
+                subjects.push(id.to_string());
+            }
+        }
+    };
+    for key in DERIVATION_SUBJECT_KEYS {
+        push(event_data.get(*key));
+        push(event_data.get("data").and_then(|data| data.get(*key)));
+    }
+    push(event_data.get("requested_by").and_then(|who| who.get("plugin_id")));
+    push(event_data
+        .get("data")
+        .and_then(|data| data.get("requested_by"))
+        .and_then(|who| who.get("plugin_id")));
+    subjects
+}
+
+fn index_chain_subjects(
+    tx: &rusqlite::Transaction<'_>,
+    chain_position: u64,
+    event_type: &str,
+    event_data: &serde_json::Value,
+) -> Result<()> {
+    if !crate::derivation::DERIVATION_EVENT_TYPES.contains(&event_type) {
+        return Ok(());
+    }
+    for plugin_id in derivation_subjects(event_data) {
+        tx.execute(
+            "INSERT OR IGNORE INTO chain_subjects (chain_position, plugin_id) VALUES (?1, ?2)",
+            params![chain_position as i64, plugin_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn backfill_chain_subjects(conn: &Connection) -> Result<()> {
+    let definition_digest = subject_index_definition_digest();
+    let previous_definition = conn
+        .query_row(
+            "SELECT value FROM chain_meta WHERE key = ?1",
+            params![META_SUBJECTS_DEFINITION_SHA256],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if previous_definition.as_deref() != Some(definition_digest.as_str()) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM chain_subjects", [])?;
+        tx.execute(
+            "DELETE FROM chain_meta WHERE key = ?1",
+            params![META_SUBJECTS_BACKFILLED_THROUGH],
+        )?;
+        tx.execute(
+            "INSERT INTO chain_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_SUBJECTS_DEFINITION_SHA256, definition_digest],
+        )?;
+        tx.commit()?;
+    }
+    let backfilled_through = conn
+        .query_row(
+            "SELECT value FROM chain_meta WHERE key = ?1",
+            params![META_SUBJECTS_BACKFILLED_THROUGH],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(-1);
+    let latest = conn.query_row(
+        "SELECT COALESCE(MAX(chain_position), -1) FROM chain_entries",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    if latest <= backfilled_through {
+        return Ok(());
+    }
+
+    let placeholders = vec!["?"; crate::derivation::DERIVATION_EVENT_TYPES.len()].join(",");
+    let sql = format!(
+        "SELECT chain_position, event_type, event_data FROM chain_entries
+         WHERE chain_position > ? AND chain_position <= ? AND event_type IN ({placeholders})
+         ORDER BY chain_position LIMIT 1000"
+    );
+    let mut through = backfilled_through;
+    loop {
+        let mut stmt = conn.prepare(&sql)?;
+        let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(through), Box::new(latest)];
+        binds.extend(
+            crate::derivation::DERIVATION_EVENT_TYPES
+                .iter()
+                .map(|event_type| Box::new(event_type.to_string()) as Box<dyn rusqlite::ToSql>),
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(std::convert::AsRef::as_ref).collect();
+        let mut rows = stmt.query(refs.as_slice())?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            pending.push((
+                row.get::<_, i64>(0)? as u64,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ));
+        }
+        drop(rows);
+        drop(stmt);
+        let Some(last_position) = pending.last().map(|row| row.0) else { break };
+
+        let tx = conn.unchecked_transaction()?;
+        for (chain_position, event_type, event_json) in pending {
+            let event_data: serde_json::Value = serde_json::from_str(&event_json)
+                .with_context(|| format!("parsing chain row {chain_position} for subject backfill"))?;
+            index_chain_subjects(&tx, chain_position, &event_type, &event_data)?;
+        }
+        tx.execute(
+            "INSERT INTO chain_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_SUBJECTS_BACKFILLED_THROUGH, last_position.to_string()],
+        )?;
+        tx.commit()?;
+        through = last_position as i64;
+    }
+    conn.execute(
+        "INSERT INTO chain_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![META_SUBJECTS_BACKFILLED_THROUGH, latest.to_string()],
+    )?;
+    Ok(())
 }
 
 /// The chain witness: who attests a row's ordering and inclusion (decision 0014 §6.1's
@@ -360,6 +514,83 @@ impl ChainVerification {
     }
 }
 
+pub const CHAIN_SEGMENT_FORMAT: &str = "hestia-chain-segment:v1";
+
+/// One chain row as stored. `event_data_json` preserves the exact bytes the legacy hash covers;
+/// `event_data` makes the export convenient to read. Offline verification checks they agree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainSegmentEntry {
+    pub hash: String,
+    pub prev_hash: String,
+    pub timestamp: String,
+    pub event_type: String,
+    pub event_data: serde_json::Value,
+    pub event_data_json: String,
+    pub signer_lct: String,
+    pub chain_position: u64,
+}
+
+/// A portable proof object. Public keys ride inside each signature record; no vault or daemon is
+/// needed to check them. `society_lct` is exporter context, not a replacement for key custody.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainSegment {
+    pub format: String,
+    pub chain_id: String,
+    pub society_lct: String,
+    pub previous_hash: Option<String>,
+    pub signed_from_position: Option<u64>,
+    pub entries: Vec<ChainSegmentEntry>,
+    pub signatures: Vec<ChainSignatureRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainSegmentStatus {
+    Valid,
+    Tampered,
+    Unverifiable,
+}
+
+/// The offline verdict, including cases where absence of evidence must not read as either a pass
+/// or proof of tampering. Every failure string names its chain position when one is available.
+#[derive(Debug, Clone, Default)]
+pub struct ChainSegmentTrustAnchor {
+    pub chain_id: Option<String>,
+    pub previous_hash: Option<String>,
+    pub end_hash: Option<String>,
+    pub trusted_witness_keys: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainSegmentProvenance {
+    Anchored,
+    Unanchored,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainSegmentVerification {
+    pub status: ChainSegmentStatus,
+    pub provenance: ChainSegmentProvenance,
+    pub complete: bool,
+    pub checked_entries: u64,
+    pub signed_valid: u64,
+    pub legacy_unsigned: u64,
+    pub link_intact: bool,
+    pub tampered: Vec<String>,
+    pub unverifiable: Vec<String>,
+    pub witnesses: BTreeMap<String, WitnessKeyUse>,
+    pub limitations: Vec<String>,
+}
+
+impl ChainSegmentVerification {
+    pub fn is_valid(&self) -> bool {
+        self.status == ChainSegmentStatus::Valid
+            && self.complete
+            && self.provenance == ChainSegmentProvenance::Anchored
+    }
+}
+
 /// What [`SqliteChainStore::install_witness_signer`] did with the chain it found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WitnessInstall {
@@ -368,8 +599,79 @@ pub enum WitnessInstall {
     /// Chain already carries signing evidence: installed, signing continues.
     AlreadySigned,
     /// Unsigned rows and no signing evidence: NOT installed, appends stay unsigned until the
-    /// migration decision is made (see `activate_signing_on_legacy_chain`).
+    /// operator activates signing (see `activate_signing_with_record`).
     LegacyDeferred,
+}
+
+/// What [`SqliteChainStore::activate_signing_with_record`] found and bound, read inside the
+/// transaction that commits the activation row. This is the evidence the activation row
+/// carries: where the unsigned prefix ends and which key signs from there.
+///
+/// It records what the chain HELD at activation. It does not authenticate the prefix: rows
+/// before `signed_from_position` were written unsigned, and anyone holding the storage key
+/// could have rewritten them (and re-linked their hashes) before this point.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyActivationEvidence {
+    pub chain_id: String,
+    /// Number of legacy unsigned rows, which is also the activation row's position.
+    pub prefix_len: u64,
+    pub last_unsigned_position: u64,
+    /// The legacy `hash` of the last unsigned row; the activation row's `prev_hash`.
+    pub last_unsigned_hash: String,
+    pub signed_from_position: u64,
+    pub witness_lct: String,
+    pub witness_public_key: String,
+    pub policy_generation: String,
+}
+
+/// Why a legacy activation was refused. Every variant is decided before the first write of the
+/// transaction, so a refused activation leaves the database untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyActivationRefusal {
+    /// The chain already carries signing evidence from this position.
+    AlreadySigned { signed_from: u64 },
+    /// Nothing to activate: an empty chain signs from genesis with no boundary.
+    EmptyChain,
+    /// The chain is not the one the caller named.
+    ChainIdMismatch { expected: String, found: String },
+    /// The chain holds fewer rows than the caller saw when deciding.
+    PrefixShorter { min_prefix_len: u64, found: u64 },
+}
+
+impl std::fmt::Display for LegacyActivationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadySigned { signed_from } => write!(
+                f,
+                "chain signing is already active: rows from position {signed_from} on are signed; \
+                 there is no legacy activation left to perform"
+            ),
+            Self::EmptyChain => write!(
+                f,
+                "the witness chain is empty: there is no unsigned prefix to activate after; a \
+                 fresh chain is signed from genesis with no boundary"
+            ),
+            Self::ChainIdMismatch { expected, found } => write!(
+                f,
+                "the witness chain is {found}, not the chain this activation names ({expected})"
+            ),
+            Self::PrefixShorter { min_prefix_len, found } => write!(
+                f,
+                "the witness chain holds {found} rows, fewer than the {min_prefix_len} this \
+                 activation was decided on"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LegacyActivationRefusal {}
+
+/// The legacy activation riding one append (see `append_inner`).
+struct ActivationArgs<'a> {
+    signer: Arc<ChainWitnessSigner>,
+    expect_chain_id: &'a str,
+    min_prefix_len: u64,
+    build: &'a dyn Fn(&LegacyActivationEvidence) -> Result<serde_json::Value>,
 }
 
 /// Witness chain persisted to SQLite. Locking is internal so the store
@@ -535,12 +837,11 @@ fn refuse_snapshot_alias(source: &Path, destination: &Path) -> Result<()> {
             Path::new(&side).display()
         );
     }
-    #[cfg(unix)]
-    if let Ok(dest_meta) = std::fs::metadata(&destination_real) {
-        use std::os::unix::fs::MetadataExt;
-        let src_meta = std::fs::metadata(&source_real)?;
+    // (dev, ino) on Unix, (volume serial, file index) on Windows: a hard link is caught on both
+    // (hestia #342; this check was Unix-only).
+    if destination_real.exists() {
         anyhow::ensure!(
-            (dest_meta.dev(), dest_meta.ino()) != (src_meta.dev(), src_meta.ino()),
+            !crate::fsperm::same_file(&destination_real, &source_real)?,
             "chain snapshot destination {} is a hard link to the source {}",
             destination.display(),
             source_real.display()
@@ -548,6 +849,14 @@ fn refuse_snapshot_alias(source: &Path, destination: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+const LATEST_POLICY_DECISION_FOR_MEMBER_SQL: &str =
+    "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+     FROM chain_entries
+     WHERE chain_position >= ?4
+       AND +event_type IN (?2, ?3)
+       AND json_extract(event_data, '$.plugin_id') = ?1
+     ORDER BY chain_position DESC";
 
 impl SqliteChainStore {
     /// Copy one consistent encrypted chain snapshot while its live daemon may
@@ -666,6 +975,16 @@ impl SqliteChainStore {
              );
              CREATE INDEX IF NOT EXISTS idx_chain_event_type ON chain_entries(event_type);
              CREATE INDEX IF NOT EXISTS idx_chain_timestamp  ON chain_entries(timestamp);
+             CREATE INDEX IF NOT EXISTS idx_chain_escalation_id
+                 ON chain_entries(json_extract(event_data, '$.escalation_id'));
+
+             CREATE TABLE IF NOT EXISTS chain_subjects (
+                chain_position INTEGER NOT NULL,
+                plugin_id      TEXT NOT NULL,
+                PRIMARY KEY (chain_position, plugin_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_chain_subject_member_position
+                 ON chain_subjects(plugin_id, chain_position);
 
              -- Idempotency metadata is deliberately OUTSIDE the hashed witness row.
              -- The mapping commits in the same transaction as its row, but changing
@@ -696,6 +1015,7 @@ impl SqliteChainStore {
                 value TEXT NOT NULL
              );",
         )?;
+        backfill_chain_subjects(&conn)?;
         let genesis: Option<String> = conn
             .query_row(
                 "SELECT hash FROM chain_entries ORDER BY chain_position ASC LIMIT 1",
@@ -750,9 +1070,9 @@ impl SqliteChainStore {
     ///
     /// A chain holding unsigned rows and no signing evidence is a LEGACY chain: the signer is NOT
     /// installed, nothing is written, and this handle keeps appending unsigned rows. Starting to
-    /// sign such a chain records a boundary after an unsigned prefix, which is the migration
-    /// decision Decision 0014 §6 leaves open (archive-and-sign-from-genesis vs keep the prefix)
-    /// — so it is a separate, explicit call ([`Self::activate_signing_on_legacy_chain`]), never a
+    /// sign such a chain records a boundary after an unsigned prefix, which is the per-deployment
+    /// migration decision of Decision 0014 §6 (archive-and-sign-from-genesis vs keep the prefix)
+    /// — so it is a separate, explicit act ([`Self::activate_signing_with_record`]), never a
     /// side effect of opening the store (Codex review of #1322).
     pub fn install_witness_signer(&self, signer: Arc<ChainWitnessSigner>) -> Result<WitnessInstall> {
         let mode = {
@@ -780,8 +1100,9 @@ impl SqliteChainStore {
 
     /// The explicit legacy activation: install `signer` on a chain that already holds unsigned
     /// rows, so the next append records `signed_from_position` after them and everything earlier
-    /// stays `legacy_unsigned`. No daemon or CLI path calls this; it exists so the migration
-    /// decision can be made (and tested) as its own authorized change.
+    /// stays `legacy_unsigned`. This is the bare primitive: it checks nothing, records no
+    /// evidence, and leaves the boundary to whichever row happens to be appended next. No daemon
+    /// or CLI path calls it; the operator path is [`Self::activate_signing_with_record`].
     pub fn activate_signing_on_legacy_chain(&self, signer: Arc<ChainWitnessSigner>) -> Result<()> {
         {
             let conn = self.conn.lock().unwrap();
@@ -790,6 +1111,48 @@ impl SqliteChainStore {
         self.legacy_activation.store(true, Ordering::Release);
         *self.signer.write().unwrap() = Some(signer);
         Ok(())
+    }
+
+    /// The operator path for the legacy activation (#339 / #1322): start signing a chain that
+    /// holds unsigned rows, with the activation row itself as the first signed row.
+    ///
+    /// One transaction decides and acts. Inside it the store checks that the chain has no
+    /// signing evidence, is not empty, is the chain `expect_chain_id` names and holds at least
+    /// `min_prefix_len` rows; reads where the unsigned prefix ends; asks `build` for the row's
+    /// event data given that evidence; then inserts the row, its signature and
+    /// `signed_from_position` together. So `signed_from_position` is the activation row's own
+    /// position, and no other row can land between the evidence and the boundary. `signer` is
+    /// installed on this handle only after the commit.
+    ///
+    /// A refusal is a [`LegacyActivationRefusal`] (downcast the error) and writes nothing: the
+    /// checks precede the first write, and any later failure rolls the transaction back.
+    pub fn activate_signing_with_record(
+        &self,
+        signer: Arc<ChainWitnessSigner>,
+        expect_chain_id: &str,
+        min_prefix_len: u64,
+        event_type: &str,
+        signer_lct: &str,
+        build: &dyn Fn(&LegacyActivationEvidence) -> Result<serde_json::Value>,
+    ) -> Result<(ChainEntry, LegacyActivationEvidence)> {
+        let seen = std::cell::RefCell::new(None);
+        let recording = |evidence: &LegacyActivationEvidence| {
+            *seen.borrow_mut() = Some(evidence.clone());
+            build(evidence)
+        };
+        let args = ActivationArgs { signer, expect_chain_id, min_prefix_len, build: &recording };
+        let (entry, _inserted) = self.append_inner(
+            None,
+            &[],
+            event_type,
+            serde_json::Value::Null,
+            signer_lct,
+            Some(&args),
+        )?;
+        let evidence = seen
+            .into_inner()
+            .context("legacy activation committed without reading its evidence")?;
+        Ok((entry, evidence))
     }
 
     /// The installed chain witness, if any.
@@ -936,7 +1299,7 @@ impl SqliteChainStore {
         event_data: serde_json::Value,
         signer_lct: &str,
     ) -> Result<ChainEntry> {
-        self.append_inner(None, event_type, event_data, signer_lct)
+        self.append_inner(None, &[], event_type, event_data, signer_lct, None)
             .map(|(entry, _inserted)| entry)
     }
 
@@ -974,15 +1337,47 @@ impl SqliteChainStore {
         signer_lct: &str,
     ) -> Result<(ChainEntry, bool)> {
         anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
-        self.append_inner(Some(event_key), event_type, event_data, signer_lct)
+        self.append_inner(Some(event_key), &[], event_type, event_data, signer_lct, None)
+    }
+
+    /// [`append_once`](Self::append_once), with MORE keys bound to the same row in the same
+    /// transaction, for a fact that is looked up several ways (an action receipt: by the
+    /// reporter's seq, by the reporter's own key, and by its position among the receipts
+    /// about one subject).
+    ///
+    /// `event_key` keeps `append_once`'s replay rule, and a replay must also name only keys
+    /// of that row: an alias that is unbound or bound elsewhere refuses the replay (it is
+    /// never bound late). Each of `alias_keys` is a lookup only: it is bound when the row is
+    /// inserted, and an alias already bound to another row refuses the append, so nothing
+    /// lands. Either every key names the row or none does; a
+    /// crash cannot leave a row reachable by one and not another.
+    pub fn append_once_aliased(
+        &self,
+        event_key: &str,
+        alias_keys: &[&str],
+        event_type: &str,
+        event_data: serde_json::Value,
+        signer_lct: &str,
+    ) -> Result<(ChainEntry, bool)> {
+        anyhow::ensure!(!event_key.trim().is_empty(), "witness event_key must not be empty");
+        for (i, alias) in alias_keys.iter().enumerate() {
+            anyhow::ensure!(!alias.trim().is_empty(), "witness alias_key must not be empty");
+            anyhow::ensure!(
+                *alias != event_key && !alias_keys[..i].contains(alias),
+                "witness alias_key '{alias}' repeats another key of the same row"
+            );
+        }
+        self.append_inner(Some(event_key), alias_keys, event_type, event_data, signer_lct, None)
     }
 
     fn append_inner(
         &self,
         event_key: Option<&str>,
+        alias_keys: &[&str],
         event_type: &str,
-        event_data: serde_json::Value,
+        mut event_data: serde_json::Value,
         signer_lct: &str,
+        activation: Option<&ActivationArgs<'_>>,
     ) -> Result<(ChainEntry, bool)> {
         // Durability lost: nothing more may be acknowledged as witnessed until a restart
         // rebuilds memory from what the chain actually holds.
@@ -990,7 +1385,14 @@ impl SqliteChainStore {
             !self.durability.poisoned(),
             "witness chain refuses appends: an fsync failed and the daemon must restart"
         );
-        let signer = self.signer.read().unwrap().clone();
+        // The write connection is taken BEFORE the signer is read. A legacy activation installs
+        // its signer while still holding this lock, so an append queued behind it reads the new
+        // signer rather than a stale `None` (which the downgrade refusal below would reject).
+        let mut conn = self.conn.lock().unwrap();
+        let signer = match activation {
+            Some(act) => Some(act.signer.clone()),
+            None => self.signer.read().unwrap().clone(),
+        };
         let signer_lct: String = match &signer {
             Some(s) => s.canonical_signer(signer_lct),
             None => signer_lct.to_string(),
@@ -1000,7 +1402,6 @@ impl SqliteChainStore {
             Some(s) => s.canonical_signer(recorded) == signer_lct,
             None => recorded == signer_lct,
         };
-        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
         if let Some(key) = event_key {
@@ -1024,10 +1425,40 @@ impl SqliteChainStore {
                         && same_signer(&entry.signer_lct),
                     "witness event_key '{key}' was replayed with a different fact"
                 );
+                // A replay names the same keys too: an alias the first append bound to this
+                // row must still name it, and a new alias is refused rather than bound late.
+                for alias in alias_keys {
+                    let bound: Option<i64> = tx
+                        .query_row(
+                            "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                            params![alias],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    anyhow::ensure!(
+                        bound == Some(entry.chain_position as i64),
+                        "witness event_key '{key}' was replayed with alias_key '{alias}', \
+                         which does not name that row"
+                    );
+                }
                 // A replay answers with a row that may be committed but not yet fsynced: the
                 // retrying request must wait for it exactly as the first one does.
                 super::durability::note_appended(&self.durability, entry.chain_position + 1);
                 return Ok((entry, false));
+            }
+        }
+        for alias in alias_keys {
+            let bound: Option<i64> = tx
+                .query_row(
+                    "SELECT chain_position FROM chain_event_keys WHERE event_key = ?1",
+                    params![alias],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(pos) = bound {
+                anyhow::bail!(
+                    "witness alias_key '{alias}' is already bound to the row at position {pos}"
+                );
             }
         }
 
@@ -1052,7 +1483,47 @@ impl SqliteChainStore {
         // deleted metadata row nor a concurrent writer can slip an unsigned row past it. It is
         // read for signed appends too: a malformed record refuses every append.
         let boundary = signing_boundary(&tx)?;
-        if signer.is_none() {
+        if let Some(act) = activation {
+            // The legacy activation. Every refusal is decided here, before the first write.
+            if let Some(signed_from) = boundary {
+                return Err(LegacyActivationRefusal::AlreadySigned { signed_from }.into());
+            }
+            if chain_position == 0 {
+                return Err(LegacyActivationRefusal::EmptyChain.into());
+            }
+            let genesis: String = tx.query_row(
+                "SELECT hash FROM chain_entries ORDER BY chain_position ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let chain_id = chain_id_for_genesis(&genesis);
+            if chain_id != act.expect_chain_id {
+                return Err(LegacyActivationRefusal::ChainIdMismatch {
+                    expected: act.expect_chain_id.to_string(),
+                    found: chain_id,
+                }
+                .into());
+            }
+            if chain_position < act.min_prefix_len {
+                return Err(LegacyActivationRefusal::PrefixShorter {
+                    min_prefix_len: act.min_prefix_len,
+                    found: chain_position,
+                }
+                .into());
+            }
+            let evidence = LegacyActivationEvidence {
+                chain_id,
+                prefix_len: chain_position,
+                last_unsigned_position: chain_position - 1,
+                last_unsigned_hash: prev_hash.clone(),
+                signed_from_position: chain_position,
+                witness_lct: act.signer.witness_lct().to_string(),
+                witness_public_key: act.signer.public_key_hex().to_string(),
+                policy_generation: act.signer.policy_generation(),
+            };
+            event_data = (act.build)(&evidence)?;
+            record_signer_aliases(&tx, &act.signer)?;
+        } else if signer.is_none() {
             if let Some(from) = boundary {
                 anyhow::bail!(
                     "witness chain refuses an unsigned append: rows from position {from} on are \
@@ -1092,11 +1563,19 @@ impl SqliteChainStore {
                 timestamp.to_rfc3339(),
             ],
         )?;
+        index_chain_subjects(&tx, chain_position, event_type, &event_data)?;
         if let Some(key) = event_key {
             tx.execute(
                 "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
                  VALUES (?1, ?2, ?3)",
                 params![key, chain_position as i64, hash],
+            )?;
+        }
+        for alias in alias_keys {
+            tx.execute(
+                "INSERT INTO chain_event_keys (event_key, chain_position, entry_hash)
+                 VALUES (?1, ?2, ?3)",
+                params![alias, chain_position as i64, hash],
             )?;
         }
         if let Some(signer) = &signer {
@@ -1158,6 +1637,11 @@ impl SqliteChainStore {
             new_chain_id = Some(chain_id);
         }
         tx.commit()?;
+        if let Some(act) = activation {
+            // Installed only now that the boundary is committed, and while the write connection
+            // is still held: the next append on this handle signs.
+            *self.signer.write().unwrap() = Some(act.signer.clone());
+        }
         if let Some(id) = new_chain_id {
             let mut cached = self.chain_id.lock().unwrap();
             if cached.is_none() {
@@ -1395,6 +1879,73 @@ impl SqliteChainStore {
         Ok(out)
     }
 
+    /// Read derivation rows addressed to any of `subject_plugin_ids`, plus the global
+    /// records that can change how those rows are interpreted.
+    pub fn scan_subjects_recent<T>(
+        &self,
+        subject_plugin_ids: &[&str],
+        cutoff_rfc3339: Option<&str>,
+        event_types: &[&str],
+        limit: u64,
+        mut project: impl FnMut(ChainRowRef<'_>) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        if subject_plugin_ids.is_empty() || event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.observed(&self.read_conn)?;
+        let type_placeholders = vec!["?"; event_types.len()].join(",");
+        let subject_placeholders = vec!["?"; subject_plugin_ids.len()].join(",");
+        let global_placeholders = vec!["?"; DERIVATION_GLOBAL_EVENT_TYPES.len()].join(",");
+        let mut sql = format!(
+            "SELECT e.chain_position, e.hash, e.prev_hash, e.event_type, e.event_data,
+                    e.signer_lct, e.timestamp
+               FROM chain_entries e
+              WHERE e.event_type IN ({type_placeholders})
+                AND (e.chain_position IN (
+                        SELECT chain_position FROM chain_subjects
+                         WHERE plugin_id IN ({subject_placeholders})
+                    )
+                    OR e.event_type IN ({global_placeholders}))"
+        );
+        if cutoff_rfc3339.is_some() {
+            sql.push_str(" AND e.timestamp >= ?");
+        }
+        sql.push_str(" ORDER BY e.chain_position DESC LIMIT ?");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        for event_type in event_types {
+            binds.push(Box::new(event_type.to_string()));
+        }
+        for plugin_id in subject_plugin_ids {
+            binds.push(Box::new(plugin_id.to_string()));
+        }
+        for event_type in DERIVATION_GLOBAL_EVENT_TYPES {
+            binds.push(Box::new(event_type.to_string()));
+        }
+        if let Some(cutoff) = cutoff_rfc3339 {
+            binds.push(Box::new(cutoff.to_string()));
+        }
+        binds.push(Box::new(limit as i64));
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(std::convert::AsRef::as_ref).collect();
+        let mut rows = stmt.query(refs.as_slice())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let row_ref = ChainRowRef {
+                chain_position: row.get::<_, i64>(0)? as u64,
+                hash: row.get_ref(1)?.as_str()?,
+                prev_hash: row.get_ref(2)?.as_str()?,
+                event_type: row.get_ref(3)?.as_str()?,
+                event_data: row.get_ref(4)?.as_str()?,
+                signer_lct: row.get_ref(5)?.as_str()?,
+                timestamp: row.get_ref(6)?.as_str()?,
+            };
+            if let Some(value) = project(row_ref) {
+                out.push(value);
+            }
+        }
+        Ok(out)
+    }
+
     /// One bounded backward page over a timeframe and optional event-type set (#488).
     /// The timestamp predicate uses `idx_chain_timestamp`; `before_position` is exclusive.
     /// Continuation is measured from selected rows, before projection, so dropping every
@@ -1524,6 +2075,34 @@ impl SqliteChainStore {
         Ok(out)
     }
 
+    /// The newest row of one of `event_types` for exactly this agent, without a global activity
+    /// window. Recovery decisions must not depend on how often other members have acted.
+    pub fn read_latest_by_types_for_agent(
+        &self,
+        event_types: &[&str],
+        agent: &str,
+    ) -> Result<Option<ChainEntry>> {
+        if event_types.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.observed(&self.conn)?;
+        let placeholders = vec!["?"; event_types.len()].join(",");
+        let sql = format!(
+            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+             FROM chain_entries
+             WHERE event_type IN ({placeholders}) AND json_extract(event_data, '$.agent') = ?
+             ORDER BY chain_position DESC LIMIT 1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut binds: Vec<Box<dyn rusqlite::ToSql>> = event_types
+            .iter()
+            .map(|t| Box::new(t.to_string()) as Box<dyn rusqlite::ToSql>)
+            .collect();
+        binds.push(Box::new(agent.to_string()));
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(std::convert::AsRef::as_ref).collect();
+        stmt.query_row(refs.as_slice(), row_to_entry).optional()?.transpose()
+    }
+
     /// Most recent D2 live-shadow parity rows, newest first.
     ///
     /// Uses the event-type index plus JSON presence rather than a global tail
@@ -1589,6 +2168,28 @@ impl SqliteChainStore {
         }
     }
 
+    /// Find the newest decision or allow at or after `since_position` for which `matches` holds.
+    pub fn find_latest_policy_decision_for_member(
+        &self,
+        plugin_id: &str,
+        since_position: u64,
+        mut matches: impl FnMut(&ChainEntry) -> bool,
+    ) -> Result<Option<ChainEntry>> {
+        let conn = self.observed(&self.conn)?;
+        let mut stmt = conn.prepare(LATEST_POLICY_DECISION_FOR_MEMBER_SQL)?;
+        let rows = stmt.query_map(
+            params![plugin_id, DECISION_EVENT, ALLOW_EVENT, since_position as i64],
+            row_to_entry,
+        )?;
+        for row in rows {
+            let entry = row??;
+            if matches(&entry) {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolve a hash PREFIX to at most `cap` entries (ascending by position so
     /// the report is stable). Exists because the only place most members ever
     /// see an entry id is prose that abbreviates it — the operating law cites
@@ -1620,6 +2221,64 @@ impl SqliteChainStore {
              ORDER BY chain_position DESC LIMIT 1",
         )?;
         Ok(stmt.query_row(params![plugin_id], |row| row.get(0)).optional()?)
+    }
+
+    /// How many rows of `event_types` name `plugin_id` as `$.plugin_id` at or after `since` (#1748).
+    ///
+    /// The retire guard's count. It replaces one global page of `ROUTINE_CHAIN_MAX` rows that was
+    /// filtered afterwards: once a machine had more acts than that in the window, every id came
+    /// back unmeasurable, phantoms included, and the refusal called each of them LIVE. The count
+    /// is per member, and bounded like [`Self::latest_actor_act_since`]: the window's lowest
+    /// position comes from `idx_chain_timestamp`, then the rowid range from there is read, with
+    /// `timestamp` re-checked so the count stays exact if the clock ever stepped backwards.
+    pub fn count_member_acts_since(
+        &self,
+        plugin_id: &str,
+        since: &str,
+        event_types: &[&str],
+    ) -> Result<u64> {
+        if event_types.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.observed(&self.read_conn)?;
+        // The floor is the LOWEST POSITION of any in-window row, not the position of the
+        // earliest in-window timestamp, and the count re-checks `timestamp`. That is exact
+        // whatever the clock did. "Earliest timestamp" assumes timestamps rise with position:
+        // after a backward step (an NTP correction, a restored VM) a row written before the step
+        // sits at a lower position than the earliest timestamp, and was skipped. An uncounted
+        // act is the unsafe direction for a retire guard (mcnugget-claude, #1749). MIN over the
+        // index range is index-only, and the count below reads that same range of rows anyway.
+        // INDEXED BY: without it the planner may walk rowids from 0 looking for the first match.
+        let floor: Option<i64> = conn.query_row(
+            "SELECT MIN(chain_position) FROM chain_entries INDEXED BY idx_chain_timestamp
+             WHERE timestamp >= ?1",
+            params![since],
+            |row| row.get(0),
+        )?;
+        let Some(floor) = floor else {
+            return Ok(0);
+        };
+        let placeholders = (0..event_types.len())
+            .map(|i| format!("?{}", i + 4))
+            .collect::<Vec<_>>()
+            .join(",");
+        // `+event_type` keeps the planner on the rowid range, as in `latest_actor_act_since`.
+        let sql = format!(
+            "SELECT COUNT(*) FROM chain_entries
+             WHERE chain_position >= ?2
+               AND timestamp >= ?3
+               AND +event_type IN ({placeholders})
+               AND json_extract(event_data, '$.plugin_id') = ?1"
+        );
+        let mut binds: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(plugin_id.to_string()), Box::new(floor), Box::new(since.to_string())];
+        for t in event_types {
+            binds.push(Box::new(t.to_string()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(std::convert::AsRef::as_ref).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let n: i64 = stmt.query_row(refs.as_slice(), |row| row.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
     }
 
     /// The newest actor act of `plugin_id` at or after `since` (an RFC 3339 timestamp in the
@@ -1660,27 +2319,34 @@ impl SqliteChainStore {
         Ok(stmt.query_row(params![plugin_id, floor], |row| row.get(0)).optional()?)
     }
 
-    /// Unruled appeals in the position window, newest first (#488). The anti-join
+    /// Unruled appeals across the whole chain, newest first (#488, #610). The anti-join
     /// projects only the open queue rather than parsing every appeal and ruling.
     /// Only a later adjudication closes an appeal; an earlier ruling must not hide a new one.
-    pub fn open_appeal_rows(&self, window: u64) -> Result<Vec<ChainEntry>> {
+    /// Both the "is it rulable" filter and the "is it ruled" join are the one deny-reference
+    /// rule (`deny_ref_rulable_sql`, `deny_refs_agree_sql`), so the queue cannot list what
+    /// arbitration cannot find, nor close what the Rust readers still call open (#610 review).
+    pub fn open_appeal_rows(&self) -> Result<Vec<ChainEntry>> {
         let conn = self.observed(&self.read_conn)?;
-        let mut stmt = conn.prepare(
+        let a_ref = "json_extract(a.event_data, '$.deny_hash')";
+        let j_ref = "json_extract(j.event_data, '$.about_deny_hash')";
+        let sql = format!(
             "SELECT a.chain_position, a.hash, a.prev_hash, a.event_type,
                     a.event_data, a.signer_lct, a.timestamp
              FROM chain_entries a
              WHERE a.event_type = 'appeal'
-               AND a.chain_position > (SELECT COALESCE(MAX(chain_position), 0) - ?1 FROM chain_entries)
+               AND {rulable}
                AND NOT EXISTS (
                    SELECT 1 FROM chain_entries j
                    WHERE j.event_type = 'adjudication'
                      AND j.chain_position > a.chain_position
-                     AND json_extract(j.event_data, '$.about_deny_hash') =
-                         json_extract(a.event_data, '$.deny_hash')
+                     AND {agree}
                )
              ORDER BY a.chain_position DESC",
-        )?;
-        let rows = stmt.query_map(params![window as i64], |row| {
+            rulable = deny_ref_rulable_sql(a_ref),
+            agree = deny_refs_agree_sql(j_ref, a_ref),
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
             row_to_entry(row)
         })?;
         let mut out = Vec::new();
@@ -1777,23 +2443,32 @@ impl SqliteChainStore {
     /// appended after them. `hestia://appeal/<hash>` then answered `appeal_pointer_not_found`
     /// for appeals that WERE ruled, so the appellant's only reader reported its rulings as
     /// nonexistent. A ruling does not stop being true because the fleet was busy (#610).
-    /// The filing and ruling paths keep their window deliberately: acting on an aged-out
-    /// deny is refused. Knowing what happened to one is not.
+    /// Since #610 the filing, discovery and ruling paths are windowless too. Rows come back
+    /// in ascending `chain_position` (pinned by `appeal_row_reads_are_chain_ordered`), but
+    /// the ruling path picks its appeal by position explicitly rather than by this order.
+    ///
+    /// A recorded `deny_hash` / `about_deny_hash` matches by the one deny-reference rule
+    /// (`deny_refs_agree_sql`) in BOTH directions, so a full hash finds a legacy prefix of at
+    /// least `MIN_LEGACY_DENY_PREFIX` recorded in any case. It used to be a one-way `LIKE` on
+    /// the pointer, which a caller could only feed the first eight characters, and a shorter
+    /// legacy prefix was then queued but unfindable (NOVA, #610 review).
     pub fn appeal_rows_for_pointer(&self, ptr: &str) -> Result<Vec<ChainEntry>> {
         let ptr = validate_hash_pointer(ptr)?;
         // Hex only (validated), so `%` cannot occur in `ptr` and needs no escaping.
-        let pattern = if ptr.len() >= 8 { format!("{ptr}%") } else { ptr };
+        let pattern = if ptr.len() >= 8 { format!("{ptr}%") } else { ptr.clone() };
         let conn = self.observed(&self.conn)?;
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
              FROM chain_entries
              WHERE event_type IN ('appeal', 'adjudication')
-               AND (json_extract(event_data, '$.deny_hash') LIKE ?1
-                    OR json_extract(event_data, '$.about_deny_hash') LIKE ?1
-                    OR (event_type = 'appeal' AND hash LIKE ?1))
+               AND ({deny} OR {about}
+                    OR (event_type = 'appeal' AND hash LIKE ?2))
              ORDER BY chain_position ASC",
-        )?;
-        let rows = stmt.query_map(params![pattern], row_to_entry)?;
+            deny = deny_refs_agree_sql("json_extract(event_data, '$.deny_hash')", "?1"),
+            about = deny_refs_agree_sql("json_extract(event_data, '$.about_deny_hash')", "?1"),
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![ptr, pattern], row_to_entry)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r??);
@@ -1801,31 +2476,50 @@ impl SqliteChainStore {
         Ok(out)
     }
 
-    /// Every witnessed entry about ONE gate escalation, oldest first, with no recency window
-    /// (#1014): its `gate_escalation_opened`, any decided / withdrawn / expired settlement, and
-    /// any `gate_escalation_claimed` spend.
-    ///
-    /// The escalation pointer used to page backward over the newest 1,000 chain entries, and
-    /// escalation events are under 1% of the chain, so a real ask became unreadable a median of
-    /// 7.3 hours after it opened (measured on CBP 2026-09-09) while the invitations and
-    /// disposition notices that carry its pointer live for days. Index-restricted to the five
-    /// event types, like `appeal_rows_for_pointer`; on the read connection, so a reader never
-    /// waits on the writer.
+    pub const ESCALATION_HISTORY_MAX_ROWS: i64 = 256;
+
+    /// The open and terminal rows about ONE gate escalation, plus only its newest spend,
+    /// oldest first (#1014, #1725). The exact id index keeps lookup proportional to this
+    /// escalation's history rather than the whole chain. More than 256 matching rows is an
+    /// error, never a partial answer that could omit the open or newest ruling. Spend-heavy
+    /// approvals do not overflow the bound: recovery needs only the latest claim.
     pub fn escalation_rows(&self, escalation_id: &str) -> Result<Vec<ChainEntry>> {
         let conn = self.observed(&self.read_conn)?;
         let mut stmt = conn.prepare(
             "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
-             FROM chain_entries
-             WHERE event_type IN ('gate_escalation_opened', 'gate_escalation_decided',
-                                  'gate_escalation_withdrawn', 'gate_escalation_expired',
-                                  'gate_escalation_claimed')
-               AND json_extract(event_data, '$.escalation_id') = ?1
-             ORDER BY chain_position ASC",
+             FROM (
+                 SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+                 FROM chain_entries INDEXED BY idx_chain_escalation_id
+                 WHERE event_type IN ('gate_escalation_opened', 'gate_escalation_decided',
+                                      'gate_escalation_withdrawn', 'gate_escalation_expired')
+                   AND json_extract(event_data, '$.escalation_id') = ?1
+                 UNION ALL
+                 SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+                 FROM (
+                     SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+                     FROM chain_entries INDEXED BY idx_chain_escalation_id
+                     WHERE event_type = 'gate_escalation_claimed'
+                       AND json_extract(event_data, '$.escalation_id') = ?1
+                     ORDER BY chain_position DESC LIMIT 1
+                 )
+             )
+             ORDER BY chain_position ASC
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![escalation_id], row_to_entry)?;
+        let rows = stmt.query_map(
+            params![escalation_id, Self::ESCALATION_HISTORY_MAX_ROWS + 1],
+            row_to_entry,
+        )?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r??);
+        }
+        if out.len() as i64 > Self::ESCALATION_HISTORY_MAX_ROWS {
+            anyhow::bail!(
+                "escalation '{}' exceeds {} history rows; refusing a partial or unbounded recovery",
+                escalation_id,
+                Self::ESCALATION_HISTORY_MAX_ROWS
+            );
         }
         Ok(out)
     }
@@ -2030,6 +2724,84 @@ impl SqliteChainStore {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Export one inclusive range and its signature evidence from a single read snapshot.
+    /// `from == 0` anchors at the genesis sentinel; any other range anchors at the preceding
+    /// row's hash, so an offline reader can check the first link too.
+    pub fn export_segment(&self, from: u64, to: u64, society_lct: &str) -> Result<ChainSegment> {
+        anyhow::ensure!(from <= to, "segment start {from} is after end {to}");
+        anyhow::ensure!(!society_lct.trim().is_empty(), "segment society LCT is empty");
+        let conn = self.observed(&self.read_conn)?;
+        let previous_hash = if from == 0 {
+            GENESIS_PREV_HASH.to_string()
+        } else {
+            conn.query_row(
+                "SELECT hash FROM chain_entries WHERE chain_position = ?1",
+                params![(from - 1) as i64],
+                |row| row.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("segment anchor at position {} is absent", from - 1))?
+        };
+        let signed_from_position = signing_boundary(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT e.chain_position, e.hash, e.prev_hash, e.event_type, e.event_data,
+                    e.signer_lct, e.timestamp,
+                    s.chain_position, s.row_hash, s.signature_version, s.chain_id, s.witness_lct,
+                    s.witness_public_key, s.policy_generation, s.signature
+               FROM chain_entries e
+               LEFT JOIN chain_signatures s ON s.chain_position = e.chain_position
+              WHERE e.chain_position BETWEEN ?1 AND ?2
+              ORDER BY e.chain_position ASC",
+        )?;
+        let mut rows = stmt.query(params![from as i64, to as i64])?;
+        let mut entries = Vec::new();
+        let mut signatures = Vec::new();
+        while let Some(row) = rows.next()? {
+            let chain_position = row.get::<_, i64>(0)? as u64;
+            let event_data_json: String = row.get(4)?;
+            let event_data = serde_json::from_str(&event_data_json)
+                .with_context(|| format!("position {chain_position}: malformed stored event JSON"))?;
+            entries.push(ChainSegmentEntry {
+                hash: row.get(1)?,
+                prev_hash: row.get(2)?,
+                event_type: row.get(3)?,
+                event_data,
+                event_data_json,
+                signer_lct: row.get(5)?,
+                timestamp: row.get(6)?,
+                chain_position,
+            });
+            if row.get::<_, Option<i64>>(7)?.is_some() {
+                signatures.push(ChainSignatureRecord {
+                    chain_position,
+                    row_hash: row.get(8)?,
+                    signature_version: row.get::<_, i64>(9)?.try_into().unwrap_or(u32::MAX),
+                    chain_id: row.get(10)?,
+                    witness_lct: row.get(11)?,
+                    witness_public_key: row.get(12)?,
+                    policy_generation: row.get(13)?,
+                    signature: row.get(14)?,
+                });
+            }
+        }
+        let expected = to - from + 1;
+        anyhow::ensure!(
+            entries.len() as u64 == expected,
+            "segment range {from}..={to} is not fully present (expected {expected} rows, got {})",
+            entries.len()
+        );
+        let chain_id = self.chain_id().context("cannot identify a segment without a genesis row")?;
+        Ok(ChainSegment {
+            format: CHAIN_SEGMENT_FORMAT.to_string(),
+            chain_id,
+            society_lct: society_lct.to_string(),
+            previous_hash: Some(previous_hash),
+            signed_from_position,
+            entries,
+            signatures,
+        })
     }
 
     /// Both predicates — link integrity and signature authenticity (#339) — over one read
@@ -2308,19 +3080,301 @@ pub(crate) fn validate_hash_pointer(pointer: &str) -> Result<String> {
     Ok(pointer.to_ascii_lowercase())
 }
 
+/// Shortest recorded deny reference honoured as a PREFIX of another (#610 review).
+///
+/// Before canonical filing, `hestia_appeal` and `hestia_arbitrate_appeal` recorded the raw
+/// pointer they were given, at any length `chain_by_pointer` resolved uniquely and in either
+/// case. NOVA's 2026-11-25 SQLite probe showed four readers applying four rules to those rows.
+/// Eight hex characters is the same floor `appeal_rows_for_pointer` and the appeal resolver
+/// already apply to a typed prefix: below it a prefix stops identifying one entry with any
+/// confidence on a chain of this size (a 6-character prefix has 16.7M values; a chain of ~1M
+/// entries gives a ~6% chance per prefix of a second match). A legacy reference shorter than
+/// this is NOT honoured: it is not queued, not rulable, credits nothing, and does not block a
+/// canonical re-file, which is the migration path for such an appeal.
+pub const MIN_LEGACY_DENY_PREFIX: usize = 8;
+
+fn is_deny_ref_hex(r: &str) -> bool {
+    r.len() <= 64 && r.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// THE ONE deny-reference rule, shared by filing, arbitration, the open queue (as SQL, see
+/// [`deny_refs_agree_sql`]), the appeal readers, `derivation.rs` and `appeal_floor`.
+///
+/// Two recorded references (`appeal.deny_hash`, `adjudication.about_deny_hash`, or a resolved
+/// full hash) agree when they are byte-equal and non-empty (the canonical path), or when both
+/// are ASCII hex of at most 64 characters, the shorter is at least
+/// [`MIN_LEGACY_DENY_PREFIX`] long, and it is a prefix of the longer ignoring ASCII case.
+/// Case is ignored because hex is case-free and `validate_hash_pointer` lowercases every
+/// pointer, while legacy rows kept whatever case the caller typed.
+pub fn deny_refs_agree(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let n = a.len().min(b.len());
+    n >= MIN_LEGACY_DENY_PREFIX
+        && is_deny_ref_hex(a)
+        && is_deny_ref_hex(b)
+        && a[..n].eq_ignore_ascii_case(&b[..n])
+}
+
+/// Can an appeal recording `r` be reached by the ruling path? Arbitration resolves its pointer
+/// to a full 64-hex deny hash and then matches appeals with [`deny_refs_agree`], so only a hex
+/// reference of [`MIN_LEGACY_DENY_PREFIX`]..=64 characters can ever be ruled. The open queue
+/// lists exactly these, so "listed" and "rulable" stay one predicate.
+pub fn deny_ref_rulable(r: &str) -> bool {
+    r.len() >= MIN_LEGACY_DENY_PREFIX && is_deny_ref_hex(r)
+}
+
+/// [`deny_refs_agree`] as a SQLite boolean over two SQL expressions. Pinned to the Rust form
+/// by `deny_ref_rule_is_one_rule_in_rust_and_sql`.
+pub fn deny_refs_agree_sql(a: &str, b: &str) -> String {
+    let m = MIN_LEGACY_DENY_PREFIX;
+    format!(
+        "(typeof({a}) = 'text' AND typeof({b}) = 'text' AND {a} <> '' AND {b} <> '' AND (
+            {a} = {b}
+            OR (min(length({a}), length({b})) >= {m}
+                AND length({a}) <= 64 AND length({b}) <= 64
+                AND {a} NOT GLOB '*[^0-9A-Fa-f]*' AND {b} NOT GLOB '*[^0-9A-Fa-f]*'
+                AND lower(substr({a}, 1, min(length({a}), length({b}))))
+                    = lower(substr({b}, 1, min(length({a}), length({b})))))))"
+    )
+}
+
+/// [`deny_ref_rulable`] as a SQLite boolean.
+pub fn deny_ref_rulable_sql(r: &str) -> String {
+    let m = MIN_LEGACY_DENY_PREFIX;
+    format!(
+        "(typeof({r}) = 'text' AND length({r}) BETWEEN {m} AND 64 \
+         AND {r} NOT GLOB '*[^0-9A-Fa-f]*')"
+    )
+}
+
 fn compute_hash(
     prev_hash: &str,
     timestamp: &DateTime<Utc>,
     event_type: &str,
     event_data_json: &str,
 ) -> String {
+    compute_hash_stored(prev_hash, &timestamp.to_rfc3339(), event_type, event_data_json)
+}
+
+fn compute_hash_stored(
+    prev_hash: &str,
+    timestamp: &str,
+    event_type: &str,
+    event_data_json: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(prev_hash.as_bytes());
-    hasher.update(timestamp.to_rfc3339().as_bytes());
+    hasher.update(timestamp.as_bytes());
     hasher.update(event_type.as_bytes());
     hasher.update(event_data_json.as_bytes());
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Verify a portable segment without opening a vault, database or daemon. Absent anchors,
+/// signatures or keys are UNVERIFIABLE; altered rows, ordering and invalid signatures are TAMPERED.
+pub fn verify_chain_segment(segment: &ChainSegment) -> ChainSegmentVerification {
+    verify_chain_segment_with_anchor(segment, None)
+}
+
+pub fn verify_chain_segment_with_anchor<'a>(
+    segment: &ChainSegment,
+    anchor: impl Into<Option<&'a ChainSegmentTrustAnchor>>,
+) -> ChainSegmentVerification {
+    let anchor = anchor.into();
+    let mut out = ChainSegmentVerification {
+        status: ChainSegmentStatus::Valid,
+        provenance: ChainSegmentProvenance::Unanchored,
+        complete: false,
+        checked_entries: 0,
+        signed_valid: 0,
+        legacy_unsigned: 0,
+        link_intact: true,
+        tampered: Vec::new(),
+        unverifiable: Vec::new(),
+        witnesses: BTreeMap::new(),
+        limitations: vec![
+            "complete capture and non-bypass of the gate are not established".into(),
+            "truthful event semantics and key custody are not established (A1)".into(),
+            "the society LCT is context; it does not prove this witness was authorised".into(),
+        ],
+    };
+    if let Some(anchor) = anchor {
+        out.provenance = ChainSegmentProvenance::Anchored;
+        if anchor.chain_id.as_deref() != Some(segment.chain_id.as_str()) {
+            out.unverifiable.push("external chain-id anchor does not match the segment".into());
+        }
+        if segment.entries.first().is_some_and(|e| e.chain_position != 0)
+            && anchor.previous_hash != segment.previous_hash
+        {
+            out.unverifiable.push(
+                "a non-genesis segment needs an external pre-segment hash anchor".into(),
+            );
+        }
+        if anchor.end_hash.as_deref() != segment.entries.last().map(|e| e.hash.as_str()) {
+            out.unverifiable.push("external terminal hash does not match the segment".into());
+        }
+        if anchor.trusted_witness_keys.is_empty() {
+            out.unverifiable.push("external anchor names no trusted witness keys".into());
+        }
+    }
+    if segment.format != CHAIN_SEGMENT_FORMAT {
+        out.unverifiable.push(format!("unsupported segment format {:?}", segment.format));
+    }
+    if segment.chain_id.is_empty() {
+        out.unverifiable.push("segment chain_id is absent".into());
+    }
+    if segment.society_lct.trim().is_empty() {
+        out.unverifiable.push("segment society_lct is absent".into());
+    }
+    if segment.entries.is_empty() {
+        out.unverifiable.push("segment contains no entries".into());
+    }
+    if !segment.entries.iter().any(|e| e.chain_position == 0) {
+        out.limitations.push(
+            "a non-genesis segment cannot recompute its chain id or prove pre-segment history".into(),
+        );
+    }
+
+    let mut signatures: BTreeMap<u64, Vec<&ChainSignatureRecord>> = BTreeMap::new();
+    for rec in &segment.signatures {
+        let pos = rec.chain_position;
+        let records = signatures.entry(pos).or_default();
+        if !records.is_empty() {
+            out.tampered.push(format!("position {pos}: duplicate signature records"));
+        }
+        records.push(rec);
+        if rec.witness_public_key.trim().is_empty() {
+            out.unverifiable.push(format!("position {pos}: signing key is absent"));
+        }
+    }
+
+    let mut expected_position = segment.entries.first().map(|e| e.chain_position);
+    let mut previous_hash = segment.previous_hash.clone();
+    let mut seen_signed = false;
+    for entry in &segment.entries {
+        let pos = entry.chain_position;
+        out.checked_entries += 1;
+        if expected_position != Some(pos) {
+            out.tampered.push(format!(
+                "position {pos}: ordering mismatch (expected {})",
+                expected_position.map(|p| p.to_string()).unwrap_or_else(|| "none".into())
+            ));
+        }
+        expected_position = Some(pos.saturating_add(1));
+        match previous_hash.as_deref() {
+            Some(expected) if entry.prev_hash != expected => {
+                out.link_intact = false;
+                out.tampered.push(format!("position {pos}: prev_hash mismatch"));
+            }
+            None if pos == 0 => {
+                if entry.prev_hash != GENESIS_PREV_HASH {
+                    out.link_intact = false;
+                    out.tampered.push(format!("position {pos}: prev_hash is not the genesis sentinel"));
+                }
+            }
+            None => out.unverifiable.push(format!(
+                "position {pos}: preceding anchor hash is absent; the first link cannot be checked"
+            )),
+            _ => {}
+        }
+        let recomputed = compute_hash_stored(
+            &entry.prev_hash,
+            &entry.timestamp,
+            &entry.event_type,
+            &entry.event_data_json,
+        );
+        if recomputed != entry.hash {
+            out.link_intact = false;
+            out.tampered.push(format!("position {pos}: hash mismatch"));
+        }
+        match serde_json::from_str::<serde_json::Value>(&entry.event_data_json) {
+            Ok(raw) if raw != entry.event_data => out.tampered.push(format!(
+                "position {pos}: event_data and event_data_json describe different content"
+            )),
+            Err(e) => out.tampered.push(format!("position {pos}: malformed event_data_json: {e}")),
+            _ => {}
+        }
+        if pos == 0 {
+            let derived = chain_id_for_genesis(&entry.hash);
+            if segment.chain_id != derived {
+                out.tampered.push(format!(
+                    "position 0: chain_id {:?} does not match genesis-derived {derived}",
+                    segment.chain_id
+                ));
+            }
+        }
+
+        let records = signatures.remove(&pos).unwrap_or_default();
+        if records.is_empty() {
+            if seen_signed || segment.signed_from_position.is_some_and(|from| pos >= from) {
+                out.unverifiable.push(format!(
+                    "position {pos}: signature is absent at or after signing began"
+                ));
+            } else {
+                out.legacy_unsigned += 1;
+            }
+        }
+        for rec in records {
+            seen_signed = true;
+            if rec.witness_public_key.trim().is_empty() {
+                continue;
+            }
+            match verify_row_signature(
+                &segment.chain_id,
+                pos,
+                &entry.hash,
+                &entry.signer_lct,
+                rec,
+            ) {
+                Ok(()) => {
+                    out.signed_valid += 1;
+                    if anchor.is_some_and(|a| !a.trusted_witness_keys.contains(&rec.witness_public_key)) {
+                        out.unverifiable.push(format!(
+                            "position {pos}: signing key is not externally trusted"
+                        ));
+                    }
+                    let witness = out.witnesses.entry(rec.witness_public_key.clone()).or_insert_with(|| {
+                        WitnessKeyUse {
+                            witness_lct: rec.witness_lct.clone(),
+                            rows: 0,
+                            first_position: pos,
+                            last_position: pos,
+                        }
+                    });
+                    witness.rows += 1;
+                    witness.last_position = pos;
+                }
+                Err(reason) => out.tampered.push(format!("position {pos}: {reason}")),
+            }
+        }
+        previous_hash = Some(entry.hash.clone());
+    }
+    for pos in signatures.keys() {
+        out.tampered.push(format!("position {pos}: signature has no corresponding chain entry"));
+    }
+    if out.checked_entries > 0 && out.signed_valid == 0 && out.tampered.is_empty() {
+        out.unverifiable.push("segment contains no valid signature evidence".into());
+    }
+    if !out.tampered.is_empty() {
+        out.status = ChainSegmentStatus::Tampered;
+    } else if !out.unverifiable.is_empty() {
+        out.status = ChainSegmentStatus::Unverifiable;
+    } else if anchor.is_none() {
+        out.limitations.push(
+            "unanchored cryptographic self-consistency only; authenticated society provenance and range completeness require an external chain-id, trusted-key, and terminal-hash anchor".into(),
+        );
+        out.status = ChainSegmentStatus::Unverifiable;
+    } else {
+        out.complete = true;
+        out.status = ChainSegmentStatus::Valid;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2762,6 +3816,299 @@ mod tests {
     }
 
     #[test]
+    fn subject_index_reads_member_rows_and_global_interpretation_events() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("w.db");
+        let store = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        let signer = "lct:test";
+        store.append("policy_decision", json!({"plugin_id": "alpha"}), signer).unwrap();
+        store.append("outcome", json!({"data": {"plugin_id": "beta"}}), signer).unwrap();
+        store.append("adjudication", json!({"data": {"subject_plugin_id": "alpha"}}), signer).unwrap();
+        store.append("scope_attestation", json!({"data": {"requested_by": {"plugin_id": "requester"}}}), signer).unwrap();
+        store.append("policy_decision", json!({"requested_by": {"plugin_id": "requester"}}), signer).unwrap();
+        store.append("amnesty", json!({"data": {"class": "deny"}}), signer).unwrap();
+        store.append("exoneration", json!({"data": {"deny_hash": "abc"}}), signer).unwrap();
+        store.append("identity_alias", json!({"alias": "old-alpha", "alias_of": "alpha"}), signer).unwrap();
+        store.append("unrelated", json!({"plugin_id": "alpha"}), signer).unwrap();
+
+        let positions = |store: &SqliteChainStore, plugin_id: &str| {
+            store.scan_subjects_recent(
+                &[plugin_id],
+                None,
+                crate::derivation::DERIVATION_EVENT_TYPES,
+                100,
+                |row| Some(row.chain_position),
+            )
+            .unwrap()
+        };
+        assert_eq!(positions(&store, "alpha"), vec![7, 6, 5, 2, 0]);
+        assert_eq!(positions(&store, "beta"), vec![7, 6, 5, 1]);
+        assert_eq!(positions(&store, "requester"), vec![7, 6, 5, 4, 3]);
+        assert_eq!(derivation_subjects(&json!({
+            "plugin_id": "alpha",
+            "data": {"plugin_id": "alpha", "subject_plugin_id": "nested"},
+            "requested_by": {"plugin_id": "author"}
+        })), vec!["alpha", "nested", "author"]);
+
+        store.conn.lock().unwrap().execute_batch(
+            "DELETE FROM chain_subjects;
+             DELETE FROM chain_meta WHERE key = 'subjects_backfilled_through';",
+        ).unwrap();
+        drop(store);
+        let reopened = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        assert_eq!(positions(&reopened, "alpha"), vec![7, 6, 5, 2, 0]);
+        assert_eq!(positions(&reopened, "requester"), vec![7, 6, 5, 4, 3]);
+    }
+
+    #[test]
+    fn subject_index_definition_digest_is_a_versioned_ratchet() {
+        assert_eq!(SUBJECT_INDEX_DEFINITION_VERSION, 1);
+        assert_eq!(
+            subject_index_definition_digest(),
+            "7235e9785b54b461d8cd2815434d1ae2d33e2ff1e2afd7128c5e6b79ef753d5f"
+        );
+        // The digest cannot see the extraction logic, so pin it here: one distinct id on each
+        // path `derivation_subjects` reads, plus ids on paths it must NOT read. If this assert
+        // has to change, bump SUBJECT_INDEX_DEFINITION_VERSION (and the two pins above) so
+        // existing chains re-index.
+        assert_eq!(
+            derivation_subjects(&json!({
+                "plugin_id": "top-plugin",
+                "subject_plugin_id": "top-subject",
+                "requested_by": {"plugin_id": "top-requester", "subject_plugin_id": "not-read-a"},
+                "other": {"plugin_id": "not-read-b"},
+                "data": {
+                    "plugin_id": "data-plugin",
+                    "subject_plugin_id": "data-subject",
+                    "requested_by": {"plugin_id": "data-requester"},
+                    "data": {"plugin_id": "not-read-c"}
+                }
+            })),
+            vec![
+                "top-plugin",
+                "data-plugin",
+                "top-subject",
+                "data-subject",
+                "top-requester",
+                "data-requester"
+            ]
+        );
+    }
+
+    #[test]
+    fn subject_backfill_rebuilds_when_the_definition_changes_at_a_current_watermark() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("w.db");
+        let store = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        let entry = store.append(
+            "adjudication",
+            json!({"data": {"subject_plugin_id": "new-key-subject"}}),
+            "lct:test",
+        ).unwrap();
+        assert_eq!(entry.chain_position, 0);
+        store.conn.lock().unwrap().execute_batch(
+            "DELETE FROM chain_subjects;
+             INSERT INTO chain_subjects (chain_position, plugin_id) VALUES (0, 'stale-subject');
+             INSERT INTO chain_meta (key, value) VALUES ('subjects_definition_sha256', 'previous-definition')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        ).unwrap();
+        drop(store);
+
+        let reopened = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        let positions = |plugin_id: &str| {
+            reopened.scan_subjects_recent(
+                &[plugin_id],
+                None,
+                crate::derivation::DERIVATION_EVENT_TYPES,
+                100,
+                |row| Some(row.chain_position),
+            ).unwrap()
+        };
+        assert_eq!(positions("new-key-subject"), vec![0]);
+        assert!(positions("stale-subject").is_empty());
+        let conn = raw(&path);
+        let digest: String = conn.query_row(
+            "SELECT value FROM chain_meta WHERE key = 'subjects_definition_sha256'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(digest, subject_index_definition_digest());
+        let through: String = conn.query_row(
+            "SELECT value FROM chain_meta WHERE key = 'subjects_backfilled_through'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(through, "0");
+    }
+
+    #[test]
+    fn subject_backfill_resumes_after_batch_failure_without_loss_or_duplicates() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("w.db");
+        let store = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        for i in 0..1_002u64 {
+            let member = format!("member-{}", i % 3);
+            let data = if i % 101 == 0 {
+                json!({
+                    "plugin_id": member,
+                    "data": {"plugin_id": member, "subject_plugin_id": format!("alias-{i}")},
+                    "requested_by": {"plugin_id": format!("author-{}", i % 2)}
+                })
+            } else {
+                json!({"plugin_id": member})
+            };
+            store.append("policy_decision", data, "lct:test").unwrap();
+        }
+        let expected: std::collections::BTreeSet<(u64, String)> = store
+            .read_recent(1_002)
+            .unwrap()
+            .iter()
+            .flat_map(|entry| {
+                let position = entry.chain_position;
+                derivation_subjects(&entry.event_data)
+                    .into_iter()
+                    .map(move |plugin_id| (position, plugin_id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let expected_partial: std::collections::BTreeSet<(u64, String)> = expected
+            .iter()
+            .filter(|(position, _)| *position < 1_000)
+            .cloned()
+            .collect();
+        drop(store);
+        tamper(&path,
+            "DELETE FROM chain_subjects;
+             DELETE FROM chain_meta WHERE key = 'subjects_backfilled_through';
+             CREATE TRIGGER fail_second_subject_batch BEFORE INSERT ON chain_subjects
+             WHEN NEW.chain_position = 1000
+             BEGIN SELECT RAISE(ABORT, 'injected second batch failure'); END;");
+
+        let failed = SqliteChainStore::open(&path, TEST_KEY);
+        let error = failed.err().expect("the second backfill batch must fail");
+        assert!(format!("{error:#}").contains("injected second batch failure"), "{error:#}");
+        let conn = raw(&path);
+        let through: String = conn.query_row(
+            "SELECT value FROM chain_meta WHERE key = 'subjects_backfilled_through'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(through, "999", "only the first complete batch may advance the watermark");
+        let (count, oldest, newest): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), MIN(chain_position), MAX(chain_position) FROM chain_subjects",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(count, expected_partial.len() as i64);
+        assert_eq!((oldest, newest), (0, 999), "the partial index is exactly positions 0..999");
+        let leaked: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chain_subjects WHERE chain_position >= 1000",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(leaked, 0, "the failed second batch must roll back all of its mappings");
+        drop(conn);
+
+        tamper(&path, "DROP TRIGGER fail_second_subject_batch;");
+        let reopened = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        let through: String = raw(&path).query_row(
+            "SELECT value FROM chain_meta WHERE key = 'subjects_backfilled_through'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(through, "1001", "restart resumes after the committed first batch");
+        let conn = raw(&path);
+        let mut stmt = conn
+            .prepare("SELECT chain_position, plugin_id FROM chain_subjects")
+            .unwrap();
+        let actual: std::collections::BTreeSet<(u64, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(actual, expected, "resume must lose nothing and duplicate nothing");
+
+        let appended = reopened.append(
+            "policy_decision",
+            json!({"data": {"plugin_id": "new-member"}}),
+            "lct:test",
+        ).unwrap();
+        assert_eq!(appended.chain_position, 1_002);
+        let indexed: i64 = raw(&path).query_row(
+            "SELECT COUNT(*) FROM chain_subjects WHERE chain_position = 1002 AND plugin_id = 'new-member'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(indexed, 1, "ordinary appends keep indexing after recovery");
+    }
+
+    #[test]
+    fn append_rolls_back_the_chain_row_when_subject_indexing_fails() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("w.db");
+        let store = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        store.append("policy_decision", json!({"plugin_id": "seed"}), "lct:test").unwrap();
+        store.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_subject_index BEFORE INSERT ON chain_subjects
+             WHEN NEW.plugin_id = 'boom'
+             BEGIN SELECT RAISE(ABORT, 'injected subject index failure'); END;",
+        ).unwrap();
+
+        let failed = store.append("policy_decision", json!({"plugin_id": "boom"}), "lct:test");
+        assert!(failed.is_err(), "the subject-index failure must reach the append caller");
+        assert_eq!(store.len().unwrap(), 1, "the cached length must not move");
+        let (entries, subjects): (i64, i64) = raw(&path).query_row(
+            "SELECT (SELECT COUNT(*) FROM chain_entries), (SELECT COUNT(*) FROM chain_subjects)",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!((entries, subjects), (1, 1), "the failed row and its index must roll back together");
+
+        tamper(&path, "DROP TRIGGER fail_subject_index;");
+        let recovered = store.append("policy_decision", json!({"plugin_id": "boom"}), "lct:test").unwrap();
+        assert_eq!(recovered.chain_position, 1);
+        assert_eq!(store.len().unwrap(), 2);
+        let indexed: i64 = raw(&path).query_row(
+            "SELECT COUNT(*) FROM chain_subjects WHERE chain_position = 1 AND plugin_id = 'boom'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(indexed, 1);
+    }
+
+    /// A backward clock step must not hide in-window acts (mcnugget-claude, #1749). Rows 0-1
+    /// were written before the clock stepped back, rows 2-3 after: row 2 is before the window,
+    /// row 3 is in it. The earliest in-window TIMESTAMP is row 3's, so a floor taken from it
+    /// counted 1. The lowest in-window POSITION is row 0's, and the count is 3.
+    #[test]
+    fn member_count_is_exact_across_a_backward_clock_step_1749() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
+        for _ in 0..4 {
+            store.append("outcome", json!({"plugin_id": "kimi-code"}), "lct:test").unwrap();
+        }
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let at = |secs: i64| (since + chrono::Duration::seconds(secs)).to_rfc3339();
+        {
+            let conn = store.conn.lock().unwrap();
+            let positions: Vec<i64> = conn
+                .prepare("SELECT chain_position FROM chain_entries ORDER BY chain_position")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect();
+            assert_eq!(positions.len(), 4);
+            for (pos, ts) in positions.iter().zip([at(60), at(120), at(-60), at(30)]) {
+                conn.execute(
+                    "UPDATE chain_entries SET timestamp = ?1 WHERE chain_position = ?2",
+                    params![ts, pos],
+                )
+                .unwrap();
+            }
+        }
+        let n = store
+            .count_member_acts_since("kimi-code", &since.to_rfc3339(), &["outcome"])
+            .unwrap();
+        assert_eq!(n, 3, "rows 0, 1 and 3 are in the window; row 2 is not");
+    }
+
+    #[test]
     fn timeframe_pages_are_capped_projected_and_cursor_complete_488() {
         let dir = TempDir::new().unwrap();
         let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
@@ -2820,6 +4167,129 @@ mod tests {
         assert_eq!(empty, ChainScanPage { rows: Vec::new(), before_position: None, scanned: 0 });
     }
 
+    #[test]
+    fn escalation_history_bounds_terminal_rows_without_counting_every_spend() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        store.append(
+            "gate_escalation_opened",
+            json!({"escalation_id": "crowded", "plugin_id": "codex"}),
+            "lct:test",
+        )
+        .unwrap();
+        for i in 0..50 {
+            store.append("outcome", json!({"filler": i}), "lct:test").unwrap();
+        }
+        assert_eq!(store.escalation_rows("crowded").unwrap().len(), 1);
+
+        let conn = store.observed(&store.read_conn).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT chain_position FROM chain_entries INDEXED BY idx_chain_escalation_id
+                 WHERE event_type IN ('gate_escalation_opened', 'gate_escalation_decided',
+                                      'gate_escalation_withdrawn', 'gate_escalation_expired',
+                                      'gate_escalation_claimed')
+                   AND json_extract(event_data, '$.escalation_id') = ?1
+                 ORDER BY chain_position ASC LIMIT ?2",
+            )
+            .unwrap()
+            .query_map(params!["crowded", 2], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(plan.join(" | ").contains("idx_chain_escalation_id"), "{plan:?}");
+        drop(conn);
+
+        for _ in 0..=SqliteChainStore::ESCALATION_HISTORY_MAX_ROWS {
+            store.append(
+                "gate_escalation_claimed",
+                json!({"escalation_id": "crowded", "plugin_id": "codex"}),
+                "lct:test",
+            )
+            .unwrap();
+        }
+        let recovered = store.escalation_rows("crowded").unwrap();
+        assert_eq!(recovered.len(), 2, "frequent spends collapse to the latest one");
+        assert_eq!(recovered[0].event_type, "gate_escalation_opened");
+        assert_eq!(recovered[1].event_type, "gate_escalation_claimed");
+
+        for _ in 0..=SqliteChainStore::ESCALATION_HISTORY_MAX_ROWS {
+            store.append(
+                "gate_escalation_decided",
+                json!({"escalation_id": "crowded", "plugin_id": "codex", "status": "denied",
+                       "decided_by": "operator"}),
+                "lct:test",
+            )
+            .unwrap();
+        }
+        let err = store.escalation_rows("crowded").unwrap_err();
+        assert!(err.to_string().contains("256 history rows"), "{err}");
+        assert!(err.to_string().contains("partial"), "{err}");
+    }
+
+    #[test]
+    fn dispatcher_decision_lookup_uses_the_presented_deny_floor() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/before", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let deny = store.append(
+            DECISION_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "deny"}),
+            "lct:test",
+        )
+        .unwrap();
+        let target_matches = |entry: &ChainEntry| entry.event_data["target"] == json!("/current");
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, deny.hash, "the floor includes the presented deny");
+
+        let allow = store.append(
+            ALLOW_EVENT,
+            json!({"plugin_id": "kimi-code", "target": "/current", "decision": "allow"}),
+            "lct:test",
+        )
+        .unwrap();
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", deny.chain_position, target_matches)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hash, allow.hash);
+
+        let mut visited = 0;
+        let found = store
+            .find_latest_policy_decision_for_member("kimi-code", allow.chain_position + 1, |_| {
+                visited += 1;
+                true
+            })
+            .unwrap();
+        assert!(found.is_none());
+        assert_eq!(visited, 0, "rows below the floor must not reach the matcher");
+
+        let conn = store.observed(&store.read_conn).unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {LATEST_POLICY_DECISION_FOR_MEMBER_SQL}");
+        let plan: Vec<String> = conn
+            .prepare(&explain)
+            .unwrap()
+            .query_map(
+                params!["kimi-code", DECISION_EVENT, ALLOW_EVENT, deny.chain_position as i64],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("INTEGER PRIMARY KEY (rowid>?)"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
     /// #1555: the bounded liveness scan stays on the rowid range. If the planner took the
     /// event_type index instead, it would visit every actor row in the chain again and the
     /// window would bound nothing.
@@ -2860,17 +4330,19 @@ mod tests {
     fn appeal_queue_and_liveness_use_projections_not_a_tail_materialization_488() {
         let dir = TempDir::new().unwrap();
         let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
-        store.append("appeal", json!({"deny_hash": "a", "plugin_id": "kimi-code"}), "lct:test").unwrap();
+        // Deny references are realistic hashes: the queue lists only references the ruling
+        // path can reach (`deny_ref_rulable`), and a one-letter fixture is not one.
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        store.append("appeal", json!({"deny_hash": a, "plugin_id": "kimi-code"}), "lct:test").unwrap();
         store.append("outcome", json!({"plugin_id": "kimi-code", "success": true}), "lct:test").unwrap();
-        store.append("adjudication", json!({"about_deny_hash": "a", "adjudicator": "codex"}), "lct:test").unwrap();
-        store.append("appeal", json!({"deny_hash": "b", "plugin_id": "gemini"}), "lct:test").unwrap();
+        store.append("adjudication", json!({"about_deny_hash": a, "adjudicator": "codex"}), "lct:test").unwrap();
+        store.append("appeal", json!({"deny_hash": b, "plugin_id": "gemini"}), "lct:test").unwrap();
         store.append("adjudication", json!({"about_deny_hash": "other", "adjudicated_by": {"plugin_id": "kimi-code"}}), "lct:test").unwrap();
 
-        let open = store.open_appeal_rows(20_000).unwrap();
+        let open = store.open_appeal_rows().unwrap();
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].event_data["deny_hash"], "b");
+        assert_eq!(open[0].event_data["deny_hash"], b.as_str());
         assert_eq!(open[0].event_data["plugin_id"], "gemini");
-        assert!(store.open_appeal_rows(0).unwrap().is_empty());
 
         let latest = store.latest_actor_act("kimi-code").unwrap().unwrap();
         let expected = store.read_recent(1).unwrap()[0].timestamp.to_rfc3339();
@@ -2888,21 +4360,141 @@ mod tests {
 
         let later = store.append(
             "appeal",
-            json!({"deny_hash": "a", "plugin_id": "kimi-code", "reason": "new evidence"}),
+            json!({"deny_hash": a, "plugin_id": "kimi-code", "reason": "new evidence"}),
             "lct:test",
         ).unwrap();
-        let open = store.open_appeal_rows(20_000).unwrap();
+        let open = store.open_appeal_rows().unwrap();
         assert_eq!(open.len(), 2, "the older ruling must not hide the later appeal");
         assert!(open.iter().any(|e| e.hash == later.hash));
 
         store.append(
             "adjudication",
-            json!({"about_deny_hash": "a", "adjudicator": "codex"}),
+            json!({"about_deny_hash": a, "adjudicator": "codex"}),
             "lct:test",
         ).unwrap();
-        let open = store.open_appeal_rows(20_000).unwrap();
+        let open = store.open_appeal_rows().unwrap();
         assert_eq!(open.len(), 1, "a later ruling closes the later appeal too");
-        assert_eq!(open[0].event_data["deny_hash"], "b");
+        assert_eq!(open[0].event_data["deny_hash"], b.as_str());
+    }
+
+    /// NOVA's #610 review (2026-11-25), findings (a) and (b), at the SQLite layer: the open
+    /// queue and the pointer lookup must answer the SAME question about a legacy prefix.
+    /// Before the fix a six-character prefix was queued but the lookup (fed the first eight
+    /// characters) returned nothing, and an UPPERCASE prefix ruled under the full hash was
+    /// closed by `LIKE` while the lookup could not return the appeal row at all.
+    #[test]
+    fn nova_610_a_legacy_prefix_is_queued_exactly_when_the_lookup_finds_it() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
+        let short_deny = format!("abcdef{}", "1".repeat(58));
+        let eight_deny = format!("12345678{}", "2".repeat(56));
+        let upper_deny = format!("fedcba98{}", "3".repeat(56));
+        let appeal = |r: &str| {
+            store.append("appeal", json!({"deny_hash": r, "plugin_id": "kimi-code"}), "lct:test").unwrap()
+        };
+        // (a) six characters: below MIN_LEGACY_DENY_PREFIX, so the limitation is explicit and
+        // both readers agree it is not a live appeal (the remedy is a canonical re-file).
+        let short = appeal(&short_deny[..6]);
+        // Control: an eight-character legacy prefix IS live, in both readers.
+        let eight = appeal(&eight_deny[..8]);
+        // (b) an uppercase ten-character prefix, then ruled under the full hash.
+        let upper_ref = upper_deny[..10].to_ascii_uppercase();
+        let upper = appeal(&upper_ref);
+
+        let queued = |h: &str| store.open_appeal_rows().unwrap().iter().any(|e| e.hash == h);
+        let found = |deny: &str, h: &str| {
+            store.appeal_rows_for_pointer(deny).unwrap().iter().any(|e| e.hash == h)
+        };
+        for (deny, entry, live) in [
+            (&short_deny, &short, false),
+            (&eight_deny, &eight, true),
+            (&upper_deny, &upper, true),
+        ] {
+            assert_eq!(queued(&entry.hash), live, "queue on {}", entry.event_data);
+            assert_eq!(found(deny, &entry.hash), live, "lookup on {}", entry.event_data);
+        }
+
+        store.append("adjudication", json!({"about_deny_hash": upper_deny, "upheld": true}), "lct:test").unwrap();
+        assert!(!queued(&upper.hash), "(b) the full-hash ruling closes the uppercase prefix");
+        let rows = store.appeal_rows_for_pointer(&upper_deny).unwrap();
+        assert!(rows.iter().any(|e| e.hash == upper.hash), "(b) and the lookup still finds the appeal");
+        assert!(rows.iter().any(|e| e.event_type == "adjudication"), "(b) and its ruling");
+        // The ruling path's view is the same rule: the appeal it finds is the one it ruled.
+        assert!(deny_refs_agree(&upper_ref, &upper_deny));
+        // (c), SQL half: a lower-case prefix ruled under the full hash is closed in SQL.
+        store.append("adjudication", json!({"about_deny_hash": eight_deny, "upheld": false}), "lct:test").unwrap();
+        assert!(!queued(&eight.hash), "(c) a ruled lower-case legacy prefix is closed");
+    }
+
+    /// The one deny-reference rule, evaluated by Rust and by SQLite over the same pairs. Every
+    /// reader of appeal identity goes through one of these two forms; if they ever drift, the
+    /// queue and the ruling path disagree again (NOVA, #610 review).
+    #[test]
+    fn deny_ref_rule_is_one_rule_in_rust_and_sql() {
+        let full = format!("abcdef0123{}", "4".repeat(54));
+        let refs: Vec<String> = vec![
+            full.clone(),
+            full.to_ascii_uppercase(),
+            full[..6].into(),
+            full[..7].into(),
+            full[..8].into(),
+            full[..8].to_ascii_uppercase(),
+            full[..12].into(),
+            full[..63].into(),
+            format!("{}5", &full[..63]),
+            format!("{}0", full),
+            "abcdeg01".into(),
+            "hash-2".into(),
+            "".into(),
+            "ABCDEF01".into(),
+            "abcdef01".into(),
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        let agree_sql = format!("SELECT {}", deny_refs_agree_sql("?1", "?2"));
+        let rulable_sql = format!("SELECT {}", deny_ref_rulable_sql("?1"));
+        for a in &refs {
+            let sql_rulable: bool = conn.query_row(&rulable_sql, params![a], |r| r.get(0)).unwrap();
+            assert_eq!(sql_rulable, deny_ref_rulable(a), "rulable({a:?})");
+            for b in &refs {
+                let sql: bool = conn.query_row(&agree_sql, params![a, b], |r| r.get(0)).unwrap();
+                assert_eq!(sql, deny_refs_agree(a, b), "agree({a:?}, {b:?})");
+                assert_eq!(deny_refs_agree(a, b), deny_refs_agree(b, a), "symmetric");
+            }
+        }
+        // The explicit limits, spelled out.
+        assert!(deny_refs_agree(&full[..8], &full) && !deny_refs_agree(&full[..7], &full));
+        assert!(deny_refs_agree(&full[..12].to_ascii_uppercase(), &full));
+        assert!(deny_refs_agree("hash-2", "hash-2"), "exact equality is the canonical path");
+        assert!(!deny_refs_agree("", ""));
+        assert!(!deny_ref_rulable(&full[..7]) && deny_ref_rulable(&full[..8]));
+    }
+
+    /// NOVA's #610 ordering ask, pinned at the storage layer: the windowless appeal reads
+    /// return rows oldest first, interleaved by position across both event types. The ruling
+    /// path no longer depends on it (it picks by `chain_position`), but the member-facing
+    /// readers (`tool_my_appeals`) still do.
+    #[test]
+    fn appeal_row_reads_are_chain_ordered() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
+        let deny = "ab12cd34ef56ab12";
+        for i in 0..3 {
+            store.append("appeal", json!({"deny_hash": deny, "plugin_id": "kimi-code", "n": i}), "lct:test").unwrap();
+            store.append("outcome", json!({"plugin_id": "kimi-code"}), "lct:test").unwrap();
+            store.append("adjudication", json!({"about_deny_hash": deny, "subject_plugin_id": "kimi-code", "n": i}), "lct:test").unwrap();
+        }
+        for rows in [
+            store.appeal_rows_for_pointer(deny).unwrap(),
+            store.appeal_rows_for_member("kimi-code", 100).unwrap(),
+        ] {
+            assert_eq!(rows.len(), 6);
+            let positions: Vec<u64> = rows.iter().map(|e| e.chain_position).collect();
+            let mut sorted = positions.clone();
+            sorted.sort_unstable();
+            assert_eq!(positions, sorted, "appeal reads must be ascending by chain position");
+            assert_eq!(rows[0].event_type, "appeal");
+            assert_eq!(rows[1].event_type, "adjudication");
+        }
     }
 
     /// A dashboard projection is allowed to be slow; it is not allowed to
@@ -3014,6 +4606,26 @@ mod tests {
         // Newest first — an operator opens the ledger to see what is waiting.
         assert_eq!(got[0].event_type, "policy_edit");
         assert_eq!(got[1].event_type, "gate_escalation_opened");
+    }
+
+    #[test]
+    fn ungovern_recovery_read_is_exact_and_newest_first() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
+        let signer = "lct:web4:hestia:sovereign:test";
+        let types = ["agent_ungovern_intent", "agent_ungovern"];
+        let intent = store
+            .append("agent_ungovern_intent", json!({"agent": "kimi-code"}), signer)
+            .unwrap();
+        store.append("agent_ungovern_intent", json!({"agent": "codex"}), signer).unwrap();
+        store.append("outcome", json!({"agent": "kimi-code"}), signer).unwrap();
+        let got = store.read_latest_by_types_for_agent(&types, "kimi-code").unwrap().unwrap();
+        assert_eq!(got.hash, intent.hash);
+        store.append("agent_ungovern", json!({"agent": "kimi-code"}), signer).unwrap();
+        let got = store.read_latest_by_types_for_agent(&types, "kimi-code").unwrap().unwrap();
+        assert_eq!(got.event_type, "agent_ungovern");
+        assert!(store.read_latest_by_types_for_agent(&[], "kimi-code").unwrap().is_none());
+        assert!(store.read_latest_by_types_for_agent(&types, "nobody").unwrap().is_none());
     }
 
     /// An empty type list asks for NOTHING. Widening it to the whole chain would hand a caller
@@ -3335,6 +4947,217 @@ mod tests {
         assert_eq!(store.chain_id(), Some(chain_id_for_genesis(&legacy[0])));
     }
 
+    // ---------------------------------------------- the operator path for the legacy activation
+
+    /// Every persisted fact of the chain database, as text: a refused act must leave this equal.
+    fn dump(path: &Path) -> String {
+        let conn = raw(path);
+        let mut out = String::new();
+        for sql in [
+            "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp \
+               FROM chain_entries ORDER BY chain_position",
+            "SELECT chain_position, row_hash, signature_version, chain_id, witness_lct, \
+                    witness_public_key, policy_generation, signature \
+               FROM chain_signatures ORDER BY chain_position",
+            "SELECT key, value FROM chain_meta ORDER BY key",
+            "SELECT event_key, chain_position, entry_hash FROM chain_event_keys ORDER BY event_key",
+            "SELECT chain_position, plugin_id FROM chain_subjects ORDER BY chain_position, plugin_id",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..cols {
+                    let v: rusqlite::types::Value = row.get(i).unwrap();
+                    out.push_str(&format!("{v:?}|"));
+                }
+                out.push('\n');
+            }
+            out.push_str("--\n");
+        }
+        out
+    }
+
+    fn legacy_store(dir: &TempDir, rows: u64) -> (PathBuf, SqliteChainStore, Vec<String>) {
+        let path = dir.path().join("w.db");
+        let store = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        let hashes = (0..rows)
+            .map(|i| store.append("evt", json!({"i": i}), "lct:old").unwrap().hash)
+            .collect();
+        (path, store, hashes)
+    }
+
+    fn activate(
+        store: &SqliteChainStore,
+        w: Arc<ChainWitnessSigner>,
+        chain_id: &str,
+        min_prefix_len: u64,
+    ) -> Result<(ChainEntry, LegacyActivationEvidence)> {
+        store.activate_signing_with_record(
+            w,
+            chain_id,
+            min_prefix_len,
+            "chain_signing_activated",
+            "lct:web4:hestia:sovereign:phase1-placeholder",
+            &|evidence| Ok(json!({"evidence": evidence})),
+        )
+    }
+
+    fn refusal(r: Result<(ChainEntry, LegacyActivationEvidence)>) -> LegacyActivationRefusal {
+        r.unwrap_err().downcast::<LegacyActivationRefusal>().expect("a typed refusal")
+    }
+
+    /// The activation row is the first signed row: it records where the unsigned prefix ended,
+    /// the boundary is its own position, and the prefix is untouched and still legacy_unsigned.
+    #[test]
+    fn the_activation_row_is_the_first_signed_row_and_records_the_prefix() {
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 3);
+        let w = witness(1);
+        w.set_policy_generation("policy:sha256:abc");
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        assert_eq!(store.install_witness_signer(w.clone()).unwrap(), WitnessInstall::LegacyDeferred);
+
+        let (row, evidence) = activate(&store, w.clone(), &chain_id, 3).unwrap();
+        assert_eq!(row.chain_position, 3);
+        assert_eq!(row.prev_hash, legacy[2]);
+        assert_eq!(row.signer_lct, w.witness_lct(), "the anchor alias is stored as the real LCT");
+        assert_eq!(
+            evidence,
+            LegacyActivationEvidence {
+                chain_id: chain_id.clone(),
+                prefix_len: 3,
+                last_unsigned_position: 2,
+                last_unsigned_hash: legacy[2].clone(),
+                signed_from_position: 3,
+                witness_lct: w.witness_lct().to_string(),
+                witness_public_key: w.public_key_hex().to_string(),
+                policy_generation: "policy:sha256:abc".into(),
+            }
+        );
+        assert_eq!(row.event_data["evidence"], serde_json::to_value(&evidence).unwrap());
+        assert_eq!(store.signed_from().unwrap(), Some(3));
+        let rec = store.signature_for(3).unwrap().unwrap();
+        assert_eq!((rec.row_hash.as_str(), rec.policy_generation.as_str()), (row.hash.as_str(), "policy:sha256:abc"));
+        assert!(store.signature_for(2).unwrap().is_none());
+        assert_eq!(store.len().unwrap(), 4, "the cached length counts the activation row");
+
+        // The handle signs from here on without any further act.
+        store.append("evt", json!({"i": 4}), "lct:new").unwrap();
+        let v = store.verify_chain().unwrap();
+        assert!(v.link_intact() && v.signatures_authentic(), "{v:?}");
+        assert_eq!((v.length, v.legacy_unsigned, v.signed_valid), (5, 3, 2));
+        assert_eq!((v.first_signed_position, v.recorded_signed_from), (Some(3), Some(3)));
+        let now: Vec<String> = store.read_from(0, 3).unwrap().into_iter().map(|e| e.hash).collect();
+        assert_eq!(now, legacy, "no historical row was rewritten");
+
+        // A restart finds an already-signed chain and keeps signing.
+        drop(store);
+        let again = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        assert_eq!(again.install_witness_signer(witness(1)).unwrap(), WitnessInstall::AlreadySigned);
+        again.append("evt", json!({"i": 5}), "lct:new").unwrap();
+        let v = again.verify_chain().unwrap();
+        assert!(v.link_intact() && v.signatures_authentic(), "{v:?}");
+        assert_eq!((v.length, v.legacy_unsigned, v.signed_valid), (6, 3, 3));
+    }
+
+    /// Refused on a signed chain, an empty chain, the wrong chain and a shorter chain than the
+    /// one decided on. Each refusal leaves every table as it was and installs no signer.
+    #[test]
+    fn a_refused_activation_changes_nothing() {
+        // Already signed, by a previous activation.
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 2);
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        activate(&store, witness(1), &chain_id, 2).unwrap();
+        let before = dump(&path);
+        assert_eq!(
+            refusal(activate(&store, witness(2), &chain_id, 0)),
+            LegacyActivationRefusal::AlreadySigned { signed_from: 2 }
+        );
+        assert_eq!(dump(&path), before);
+        assert_eq!(store.witness_signer().unwrap().witness_lct(), witness(1).witness_lct());
+
+        // Signed from genesis: never legacy.
+        let dir = TempDir::new().unwrap();
+        let (path, store, _w) = signed_store(&dir);
+        let e0 = store.append("evt", json!({"i": 0}), "lct:a").unwrap();
+        let before = dump(&path);
+        assert_eq!(
+            refusal(activate(&store, witness(1), &chain_id_for_genesis(&e0.hash), 0)),
+            LegacyActivationRefusal::AlreadySigned { signed_from: 0 }
+        );
+        assert_eq!(dump(&path), before);
+
+        // Empty.
+        let dir = TempDir::new().unwrap();
+        let (path, store, _) = legacy_store(&dir, 0);
+        let before = dump(&path);
+        assert_eq!(refusal(activate(&store, witness(1), "hestia-chain:any", 0)), LegacyActivationRefusal::EmptyChain);
+        assert_eq!(dump(&path), before);
+        assert!(store.witness_signer().is_none());
+        assert_eq!(store.len().unwrap(), 0);
+
+        // Another chain, then a chain shorter than the one decided on.
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 2);
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        let before = dump(&path);
+        assert!(matches!(
+            refusal(activate(&store, witness(1), "hestia-chain:other", 2)),
+            LegacyActivationRefusal::ChainIdMismatch { .. }
+        ));
+        assert_eq!(
+            refusal(activate(&store, witness(1), &chain_id, 3)),
+            LegacyActivationRefusal::PrefixShorter { min_prefix_len: 3, found: 2 }
+        );
+        assert_eq!(dump(&path), before);
+        assert!(store.witness_signer().is_none());
+        assert_eq!((store.len().unwrap(), store.signed_from().unwrap()), (2, None));
+        // Still a legacy chain: an unsigned append works and nothing was activated.
+        store.append("evt", json!({"i": 2}), "lct:old").unwrap();
+        assert_eq!(store.verify_chain().unwrap().legacy_unsigned, 3);
+    }
+
+    /// A failure after the checks (the record cannot be built, or the signature insert aborts)
+    /// rolls the whole act back: no row, no boundary, no alias record, no signer.
+    #[test]
+    fn a_failed_activation_rolls_back_and_installs_no_signer() {
+        let dir = TempDir::new().unwrap();
+        let (path, store, legacy) = legacy_store(&dir, 2);
+        let chain_id = chain_id_for_genesis(&legacy[0]);
+        let before = dump(&path);
+        let err = store
+            .activate_signing_with_record(witness(1), &chain_id, 2, "chain_signing_activated", "lct:a",
+                &|_| anyhow::bail!("no record"))
+            .unwrap_err();
+        assert!(err.to_string().contains("no record"), "{err:#}");
+        assert_eq!(dump(&path), before);
+
+        tamper(&path, "CREATE TRIGGER no_sig BEFORE INSERT ON chain_signatures \
+                       BEGIN SELECT RAISE(ABORT, 'signature refused'); END;");
+        assert!(activate(&store, witness(1), &chain_id, 2).is_err());
+        tamper(&path, "DROP TRIGGER no_sig");
+        assert_eq!(dump(&path), before);
+        assert!(store.witness_signer().is_none());
+        assert_eq!((store.len().unwrap(), store.signed_from().unwrap()), (2, None));
+    }
+
+    /// The exported segment across the boundary verifies offline with the same shape.
+    #[test]
+    fn a_segment_across_the_activation_boundary_reports_prefix_and_suffix() {
+        let dir = TempDir::new().unwrap();
+        let (_path, store, legacy) = legacy_store(&dir, 2);
+        let w = witness(1);
+        let (row, _) = activate(&store, w.clone(), &chain_id_for_genesis(&legacy[0]), 2).unwrap();
+        store.append("evt", json!({"i": 3}), "lct:new").unwrap();
+        let segment = store.export_segment(0, 3, w.witness_lct()).unwrap();
+        assert_eq!(segment.signed_from_position, Some(row.chain_position));
+        let report = verify_chain_segment(&segment);
+        assert_eq!((report.checked_entries, report.legacy_unsigned, report.signed_valid), (4, 2, 2));
+        assert!(report.tampered.is_empty() && report.link_intact, "{report:?}");
+    }
+
     /// The activation cannot happen by race either (#1322 review): a witness installed while the
     /// chain was empty must not start signing after another handle wrote unsigned rows, since
     /// that would record a boundary after an unsigned prefix. Checked inside the append tx.
@@ -3605,6 +5428,54 @@ mod tests {
         assert_eq!(again.hash, first.hash);
     }
 
+    /// Every key of an aliased append names the one row; a replay of the first key appends
+    /// nothing; an alias bound elsewhere refuses the append whole.
+    #[test]
+    fn an_aliased_append_binds_every_key_to_one_row_or_none() {
+        let dir = TempDir::new().unwrap();
+        let s = SqliteChainStore::open(dir.path().join("w.db"), TEST_KEY).unwrap();
+        let (row, inserted) = s
+            .append_once_aliased("seq|0", &["key|a", "about|0"], "evt", json!({"n": 0}), "lct:a")
+            .unwrap();
+        assert!(inserted);
+        for k in ["seq|0", "key|a", "about|0"] {
+            assert_eq!(s.event_by_key(k).unwrap().unwrap().hash, row.hash, "{k}");
+        }
+        let (again, inserted) = s
+            .append_once_aliased("seq|0", &["key|a", "about|0"], "evt", json!({"n": 0}), "lct:a")
+            .unwrap();
+        assert!(!inserted);
+        assert_eq!(again.hash, row.hash);
+        // A replay whose aliases do not all name the row is refused, and binds nothing:
+        // an alias of another row, and a fresh alias that would be bound late.
+        s.append_once_aliased("seq|9", &["key|z"], "evt", json!({"n": 9}), "lct:a").unwrap();
+        for aliases in [["key|a", "key|z"], ["key|a", "about|7"]] {
+            let err = s.append_once_aliased("seq|0", &aliases, "evt", json!({"n": 0}), "lct:a");
+            assert!(err.is_err(), "replay with {aliases:?}");
+        }
+        assert!(s.event_by_key("about|7").unwrap().is_none(), "no alias bound by a replay");
+        assert_eq!(s.len().unwrap(), 2);
+        // One alias is taken, whichever it is: a new row under fresh other keys must not
+        // land, and the fresh alias beside the taken one must not be left bound.
+        for aliases in [["key|a", "about|1"], ["key|b", "about|0"]] {
+            let err = s.append_once_aliased("seq|1", &aliases, "evt", json!({"n": 1}), "lct:a");
+            assert!(err.is_err(), "{aliases:?}");
+            assert_eq!(s.len().unwrap(), 2);
+            for k in ["seq|1", "key|b", "about|1"] {
+                assert!(s.event_by_key(k).unwrap().is_none(), "no half-bound row: {k}");
+            }
+        }
+        // A key cannot repeat within one row, and an empty alias is refused.
+        assert!(s.append_once_aliased("k", &["k"], "evt", json!({}), "lct:a").is_err());
+        assert!(s.append_once_aliased("k", &["x", "x"], "evt", json!({}), "lct:a").is_err());
+        assert!(s.append_once_aliased("k", &["x", " "], "evt", json!({}), "lct:a").is_err());
+        assert_eq!(s.len().unwrap(), 2);
+        // No aliases is a plain append_once.
+        let (plain, inserted) = s.append_once_aliased("k", &[], "evt", json!({}), "lct:a").unwrap();
+        assert!(inserted);
+        assert_eq!(s.event_by_key("k").unwrap().unwrap().hash, plain.hash);
+    }
+
     /// #339 test 10: a pinned signature from a fixed key over the wire golden fields. Ed25519 is
     /// deterministic, so this pins the "sign the preimage directly" choice end to end.
     #[test]
@@ -3630,5 +5501,211 @@ mod tests {
             "dbfb719edc9ccc95830dd8cf0e37bff4bb05f700f099e73acb942ec6f176bbab\
              6eb7b9e9bb0b72c66fe933ccaa40b65df3e9ef1c9cf9992478a2f083d03d4a0c"
         );
+    }
+
+    fn smoke_segment(dir: &TempDir) -> ChainSegment {
+        let (_path, store, witness) = signed_store(dir);
+        witness.set_policy_generation("policy:sha256:segment-fixture");
+        store.append("scope_granted", json!({"request_id": "scope-smoke", "path": "/fixture"}), witness.witness_lct()).unwrap();
+        store.append("policy_allow", json!({"tool_name": "Read", "target": "/fixture"}), witness.witness_lct()).unwrap();
+        store.append("policy_decision", json!({"decision": "deny", "rule_id": "mrh.path", "target": "/outside"}), witness.witness_lct()).unwrap();
+        store.append("outcome", json!({"success": false, "target": "/outside"}), witness.witness_lct()).unwrap();
+        store.export_segment(0, 3, "lct:web4:mb32:bsociety").unwrap()
+    }
+
+    fn anchor_for(segment: &ChainSegment) -> ChainSegmentTrustAnchor {
+        ChainSegmentTrustAnchor {
+            chain_id: Some(segment.chain_id.clone()),
+            previous_hash: segment.previous_hash.clone(),
+            end_hash: segment.entries.last().map(|e| e.hash.clone()),
+            trusted_witness_keys: segment
+                .signatures
+                .iter()
+                .map(|s| s.witness_public_key.clone())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_signed_segment_round_trips_and_verifies_offline() {
+        let dir = TempDir::new().unwrap();
+        let segment = smoke_segment(&dir);
+        let encoded = serde_json::to_string_pretty(&segment).unwrap();
+        let decoded: ChainSegment = serde_json::from_str(&encoded).unwrap();
+        let report = verify_chain_segment_with_anchor(&decoded, &anchor_for(&decoded));
+        assert!(report.is_valid(), "{report:?}");
+        assert_eq!((report.checked_entries, report.signed_valid, report.legacy_unsigned), (4, 4, 0));
+        assert!(report.link_intact);
+        assert_eq!(report.witnesses.values().map(|w| w.rows).sum::<u64>(), 4);
+        assert!(report.limitations.iter().any(|s| s.contains("non-bypass")));
+    }
+
+    #[test]
+    fn altered_segment_content_fails_and_names_the_entry() {
+        let dir = TempDir::new().unwrap();
+        let mut segment = smoke_segment(&dir);
+        segment.entries[1].event_data["target"] = json!("/altered");
+        segment.entries[1].event_data_json = serde_json::to_string(&segment.entries[1].event_data).unwrap();
+        let report = verify_chain_segment(&segment);
+        assert_eq!(report.status, ChainSegmentStatus::Tampered, "{report:?}");
+        assert!(report.tampered.iter().any(|s| s.contains("position 1: hash mismatch")), "{report:?}");
+    }
+
+    #[test]
+    fn swapped_segment_entries_fail_ordering() {
+        let dir = TempDir::new().unwrap();
+        let mut segment = smoke_segment(&dir);
+        segment.entries.swap(1, 2);
+        let report = verify_chain_segment(&segment);
+        assert_eq!(report.status, ChainSegmentStatus::Tampered, "{report:?}");
+        assert!(report.tampered.iter().any(|s| s.contains("ordering mismatch")), "{report:?}");
+    }
+
+    #[test]
+    fn an_absent_signing_key_is_unverifiable_not_valid_or_tampered() {
+        let dir = TempDir::new().unwrap();
+        let mut segment = smoke_segment(&dir);
+        segment.signatures[0].witness_public_key.clear();
+        let report = verify_chain_segment(&segment);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert!(report.tampered.is_empty(), "{report:?}");
+        assert!(report.unverifiable.iter().any(|s| s.contains("position 0: signing key is absent")));
+    }
+
+    #[test]
+    fn a_missing_signature_or_anchor_is_unverifiable() {
+        let dir = TempDir::new().unwrap();
+        let (_path, store, witness) = signed_store(&dir);
+        store.append("evt", json!({"i": 0}), witness.witness_lct()).unwrap();
+        store.append("evt", json!({"i": 1}), witness.witness_lct()).unwrap();
+        let mut missing = store.export_segment(0, 1, "lct:web4:mb32:bsociety").unwrap();
+        missing.signatures.remove(0);
+        let report = verify_chain_segment(&missing);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert!(report.unverifiable.iter().any(|s| s.contains("signature is absent")));
+
+        let mut no_anchor = store.export_segment(1, 1, "lct:web4:mb32:bsociety").unwrap();
+        no_anchor.previous_hash = None;
+        let report = verify_chain_segment(&no_anchor);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert!(report.tampered.is_empty(), "{report:?}");
+        assert!(report.unverifiable.iter().any(|s| s.contains("anchor hash is absent")));
+    }
+
+    #[test]
+    fn a_non_genesis_segment_verifies_its_supplied_anchor() {
+        let dir = TempDir::new().unwrap();
+        let (_path, store, witness) = signed_store(&dir);
+        for i in 0..3 {
+            store.append("evt", json!({"i": i}), witness.witness_lct()).unwrap();
+        }
+        let segment = store.export_segment(1, 2, "lct:web4:mb32:bsociety").unwrap();
+        let report = verify_chain_segment_with_anchor(&segment, &anchor_for(&segment));
+        assert!(report.is_valid(), "{report:?}");
+        assert!(report.limitations.iter().any(|s| s.contains("non-genesis")));
+    }
+
+    #[test]
+    fn unanchored_self_consistency_is_not_authenticated_provenance() {
+        let dir = TempDir::new().unwrap();
+        let segment = smoke_segment(&dir);
+        let report = verify_chain_segment(&segment);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert_eq!(report.provenance, ChainSegmentProvenance::Unanchored);
+        assert!(!report.complete && !report.is_valid());
+        assert!(report.limitations.iter().any(|s| s.contains("unanchored cryptographic self-consistency")));
+        let anchored = verify_chain_segment_with_anchor(&segment, &anchor_for(&segment));
+        assert!(anchored.is_valid(), "{anchored:?}");
+        assert!(anchored.complete);
+    }
+
+    #[test]
+    fn a_substituted_key_and_resigned_chain_is_not_the_original_witness() {
+        let dir = TempDir::new().unwrap();
+        let mut segment = smoke_segment(&dir);
+        let original = anchor_for(&segment);
+        let kp = KeyPair::generate();
+        let public_key = hex::encode(kp.verifying_key().to_bytes());
+        let witness_lct = web4_core::derive_lct_id(&kp.verifying_key());
+        for rec in &mut segment.signatures {
+            rec.witness_lct = witness_lct.clone();
+            rec.witness_public_key = public_key.clone();
+            let entry = &segment.entries[rec.chain_position as usize];
+            let pre = signature_preimage(
+                &segment.chain_id,
+                rec.chain_position,
+                &entry.hash,
+                &entry.signer_lct,
+                &rec.witness_lct,
+                &rec.witness_public_key,
+                &rec.policy_generation,
+            );
+            rec.signature = kp.sign(&pre).to_hex();
+        }
+        let report = verify_chain_segment_with_anchor(&segment, &original);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert!(!report.complete && !report.is_valid());
+        assert!(report.unverifiable.iter().any(|s| s.contains("not externally trusted")));
+        let substituted = verify_chain_segment_with_anchor(&segment, &anchor_for(&segment));
+        assert!(substituted.is_valid(), "{substituted:?}");
+    }
+
+    #[test]
+    fn non_genesis_omissions_and_anchor_mismatches_never_read_as_complete() {
+        let dir = TempDir::new().unwrap();
+        let (_path, store, witness) = signed_store(&dir);
+        for i in 0..3 {
+            store.append("evt", json!({"i": i}), witness.witness_lct()).unwrap();
+        }
+        let segment = store.export_segment(1, 2, "lct:web4:mb32:bsociety").unwrap();
+        let mut missing = anchor_for(&segment);
+        missing.previous_hash = None;
+        let report = verify_chain_segment_with_anchor(&segment, &missing);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert!(!report.complete && !report.is_valid());
+
+        let mut wrong_chain = anchor_for(&segment);
+        wrong_chain.chain_id = Some("0".repeat(64));
+        let report = verify_chain_segment_with_anchor(&segment, &wrong_chain);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert!(!report.complete && !report.is_valid());
+
+        let anchor = anchor_for(&segment);
+        let mut truncated = segment.clone();
+        truncated.entries.pop();
+        let report = verify_chain_segment_with_anchor(&truncated, &anchor);
+        assert_eq!(report.status, ChainSegmentStatus::Tampered, "{report:?}");
+        assert!(!report.complete && !report.is_valid());
+
+        let mut headless = segment.clone();
+        headless.entries.remove(0);
+        let report = verify_chain_segment_with_anchor(&headless, &anchor);
+        assert_eq!(report.status, ChainSegmentStatus::Tampered, "{report:?}");
+        assert!(!report.complete && !report.is_valid());
+    }
+
+    #[test]
+    fn pretty_event_data_cannot_substitute_for_different_raw_bytes() {
+        let dir = TempDir::new().unwrap();
+        let mut segment = smoke_segment(&dir);
+        segment.entries[0].event_data["target"] = json!("/pretty-only-change");
+        let report = verify_chain_segment_with_anchor(&segment, &anchor_for(&segment));
+        assert_eq!(report.status, ChainSegmentStatus::Tampered, "{report:?}");
+        assert!(report.tampered.iter().any(|s| s.contains("describe different content")));
+        assert!(!report.complete && !report.is_valid());
+    }
+
+    #[test]
+    fn a_wholly_unsigned_segment_is_unverifiable() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("legacy.db");
+        let store = SqliteChainStore::open(&path, TEST_KEY).unwrap();
+        store.append("evt", json!({"legacy": true}), "lct:a").unwrap();
+        let segment = store.export_segment(0, 0, "lct:web4:mb32:bsociety").unwrap();
+        let report = verify_chain_segment(&segment);
+        assert_eq!(report.status, ChainSegmentStatus::Unverifiable, "{report:?}");
+        assert_eq!(report.legacy_unsigned, 1);
+        assert!(report.link_intact);
+        assert!(report.unverifiable.iter().any(|s| s.contains("no valid signature evidence")));
     }
 }
