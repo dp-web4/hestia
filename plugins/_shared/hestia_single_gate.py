@@ -1095,8 +1095,7 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
                      role=_role(inv), gate_path=prof.gate_path or "",
                      client_name=_client_name(prof), host_session_id=ev.session_id,
                      deadline=inv.phase_deadline,
-                     target_path=(closure.resolve_location(cv.resource, ev.cwd)
-                                  if cv.resource else None),
+                     target_path=cv.landing,
                      target_as_named=cv.resource)
         except Exception:  # noqa: BLE001
             pass

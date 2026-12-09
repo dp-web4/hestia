@@ -804,6 +804,28 @@ def test_cross_seat_gate_read_is_explicitly_allowed_and_targeted_487():
     _each_seat(arm)
 
 
+def test_shell_gate_read_witness_tracks_cd_487():
+    def arm(seat, fx):
+        stub = Stub()
+        try:
+            home = fx.home(seat, stub.url)
+            target = gate_file(fx, seat)
+            plugins = os.path.join(fx.repo, "plugins")
+            relative = os.path.relpath(target, plugins)
+            event = native(seat, "Bash", {"command": f"cd {plugins} && cat {relative}"}, cwd=fx.repo)
+            v, text, _ = run(seat, home, event)
+            check(f"{seat}-cd-read-allowed", v == "allow", text)
+            witnesses = [a for a in stub.args("hestia_request_witness")
+                         if a.get("event_type") == "gate_self_read"]
+            check(f"{seat}-cd-read-witness-names-effective-target",
+                  witnesses and all(a["event_data"].get("target_path") == os.path.realpath(target)
+                                    and a["event_data"].get("target_as_named") == relative
+                                    for a in witnesses), witnesses)
+        finally:
+            stub.close()
+    _each_seat(arm)
+
+
 def test_daemon_down():
     def arm(seat, fx):
         home = fx.home(seat, DEAD)
@@ -943,6 +965,7 @@ ALL = [
     test_ordinary_write_is_asked_allowed_and_recorded,
     test_gate_file_read_allowed_and_witnessed,
     test_cross_seat_gate_read_is_explicitly_allowed_and_targeted_487,
+    test_shell_gate_read_witness_tracks_cd_487,
     test_daemon_down,
     test_missing_and_poisoned_engine_block,
     test_decision_time_internal_error_denies_in_every_rollout,
