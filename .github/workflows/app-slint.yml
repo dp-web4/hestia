@@ -223,7 +223,12 @@ jobs:
       # waiting for the operator.
       - name: Seed one pending scope request
         working-directory: hestia
-        run: python3 app-slint/ci/seed_scope_request.py --endpoint http://127.0.0.1:7796/mcp --path /tmp/app-slint-live/ask.txt
+        run: |
+          set -euo pipefail
+          # The daemon only opens a request for a path that exists.
+          mkdir -p /tmp/app-slint-live
+          echo "a file a member asks to read" > /tmp/app-slint-live/ask.txt
+          python3 app-slint/ci/seed_scope_request.py --endpoint http://127.0.0.1:7796/mcp --path /tmp/app-slint-live/ask.txt
 
       # Everything but the pixels: the app's own sign-in, every described screen, and actions
       # taken from the descriptions (add and delete a vault entry, change and revert a policy
@@ -315,7 +320,7 @@ jobs:
         if: always()
         with:
           name: hestia-app-slint-screenshots
-          path: ${{ env.SHOTS }}
+          path: ${{ runner.temp }}/shots
           if-no-files-found: warn
 
       - name: Daemon log (on failure)

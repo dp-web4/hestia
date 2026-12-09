@@ -53,9 +53,13 @@ def main(argv=None) -> int:
     asked = c.tool("hestia_request_scope", {
         "session_id": sid, "plugin_id": a.member, "path": a.path,
         "reason": "Live test of the app: I need to read this one file to finish the task I was given."})
-    # The daemon's answer is printed, not judged: whether a request is now waiting is checked
-    # where it matters, on the ledger screen, by the live test.
     print(f"asked for {a.path} as {a.member}: {str(asked)[:600]}")
+    # Whether the request is really waiting is checked where it matters, on the ledger
+    # screen, by the live test. Here only the daemon's plain "no" stops the job early, with
+    # its own words on screen.
+    if asked.get("status") == "not_filed" or asked.get("isError") or "error" in asked:
+        print("the daemon did not open a scope request", file=sys.stderr)
+        return 1
     return 0
 
 

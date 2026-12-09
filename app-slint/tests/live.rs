@@ -234,7 +234,8 @@ async fn sign_in_draw_every_screen_and_act_through_the_descriptions() {
         .expect("revoking the grant");
     until("the revoked grant disappears", || async {
         let grants = screen(&state, "govern.grants", &[]).await;
-        (!rows(&grants).any(|l| is_grant(l))).then_some(())
+        let gone = !rows(&grants).any(|l| is_grant(l));
+        gone.then_some(())
     })
     .await;
 
