@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 734d150687bc7a01e0e0f38731828cd312047064a7485d4bce752f9e49ae77e1  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 83e357fc1e7bb5fb92368cb0e04edca1889a9ac292bd24e921dcae77d754f698  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -1197,7 +1197,9 @@ def _egress_inert_later(line: str) -> bool:
         return bool(positional) and (bool(seen & _GH_LATER_BODY)
                                     or "--delete-last" in seen and "--yes" in seen)
     if key[1] == "review":
-        return bool(positional) and bool(seen & _GH_LATER_REVIEW_ACTIONS)
+        return bool(positional) and bool(seen & _GH_LATER_REVIEW_ACTIONS) and (
+            not seen & {"-c", "--comment", "-r", "--request-changes"}
+            or bool(seen & _GH_LATER_BODY))
     return bool(positional) and bool(seen - _GH_LATER_REPO)
 
 

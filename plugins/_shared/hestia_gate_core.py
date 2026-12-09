@@ -1196,7 +1196,9 @@ def _egress_inert_later(line: str) -> bool:
         return bool(positional) and (bool(seen & _GH_LATER_BODY)
                                     or "--delete-last" in seen and "--yes" in seen)
     if key[1] == "review":
-        return bool(positional) and bool(seen & _GH_LATER_REVIEW_ACTIONS)
+        return bool(positional) and bool(seen & _GH_LATER_REVIEW_ACTIONS) and (
+            not seen & {"-c", "--comment", "-r", "--request-changes"}
+            or bool(seen & _GH_LATER_BODY))
     return bool(positional) and bool(seen - _GH_LATER_REPO)
 
 
