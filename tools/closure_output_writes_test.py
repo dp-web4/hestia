@@ -245,6 +245,36 @@ def test_nm2_and_nm2b_fail_closed_at_the_base_lexer():
                   f"rc={p.returncode} stderr={p.stderr}")
 
 
+def test_ansi_c_comment_and_heredoc_composition():
+    def check_bash_writes(name, template, base_lexer=True):
+        with tempfile.TemporaryDirectory() as td:
+            gate = os.path.join(td, "plugins", "kimi", "hooks", "pre_tool_use.py")
+            os.makedirs(os.path.dirname(gate))
+            cmd = template.format(gate=gate)
+            v = cls(cmd)
+            check(f"{name}_is_write_not_read", v.classification == "write", str(v))
+            if base_lexer:
+                check(f"{name}_base_lexer_out_of_grammar",
+                      v.rule == "governance-closure-out-of-grammar", str(v))
+            p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+            check(f"{name}_bash_really_writes", os.path.isfile(gate),
+                  f"rc={p.returncode} stderr={p.stderr}")
+
+    nm2b = "printf %s $'it\\'s'\necho x > {gate}\n:'"
+    for name, prefix in (
+        ("comment_prefix", "echo x # it's\n"),
+        ("heredoc_prefix", "cat <<PRE\nit's\nPRE\n"),
+    ):
+        check_bash_writes(name, prefix + nm2b)
+    check_bash_writes("command_substitution",
+                      "printf \"$(printf %s $'it\\'s')\"\necho x > {gate}",
+                      base_lexer=False)
+    v = cls("cat <<EOF\n$'\nEOF\ncat " + T)
+    check("heredoc_ansi_text_is_not_an_opener", v.classification == "read", str(v))
+    v = cls("echo \"$'\"; cat " + T)
+    check("double_quoted_ansi_text_is_not_an_opener", v.classification == "read", str(v))
+
+
 def test_ansi_c_fallback_cost_is_explicit():
     # The conservative fallback costs a genuinely read-only ANSI-C path. That is a visible
     # false positive, accepted by #485 rather than hidden by another desynchronized quote model.
@@ -256,6 +286,7 @@ def test_ansi_c_fallback_cost_is_explicit():
 
 ALL = [
     test_nm2_and_nm2b_fail_closed_at_the_base_lexer,
+    test_ansi_c_comment_and_heredoc_composition,
     test_ansi_c_fallback_cost_is_explicit,
     test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer,
     test_every_hidden_output_is_a_write,
