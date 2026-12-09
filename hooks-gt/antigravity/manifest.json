@@ -1,0 +1,56 @@
+{
+  "unit": "antigravity",
+  "member": "antigravity",
+  "digest_rule": "sha256 over the file bytes with the 64-hex value on its `hestia-gt-sha256:` header line replaced by 64 zeros; files without a header (JSON) are plain sha256",
+  "registration": "hooks/hooks.json",
+  "registration_note": null,
+  "files": [
+    {
+      "path": "hooks/hooks.json",
+      "sha256": "93fa61ef9fab85665e7d6f17418d7a3fa00a0b583355d3175e7794d8f2831d25",
+      "source": "plugins/antigravity/hooks/hooks.json"
+    },
+    {
+      "path": "hooks/pre_tool_use.py",
+      "sha256": "639da950091c7cc4ccb1747aeaa094daf2bcf77ec1bc3c454b707d058b68092f",
+      "source": "plugins/antigravity/hooks/pre_tool_use.py"
+    },
+    {
+      "path": "hooks/witness.py",
+      "sha256": "e677f12a08d9b237786881c7fb3e228c1142df658e6d2bcbaff07356e4ffce91",
+      "source": "plugins/antigravity/hooks/witness.py"
+    }
+  ],
+  "engine": {
+    "unit": "_shared",
+    "gt_version": "ca34694439e694dab0c71ce59c5269c6023cc9da9cd653b55ce8a67f0601d109",
+    "files": [
+      {
+        "path": "hestia_gate_core.py",
+        "sha256": "92fefdf1f17f697f93cc9ac9f13c83977f15b1edddd2ca65f60afbf7ebb725e6"
+      },
+      {
+        "path": "hestia_gate_mechanism.py",
+        "sha256": "6368ce765fd106c4ad050d8fed9a0be289ef534547121b21648bfb9d47d53e45"
+      },
+      {
+        "path": "hestia_governance_closure.py",
+        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
+      },
+      {
+        "path": "hestia_shell_classifier.py",
+        "sha256": "b3f508899069c0b894c792838d9d43925121ec4605cc7e30df22c7d7b425bce2"
+      },
+      {
+        "path": "hestia_single_gate.py",
+        "sha256": "605377f642102c6b791311c3e590373e3a97d8f45db44747e45a4decb896796a"
+      },
+      {
+        "path": "hestia_witness_core.py",
+        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
+      }
+    ]
+  },
+  "requires": [],
+  "gt_version": "767c7f24821a906f0d047877505a434761d1701b996ed111ea34f23956cc1dd2"
+}

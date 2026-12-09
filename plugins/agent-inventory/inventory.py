@@ -254,6 +254,12 @@ ALIASES = {
     "kiro_cli":      (["kiro"],              [".kiro"],                None),
     "mistral_vibe":  (["vibe"],              [".mistral"],             None),
     "factory_ai_droid": (["droid"],          [".factory"],             None),
+    # Antigravity, Gemini CLI's successor (#1746), installs as `agy` and keeps its hooks INSIDE
+    # the `~/.gemini` tree, beside Gemini CLI's own `settings.json`. Its config dir is therefore
+    # the subdirectory, and the file it reads is named per directory (DIR_CONFIG_FILES), so the
+    # two harnesses are told apart by FILE: a gemini gate is never credited to antigravity, and a
+    # governed gemini cannot hide an ungoverned antigravity beside it.
+    "antigravity":   (["agy", "antigravity"], [".gemini/config"],      "antigravity"),
     # A being's executable is a daemon built from source, and its governance id is PER SEAT
     # (`<machine>-being`), so the third column is None and the id comes from its launcher --
     # see BEING_LAUNCHERS. No config dir: a being has no hook config to write.
@@ -567,6 +573,17 @@ def expand_being_record(rec: dict) -> list[dict]:
 CONFIG_FILES = ("settings.json", "config.toml", "config.yaml", "config.json",
                 "settings.local.json", "config.yml")
 
+# A config dir whose harness reads ONE file of its own instead of CONFIG_FILES. Keyed by the
+# dir, not the agent, because the dir is what decides which file is read: antigravity's global
+# hooks are `~/.gemini/config/hooks.json` (#1746), and reading CONFIG_FILES there would miss them.
+DIR_CONFIG_FILES = {".gemini/config": ("hooks.json",)}
+# A harness's PROJECT config that does not live under its home config dir's name: antigravity
+# reads `<workspace>/.agents/hooks.json`, not `<workspace>/.gemini/config/...`.
+DIR_PROJECT_CONFIGS = {".gemini/config": (".agents/hooks.json",)}
+# A config whose TOP LEVEL is keyed by hook group (`{"<group>": {"PreToolUse": [...]}}`, the
+# antigravity shape) rather than by a `hooks` key. Every group is walked, whatever it is named.
+GROUPED_HOOK_FILES = ("hooks.json",)
+
 
 def names_for(atlas_id: str) -> tuple[list[str], list[str], str]:
     exes, dirs, plugin = ALIASES.get(atlas_id, (None, None, None))
@@ -725,6 +742,13 @@ def hook_targets(command: str, project_dir: Path | None) -> list[str]:
     for tok in toks:
         if tok in SHELL_BREAK or ENV_ASSIGN.match(tok):
             continue
+        # A separator written flush against a word is not part of it (#1815): shlex.split
+        # keeps `witness.py;` whole, so antigravity's witness line (`.../witness.py; printf
+        # '%s' '{}'`) was stat'ed as `witness.py;`, which never exists, and the member read
+        # MISWIRED with the file installed. Same set the registrar strips (#1816).
+        tok = tok.rstrip(";&|")
+        if not tok:
+            continue
         if tok in INTERPRETERS or tok.startswith("-"):
             continue
         tok = expand(tok, project_dir)
@@ -759,7 +783,7 @@ def hook_targets(command: str, project_dir: Path | None) -> list[str]:
 # workspace; the list of files actually read is reported, so "we found no gates" is
 # distinguishable from "we did not look".
 PROJECT_CONFIG_GLOBS = (".claude/settings.json", ".claude/settings.local.json",
-                        ".codex/config.toml", ".gemini/settings.json")
+                        ".codex/config.toml", ".gemini/settings.json", ".agents/hooks.json")
 
 # A REPO IS NOT ALWAYS A DIRECT CHILD OF THE WORKSPACE (thor, 2026-07-26). The scan was
 # `WORKSPACE.glob("*/" + rel)` — depth 1 exactly. On Thor that missed three real project
@@ -989,14 +1013,15 @@ def config_scopes(dirnames: list[str]) -> list[tuple[Path, Path | None, str]]:
     for d in dirnames:
         home_dir = HOME / d
         if home_dir.is_dir():
-            for fname in CONFIG_FILES:
+            for fname in DIR_CONFIG_FILES.get(d, CONFIG_FILES):
                 cfg = home_dir / fname
                 if cfg.is_file():
                     found.append((cfg, None, "user"))
     if WORKSPACE.is_dir():
         scanned = scan_projects()
         for rel in PROJECT_CONFIG_GLOBS:
-            if not any(rel.startswith(d + "/") for d in dirnames):
+            if not any(rel.startswith(d + "/") or rel in DIR_PROJECT_CONFIGS.get(d, ())
+                       for d in dirnames):
                 continue
             for cfg in scanned[rel]:
                 # $CLAUDE_PROJECT_DIR is the repo root, i.e. .claude's parent.
@@ -1737,8 +1762,11 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
             rec["unknown"].append(f"config not parsed ({cfg}): {why}")
             continue
         rec["configs_read"].append({"path": str(cfg), "scope": scope})
-        cfg_enabled = global_enable(data)
-        for hook in walk_hooks(data.get("hooks"), enabled=cfg_enabled):
+        # A grouped file has no `hooks` key and no harness-level kill switch: its top level IS
+        # the groups, each with its own `enabled`, which walk_hooks already honours.
+        grouped = cfg.name in GROUPED_HOOK_FILES
+        cfg_enabled = True if grouped else global_enable(data)
+        for hook in walk_hooks(data if grouped else data.get("hooks"), enabled=cfg_enabled):
             targets = hook_targets(hook["command"], project_dir)
             is_hestia = owned_by_hestia(hook["command"], targets)
             prov = match_provider(hook["command"], targets, is_hestia)

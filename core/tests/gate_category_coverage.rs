@@ -191,7 +191,7 @@ const CATEGORY_COVERAGE: &[(&str, Coverage, &[&str])] = &[
              witnessed and kept in the outbox; the unanswered budget is recorded, not \
              enforced. Moves to Ruled, with a preset rule, in the delivery slice",
         ),
-        &["policy/extract.rs::classify", "server/handler.rs::tool_channel_send"],
+        &["policy/extract.rs::classify", "server/handler.rs::tool_channel_send_with_clock"],
     ),
     (
         "witness_append",
@@ -204,6 +204,12 @@ const CATEGORY_COVERAGE: &[(&str, Coverage, &[&str])] = &[
         &[
             "policy/extract.rs::classify",
             "server/handler.rs::tool_request_witness",
+            // history_witness v1 (entity accounts S2a): the same act, a structured append.
+            // Same coverage, same pending law change.
+            "server/handler.rs::tool_witness_history_append",
+            // action_receipt v1 (entity accounts S2a, receipts): a structured append again.
+            // Same coverage, same pending law change.
+            "server/handler.rs::tool_receipt_append",
         ],
     ),
 ];

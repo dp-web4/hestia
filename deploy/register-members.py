@@ -18,6 +18,18 @@ REGISTRATION LINES. A line hestia installed is rewritten to the rendered templat
 a line it did not install is never touched; per-seat customisation goes through the vault's seat
 projection, never through a hand edit to a hook line.
 
+HESTIA_HOOKS_ROOT (#1763, slice 3): GATE ENTRY FILES OUT OF THE MEMBER'S REACH. A member's declared
+`install.dest` is in its own home, where the account that runs the agent can replace the file. When
+the deploying environment sets HESTIA_HOOKS_ROOT (in the system layout, /opt/hestia/hooks, owned by
+root), every templated hook renders under `<root>/<member>/` instead. A line already registered at
+the declared dest is STILL HESTIA'S and is rewritten to the new target, so a move never leaves two
+gates registered. Unset, nothing changes. This script does not put the files there (the root-run
+install does), and it never registers a target that is not on disk: a line at the declared dest
+STAYS, working, until the file under the root exists. It refuses a root that the account owning
+the harness config can modify, and it never creates a directory under the root. It does NOT stop
+the account editing its own registration FILE and removing the hook: that needs a settings path
+the harness reads and the account cannot write, so this alone does not make a gate unremovable.
+
 For each `plugins/<member>/expects.json` that declares `install.registration` and ships a
 `hooks/hooks.json` template:
 
@@ -83,6 +95,17 @@ The renderer is shared: `deploy/from-main/gate-preflight.py` loads this file and
 candidate gate under `reconciled_commands()` — the registration this install WILL write — not the
 one currently on disk (which the install is about to rewrite).
 
+`--remove --member MEMBER [--owned-target ABSOLUTE_PATH ...]` is the inverse act. It drops only
+the named, exactly matching targets, or, when none are named, every line this member owns that is
+registered now (its rendered targets and any legacy target a HESTIA_HOOKS_ROOT move left), using
+the same structural edit and TOML proof. A named target set that is stale refuses before any write. Register and
+remove writers share one advisory lock per config; before committing, the writer re-reads the source
+bytes under that lock and refuses rather than overwrite an intervening edit. That guarantee covers
+cooperating writers only: an external editor can still write after the re-read, so an uncertain
+registrar outcome must be reconciled from a fresh inventory and config bytes. A real write gets a
+unique `.hestia-unregister.*` backup of the exact bytes this run read, never the older
+`.pre-register.bak`. `--json` returns the outcome for the daemon's witnessed ungovern act.
+
 Exit: 0 clean; 6 a write failed validation and was restored; 7 refused (an unrendered placeholder,
 HESTIA_HOME unset, or a config that cannot be verified; that member skipped, others proceed);
 8 a FOREIGN registration is narrower than the template; 9 pending; 10 a FOREIGN registration's
@@ -94,8 +117,20 @@ import copy
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
+import tempfile
+import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(HERE)
@@ -141,6 +176,64 @@ def hestia_home_value(env=None) -> str:
                          "this registrar will not write onto a shell command line (allowed: letters, "
                          "digits and / . _ + @ , : -)")
     return path
+
+
+def hooks_root_value(env=None):
+    """HESTIA_HOOKS_ROOT, when the deploying environment sets it: a directory the member's account
+    cannot write (in the system layout, /opt/hestia/hooks; #1763 slice 3). A member's hooks then
+    render under `<root>/<member>` and not under its declared `install.dest`, which sits in the
+    account's own home where the account can replace the file. Unset: None, and nothing changes.
+    Same grammar as HESTIA_HOME, because it lands on the same shell line."""
+    env = ENV if env is None else env
+    raw = env.get("HESTIA_HOOKS_ROOT")
+    if not raw:
+        return None
+    if not os.path.isabs(raw):
+        raise Unrendered(f"HESTIA_HOOKS_ROOT is {raw!r}; it must be an absolute path")
+    # NOT realpath (#1763 slice 2): in the system layout the root is a link the root install step
+    # flips per release (/opt/hestia/hooks -> hooks.builds/<build>). Resolving it here would pin
+    # every registration to one build's directory, and the next release would leave them pointing
+    # at a pruned one. The stable name is what a registration carries; what it resolves to is
+    # still checked, in `hooks_root_unprotected`.
+    path = os.path.normpath(raw)
+    if not _SAFE_PATH.match(path):
+        raise Unrendered(f"HESTIA_HOOKS_ROOT resolves to {path!r}, which carries characters this "
+                         "registrar will not write onto a shell command line (allowed: letters, "
+                         "digits and / . _ + @ , : -)")
+    return path
+
+
+def _account_can_modify(path: str, account_uid: int) -> bool:
+    """Can the member's account change `path`? By ownership and mode bits: it owns it, or the path
+    is group- or other-writable, or (when this process IS that account) the kernel says it may
+    write. ACLs granted to OTHER accounts are not read here; the root-run install owns that."""
+    # A link the account owns is one it can repoint (#1763 slice 2: the root may be a link).
+    if os.path.islink(path) and os.lstat(path).st_uid == account_uid:
+        return True
+    st = os.stat(path)
+    if st.st_uid == account_uid or st.st_mode & 0o022:
+        return True
+    return account_uid == os.geteuid() and os.access(path, os.W_OK)
+
+
+def hooks_root_unprotected(root: str, dest: str, targets, account_uid: int) -> list[str]:
+    """Every existing path, from the root's parent down to the gate files, that the member's
+    account can modify. Empty means the root does what it is for. A directory the account can
+    write is one it can rename a gate out of, so each ancestor counts, not only the file.
+    When a path does not exist yet, its nearest existing ancestor answers for it: whoever can
+    write there can create it."""
+    real = os.path.realpath(root)
+    # The root may be a link (slice 2 flips it per release): the link, the directory it holds and
+    # the directory THAT sits in all count, since writing any of them redirects every gate.
+    want = [os.path.dirname(root), root, os.path.dirname(real), real, dest, *[t for t in targets if t]]
+    probe = []
+    for p in want:
+        q = p
+        while q and not os.path.lexists(q) and os.path.dirname(q) != q:
+            q = os.path.dirname(q)
+        if q and q not in probe:
+            probe.append(q)
+    return [p for p in probe if _account_can_modify(p, account_uid)]
 
 
 #: A member's declared default launch role (install.default_role): it lands inside a double-quoted
@@ -192,19 +285,26 @@ def render_command(cmd: str, member: str, dest: str, env=None, *, default_role=N
     return cmd
 
 
+#: Shell separators that can be written flush against a path: `witness.py; printf '{}'`.
+#: A whitespace split leaves them ON the token (#1815): antigravity's witness line made the
+#: target `witness.py;`, a file that never exists, so the witness was planned under one name,
+#: installed under none, and PENDING on every deploy. install-members.sh's reader strips the
+#: same set; the two must agree or a registered hook's file is never refreshed.
+_SHELL_TAIL = ";&|"
+
+
 def target_basename(cmd: str) -> str | None:
     """The installer's rule: the target is the token that is an absolute path."""
-    for tok in cmd.split():
-        if tok.startswith("/"):
-            return os.path.basename(tok)
-    return None
+    p = target_path(cmd)
+    return os.path.basename(p) if p else None
 
 
 def target_path(cmd: str) -> str | None:
-    """The installer's rule, the whole path: the first token that is an absolute path."""
+    """The installer's rule, the whole path: the first token that is an absolute path, with any
+    shell separator written flush against it (`/x/witness.py;`) dropped."""
     for tok in cmd.split():
         if tok.startswith("/"):
-            return tok
+            return tok.rstrip(_SHELL_TAIL)
     return None
 
 
@@ -239,6 +339,10 @@ class Desired:
     `hook` the rendered template hook."""
     def __init__(self, event: str, base: str, target, group: dict, hook: dict):
         self.event, self.base, self.target, self.group, self.hook = event, base, target, group, hook
+        #: Where this hook sat under the member's declared dest, when HESTIA_HOOKS_ROOT moved it.
+        #: A line registered THERE is still hestia's: it is rewritten to the new target, so a move
+        #: never leaves a second gate registered beside the first.
+        self.legacy_target = None
 
     @property
     def matcher(self):
@@ -550,6 +654,15 @@ class Plan:
         self.pending = False
 
 
+def owned_paths(d) -> set:
+    """THE ONE OWNERSHIP RULE for a desired hook (review of #1779, Nova): its rendered target and,
+    while a HESTIA_HOOKS_ROOT move is pending, the legacy target under its declared dest. Every
+    question "is this registered line ours?" (the planner, the witness classification, removal)
+    asks this, so a legacy line is never ours in one place and foreign in another."""
+    norm = lambda q: os.path.normpath(q) if q else q  # noqa: E731
+    return {norm(t) for t in (d.target, d.legacy_target) if t}
+
+
 def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, *,
                    installed, dry: bool, plan_mode: bool) -> Plan:
     """Decide every op. `layout` in json/toml/flat. `installed(target)` says whether a target file is
@@ -564,7 +677,8 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
     sets: list[tuple] = []
     for d in desired:
         same = [r for r in regs if r.event == d.event and r.base == d.base and r.base]
-        owned = [r for r in same if d.target and norm(r.target) == norm(d.target)]
+        mine = owned_paths(d) if d.target else set()
+        owned = [r for r in same if norm(r.target) in mine]
         foreign = [r for r in same if r not in owned]
         key = f"{d.event}/{d.base}"
         if owned:
@@ -573,6 +687,9 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
                 keep = next((r for r in owned if r.hook.get("matcher") == want["matcher"]), owned[0])
             else:
                 keep = next((r for r in owned if r.matcher == d.matcher), owned[0])
+            if d.legacy_target and not installed(norm(keep.target)):
+                # Never keep the line whose file is missing and drop the one that works.
+                keep = next((r for r in owned if installed(norm(r.target))), keep)
             for r in owned:
                 if r is not keep:
                     dropped.add(id(r))
@@ -580,6 +697,20 @@ def plan_reconcile(desired: list[Desired], regs: list[Reg], hooks, layout: str, 
                     P.ops.append(("drop", r))
                     P.changes.append(("remove", f"{key}: duplicate owned entry {_show(r.hook.get('command'))}"
                                                 f" (kept one; {len(owned)} were registered)"))
+            # A MOVE WAITS FOR ITS TARGET (#1779 review, Nova + mcnugget-claude). The kept line is
+            # at the legacy dest and the file under HESTIA_HOOKS_ROOT is not installed: rewriting
+            # now would repoint the one working gate at a missing file, and a harness that treats
+            # a hook that cannot start as non-blocking then runs the act ungoverned. The legacy
+            # line stays exactly as it is, and the move happens on the run after the root install.
+            if (d.legacy_target and norm(keep.target) == norm(d.legacy_target)
+                    and not installed(d.target)):
+                if plan_mode:
+                    P.planned.append((d.base, d.target))
+                else:
+                    P.pending = True
+                    P.notes.append(f"PENDING {key} stays at {keep.target} (a working gate); the move to "
+                                   f"{d.target} waits for the root-run install to put the file there")
+                continue
             diff = {f: v for f, v in want.items() if keep.hook.get(f) != v}
             if diff:
                 sets.append((keep, d, diff))
@@ -1033,13 +1164,11 @@ def _backup(path: str) -> None:
         shutil.copy2(path, bak)
 
 
-def _write_atomic(path: str, text: str) -> None:
-    """Write `text` to `path` so a crash leaves the old file or the new one, never half of one.
-    The temp file takes the original's mode: ~/.codex/config.toml is 0600."""
+def _write_atomic_bytes(path: str, payload: bytes) -> None:
     d = os.path.dirname(path) or "."
     tmp = os.path.join(d, f".{os.path.basename(path)}.register-tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    with open(tmp, "wb") as fh:
+        fh.write(payload)
         fh.flush()
         os.fsync(fh.fileno())
     if os.path.exists(path):
@@ -1047,14 +1176,104 @@ def _write_atomic(path: str, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _write_atomic(path: str, text: str) -> None:
+    """Write `text` to `path` so a crash leaves the old file or the new one, never half of one.
+    The temp file takes the original's mode: ~/.codex/config.toml is 0600."""
+    _write_atomic_bytes(path, text.encode("utf-8"))
+
+
+CONFIG_LOCK_TIMEOUT = 5.0
+
+
+def _unwritable(cfg: str, e: OSError, *, written: bool, shell: str | None = None) -> str:
+    """What an OSError around a config write means, said so the caller never has to guess.
+
+    #1761: the hestia daemon runs with ProtectHome=read-only (writable: ~/.hestia only), and its
+    "unwire" runs this script as its child. Creating the lock beside ~/.gemini/settings.json raised
+    an OSError (read-only file system) that only ConfigLockTimeout was caught around, so the script
+    died with a traceback and nothing on stdout, and the daemon reported "no readable result ...
+    whether the harness config was edited is NOT known" -- when nothing had been written at all.
+    `written` is True only once the new config is on disk (a later read-back or unlock failed)."""
+    if written:
+        return (f"{cfg}: the new config WAS written, but {type(e).__name__}: {e} followed it "
+                "(reading it back or releasing its lock); check the file before anything else")
+    where = (" Run it from the operator's own shell instead: " + shell) if shell else ""
+    return (f"{cfg} cannot be written by this process ({type(e).__name__}: {e}); nothing was "
+            "written. A registrar run inside a sandbox that keeps the home read-only (the hestia "
+            "daemon's ProtectHome=read-only, #1761) cannot edit a harness config." + where)
+
+
+class ConfigLockTimeout(Exception):
+    pass
+
+
+def _read_config_bytes(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+class _ConfigLock:
+    """One advisory lock per harness config, shared by every cooperating registrar run."""
+    def __init__(self, path: str, timeout: float = CONFIG_LOCK_TIMEOUT):
+        self.path = path
+        self.timeout = timeout
+        self._fh = None
+
+    def __enter__(self):
+        if fcntl is None and msvcrt is None:
+            raise OSError("config locking is unsupported on this Python")
+        self._fh = open(self.path + ".hestia-register.lock", "a+b")
+        try:
+            if msvcrt is not None and fcntl is None:
+                self._fh.seek(0, os.SEEK_END)
+                if self._fh.tell() == 0:
+                    self._fh.write(b"\0")
+                    self._fh.flush()
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        self._fh.seek(0)
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    return self
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise ConfigLockTimeout(
+                            f"another registrar operation holds the config lock; nothing written")
+                    time.sleep(0.05)
+        except Exception:
+            self._fh.close()
+            self._fh = None
+            raise
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if fcntl is not None:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            else:
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            self._fh.close()
+            self._fh = None
+        return False
+
+
 # ---------------------------------------------------------------- one member -------------
 class Loaded:
-    def __init__(self, cfg, dest, reader, layout, raw, data, hooks, desired, reg):
+    def __init__(self, cfg, dest, reader, layout, raw, raw_bytes, data, hooks, desired, reg):
         self.cfg, self.dest, self.reader, self.layout = cfg, dest, reader, layout   # layout: json|toml|flat
-        self.raw, self.data, self.hooks, self.desired, self.reg = raw, data, hooks, desired, reg
+        self.raw, self.raw_bytes = raw, raw_bytes
+        self.data, self.hooks, self.desired, self.reg = data, hooks, desired, reg
 
 
-def _load(member: str, spec: dict, template: dict, home: str, env=None, source=None):
+def _load(member: str, spec: dict, template: dict, home: str, env=None, source=None, *,
+          for_removal: bool = False):
     """-> Loaded, or (verdict, lines) when the member stops here."""
     reg = spec.get("registration") or {}
     segs, reader = reg.get("path") or [], reg.get("reader", "")
@@ -1066,10 +1285,34 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
     if not os.path.isdir(cfg_dir):
         return "skip", [f"{cfg_dir} absent — harness not on this host"]
     dest = os.path.join(home, dest[2:]) if dest.startswith("~/") else os.path.expanduser(dest)
+    legacy_dest = None
     try:
+        root = hooks_root_value(env)
+        if root:
+            legacy_dest, dest = dest, os.path.join(root, member)
         groups = rendered_groups(template, member, dest, env, default_role=spec.get("default_role"),
                                  source=source)
         desired = desired_hooks(groups)
+        if legacy_dest:
+            for d in desired:
+                if d.base:
+                    d.legacy_target = os.path.join(legacy_dest, d.base)
+            # THE ROOT MUST ACTUALLY BE OUT OF REACH (#1779 review). The account is whoever owns
+            # this harness's config directory. If that account can modify the root, the member's
+            # directory, a gate file or the root's parent, moving the gate there protects nothing
+            # and would be reported as protection. Refused, with the paths named. (uid 0 is not
+            # checked: nothing on the filesystem is out of root's reach.)
+            account_uid = os.stat(cfg_dir).st_uid
+            # Not for a removal: taking a line OUT is safe wherever it points, and a host whose
+            # root is misconfigured must still be able to unregister.
+            if account_uid != 0 and not for_removal:
+                bad = hooks_root_unprotected(root, dest, [d.target for d in desired], account_uid)
+                if bad:
+                    return "refused", [
+                        f"HESTIA_HOOKS_ROOT={root} is not out of this account's reach (uid {account_uid} "
+                        f"can modify: {', '.join(bad)}); moving the gate there would protect nothing, so "
+                        "nothing was changed. The root, its parent, each member directory and each file "
+                        "must be owned by root and not group- or other-writable"]
     except Unrendered as e:
         return "refused", [f"template cannot be rendered: {e}"]
     if not groups:
@@ -1077,10 +1320,11 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
     if reader not in ("json-hook-commands", "toml-hook-commands"):
         return "skip", [f"unknown registration reader {reader!r} — refusing to guess"]
     layout = "json" if reader == "json-hook-commands" else ("flat" if reg.get("layout") == "flat" else "toml")
-    raw, data, hooks = "", None, None
+    raw, raw_bytes, data, hooks = "", None, None, None
     if os.path.exists(cfg):
-        with open(cfg, encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
+        with open(cfg, "rb") as fh:
+            raw_bytes = fh.read()
+        raw = raw_bytes.decode("utf-8", errors="replace")
     if layout == "json":
         try:
             data = json.loads(raw) if raw.strip() else {}
@@ -1096,7 +1340,9 @@ def _load(member: str, spec: dict, template: dict, home: str, env=None, source=N
             return "refused", [f"{cfg}: this config cannot be verified ({e}); nothing registered, "
                                f"nothing certified -- fix the file, or, on a host without tomllib, "
                                f"run with Python >= 3.11 or register by hand"]
-    return Loaded(cfg, dest, reader, layout, raw, data, hooks, desired, reg)
+    L = Loaded(cfg, dest, reader, layout, raw, raw_bytes, data, hooks, desired, reg)
+    L.under_hooks_root = bool(legacy_dest)
+    return L
 
 
 class Prepared:
@@ -1121,8 +1367,11 @@ def prepare_member(member: str, spec: dict, template: dict, home: str, *, dry: b
     L = got
     flat = L.layout == "flat"
     regs = index_hooks(L.hooks, flat)
-    post_targets = {os.path.normpath(d.target) for d in L.desired
-                    if d.event == "PostToolUse" and d.base == "witness.py" and d.target}
+    # Current AND legacy (owned_paths): on the first HESTIA_HOOKS_ROOT migration the success witness
+    # is still registered at its legacy path. Counting only the new root target read it as FOREIGN,
+    # dropped the failure witness and reported UNCOVERED until a second run (review of #1779, Nova).
+    post_targets = set().union(*[owned_paths(d) for d in L.desired
+                                 if d.event == "PostToolUse" and d.base == "witness.py" and d.target])
     foreign_post = any(r.event == "PostToolUse" and r.base == "witness.py"
                        and os.path.normpath(r.target) not in post_targets for r in regs)
     owned_post = any(r.event == "PostToolUse" and r.base == "witness.py"
@@ -1220,33 +1469,50 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
     if not isinstance(got, Prepared):
         return got
     L, P, changes = got.L, got.P, got.changes
-    exists = os.path.exists(L.cfg)
 
     def done(verdict: str, out: list[str]) -> tuple[str, list[str]]:
         # What this script registers points INTO `dest`; install-members.sh refuses a registration
         # whose directory is absent. For a registration THIS script wrote, the directory is ours to
         # make (HUB 2026-09-28, #1153). Made on the `ok` arm too, so a host left that way repairs.
+        if getattr(L, "under_hooks_root", False):
+            # NEVER created here (#1779 review). Under HESTIA_HOOKS_ROOT this directory must be one
+            # the account cannot write; a registrar that could make it would be the proof that it
+            # can. The root-run install creates it.
+            return verdict, out
         if not dry and verdict in ("ok", "registered") and not os.path.isdir(L.dest):
             os.makedirs(L.dest, exist_ok=True)
             log(f"  made  {member}: {L.dest} — the directory its registration points into")
         return verdict, out
 
     if got.new is not None and not dry:
-        if L.raw:
-            _backup(L.cfg)
-        _write_atomic(L.cfg, got.new)
-        if L.layout != "json":
-            with open(L.cfg, encoding="utf-8", errors="replace") as fh:
-                back = fh.read()
-            err = validate_toml(back)
-            if err:
-                # Restore what THIS run read, not `.pre-register.bak` (written once, on the first
-                # run ever). A file that did not exist goes back to not existing.
-                if exists:
-                    _write_atomic(L.cfg, L.raw)
-                else:
-                    os.remove(L.cfg)
-                return "failed", [f"{L.cfg} failed to parse after write ({err}); restored as it was"] + P.notes
+        written = False
+        try:
+            with _ConfigLock(L.cfg):
+                if _read_config_bytes(L.cfg) != L.raw_bytes:
+                    return "refused", [f"{L.cfg}: changed since the registration was prepared; "
+                                       "refusing to overwrite the intervening edit; rerun the "
+                                       "registrar"] + P.notes
+                if L.raw:
+                    _backup(L.cfg)
+                _write_atomic(L.cfg, got.new)
+                written = True
+                if L.layout != "json":
+                    with open(L.cfg, encoding="utf-8", errors="replace") as fh:
+                        back = fh.read()
+                    err = validate_toml(back)
+                    if err:
+                        # Restore what THIS run read, not `.pre-register.bak` (written once, on
+                        # the first run ever). A file that did not exist goes back to not existing.
+                        if L.raw_bytes is not None:
+                            _write_atomic_bytes(L.cfg, L.raw_bytes)
+                        else:
+                            os.remove(L.cfg)
+                        return "failed", [f"{L.cfg} failed to parse after write ({err}); "
+                                          "restored as it was"] + P.notes
+        except ConfigLockTimeout as e:
+            return "failed", [f"{L.cfg}: {e}"] + P.notes
+        except OSError as e:
+            return ("failed" if written else "refused"), [_unwritable(L.cfg, e, written=written)] + P.notes
     lines = changes + P.notes
     # #1142 re-review P2: narrow and pending are unfinished work: they outrank a partial registration.
     if P.narrow:
@@ -1256,6 +1522,159 @@ def register_member(member: str, spec: dict, template: dict, home: str, dry: boo
     if changes:
         return done("registered", lines)
     return done("ok", lines)
+
+
+def prepare_unregistration(member: str, spec: dict, template: dict, home: str, *,
+                           owned_targets=None, env=None, source=None):
+    got = _load(member, spec, template, home, env, source=source, for_removal=True)
+    if not isinstance(got, Loaded):
+        return got
+    L = got
+    flat = L.layout == "flat"
+    norm = lambda p: os.path.normpath(p) if p else p  # noqa: E731
+    owned = set().union(*[owned_paths(d) for d in L.desired if d.target]) if L.desired else set()
+    regs = index_hooks(L.hooks, flat)
+    if owned_targets is None:
+        # NO LIST NAMED: every line this member owns that is registered now, current or legacy
+        # (review of #1779, Nova). The template's targets alone missed a legacy-only registration
+        # under HESTIA_HOOKS_ROOT and refused it as stale. An EXPLICIT list keeps the strict
+        # stale-inventory check below.
+        targets = {norm(r.target) for r in regs if r.target and norm(r.target) in owned}
+    else:
+        targets = {norm(t) for t in owned_targets if t}
+    # OWNERSHIP IS THIS FILE'S RULE, NOT THE CALLER'S WORD. A named target is removable only if it
+    # is one this member's template renders under its declared dest (the reconciler's definition
+    # of an owned line, point 3 of the header). Without this, `--owned-target` removed whatever
+    # path it was handed, and a FOREIGN line was safe only as long as every caller's own notion
+    # of "owned" agreed with this one.
+    not_owned = sorted(targets - owned)
+    if not_owned:
+        return "refused", [f"{L.cfg}: not a target this member's template owns under its declared "
+                           f"dest ({', '.join(not_owned)}); a FOREIGN line is never removed here, "
+                           "so nothing was removed"]
+    found = {norm(r.target) for r in regs if r.target}
+    missing = sorted(targets - found)
+    if missing:
+        return "refused", [f"{L.cfg}: the inventory's owned targets are not all registered "
+                           f"({', '.join(missing)}); the registration changed since it was read, "
+                           "so nothing was removed"]
+    P = Plan()
+    for r in regs:
+        if r.target and norm(r.target) in targets:
+            P.ops.append(("drop", r))
+            P.changes.append(("remove", f"{r.event}/{r.base}: {r.hook.get('command')}"))
+    if not P.ops:
+        return Prepared(L, P, [], None, L.hooks)
+    if L.layout == "json":
+        data = copy.deepcopy(L.data)
+        data["hooks"] = apply_structural(L.hooks, P.ops, "json")
+        new = json.dumps(data, indent=2) + "\n"
+        if json.loads(new) != data:
+            return "failed", [f"rendered {L.cfg} does not reload; nothing written"]
+        return Prepared(L, P, [f"{verb} {text}" for verb, text in P.changes], new, data["hooks"])
+    expected = apply_structural(L.hooks, P.ops, L.layout)
+    try:
+        new = apply_toml_text(L.raw, L.hooks, P.ops, L.layout, member)
+    except Unlocatable as e:
+        return "refused", [f"{L.cfg}: the removal cannot be placed on this file's text ({e}); "
+                           "nothing written"]
+    why = verify_toml_edit(L.raw, new, expected, flat)
+    if why:
+        return "refused", [f"{L.cfg}: the removal could not be proved ({why}); nothing written"]
+    err = validate_toml(new)
+    if err:
+        return "failed", [f"rendered {L.cfg} would not parse ({err}); nothing written"]
+    return Prepared(L, P, [f"{verb} {text}" for verb, text in P.changes], new, expected)
+
+
+def _backup_unregistration(path: str, raw_bytes: bytes) -> str:
+    fd, backup = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.hestia-unregister.",
+                                  dir=os.path.dirname(path) or ".")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        shutil.copymode(path, backup)
+        with open(backup, "rb") as fh:
+            if fh.read() != raw_bytes:
+                raise OSError("the unregistration backup did not read back exactly")
+    except Exception:
+        try:
+            os.remove(backup)
+        except OSError:
+            pass
+        raise
+    return backup
+
+
+def _commit_unregistration(got: Prepared, dry: bool, *,
+                           lock_timeout: float = CONFIG_LOCK_TIMEOUT, shell: str | None = None) -> dict:
+    L, P, changes = got.L, got.P, got.changes
+    result = {"status": "unregistered" if changes else "ok",
+              "hooks_removed": len(P.ops), "changes": changes, "config": L.cfg,
+              "backup": None, "error": None}
+    if got.new is None or dry:
+        return result
+    written = False
+    try:
+        with _ConfigLock(L.cfg, timeout=lock_timeout):
+            if _read_config_bytes(L.cfg) != L.raw_bytes:
+                result.update(
+                    status="refused", hooks_removed=0,
+                    error=f"{L.cfg}: changed since the removal was prepared; refusing to "
+                          "overwrite the intervening edit; rerun the inventory and ungovern act")
+                return result
+            try:
+                if L.raw_bytes is not None:
+                    result["backup"] = _backup_unregistration(L.cfg, L.raw_bytes)
+                _write_atomic(L.cfg, got.new)
+                written = True
+            except (OSError, ValueError) as e:
+                result.update(status="failed", hooks_removed=0,
+                              error=f"{L.cfg}: the removal was not written ({e})")
+                return result
+            if L.layout != "json":
+                with open(L.cfg, encoding="utf-8", errors="replace") as fh:
+                    back = fh.read()
+                err = validate_toml(back)
+                if err:
+                    if L.raw_bytes is not None:
+                        _write_atomic_bytes(L.cfg, L.raw_bytes)
+                    else:
+                        os.remove(L.cfg)
+                    result.update(status="failed", hooks_removed=0,
+                                  error=f"{L.cfg} failed to parse after write ({err}); "
+                                        "restored as it was")
+    except ConfigLockTimeout as e:
+        result.update(status="failed", hooks_removed=0, error=f"{L.cfg}: {e}")
+    except OSError as e:
+        # #1761: the lock, the re-read or the read-back. Before the write, nothing changed and this
+        # is a refusal; after it, the file changed and the caller must look before trusting it.
+        if written:
+            result.update(status="failed", error=_unwritable(L.cfg, e, written=True))
+        else:
+            result.update(status="refused", hooks_removed=0, backup=None,
+                          error=_unwritable(L.cfg, e, written=False, shell=shell))
+    return result
+
+
+def unregister_member(member: str, spec: dict, template: dict, home: str, dry: bool, *,
+                      owned_targets=None, env=None, source=None) -> dict:
+    got = prepare_unregistration(member, spec, template, home, owned_targets=owned_targets,
+                                 env=env, source=source)
+    if not isinstance(got, Prepared):
+        verdict, lines = got
+        return {"status": verdict, "hooks_removed": 0, "error": "; ".join(lines)}
+    # The same removal, from a shell that can write the home (#1761): what to tell an operator whose
+    # sandboxed daemon could not. Without --owned-target it removes every line this member owns that
+    # is registered now, current or legacy (owned_paths); with it, exactly the named lines, and a
+    # stale name refuses (prepare_unregistration refuses anything not owned).
+    hh = (env or ENV).get("HESTIA_HOME")
+    shell = " ".join(([f"HESTIA_HOME={shlex.quote(hh)}"] if hh else []) +
+                     ["python3", shlex.quote(os.path.abspath(__file__)), "--remove", "--member",
+                      shlex.quote(member), "--home", shlex.quote(home)])
+    return _commit_unregistration(got, dry, shell=shell)
 
 
 # ---------------------------------------------------------------- main -------------------
@@ -1269,6 +1688,9 @@ def main(argv: list[str]) -> int:
     global FORCE_LINE_SCAN
     only = None
     plan = False
+    remove = False
+    machine = False
+    owned_targets = []
     # --raise-timeouts: an accepted no-op alias since the reconcile (dp 2026-10-06) sets every owned
     # timeout to the template's value.
     argv = [a for a in argv if a != "--raise-timeouts"]
@@ -1285,12 +1707,25 @@ def main(argv: list[str]) -> int:
             only = next(it)
         elif a == "--plan":
             plan = True
+        elif a == "--remove":
+            remove = True
+        elif a == "--json":
+            machine = True
+        elif a == "--owned-target":
+            owned_targets.append(next(it))
         elif a in ("-h", "--help"):
             print(__doc__)
             return 0
     dry = ENV.get("DRY_RUN") == "1"
+    if remove and not only:
+        print("register-members: --remove requires --member", file=sys.stderr)
+        return 2
+    if (machine or owned_targets) and not remove:
+        print("register-members: --json and --owned-target require --remove", file=sys.stderr)
+        return 2
     rc = 0
-    if not plan:
+    acted = False
+    if not plan and not (remove and machine):
         log(f"register-members: plugins={plugins} home={home}{' DRY RUN' if dry else ''}")
     for member in sorted(os.listdir(plugins)):
         if only and member != only:
@@ -1312,6 +1747,33 @@ def main(argv: list[str]) -> int:
             continue
         with open(tpl, encoding="utf-8") as fh:
             template = json.load(fh)
+        if remove:
+            acted = True
+            try:
+                result = unregister_member(member, spec, template, home, dry,
+                                           owned_targets=owned_targets or None,
+                                           source=os.path.join(plugins, member))
+            except Exception as e:  # noqa: BLE001 -- the caller must get an answer, never EOF (#1761)
+                result = {"status": "failed", "hooks_removed": 0,
+                          "error": f"the registrar raised {type(e).__name__}: {e}; whether the "
+                                   "harness config was edited is NOT known -- read it before anything else"}
+            result.update(member=member, dry_run=dry)
+            if machine:
+                print(json.dumps(result))
+            else:
+                for line in result.get("changes") or []:
+                    log(f"  {'would ' if dry else ''}{line}")
+                if result.get("error"):
+                    log(f"  {result['status'].upper()} {member}: {result['error']}")
+                else:
+                    log(f"  {result['status'].upper()} {member}: "
+                        f"{result['hooks_removed']} owned hook(s) removed"
+                        + (f"; backup {result['backup']}" if result.get("backup") else ""))
+            if result["status"] in ("failed",):
+                rc = 6
+            elif result["status"] not in ("ok", "unregistered"):
+                rc = rc or 7
+            continue
         verdict, lines = register_member(member, spec, template, home, dry, plan=plan,
                                          source=os.path.join(plugins, member))
         if plan:
@@ -1350,6 +1812,13 @@ def main(argv: list[str]) -> int:
         else:
             log(f"  FAILED {member} — {'; '.join(lines)}")
             rc = 6
+    if remove and not acted:
+        if machine:
+            print(json.dumps({"status": "refused", "member": only, "hooks_removed": 0,
+                              "error": "member has no readable expects.json and hooks template"}))
+        else:
+            log(f"  REFUSED {only} — member has no readable expects.json and hooks template")
+        return 2
     return rc
 
 

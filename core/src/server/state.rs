@@ -86,6 +86,12 @@ pub struct Session {
     /// Guard B (HUB ruling 2026-07-24): this is NEVER an authorization discriminator — no policy/authz
     /// decision may key off it (nor off `soft_lct`). It names a session; it never confers capability.
     pub host_session_id: Option<String>,
+    /// HOW this session id was handed out (#1773): set at mint from the connect's caller
+    /// decision, and lowered — never raised — when the same id is handed to a caller on another
+    /// basis (see [`AcquisitionCell`](super::peer_cred::AcquisitionCell)). Not serialized: the
+    /// chain row and the connect reply are where it is read.
+    #[serde(skip)]
+    pub acquired: super::peer_cred::AcquisitionCell,
 }
 
 /// In-flight R6 action.
@@ -229,9 +235,9 @@ pub struct ScopeRequest {
     pub decided_by: Option<String>,
     pub decided_at: Option<u64>,
     pub decision_reason: Option<String>,
-    /// Set by the OPERATOR at decide time, never by the asking member: a request names one
-    /// path (the doc comment above still holds), and whether the answer reaches the subtree
-    /// under it is the operator's explicit choice. Exact by default (dp, 2026-09-08).
+    /// Whether the member asked for the subtree under `path`, or only the path itself. Exact by
+    /// default (dp, 2026-09-08). The decider must explicitly honor that reach or narrow it to
+    /// exact; an omitted flag never infers a widening.
     #[serde(default)]
     pub recursive: bool,
     /// Set when the operator revokes a LIVE grant before it lapses (dp, 2026-09-15: "i want to
@@ -295,6 +301,9 @@ pub struct ScopeRequestExt {
     /// invited to rule a gate-opened request (mesh `review_request` notices).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invited_peers: Vec<String>,
+    /// The asker abandoned a still-pending request (#1297). This can only narrow scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<ScopeRevocation>,
     /// For a request a PEER decided: `{"arbiter", "asker", "asker_basis", "independence"}` — the
     /// NOT-SAME basis the ruling rested on. `None` for an operator ruling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,7 +343,9 @@ pub struct GateDenyOrigin {
     /// The attempted act as the gate rendered it (masked, truncated at the gate). This is what
     /// the operator rules on — not a rationale: the member did not choose to ask.
     pub act: String,
-    /// sha256 over `tool \x1f act`: a one-time approval is spent only by the act it was shown.
+    /// The gate's complete-act authorization digest: a one-time approval is spent only by the
+    /// act it was shown. Empty for a dispatcher-after-deny request, whose policy row carries a
+    /// display act but no such digest; decision surfaces must not offer ONCE for that request.
     pub act_digest: String,
     /// sha256 over `"hestia:scope-request-key" \x1f member \x1f path` — re-issues find this row.
     pub request_key: String,
@@ -402,6 +413,14 @@ pub struct GovernanceRefusal {
     /// The daemon-resolved MCP session that recorded this refusal, when it was proven.
     /// Kept apart from `claim_args`, whose session belongs to a later deliberate escalation.
     pub asker_session_id: Option<String>,
+    /// The harness session that was refused (`host_session_id` DERIVED from the proven session
+    /// above at refusal time, never the caller's assertion). It is the session that will
+    /// re-issue the write, so an escalation opened from a caller with none of its own (the
+    /// `hestia gate escalate` CLI) records THIS as its asker session (#1760): without it, the
+    /// re-issue could never observe the grant (`observe_reissue` keys on the asker session),
+    /// and every approval ruled more than APPROVAL_CLAIM_WINDOW_SECS before the re-issue was
+    /// refused until something polled it.
+    pub asker_host_session_id: Option<String>,
     pub reissues: u32,
     pub refused_at: u64,
     pub expires_at: u64,
@@ -424,7 +443,7 @@ pub struct RetirementCommit {
     pub delegations: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScopeRevocation {
     pub at: u64,
     pub by: String,
@@ -482,6 +501,9 @@ impl ScopeRequest {
     /// channel already rules. Silence has to decide the same way everywhere or members will
     /// learn that waiting is a strategy.
     pub fn status(&self, now: u64) -> &'static str {
+        if self.ext.withdrawn.is_some() {
+            return "withdrawn";
+        }
         if self.revoked.is_some() {
             return "revoked";
         }
@@ -538,10 +560,16 @@ fn scope_ids(data: &serde_json::Value, key: &str) -> Vec<String> {
 }
 
 fn scope_origin(data: &serde_json::Value) -> Option<GateDenyOrigin> {
-    if scope_text(data, "origin").as_deref() != Some("gate_deny")
-        && data.get("act_digest").is_none()
-        && data.get("request_key").is_none()
-    {
+    let origin = scope_text(data, "origin");
+    let legacy_evidence = ["act_digest", "request_key"].into_iter().any(|key| {
+        scope_text(data, key).is_some_and(|value| !value.trim().is_empty())
+    });
+    let gate_provenance = match origin.as_deref() {
+        Some("gate_deny") | Some("dispatcher_after_deny") => true,
+        Some(_) => false,
+        None => legacy_evidence,
+    };
+    if !gate_provenance {
         return None;
     }
     Some(GateDenyOrigin {
@@ -560,7 +588,8 @@ fn scope_origin(data: &serde_json::Value) -> Option<GateDenyOrigin> {
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),
-        escalated_from: scope_text(data, "escalated_from"),
+        escalated_from: scope_text(data, "escalated_from")
+            .or_else(|| scope_text(data, "deny_witness")),
         member_reason: scope_text(data, "member_reason"),
     })
 }
@@ -875,6 +904,11 @@ pub struct ServerState {
     /// at startup for the same reason as `config_findings_open`: a restart that forgot an open
     /// finding would re-witness it, and lose the duration of its eventual resolution.
     pub gate_findings_open: HashMap<String, crate::server::gate_watch::OpenGateFinding>,
+    /// Members whose own wired gate files all verified on the last `gate_watch` pass (#1782).
+    /// This is the agents screen's "known harness" list (dp, 2026-12-02: if it is wired, it
+    /// is known). RAM-only: empty until the first pass, which runs at startup, and empty
+    /// again whenever the gate set cannot be established.
+    pub gate_wired_verified: Vec<String>,
     /// Member → the projection digest it PRESENTED on its last connect, against what the vault
     /// expected at that moment (#944 liveness). RAM-only and rebuilt by the next connect: a
     /// seat that has not connected since the restart has no liveness claim, which is the truth.
@@ -901,6 +935,12 @@ pub struct ServerState {
     /// The dry-run session lookup returns a real bearer id for a claimed member/host pair,
     /// so it is admitted only when the HTTP listener is loopback. Off-host ownership is #824.
     pub allow_connect_dry_run: bool,
+    /// #1773 gap 3: refuse every session acquisition that arrives over TCP (`serve
+    /// --refuse-tcp-sessions`). Over TCP a caller is named only by the member it asserts, so
+    /// any local process could take any member's session; with this set, a session is had
+    /// only over the unix socket, where the kernel names the caller. Off by default: a machine
+    /// turns it on once its clients reach the socket.
+    pub refuse_tcp_sessions: bool,
     pub actions: HashMap<Uuid, InFlightAction>,
     /// BEHIND AN `Arc` SO A HEAVY READ NEED NOT HOLD THE GLOBAL STATE LOCK.
     ///
@@ -1172,8 +1212,8 @@ pub fn scope_decision_kind(granted: bool, once: bool, standing: bool) -> &'stati
 /// endpoint's refusal and every operator surface's offer read, so the UI cannot offer a ruling
 /// the endpoint then refuses after the click.
 ///
-/// * `once` only when the GATE opened the request: it binds to the act the gate refused, and a
-///   member-filed ask names no act.
+/// * `once` only when the request carries the gate's complete-act authorization digest. A
+///   display act alone is not a binding; a member-filed ask names neither.
 /// * `session` and `standing` only when the request names a PATH: an act whose reach the gate
 ///   could not enumerate (`is_unpriceable_scope_path`, #1232) names none a grant could reach.
 /// * `refuse` always.
@@ -1386,8 +1426,9 @@ impl ServerState {
         // every row appended from here on is signed in its own insert transaction, and rows
         // appended "as the sovereign" name the real key-derived LCT (the anchor string above is
         // recorded as its alias). A LEGACY chain (unsigned rows, no signing evidence) is left
-        // unsigned: activating it is the separate migration decision (#1322 review), never a
-        // side effect of startup. A chain that is already signed and a key that cannot be
+        // unsigned: activating it is the separate, operator-signed act in
+        // `server::chain_activation` (#1322 review), never a side effect of startup. A chain
+        // that is already signed and a key that cannot be
         // recovered is a refusal to start: the alternative is a daemon whose every append
         // fails, or a silent downgrade.
         match crate::sovereign::Sovereign::chain_witness_signer(&vault) {
@@ -1398,7 +1439,9 @@ impl ServerState {
                     eprintln!(
                         "[hestia] WARNING: witness chain is LEGACY UNSIGNED ({} rows, no signing \
                          boundary); chain signing is NOT activated and rows this boot are \
-                         UNSIGNED. Activation is a pending migration decision (#339/#1322).",
+                         UNSIGNED. Activation is an explicit, irreversible operator act \
+                         (#339/#1322): `hestia chain-signing status` reports what it would do, \
+                         `hestia chain-signing activate` does it. Take a verified backup first.",
                         chain_store.len()?
                     );
                 }
@@ -1563,12 +1606,14 @@ impl ServerState {
             // and the chain keeps asserting an open finding forever.
             config_findings_open: crate::server::seat_config::rehydrate_open_findings(&chain_store),
             gate_findings_open: crate::server::gate_watch::rehydrate(&chain_store),
+            gate_wired_verified: Vec::new(),
             seat_live: HashMap::new(),
             scope_tally: std::collections::HashMap::new(),
             vault,
             sessions: crate::server::published::Sessions::default(),
             // In-process/IPC handlers are local; the HTTP bind may narrow this before serving.
             allow_connect_dry_run: true,
+            refuse_tcp_sessions: false,
             actions: HashMap::new(),
             // Rebuilt from the chain + settle record, so a late witness for an action from before
             // this restart finds its row and its charge state (one-gate stage A). Evaluated
@@ -1740,7 +1785,6 @@ impl ServerState {
         if self.vault.policy().operator_access_bootstrapped() {
             return Ok(None); // window shut — no re-entry
         }
-        use std::os::unix::fs::PermissionsExt;
         let kp = web4_core::crypto::KeyPair::generate();
         let lct_id = web4_core::lct::derive_lct_id(&kp.verifying_key());
         // Self-contained credential the operator loads into their client: the
@@ -1768,14 +1812,18 @@ impl ServerState {
             "secret_key_hex": hex::encode(kp.secret_key_bytes()),
             "note": "genesis operator credential — load into your dashboard client to sign in; keep private; rotate to a hardware key when able",
         });
-        std::fs::write(
-            &key_path,
-            serde_json::to_vec_pretty(&cred).unwrap_or_default(),
-        )
-        .map_err(|e| anyhow::anyhow!("writing operator.key: {e}"))?;
-        let mut perms = std::fs::metadata(&key_path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&key_path, perms)?;
+        // PRIVATE FROM THE FIRST BYTE (hestia #342). This used to write the seed with the umask's
+        // mode and chmod it 0600 afterwards, so for a moment it was readable by other accounts, and on
+        // Windows the chmod did not compile at all. Now a sibling is created owner-only (0o600 /
+        // owner-only DACL), written, synced, and renamed over operator.key: a retried genesis still
+        // replaces a key left by an earlier attempt, as the plain write did.
+        let staged = self.home.join(format!(".operator.key.{}", uuid::Uuid::new_v4()));
+        crate::fsperm::write_private_new(&staged, &serde_json::to_vec_pretty(&cred).unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("writing operator.key: {e}"))?;
+        if let Err(e) = std::fs::rename(&staged, &key_path) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(anyhow::anyhow!("placing operator.key: {e}"));
+        }
 
         let mut policy = self.vault.policy().clone();
         policy.operator_access.push(crate::vault::OperatorIdentity {
@@ -1983,7 +2031,7 @@ impl ServerState {
             .values()
             .any(|r| r.plugin_id == plugin_id && r.grants_for(&want, now, needed))
             // A STANDING grant answers the same question — "is there a grant of record for
-            // exactly this path" — so a member re-asking for a path it durably holds hears
+            // this reach" — so a member re-asking for a path it durably holds hears
             // `already_granted` instead of filing an ask nobody needs to rule on.
             || self.standing_scope.has_live_for(plugin_id, &want, now, needed)
     }
@@ -2413,6 +2461,21 @@ impl ServerState {
         Ok(RetirementCommit { standing, live, delegations })
     }
 
+    /// `(caller_basis, caller_uid)` for a row written under `session`: how that session id was
+    /// acquired, in the row vocabulary of
+    /// [`Acquisition::row_caller`](super::peer_cred::Acquisition::row_caller). A session that is
+    /// gone, or none at all, is `("token", None)` — the weakest claim, never a guess upward.
+    ///
+    /// It describes the SESSION, not the call: the id is a bearer value, and a call presenting
+    /// it is not re-checked against the uid it was acquired by (not planned: #1773).
+    pub fn session_caller(&self, session: Option<&Uuid>) -> (&'static str, Option<u32>) {
+        session
+            .and_then(|id| self.sessions.get(id))
+            .map(|s| s.acquired.get())
+            .unwrap_or(super::peer_cred::Acquisition::Asserted)
+            .row_caller()
+    }
+
     /// Append a chain entry under the sovereign LCT.
     pub fn append_chain(
         &self,
@@ -2443,6 +2506,26 @@ impl ServerState {
             self.chain_store
                 .append_once(event_key, event_type, event_data, &self.sovereign_lct)
                 .map(|(entry, _)| entry)
+        })
+    }
+
+    /// [`append_chain_once`](Self::append_chain_once) with more lookup keys bound to the same
+    /// row in the same transaction. Returns the row and whether this call inserted it
+    /// (`false` = a replay of `event_key` whose aliases all already name that row).
+    pub fn append_chain_once_aliased(
+        &self,
+        event_key: &str,
+        alias_keys: &[&str],
+        event_type: &str,
+        event_data: serde_json::Value,
+    ) -> Result<(ChainEntry, bool)> {
+        #[cfg(test)]
+        if self.chain_fault_on.contains(event_type) {
+            anyhow::bail!("injected chain fault on {event_type} (test seam)");
+        }
+        super::state_lock::time_section("chain.append", || {
+            self.chain_store
+                .append_once_aliased(event_key, alias_keys, event_type, event_data, &self.sovereign_lct)
         })
     }
 
@@ -2930,7 +3013,7 @@ impl ServerState {
 }
 
 impl ServerState {
-    fn build_publication(&self) -> crate::server::published::PolicyPublication {
+    pub(super) fn build_publication(&self) -> crate::server::published::PolicyPublication {
         use crate::server::published::PolicyPublication;
         PolicyPublication {
             version: self.publication_version,
@@ -3295,6 +3378,34 @@ mod tests {
             state.trust_for_role("claude-code", mw).entity_id,
             mw_trust.entity_id
         );
+    }
+
+    #[test]
+    fn scope_replay_requires_provenance_not_null_keys() {
+        for row in [
+            serde_json::json!({}),
+            serde_json::json!({"origin": "member_request"}),
+            serde_json::json!({"origin": "member_request", "act_digest": null, "request_key": null}),
+            serde_json::json!({"act_digest": null, "request_key": null}),
+            serde_json::json!({"act_digest": "", "request_key": " "}),
+            serde_json::json!({"origin": "member_request", "act_digest": "digest"}),
+        ] {
+            assert!(scope_origin(&row).is_none(), "{row}");
+        }
+
+        let dispatcher = scope_origin(&serde_json::json!({
+            "origin": "dispatcher_after_deny", "act_digest": "", "request_key": "",
+            "deny_witness": "deny-hash",
+        }))
+        .unwrap();
+        assert_eq!(dispatcher.escalated_from.as_deref(), Some("deny-hash"));
+
+        let legacy = scope_origin(&serde_json::json!({"act_digest": "legacy-digest"})).unwrap();
+        assert_eq!(legacy.act_digest, "legacy-digest");
+        assert!(scope_origin(&serde_json::json!({
+            "origin": "gate_deny", "act_digest": null, "request_key": null,
+        }))
+        .is_some());
     }
 
     #[test]
@@ -3946,11 +4057,18 @@ mod tests {
         // valid {lct_id, secret_key_hex} the client can sign with
         let key = state.home.join("operator.key");
         assert!(key.exists());
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(crate::fsperm::is_private(&key).unwrap(), "operator.key is owner-only");
+        let staged: Vec<_> = std::fs::read_dir(&state.home)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".operator.key."))
+            .collect();
+        assert!(staged.is_empty(), "no staged operator key is left behind");
         let cred: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&key).unwrap()).unwrap();
         assert_eq!(cred["lct_id"], first.clone().unwrap());
@@ -4117,6 +4235,7 @@ mod tests {
                 soft_lct: "lct:test:a".into(),
                 connected_at: Utc::now(),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
         state.sessions.insert(
@@ -4135,6 +4254,7 @@ mod tests {
                 soft_lct: "lct:test:b".into(),
                 connected_at: Utc::now() + chrono::Duration::seconds(1),
                 host_session_id: None,
+                acquired: Default::default(),
             },
         );
 
@@ -4314,5 +4434,20 @@ mod scope_peer_window_tests {
     fn a_request_no_peer_was_invited_to_was_always_the_operators() {
         assert_eq!(scope_decided_by(true, 0, 1_000, 1_001, 1_800), ("operator", false));
         assert_eq!(scope_decided_by(false, 3, 1_000, 1_001, 1_800), ("operator", false));
+    }
+}
+
+/// #1743 step 1: `path_form`'s POSIX dialect must not change what a grant means on Linux. It lives
+/// here because `state` is private to `server`.
+#[cfg(test)]
+mod path_form_agreement {
+    use super::normalize_scope_path;
+    use crate::path_form::{canonical, Dialect};
+
+    #[test]
+    fn the_posix_form_agrees_with_normalize_scope_path_on_absolute_paths() {
+        for raw in ["/a//b/../b/c", "/../../etc", "/a/./b/", "/", "/c/Users/x", "/a\\b"] {
+            assert_eq!(canonical(raw, Dialect::Posix).unwrap(), normalize_scope_path(raw), "{raw:?}");
+        }
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: a1efede5310d9dbe7442a85b5c3ba6a34b5bdd596990329eba11f9dfa7dc9292  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 92fefdf1f17f697f93cc9ac9f13c83977f15b1edddd2ca65f60afbf7ebb725e6  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -353,6 +353,11 @@ REMEDIES: dict[str, Remedy] = {
     "invocation.superseded": Remedy(
         "This call's approval was re-delivered to another invocation of the same act. Do not "
         "retry this call; the invocation that reclaimed the approval carries it.",
+        (),
+    ),
+    "gate.event_context_unresolved": Remedy(
+        "Supply an explicit working directory (run_command Cwd), exactly one workspace root, "
+        "or an absolute file path.",
         (),
     ),
     "gate.evidence_uncommitted": Remedy(
@@ -1422,8 +1427,8 @@ def _exact_grant_hint(path: str, scopes, workspace: str) -> str:
 
     Returns "" when no exact root contains the path (nothing to explain — the path is
     simply outside every grant), else one sentence naming the deepest such root and the
-    spelling that would reach. Naming the operator's act is deliberate: the member cannot
-    widen its own grant, and should not go looking for a way to."""
+    spelling that would reach. Naming the member's request verb is deliberate: the member
+    cannot widen its own grant, but it can ask an operator or delegate to decide that reach."""
     cand = os.path.realpath(os.path.normpath(path)).replace("\\", "/").rstrip("/")
     exact_roots = sorted((root for root, recursive in _scope_roots_with_reach(scopes, workspace)
                           if not recursive and cand.startswith(root + "/")), key=len, reverse=True)
@@ -1432,7 +1437,8 @@ def _exact_grant_hint(path: str, scopes, workspace: str) -> str:
     root = exact_roots[0]
     return (f"; note: your grant path:{root} is EXACT — it reaches that path itself and nothing "
             f"beneath it. A recursive grant (path:{root}{RECURSIVE_SUFFIX}) would reach this; "
-            f"only an operator can make it so")
+            f"ask for it with hestia_request_scope(path={root}, recursive=true, reason=...) "
+            f"for an operator or delegate to decide")
 
 
 def _did_you_mean(path: str, scopes, workspace: str, admits=None) -> str:
