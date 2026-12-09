@@ -487,7 +487,13 @@ impl Core {
             let known = manifest.screens.iter().any(|s| s.id == inner.current);
             let need_screen = !known || inner.drawn.is_empty();
             if !known {
-                inner.current = manifest.screens.first().map(|s| s.id.clone()).unwrap_or_default();
+                let first = manifest.screens.first().map(|s| s.id.clone()).unwrap_or_default();
+                // The only screen change no one asked for: say so in the log, with the reason.
+                self.log(&format!(
+                    "screen {first}: {:?} is not in the daemon's list of screens",
+                    inner.current
+                ));
+                inner.current = first;
             }
             inner.manifest = manifest;
             (
@@ -593,7 +599,9 @@ impl Core {
         }
     }
 
-    fn select_screen(self: &Arc<Self>, id: String, params: Option<HashMap<String, String>>) {
+    /// Show screen `id`. `why` is logged: every change of screen says what caused it.
+    fn select_screen(self: &Arc<Self>, id: String, params: Option<HashMap<String, String>>, why: &str) {
+        self.log(&format!("screen {id}: {why}"));
         let nav = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.manifest.screens.iter().any(|s| s.id == id) {
@@ -939,7 +947,7 @@ impl Core {
                 .and_then(|i| inner.manifest.attention.get(i).cloned())
         };
         if let Some(a) = target {
-            self.select_screen(a.screen, Some(a.params));
+            self.select_screen(a.screen, Some(a.params), "a Review button on a waiting-decision banner was pressed");
         }
     }
 }
@@ -1079,7 +1087,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
     }
     {
         let core = Arc::clone(&core);
-        logic.on_select_screen(move |id| core.select_screen(id.to_string(), None));
+        logic.on_select_screen(move |id| {
+            core.select_screen(id.to_string(), None, "chosen in the navigation list (a click)")
+        });
     }
     {
         let core = Arc::clone(&core);

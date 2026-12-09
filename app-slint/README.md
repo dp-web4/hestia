@@ -49,8 +49,8 @@ cd app-slint && cargo build --release --locked
 |---|---|
 | `--daemon <url>` or `HESTIA_APP_DAEMON` | daemon address; otherwise the last one used, otherwise `http://127.0.0.1:7711` |
 | `--screen <id>` | screen to open after sign-in |
-| `HESTIA_APP_VAULT` | identity vault file; otherwise the desktop app's vault |
-| `HESTIA_APP_LOG=1` | one line on stderr per sign-in and per screen read (never a secret) |
+| `HESTIA_APP_VAULT` | identity vault file; otherwise the desktop app's vault. The file must already exist: the first-use import of `~/.hestia/operator.key` happens only at the default vault path |
+| `HESTIA_APP_LOG=1` | one line on stderr per sign-in, per screen read, and per change of screen with its cause (never a secret) |
 
 ## How it connects and signs in
 
@@ -68,7 +68,9 @@ cd app-slint && cargo build --release --locked
    app uses (`~/.local/share/com.web4.hestia/identity.vault` on Linux), so both apps are one
    identity. If there is no vault yet and the daemon's own operator credential is on this
    machine (`~/.hestia/operator.key`), it is imported into a new vault protected by the
-   passphrase you type, as the desktop app does on first use.
+   passphrase you type, as the desktop app does on first use. This import happens only at the
+   default vault path: with `HESTIA_APP_VAULT` naming another file, that file must already
+   exist, and a missing one is an error, never an import.
 4. **Three-key sign-in.** The daemon issues a challenge; the vault's three keys (the person,
    this app, this device) sign one transcript of it; the daemon answers with a session token.
    The token and the keys stay inside the process. If the session expires, the still-unlocked

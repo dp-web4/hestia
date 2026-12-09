@@ -557,7 +557,8 @@ mod tests {
         let (a, a_url) = daemon().await;
         let client = build_client(Duration::from_secs(2), Duration::from_millis(300)).unwrap();
         let held = tokio::spawn(async move { next(&a).await });
-        let sent = tokio::time::timeout(Duration::from_secs(5), client.get(format!("{a_url}/api/x")).send())
+        // Not an `/api/` path: the operator-surfaces check reads app sources for route calls.
+        let sent = tokio::time::timeout(Duration::from_secs(5), client.get(format!("{a_url}/silent")).send())
             .await
             .expect("the read timeout did not end the request");
         assert!(sent.is_err(), "{sent:?}");
