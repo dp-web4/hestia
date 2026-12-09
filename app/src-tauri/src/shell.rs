@@ -51,6 +51,10 @@ pub const BRIDGE_MARKER: &str = r#"<meta name="hestia-shell-bridge" content="1""
 
 pub const NOT_THE_DAEMON: &str =
     "refused: this page was not loaded from the daemon the app is configured for";
+pub const PLAIN_HTTP: &str =
+    "this daemon is on another machine and the connection to it is not encrypted (http). Anyone \
+     on the network between here and there could read the session and act as you on that \
+     daemon. Use an https address, or accept this on the app's screen for this run.";
 pub const NOT_SIGNED_IN: &str =
     "not signed in: the identity vault is locked. Sign out to return to the app and unlock it.";
 
@@ -84,6 +88,34 @@ pub fn daemon_origin(daemon_url: &str) -> Result<Url, String> {
         return Err(bad("that name is reserved for the app's own page"));
     }
     Ok(url)
+}
+
+/// Is traffic to this daemon out of reach of others on the network: https, or this machine
+/// itself (`localhost`, `127.0.0.0/8`, `::1`)? A lookalike name such as
+/// `127.0.0.1.example.org` is a name, not a loopback address.
+pub fn is_private_transport(daemon: &Url) -> bool {
+    if daemon.scheme() == "https" {
+        return true;
+    }
+    let host = daemon.host_str().unwrap_or("");
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// Refuse to send a credential, or to hand a session to a page, over an unencrypted connection
+/// to another machine, unless the person accepted that for this address on the app's own
+/// screen. Over plain http anyone on the path can read the session token, or rewrite the
+/// dashboard page so that it asks the app for one and sends it elsewhere.
+pub fn require_transport(state: &AppState, ep: &Endpoint) -> Result<(), String> {
+    let daemon = daemon_origin(&ep.url)?;
+    if is_private_transport(&daemon) || state.plain_http_accepted(ep) {
+        Ok(())
+    } else {
+        Err(PLAIN_HTTP.into())
+    }
 }
 
 /// `scheme://host[:port]` of a daemon address, as written into the access-control pattern.
@@ -175,6 +207,7 @@ pub async fn prepare_dashboard(
             ep.url
         ));
     }
+    require_transport(state, &ep)?;
     ensure_compatible(state, &ep).await?;
     if state.operator_vault().is_none() {
         return Err("unlock your identity vault first".into());
@@ -206,6 +239,7 @@ pub async fn session_for_page(state: &AppState, page: &Url) -> Result<String, St
     if !same_origin(&daemon, page) {
         return Err(NOT_THE_DAEMON.into());
     }
+    require_transport(state, &ep)?;
     ensure_compatible(state, &ep).await?;
     // The session minted when the vault was unlocked is handed over once. Every later call
     // means the page's session stopped working (it expired, or the daemon restarted), so a
@@ -282,6 +316,75 @@ mod tests {
             origin_string(&daemon_origin("http://127.0.0.1:7711/").unwrap()),
             "http://127.0.0.1:7711"
         );
+    }
+
+    #[test]
+    fn only_https_or_this_machine_counts_as_a_private_connection() {
+        for private in [
+            "https://hestia.example.org",
+            "https://192.168.1.20:7711",
+            "http://127.0.0.1:7711",
+            "http://127.8.9.10:7711",
+            "http://localhost:7711",
+            "http://LOCALHOST:7711",
+            "http://[::1]:7711",
+        ] {
+            assert!(
+                is_private_transport(&daemon_origin(private).unwrap()),
+                "{private}"
+            );
+        }
+        for exposed in [
+            "http://hestia.example.org",
+            "http://192.168.1.20:7711",
+            "http://100.74.56.106:7711",
+            "http://sprout.local:7711",
+            "http://127.0.0.1.example.org:7711",
+            "http://localhost.example.org:7711",
+            "http://[fe80::1]:7711",
+        ] {
+            assert!(
+                !is_private_transport(&daemon_origin(exposed).unwrap()),
+                "{exposed}"
+            );
+        }
+    }
+
+    /// Plain http to another machine: no session for its page, no dashboard, and nothing is
+    /// sent, until the person accepts it for that address. A different address needs a new
+    /// answer.
+    #[tokio::test]
+    async fn plain_http_to_another_machine_needs_the_persons_acceptance() {
+        let (_dir, state) = signed_in("http://hestia.example.org:7711", "token-a");
+        let page = u("http://hestia.example.org:7711/");
+        assert_eq!(
+            session_for_page(&state, &page).await.unwrap_err(),
+            PLAIN_HTTP
+        );
+        assert_eq!(
+            prepare_dashboard(&state, &u("tauri://localhost/"), None)
+                .await
+                .unwrap_err(),
+            PLAIN_HTTP
+        );
+        assert_eq!(
+            state.claim_operator_token(&state.endpoint()).as_deref(),
+            Some("token-a"),
+            "a refused page consumed the session"
+        );
+        assert!(require_transport(&state, &state.endpoint()).is_err());
+
+        state.accept_plain_http(&state.endpoint());
+        assert!(require_transport(&state, &state.endpoint()).is_ok());
+
+        state.set_daemon_url("http://other.example.org:7711");
+        assert_eq!(
+            require_transport(&state, &state.endpoint()).unwrap_err(),
+            PLAIN_HTTP,
+            "the acceptance carried over to a different address"
+        );
+        state.set_daemon_url("https://other.example.org");
+        assert!(require_transport(&state, &state.endpoint()).is_ok());
     }
 
     #[test]

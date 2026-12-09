@@ -103,10 +103,16 @@ pub async fn shell_status<R: Runtime>(
     let h = crate::handshake::handshake(&url).await;
     state.store_handshake(&url, &h);
     let operator = super::operator::status_with_default_path(&app, &state)?;
+    // "plain_http": another machine, not encrypted. The screen warns and asks before going on.
+    let transport = match shell::daemon_origin(&url) {
+        Ok(d) if !shell::is_private_transport(&d) => "plain_http",
+        _ => "private",
+    };
     Ok(serde_json::json!({
         "daemon_url": url,
         "handshake": h,
         "operator": operator,
+        "transport": transport,
     }))
 }
 
@@ -116,10 +122,14 @@ pub async fn open_dashboard<R: Runtime>(
     app: AppHandle<R>,
     webview: Webview<R>,
     state: State<'_, AppState>,
+    accept_plain_http: Option<bool>,
 ) -> Result<(), String> {
     let here = webview
         .url()
         .map_err(|e| format!("read the window address: {e}"))?;
+    if accept_plain_http == Some(true) {
+        state.accept_plain_http(&state.endpoint());
+    }
     let target = shell::prepare_dashboard(&state, &here, state.dev_url().as_ref()).await?;
     grant_bridge(&app, &state, &target)?;
     webview

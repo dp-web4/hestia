@@ -55,6 +55,11 @@ What this means in practice:
 - A hostile page at the daemon's address could make the app sign in again (to that same
   daemon) and could sign you out. It cannot read a key, cannot choose what is signed, cannot ask
   for the passphrase command, and cannot change the daemon address.
+- That page *receives* the session, so whoever can change the page can take it. Over plain
+  `http` to another machine, that is anyone on the network path. The app therefore signs in
+  and hands a session over only when the address is `https` or this machine itself
+  (`localhost`, `127.x`, `::1`). For plain `http` to another machine it warns on its own
+  screen and goes on only after you tick "I accept this for now", asked again on every start.
 - Signing out forgets the session in the app and in the page and locks the vault. The daemon
   has no route to end a session early, so the session itself lasts until it expires there.
 - The app refuses to show a dashboard that does not know about this arrangement (an older

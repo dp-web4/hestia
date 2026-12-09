@@ -66,6 +66,10 @@ pub struct AppState {
     dev_url: Mutex<Option<tauri::Url>>,
     /// Daemon origins already given the dashboard-bridge capability in this run.
     granted_origins: Mutex<HashSet<String>>,
+    /// The selection (endpoint generation) for which the person accepted an unencrypted
+    /// connection to another machine, on the app's own screen. Never persisted, and a
+    /// different address needs a new answer.
+    plain_http_accepted: Mutex<Option<u64>>,
     /// The last `/api/version` handshake: (daemon url, when, result). Keyed by URL, so
     /// pointing the app at another daemon re-probes; see `daemon::ensure_compatible`.
     handshake: Mutex<Option<(String, Instant, handshake::Handshake)>>,
@@ -89,6 +93,7 @@ impl AppState {
             home: Mutex::new(None),
             dev_url: Mutex::new(None),
             granted_origins: Mutex::new(HashSet::new()),
+            plain_http_accepted: Mutex::new(None),
             handshake: Mutex::new(None),
         }
     }
@@ -109,6 +114,15 @@ impl AppState {
 
     pub fn set_dev_url(&self, url: Option<tauri::Url>) {
         *self.dev_url.lock().unwrap() = url;
+    }
+
+    /// The person accepted an unencrypted connection for `ep` (see `shell::require_transport`).
+    pub fn accept_plain_http(&self, ep: &Endpoint) {
+        *self.plain_http_accepted.lock().unwrap() = Some(ep.generation);
+    }
+
+    pub fn plain_http_accepted(&self, ep: &Endpoint) -> bool {
+        *self.plain_http_accepted.lock().unwrap() == Some(ep.generation)
     }
 
     /// Record that `origin` is being granted the bridge. False if it already was.

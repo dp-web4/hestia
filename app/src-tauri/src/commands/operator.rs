@@ -42,6 +42,7 @@ pub async fn operator_sign_in<R: Runtime>(
     state: State<'_, AppState>,
     passphrase: String,
     vault_path: Option<String>,
+    accept_plain_http: Option<bool>,
 ) -> Result<operator::OperatorStatus, String> {
     let passphrase = Zeroizing::new(passphrase);
     if passphrase.is_empty() {
@@ -68,6 +69,12 @@ pub async fn operator_sign_in<R: Runtime>(
     // One endpoint for the whole sign-in: the daemon that was probed is the one that mints the
     // session, and the session is published only if that daemon is still the one selected.
     let ep = state.endpoint();
+    // An unencrypted connection to another machine carries the session in the clear: refused
+    // unless the person accepted it for this address on the app's screen.
+    if accept_plain_http == Some(true) {
+        state.accept_plain_http(&ep);
+    }
+    crate::shell::require_transport(&state, &ep)?;
     crate::daemon::ensure_compatible(&state, &ep).await?;
     let vault = identity_vault::open_or_import(&path, legacy.as_deref(), passphrase.as_str())?;
     let session = operator::authenticate(&ep.url, Arc::new(vault)).await?;

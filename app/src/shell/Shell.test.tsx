@@ -36,6 +36,7 @@ const status = (h: Partial<Handshake> = {}, o: Partial<OperatorStatus> = {}): Sh
   daemon_url: "http://127.0.0.1:7711",
   handshake: handshake(h),
   operator: operator(o),
+  transport: "private",
 });
 
 beforeEach(() => {
@@ -78,9 +79,24 @@ describe("the app's one screen", () => {
     fireEvent.change(screen.getByLabelText("Identity vault passphrase"), { target: { value: "correct horse" } });
     fireEvent.click(unlockButton());
     await waitFor(() => expect(api.openDashboard).toHaveBeenCalledTimes(1));
-    expect(api.signIn).toHaveBeenCalledWith("correct horse", undefined);
+    expect(api.signIn).toHaveBeenCalledWith("correct horse", undefined, false);
+    expect(api.openDashboard).toHaveBeenCalledWith(false);
     // The passphrase does not linger in the page once it has been handed over.
     expect((screen.queryByLabelText("Identity vault passphrase") as HTMLInputElement | null)?.value ?? "").toBe("");
+  });
+
+  it("warns about plain http to another machine and waits for the person to accept it", async () => {
+    api.shellStatus.mockResolvedValue({ ...status(), daemon_url: "http://sprout.local:7711", transport: "plain_http" });
+    api.signIn.mockResolvedValue(operator({ signed_in: true, lct_id: "lct:web4:x" }));
+    render(<Shell />);
+    expect(await screen.findByText("This connection is not encrypted")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Identity vault passphrase"), { target: { value: "pw" } });
+    expect(unlockButton().disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(unlockButton().disabled).toBe(false);
+    fireEvent.click(unlockButton());
+    await waitFor(() => expect(api.openDashboard).toHaveBeenCalledWith(true));
+    expect(api.signIn).toHaveBeenCalledWith("pw", undefined, true);
   });
 
   it("shows a refused sign-in and does not open the dashboard", async () => {

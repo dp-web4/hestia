@@ -21,6 +21,7 @@ export function Shell() {
   const [passphrase, setPassphrase] = useState("");
   const [otherVault, setOtherVault] = useState(false);
   const [vaultPath, setVaultPath] = useState("");
+  const [acceptPlain, setAcceptPlain] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -58,6 +59,7 @@ export function Shell() {
     run("Connecting…", async () => {
       const saved = await setDaemonUrl(urlDraft);
       setUrlDraft(saved.daemon_url);
+      setAcceptPlain(false);
       await refresh();
     });
   };
@@ -65,14 +67,14 @@ export function Shell() {
   const unlock = (e: FormEvent) => {
     e.preventDefault();
     run("Signing in…", async () => {
-      await signIn(passphrase, otherVault ? vaultPath : undefined);
+      await signIn(passphrase, otherVault ? vaultPath : undefined, acceptPlain);
       setPassphrase("");
       await refresh();
-      await openDashboard();
+      await openDashboard(acceptPlain);
     });
   };
 
-  const open = () => run("Opening the dashboard…", openDashboard);
+  const open = () => run("Opening the dashboard…", () => openDashboard(acceptPlain));
 
   const leave = () =>
     run("Signing out…", async () => {
@@ -82,7 +84,8 @@ export function Shell() {
 
   const h = status?.handshake ?? null;
   const op = status?.operator ?? null;
-  const usable = !!h && (h.state === "compatible" || h.state === "skew");
+  const exposed = status?.transport === "plain_http";
+  const usable = !!h && (h.state === "compatible" || h.state === "skew") && (!exposed || acceptPlain);
   const canUnlock = !!op && (otherVault ? vaultPath.trim() !== "" : op.vault_exists || op.migration_available);
 
   return (
@@ -145,6 +148,20 @@ export function Shell() {
             Connected: {sideLabel(h.daemon_version, h.daemon_api_compat)}
             {h.daemon_build_id ? ` (build ${h.daemon_build_id})` : ""}
           </p>
+        )}
+        {exposed && (
+          <div className="compat-banner compat-skew shell-banner" role="alert" data-transport="plain_http">
+            <strong>This connection is not encrypted</strong>
+            <span>
+              {status?.daemon_url} is on another machine and uses http. Anyone on the network between here and
+              there could read your session and act as you on that daemon. Use an https address if the daemon has
+              one.
+            </span>
+            <label className="shell-check">
+              <input type="checkbox" checked={acceptPlain} onChange={(e) => setAcceptPlain(e.target.checked)} />
+              I accept this for now (asked again each time the app starts)
+            </label>
+          </div>
         )}
       </section>
 

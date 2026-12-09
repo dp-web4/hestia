@@ -95,7 +95,10 @@ const RETIRED: &[&str] = &[
 fn args_for(cmd: &str) -> Value {
     match cmd {
         "set_daemon_url" => json!({ "url": "http://127.0.0.1:1" }),
-        "operator_sign_in" => json!({ "passphrase": "x", "vaultPath": null }),
+        "operator_sign_in" => {
+            json!({ "passphrase": "x", "vaultPath": null, "acceptPlainHttp": true })
+        }
+        "open_dashboard" => json!({ "acceptPlainHttp": true }),
         _ => json!({}),
     }
 }
@@ -187,6 +190,13 @@ fn only_the_configured_daemons_page_reaches_the_bridge_and_only_the_bridge() {
         "a remote page changed the daemon address"
     );
     assert!(!app.state::<AppState>().operator_status().signed_in);
+    // The remote page passed `acceptPlainHttp: true` above; the acceptance is the app
+    // screen's to give, and a refused call must not have recorded it.
+    let state = app.state::<AppState>();
+    assert!(
+        !state.plain_http_accepted(&state.endpoint()),
+        "a remote page accepted plain http on the person's behalf"
+    );
 
     // ---- every other origin still gets nothing ----
     for page in &strangers {

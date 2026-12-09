@@ -178,10 +178,10 @@ def main() -> int:
 
         # ---- 4. what the dashboard page may and may not ask the app for ----
         for cmd, args in [
-            ("operator_sign_in", {"passphrase": "x", "vaultPath": None}),
+            ("operator_sign_in", {"passphrase": "x", "vaultPath": None, "acceptPlainHttp": True}),
             ("set_daemon_url", {"url": "http://127.0.0.1:1"}),
             ("shell_status", {}),
-            ("open_dashboard", {}),
+            ("open_dashboard", {"acceptPlainHttp": True}),
             ("operator_sign_out", {}),
             ("vault_list", {}),
         ]:
