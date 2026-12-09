@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 25b5e85efbc8232a2abaf0b4e68494a26eea3e237d6092ebe4afee812cae3c20  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 2f29a0f62ef1c5b541089fab7c58ceda1e81b96dbdfb042c60c52fdb2df6cd26  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -1701,11 +1701,14 @@ def _bash_write_targets(command: str) -> list:
     # A bare name run by find -exec / xargs is found through PATH; trust it only when no word of
     # this line (heredoc bodies included, to err toward refusing) names PATH (Nova, #1356).
     path_pinned = not _PATH_WORD.search(command)
-    defined_functions = set()
+    defined_functions = {}
 
     def flush(words, effective, found, stdin):
-        # A bare call runs the already-walked definition, not a new unknown program.
+        # Same-directory bare calls reuse the walked definition; a later cd makes that
+        # definition-time target analysis undecidable rather than executable evidence.
         if len(words) == 1 and words[0] in defined_functions:
+            if effective != defined_functions[words[0]]:
+                raise _OutOfGrammar()
             return effective
         return _flush_simple_command(words, effective, found, stdin, path_pinned)
 
@@ -1724,7 +1727,7 @@ def _bash_write_targets(command: str) -> list:
         if (t == "(" and len(cur) == 1 and _FOR_NAME.fullmatch(cur[0])
                 and i + 1 < len(toks) and toks[i + 1] == ")"):
             # `name ()` declares, rather than invokes, the function whose body is walked next.
-            defined_functions.add(cur[0])
+            defined_functions[cur[0]] = eff
             cur = []
             i += 1
             continue
