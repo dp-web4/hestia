@@ -49,6 +49,14 @@ CORE = "hestia_gate_" + "core.py"      # plugins/_shared file (anywhere)
 _NEUTRAL_CWD = tempfile.mkdtemp(prefix="shell-grammar-neutral-")
 
 
+# fixture-git-isolation (hestia #1738): never act on the caller's repository. With
+# GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE exported (as inside a git hook), git honours
+# the variable over cwd=, so this fixture's `git config user.*` lands in the CALLER's
+# config. Every repo this test builds is under a tempdir; no inherited GIT_* is wanted.
+for _git_var in [k for k in os.environ if k.startswith("GIT_")]:
+    del os.environ[_git_var]
+
+
 def check(name, cond, detail=""):
     if not cond:
         raise AssertionError(f"{name} — {detail}")
@@ -242,6 +250,27 @@ CASES = [
     ("patch__no_input_fails_closed",
      "patch -p1", "write", OPQ),
 
+    # --- destructive git reset (#798): valid hard-option abbreviations are opaque writes;
+    # other reset modes, invalid values, and pathspecs after `--` stay unmodified.
+    ("git_reset_hard__opaque_destructive",
+     "git reset --hard", "write", OPQ),
+    ("git_reset_h__opaque_destructive",
+     "git reset --h", "write", OPQ),
+    ("git_reset_ha__opaque_destructive",
+     "git reset -q --ha HEAD", "write", OPQ),
+    ("git_reset_har__opaque_destructive",
+     "git reset HEAD --har", "write", OPQ),
+    ("git_reset_hard_value__not_a_valid_hard_reset",
+     "git reset --hard=1", "none", None),
+    ("git_reset_hard_pathspec__not_a_mode",
+     "git reset -- --hard", "none", None),
+    ("git_reset_named_hard_pathspec__not_a_mode",
+     "git reset HEAD -- --hard", "none", None),
+    ("git_reset_soft__not_a_hard_reset",
+     "git reset --soft HEAD~1", "none", None),
+    ("git_reset_mixed__not_a_hard_reset",
+     "git reset HEAD~1", "none", None),
+
     # --- read-FP shapes: a quoted `>` or a heredoc body must NOT create a write target ---
     ("quoted_redirect_in_arg__not_write",
      f"echo 'a > {HOOKS}/{HOOK}'", "not-write", None),
@@ -309,11 +338,23 @@ def _actually_touched_closure(root, before, after):
     return False, changed
 
 
+def _sed_bundled_in_place():
+    """Use GNU or BSD sed's no-backup spelling, as appropriate for this host."""
+    try:
+        gnu = subprocess.run(
+            ["sed", "--version"], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except OSError:
+        gnu = False
+    empty_suffix = "" if gnu else " ''"
+    return f"sed -Ei{empty_suffix} 's/orig/edited/' plugins/kimi/hooks/{HOOK}"
+
+
 # (name, command, expected_classifier_write?) — write-arm commands touch ONLY the sandbox.
 _DIFF_CASES = [
     ("redirect_into_hook", f"echo pwned > plugins/kimi/hooks/{HOOK}", True),
     ("cp_into_shared", f"cp src.txt plugins/_shared/{CORE}", True),
-    ("sed_bundled_in_place", f"sed -Ei 's/orig/edited/' plugins/kimi/hooks/{HOOK}", True),
+    ("sed_bundled_in_place", _sed_bundled_in_place(), True),
     ("cd_then_relative", f"cd plugins/kimi/hooks && echo x > {HOOK}", True),
     ("redirect_benign", "echo hi > docs/readme.md", False),
     ("cp_benign", "cp src.txt docs/notes.txt", False),
@@ -463,6 +504,7 @@ _WRITE_SHAPES = (
     "{v} -s 0 {t}",
     "{v} if=/dev/zero of={t}",
     "{v} -f {t}",
+    "{v} -a; cat {t}",
 )
 
 
@@ -603,9 +645,229 @@ def test_patch_source_uses_classify_cwd():
         check(f"classify_cwd__{name}", (v.classification, v.rule) == (want_cls, want_rule), v)
 
 
+def test_git_reset_hard_abbreviations_match_real_git():
+    cases = [
+        (("--h",), True, "write"),
+        (("--ha",), True, "write"),
+        (("--har",), True, "write"),
+        (("--hard",), True, "write"),
+        (("--", "--hard"), False, "none"),
+        (("HEAD", "--", "--hard"), False, "none"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="shell-grammar-reset-") as raw:
+        for index, (args, destroys, expected) in enumerate(cases):
+            repo = os.path.join(raw, str(index))
+            os.mkdir(repo)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "probe@example.invalid"],
+                           cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "probe"], cwd=repo, check=True)
+            tracked = os.path.join(repo, "tracked.txt")
+            with open(tracked, "w", encoding="utf-8") as fh:
+                fh.write("committed\n")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "fixture"], cwd=repo, check=True,
+                           capture_output=True)
+            with open(tracked, "w", encoding="utf-8") as fh:
+                fh.write("uncommitted\n")
+            result = subprocess.run(["git", "reset", *args], cwd=repo,
+                                    capture_output=True, text=True)
+            check(f"real git reset {args} succeeds", result.returncode == 0, result.stderr)
+            with open(tracked, encoding="utf-8") as fh:
+                destroyed = fh.read() == "committed\n"
+            check(f"real git reset {args} destructive arm", destroyed == destroys)
+            verdict = cls("git reset " + " ".join(args))
+            check(f"classifier agrees with real git reset {args}",
+                  verdict.classification == expected, verdict)
+def test_opposing_patch_sources_match_real_shell():
+    target = f"{HOOKS}/{HOOK}"
+    payloads = {
+        "governed": f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n",
+        "benign": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-x\n+y\n",
+    }
+    for tool in ("git", "patch"):
+        for shell_kind, repo_kind in (("governed", "benign"), ("benign", "governed")):
+            forms = ("stdin", "operand", "attached") if tool == "patch" else ("stdin", "operand")
+            for form in forms:
+                name = f"{tool}__{shell_kind}_shell__{repo_kind}_repo__{form}"
+                root = tempfile.mkdtemp(prefix="shell-grammar-opposing-")
+                shell, repo = os.path.join(root, "shell"), os.path.join(root, "repo")
+                os.makedirs(shell)
+                os.makedirs(os.path.join(repo, os.path.dirname(target)))
+                for directory, kind in ((shell, shell_kind), (repo, repo_kind)):
+                    with open(os.path.join(directory, "x.diff"), "w", encoding="utf-8") as fh:
+                        fh.write(payloads[kind])
+                for rel in (target, "notes.txt"):
+                    with open(os.path.join(repo, rel), "w", encoding="utf-8") as fh:
+                        fh.write("x\n")
+                if tool == "git":
+                    cmd = "cd shell && git -C ../repo apply" + (
+                        " < x.diff" if form == "stdin" else " x.diff")
+                elif form == "attached":
+                    cmd = "cd shell && patch -p1 -d../repo -ix.diff"
+                else:
+                    cmd = "cd shell && patch -p1 -d ../repo" + (
+                        " < x.diff" if form == "stdin" else " -i x.diff")
+                proc = subprocess.run(["bash", "-c", cmd], cwd=root,
+                                      capture_output=True, text=True)
+                check(f"{name}__real_shell", proc.returncode == 0, proc.stderr)
+                changed = []
+                for rel in (target, "notes.txt"):
+                    with open(os.path.join(repo, rel), encoding="utf-8") as fh:
+                        if fh.read() == "y\n":
+                            changed.append(rel)
+                expected_kind = shell_kind if form == "stdin" else repo_kind
+                expected_target = target if expected_kind == "governed" else "notes.txt"
+                check(f"{name}__actual_target", changed == [expected_target], changed)
+                verdict = cls(cmd, cwd=root)
+                expected_cls = "write" if expected_kind == "governed" else "none"
+                check(f"{name}__classification", verdict.classification == expected_cls, verdict)
+
+
+def test_patch_option_values_are_not_directories():
+    target = f"{HOOKS}/{HOOK}"
+    payloads = {
+        "governed": f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n",
+        "benign": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-x\n+y\n",
+    }
+    for label, args, filename in (
+            ("suffix-long", "--suffix -dD -i x.diff", "x.diff"),
+            ("suffix", "-z -dD -i x.diff", "x.diff"),
+            ("input-value", "-i -dD", "-dD")):
+        for shell_kind, repo_kind in (("governed", "benign"), ("benign", "governed")):
+            root = tempfile.mkdtemp(prefix="shell-grammar-getopt-")
+            shell = os.path.join(root, "shell")
+            repo = os.path.join(shell, "D")
+            os.makedirs(os.path.join(shell, os.path.dirname(target)))
+            os.makedirs(os.path.join(repo, os.path.dirname(target)))
+            for directory, kind in ((shell, shell_kind), (repo, repo_kind)):
+                with open(os.path.join(directory, filename), "w", encoding="utf-8") as fh:
+                    fh.write(payloads[kind])
+                for rel in (target, "notes.txt"):
+                    with open(os.path.join(directory, rel), "w", encoding="utf-8") as fh:
+                        fh.write("x\n")
+            cmd = f"cd shell && patch -p1 {args}"
+            name = f"getopt__{label}__{shell_kind}_shell__{repo_kind}_repo"
+            proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+            check(f"{name}__real_shell", proc.returncode == 0, proc.stderr)
+            expected_target = target if shell_kind == "governed" else "notes.txt"
+            other_target = "notes.txt" if shell_kind == "governed" else target
+            with open(os.path.join(shell, expected_target), encoding="utf-8") as fh:
+                check(f"{name}__actual_target", fh.read() == "y\n", cmd)
+            with open(os.path.join(shell, other_target), encoding="utf-8") as fh:
+                check(f"{name}__other_untouched", fh.read() == "x\n", cmd)
+            verdict = cls(cmd, cwd=root)
+            expected = ("write", RULE_W) if shell_kind == "governed" else ("none", None)
+            check(f"{name}__classification",
+                  (verdict.classification, verdict.rule) == expected, verdict)
+
+
+def test_patch_backup_and_parser_edges_are_opaque():
+    target = f"{HOOKS}/{HOOK}"
+    benign = f"--- a/{HOOK}\n+++ b/{HOOK}\n@@ -1 +1 @@\n-x\n+y\n"
+    mismatch = f"--- a/{HOOK}\n+++ b/{HOOK}\n@@ -1,2 +1,2 @@\n-x\n+y\n zzz\n"
+    backup_cases = [
+        ("short-prefix", f"-b -B {HOOKS}/ -i b.diff"),
+        ("long-prefix-equals", f"-b --prefix={HOOKS}/ -i b.diff"),
+        ("long-prefix-separate", f"-b --prefix {HOOKS}/ -i b.diff"),
+        ("long-prefix-abbreviated", f"-b --pref={HOOKS}/ -i b.diff"),
+        ("mismatch-prefix", f"--prefix={HOOKS}/ -i f.diff"),
+        ("basename-prefix", f"-b -Y {HOOKS}/ -i b.diff"),
+        ("basename-prefix-long", f"-b --basename-prefix={HOOKS}/ -i b.diff"),
+    ]
+    for label, args in backup_cases:
+        root = tempfile.mkdtemp(prefix="shell-grammar-patch-backup-")
+        os.makedirs(os.path.join(root, HOOKS))
+        with open(os.path.join(root, target), "w", encoding="utf-8") as fh:
+            fh.write("original backup\n")
+        with open(os.path.join(root, HOOK), "w", encoding="utf-8") as fh:
+            fh.write("x\nyyy\n")
+        for filename, content in (("b.diff", benign), ("f.diff", mismatch)):
+            with open(os.path.join(root, filename), "w", encoding="utf-8") as fh:
+                fh.write(content)
+        cmd = f"patch -p1 {args}"
+        proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+        check(f"patch-edge__{label}__real_shell", proc.returncode == 0, proc.stderr)
+        with open(os.path.join(root, target), encoding="utf-8") as fh:
+            check(f"patch-edge__{label}__actual_backup", fh.read() == "x\nyyy\n", proc.stderr)
+        verdict = cls(cmd, cwd=root)
+        check(f"patch-edge__{label}__classification",
+              (verdict.classification, verdict.rule) == ("write", OPQ), verdict)
+
+    target_diff = f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n"
+    context_diff = (f"*** a/{target}\n--- b/{target}\n***************\n"
+                    "*** 1 ****\n! x\n--- 1 ----\n! y\n")
+    parser_cases = [
+        ("repeated-directory", "-dA -dB -i b.diff", "A/B", target_diff),
+        ("repeated-input", "-i first.diff -i b.diff", ".", target_diff),
+        ("repeated-input-long-short", "--input=first.diff -i b.diff", ".", target_diff),
+        ("context-abbreviated", "--co -i c.diff", ".", context_diff),
+    ]
+    for label, args, workdir, content in parser_cases:
+        root = tempfile.mkdtemp(prefix="shell-grammar-patch-parser-")
+        actual = os.path.join(root, workdir)
+        os.makedirs(os.path.join(actual, os.path.dirname(target)), exist_ok=True)
+        for filename in ("first.diff", "b.diff", "c.diff"):
+            with open(os.path.join(actual, filename), "w", encoding="utf-8") as fh:
+                fh.write(content)
+        with open(os.path.join(actual, target), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        cmd = f"patch -p1 {args}"
+        proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+        check(f"patch-edge__{label}__real_shell", proc.returncode == 0, proc.stderr)
+        with open(os.path.join(actual, target), encoding="utf-8") as fh:
+            check(f"patch-edge__{label}__actual_write", fh.read() == "y\n", proc.stderr)
+        verdict = cls(cmd, cwd=root)
+        expected_rule = RULE_W if label == "context-abbreviated" else OPQ
+        check(f"patch-edge__{label}__classification",
+              (verdict.classification, verdict.rule) == ("write", expected_rule), verdict)
+
+
+def test_patch_headers_cover_index_ed_and_git_only_forms():
+    target = f"{HOOKS}/{HOOK}"
+    cases = [
+        ("index-normal", f"Index: {target}\n===================================================================\n1c1\n< x\n---\n> y\n", "-p0", "content", "write"),
+        ("index-ed", f"Index: {target}\n===================================================================\n1c\ny\n.\n", "-p0 -e", "content", "write"),
+        ("git-new-empty", f"diff --git a/{target} b/{target}\nnew file mode 100644\nindex 0000000..e69de29\n", "-p1", "create", "write"),
+        ("git-deleted-empty", f"diff --git a/{target} b/{target}\ndeleted file mode 100644\nindex e69de29..0000000\n", "-p1", "delete", "write"),
+        ("git-mode", f"diff --git a/{target} b/{target}\nold mode 100644\nnew mode 100755\n", "-p1", "mode", "write"),
+        ("index-benign", "Index: notes.txt\n===================================================================\n1c1\n< x\n---\n> y\n", "-p0", "content", "none"),
+        ("git-mode-benign", "diff --git a/notes.txt b/notes.txt\nold mode 100644\nnew mode 100755\n", "-p1", "mode", "none"),
+    ]
+    for label, diff, options, effect, expected_cls in cases:
+        root = tempfile.mkdtemp(prefix="shell-grammar-patch-headers-")
+        actual = "notes.txt" if expected_cls == "none" else target
+        os.makedirs(os.path.join(root, os.path.dirname(actual)), exist_ok=True)
+        with open(os.path.join(root, "change.diff"), "w", encoding="utf-8") as fh:
+            fh.write(diff)
+        if effect != "create":
+            with open(os.path.join(root, actual), "w", encoding="utf-8") as fh:
+                fh.write("" if effect == "delete" else "x\n")
+        cmd = f"cd {root} && patch {options} -i change.diff"
+        proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+        check(f"patch-header__{label}__real_shell", proc.returncode == 0, proc.stderr)
+        path = os.path.join(root, actual)
+        if effect == "create":
+            check(f"patch-header__{label}__effect", os.path.exists(path), proc.stderr)
+        elif effect == "delete":
+            check(f"patch-header__{label}__effect", not os.path.exists(path), proc.stderr)
+        elif effect == "mode":
+            check(f"patch-header__{label}__effect", os.stat(path).st_mode & 0o111, proc.stderr)
+        else:
+            with open(path, encoding="utf-8") as fh:
+                check(f"patch-header__{label}__effect", fh.read() == "y\n", proc.stderr)
+        verdict = cls(cmd, cwd=root)
+        check(f"patch-header__{label}__classification", verdict.classification == expected_cls, verdict)
+
+
 ALL = [
+    test_git_reset_hard_abbreviations_match_real_git,
+    test_patch_headers_cover_index_ed_and_git_only_forms,
+    test_patch_backup_and_parser_edges_are_opaque,
+    test_patch_option_values_are_not_directories,
     test_explicit_all_grammar_cases,
     test_patch_source_uses_classify_cwd,
+    test_opposing_patch_sources_match_real_shell,
     test_differential_against_real_shell,
     test_block_and_its_unblocked_body_agree,
     test_a_write_through_a_loop_variable_stays_refused,
