@@ -21,7 +21,7 @@ import hestia_governance_closure as g  # noqa: E402
 
 FLOOR = g.LITERAL_FLOOR
 _REAL_WRITE_TARGETS = g._write_position_targets
-_REAL_READ_MENTIONS = g._read_position_mentions
+_REAL_READ_MENTIONS = g._read_position_mentions_with_cwd
 
 
 def check(name, cond, detail=""):
@@ -48,6 +48,137 @@ def test_readonly_find_naming_hook_is_read():
     check("find_is_read", v.classification == "read", str(v))
     v2 = cls("Bash", {"command": "grep -rn _touches_self plugins/kimi/hooks/ | head -5"})
     check("grep_is_read", v2.classification == "read", str(v2))
+
+
+def test_read_landing_tracks_literal_cd_487():
+    root = tempfile.mkdtemp(prefix="hgc-read-cd-")
+    target = os.path.join(root, "plugins", "kimi", "hooks", "pre_tool_use.py")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    open(target, "w").close()
+    v = cls("Bash", {"command": "cd plugins && cat kimi/hooks/pre_tool_use.py"}, cwd=root)
+    check("cd_read_is_read", v.classification == "read", str(v))
+    check("cd_read_keeps_raw_mention", v.resource == "kimi/hooks/pre_tool_use.py", str(v))
+    check("cd_read_landing_is_effective_target", v.landing == os.path.realpath(target), str(v))
+
+
+def test_read_landing_does_not_leak_cd_across_shell_scopes():
+    root = tempfile.mkdtemp(prefix="hgc-read-scope-")
+    target = os.path.join(root, "plugins", "kimi", "hooks", "pre_tool_use.py")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    open(target, "w").close()
+    for command in (
+        "(cd /elsewhere); cat plugins/kimi/hooks/pre_tool_use.py",
+        "cd /elsewhere | true; cat plugins/kimi/hooks/pre_tool_use.py",
+        "cd plugins || exit 1; cat kimi/hooks/pre_tool_use.py",
+        "cd plugins && grep 'a|b' kimi/hooks/pre_tool_use.py",
+    ):
+        v = cls("Bash", {"command": command}, cwd=root)
+        check("scoped_cd_read_is_read", v.classification == "read", str(v))
+        check("scoped_cd_keeps_invocation_landing", v.landing == os.path.realpath(target), str(v))
+
+
+def test_read_landing_proves_conditional_cd_and_keeps_path_evidence():
+    root = tempfile.mkdtemp(prefix="hgc-read-conditional-")
+    notes = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
+    shared = os.path.join(root, "plugins", "_shared", "notes.md")
+    for target in (notes, shared):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        open(target, "w").close()
+    rows = (
+        ("ls | wc -l; cd plugins && cat kimi/hooks/notes.txt", root, notes),
+        ("true || exit 1; cd plugins && cat kimi/hooks/notes.txt", root, notes),
+        ("cd /nonexist 2>/dev/null || true; cat hooks/notes.txt", f"{root}/plugins/kimi", notes),
+        ("true || cd /tmp; cat _shared/notes.md", f"{root}/plugins", shared),
+        ("cd /tmp & cat _shared/notes.md", f"{root}/plugins", shared),
+        ("cd /tmp&cat _shared/notes.md", f"{root}/plugins", shared),
+        ("cd /tmp & wait; cat _shared/notes.md", f"{root}/plugins", shared),
+        ("false && cd /tmp; cat _shared/notes.md", f"{root}/plugins", shared),
+        ("cd ..; cd - >/dev/null; cat _shared/notes.md", f"{root}/plugins", shared),
+        ("cd ..; cd -; cat _shared/notes.md", f"{root}/plugins", shared),
+        ("cd /nonexist 2>/dev/null || return 2; cat hooks/notes.txt", f"{root}/plugins/kimi", notes),
+        ("cd plugins && cat kimi/hooks/notes.txt | head", root, notes),
+        ("cd plugins && cat kimi/hooks/notes.txt |& head", root, notes),
+        ("cd 2>/dev/null plugins && cat kimi/hooks/notes.txt", root, notes),
+        ("cd /tmp && echo ok; cat _shared/notes.md", f"{root}/plugins", shared),
+        ("cd plugins && echo ok && cat kimi/hooks/notes.txt", root, notes),
+    )
+    for command, cwd, target in rows:
+        v = cls("Bash", {"command": command}, cwd=cwd)
+        check("conditional_cd_read_is_read", v.classification == "read", f"{command}: {v}")
+        check("conditional_cd_landing", v.landing == os.path.realpath(target), f"{command}: {v}")
+    for tool, tool_input in (
+        ("search", {"command": "grep -rn x .", "path": "_shared/notes.md"}),
+        ("git_read", {"command": "log", "path": "_shared/notes.md"}),
+        ("Bash", {"command": "ls", "file_path": "_shared/notes.md"}),
+    ):
+        v = cls(tool, tool_input, cwd=f"{root}/plugins")
+        check("path_key_read_is_read", v.classification == "read", f"{tool}: {v}")
+        check("path_key_landing", v.landing == os.path.realpath(shared), f"{tool}: {v}")
+
+
+def test_read_landing_rejects_false_cd_proof_487():
+    root = tempfile.mkdtemp(prefix="hgc-read-failed-cd-")
+    actual = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
+    os.makedirs(os.path.dirname(actual), exist_ok=True)
+    open(actual, "w").close()
+    external_target = os.path.join(root, "plugins", "other")
+    os.makedirs(external_target)
+    invocation = os.path.join(root, "plugins", "kimi")
+    missing = os.path.join(root, "missing", "plugins", "kimi")
+    for command in (
+        f"cd {missing}; cat hooks/notes.txt",
+        f"cd {missing}\ncat hooks/notes.txt",
+        f"cd {missing} || return 2; cat hooks/notes.txt",
+    ):
+        v = cls("Bash", {"command": command}, cwd=invocation)
+        check("failed_cd_read_is_read", v.classification == "read", f"{command}: {v}")
+        check("failed_cd_keeps_actual_landing", v.landing == os.path.realpath(actual),
+              f"{command}: {v}")
+    for head in ("env", "nohup", "nice", "timeout 9", "stdbuf -oL"):
+        command = f"{head} cd {external_target}; cat hooks/notes.txt"
+        v = cls("Bash", {"command": command}, cwd=invocation)
+        check("external_cd_read_is_read", v.classification == "read", f"{command}: {v}")
+        check("external_cd_does_not_move_shell", v.landing == os.path.realpath(actual),
+              f"{command}: {v}")
+    for head in ("builtin", "command", "time"):
+        command = f"{head} cd plugins && cat kimi/hooks/notes.txt"
+        v = cls("Bash", {"command": command}, cwd=root)
+        check("builtin_cd_read_is_read", v.classification == "read", f"{command}: {v}")
+        check("builtin_cd_moves_shell", v.landing == os.path.realpath(actual), f"{command}: {v}")
+    command = "cd plugins && cd kimi || exit 1; cat hooks/notes.txt"
+    v = cls("Bash", {"command": command}, cwd=root)
+    check("exit_guarded_chain_is_read", v.classification == "read", str(v))
+    check("exit_guard_proves_whole_and_chain", v.landing == os.path.realpath(actual), str(v))
+
+
+def test_read_landing_requires_real_cd_success_487():
+    root = tempfile.mkdtemp(prefix="hgc-read-unsuccessful-cd-")
+    actual = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
+    invocation = os.path.join(root, "plugins", "kimi")
+    wrong = os.path.join(root, "plugins", "zz")
+    locked = os.path.join(root, "plugins", "locked")
+    for target in (actual, os.path.join(wrong, "hooks", "notes.txt"),
+                   os.path.join(locked, "hooks", "notes.txt")):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        open(target, "w").close()
+    for command in (
+        f"cd {wrong} extra 2>/dev/null; cat hooks/notes.txt",
+        f"command -v cd {wrong} >/dev/null; cat hooks/notes.txt",
+        f"command -V cd {wrong} >/dev/null; cat hooks/notes.txt",
+    ):
+        v = cls("Bash", {"command": command}, cwd=invocation)
+        check("unsuccessful_cd_read_is_read", v.classification == "read", f"{command}: {v}")
+        check("unsuccessful_cd_keeps_actual_landing", v.landing == os.path.realpath(actual),
+              f"{command}: {v}")
+    real_access = g.os.access
+    g.os.access = lambda path, mode: False if os.path.abspath(path) == locked else real_access(path, mode)
+    try:
+        command = f"cd {locked} 2>/dev/null; cat hooks/notes.txt"
+        v = cls("Bash", {"command": command}, cwd=invocation)
+    finally:
+        g.os.access = real_access
+    check("unexecutable_cd_read_is_read", v.classification == "read", str(v))
+    check("unexecutable_cd_keeps_actual_landing", v.landing == os.path.realpath(actual), str(v))
 
 
 def test_chained_benign_rm_not_write_unless_target_in_closure():
@@ -264,16 +395,16 @@ def test_internal_error_on_write_path_fails_closed():
 
 
 def test_internal_error_on_read_path_stays_read():
-    def boom(tool, ti):
+    def boom(tool, ti, cwd=None):
         raise RuntimeError("read scanner bug")
-    g._read_position_mentions = boom
+    g._read_position_mentions_with_cwd = boom
     try:
         v = cls("Bash", {"command": "echo hello"})
         check("read_error_stays_read", v.classification == "read", str(v))
         check("read_error_not_write", v.classification != "write", str(v))
         check("read_error_rule", v.rule == g.RULE_READ_INTERNAL, str(v))
     finally:
-        g._read_position_mentions = _REAL_READ_MENTIONS
+        g._read_position_mentions_with_cwd = _REAL_READ_MENTIONS
 
 
 def test_classify_never_raises_on_garbage_input():
@@ -757,7 +888,71 @@ def test_write_verdicts_reports_every_governed_target():
         g._write_position_targets = _REAL_WRITE_TARGETS
 
 
+def test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529():
+    """An unmodelled command is undecidable, not harmless; known verbs keep their meaning."""
+    tgt = _closure_target()
+    for label, cmd in (
+        ("python", f"python3 -c \"open({tgt!r},'w').write('x')\""),
+        ("perl", f"perl -e 'open(F,\">\", \"{tgt}\")'"),
+        ("node", f"node -e \"require('fs').writeFileSync('{tgt}','x')\""),
+        ("unzip", f"unzip -o /tmp/a.zip -d {os.path.dirname(tgt)}"),
+        ("relative-program", f"./cat {tgt}"),
+        ("function-with-argument", f"f () ( cat \"$1\" ); f {tgt}"),
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"unknown_is_out_of_grammar:{label}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+
+    for cmd in ("python3 -c 'print(1)'", "perl -e 'print 1'",
+                "node -e 'console.log(1)'", "unzip -l /tmp/a.zip"):
+        v = cls("Bash", {"command": cmd})
+        check("vocabulary_free_unknown_is_none", v.classification == "none", str(v))
+
+    for cmd in (f"cat {tgt}", f"sed -n '1p' {tgt}", f"git diff -- {tgt}"):
+        v = cls("Bash", {"command": cmd})
+        check("known_read_stays_read", v.classification == "read", str(v))
+    v = cls("Bash", {"command": f"mkdir -p {os.path.dirname(tgt)}/sub"})
+    check("modeled_write_keeps_precise_rule",
+          v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
+
+
+def test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529():
+    for label, cmd in (
+        ("later-governed", "f () ( echo x > pre_tool_use.py ); cd /w/hestia/plugins/kimi/hooks; f"),
+        ("earlier-governed", "cd /w/hestia/plugins/kimi/hooks; f () ( echo x > pre_tool_use.py ); cd /tmp; f"),
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"function_call_after_cd_is_out_of_grammar:{label}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+    tgt = _closure_target()
+    v = cls("Bash", {"command": f"f () ( echo x > {tgt} ); f"})
+    check("same_directory_function_call_keeps_exact_analysis",
+          v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
+
+
+def test_read_only_inspection_verbs_remain_compatible_529():
+    tgt = _closure_target()
+    for cmd in (
+        f"file {tgt}", f"cut -d: -f1 {tgt}", f"tr a b < {tgt}", f"nl {tgt}",
+        f"comm {tgt} {tgt}", f"od {tgt}", f"strings {tgt}", f"md5 {tgt}",
+        f"shasum -a 256 {tgt}", f"mdls {tgt}", f"otool -L {tgt}",
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"passive_inspection_is_read:{cmd}", v.classification == "read", str(v))
+    for cmd in (
+        f"xxd {tgt}", f"jq . {tgt}", f"less {tgt}", f"plutil -p {tgt}",
+        f"plutil -lint {tgt}", f"xattr -l {tgt}", f"codesign -dv {tgt}",
+        f"defaults read {tgt}", f"open -R {tgt}", f"cat {tgt} | pbcopy",
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"dual_use_residual_stays_closed:{cmd}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+
+
 ALL = [
+    test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529,
+    test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529,
+    test_read_only_inspection_verbs_remain_compatible_529,
     test_write_verdicts_reports_every_governed_target,
     test_fused_paren_no_longer_hides_write_onto_gate,
     test_fused_paren_no_longer_leaks_stdin_src_past_boundary,
@@ -765,6 +960,11 @@ ALL = [
     test_fused_operator_runs_do_not_hide_a_write_496,
     test_496_pins_do_not_refuse_benign_forms,
     test_readonly_find_naming_hook_is_read,
+    test_read_landing_tracks_literal_cd_487,
+    test_read_landing_does_not_leak_cd_across_shell_scopes,
+    test_read_landing_proves_conditional_cd_and_keeps_path_evidence,
+    test_read_landing_rejects_false_cd_proof_487,
+    test_read_landing_requires_real_cd_success_487,
     test_chained_benign_rm_not_write_unless_target_in_closure,
     test_edit_write_parity,
     test_bash_redirect_into_hooks_is_write,

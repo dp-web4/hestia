@@ -14,9 +14,12 @@ machine; the write arm is the hole.
 
 Run: python3 tools/closure_output_writes_test.py
 """
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "plugins" / "_shared"))
@@ -170,6 +173,71 @@ PAIRS = [
     ("xargs nice ./env cat", f"ls {D} | xargs nice ./env cat", f"ls {D} | xargs nice env cat"),
     ("find -exec env ./nice cat", f"find {D} -exec env ./nice cat {{}} +",
      f"find {D} -exec /usr/bin/env nice cat {{}} +"),
+    ("file -C writes magic", f"cd {D} && file -C -m /tmp/magic", f"file {T}"),
+    ("file --compile writes magic", f"cd {D} && file --compile -m /tmp/magic", f"file {T}"),
+    ("file -bC cluster writes magic", f"cd {D} && file -bC -m /tmp/magic", f"file {T}"),
+    ("file --co abbreviation writes magic", f"cd {D} && file --co -m /tmp/magic", f"file {T}"),
+    ("file -Cm attached writes magic", f"cd {D} && file -Cm /tmp/magic", f"file {T}"),
+    ("file -F -- argument writes magic", f"cd {D} && file -F -- -C -m /tmp/magic", f"file {T}"),
+    ("file --separator -- argument writes magic",
+     f"cd {D} && file --separator -- -C -m /tmp/magic", f"file {T}"),
+    ("find -exec file -C writes magic",
+     f"cd {D} && find /tmp -exec file -C -m /tmp/magic {{}} \\;", f"file {T}"),
+    ("xargs file -C writes magic", f"cd {D} && echo -C | xargs file -m /tmp/magic", f"file {T}"),
+    ("file brace expansion writes magic", f"cd {D} && file {{-C,-b}} -m /tmp/magic", f"file {T}"),
+    ("file variable option writes magic", f"cd {D} && X=-C; file $X -m /tmp/magic", f"file {T}"),
+    ("file default expansion writes magic", f"cd {D} && file ${{X:--C}} -m /tmp/magic", f"file {T}"),
+    ("file positional parameters write magic",
+     f"cd {D} && set -- -C -m /tmp/magic; file \"$@\"", f"file {T}"),
+    ("file attached variable option writes magic", f"cd {D} && X=C; file -$X -m /tmp/magic", f"file {T}"),
+    ("file ANSI-C option writes magic", f"cd {D} && file $'-C' -m /tmp/magic", f"file {T}"),
+    ("file ANSI-C hex option writes magic", f"cd {D} && file $'\\x2dC' -m /tmp/magic", f"file {T}"),
+
+    # #1360: environment prefixes can select code the read verb runs. Unknown names are out
+    # of grammar; the small locale/display allowlist keeps the corresponding read arms live.
+    ("inline LD_PRELOAD cat", f"LD_PRELOAD=/tmp/x.so cat {T}", f"LC_ALL=C cat {T}"),
+    ("inline LD_PRELOAD grep", f"LD_PRELOAD=/tmp/x.so grep x {T}", f"LC_ALL=C grep x {T}"),
+    ("env LD_PRELOAD head", f"env LD_PRELOAD=/tmp/x.so head {T}", f"env LC_ALL=C head {T}"),
+    ("outer environment inherited by xargs", f"ls {D} | LD_PRELOAD=/tmp/x.so xargs cat",
+     f"ls {D} | LC_ALL=C xargs cat"),
+    ("find -exec env LD_PRELOAD", f"find {D} -exec env LD_PRELOAD=/tmp/x.so cat {{}} +",
+     f"find {D} -exec env LC_ALL=C cat {{}} +"),
+    ("xargs env LD_PRELOAD", f"ls {D} | xargs env LD_PRELOAD=/tmp/x.so cat",
+     f"ls {D} | xargs env LC_ALL=C cat"),
+    ("env split-string", f"env -S 'LD_PRELOAD=/tmp/x.so cat {T}'", f"env LC_ALL=C cat {T}"),
+    ("interpreter module path", f"PYTHONPATH=/tmp python3 -c 'pass' {T}",
+     f"LC_ALL=C python3 -c 'pass' {T}"),
+    ("inline PATH selects the reader", f"PATH=/tmp cat {T}", f"LC_ALL=C cat {T}"),
+    ("exported loader variable", f"export LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"export LC_ALL=C; cat {T}"),
+    ("declared exported loader variable", f"declare -x LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"declare -x LC_ALL=C; cat {T}"),
+    ("standalone PATH then reader", f"PATH=/tmp/e; cat {T}", f"LC_ALL=C; cat {T}"),
+    ("standalone loader assignment then reader", f"LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("standalone module path then reader", f"PYTHONPATH=/tmp/e; python3 -c 'pass' {T}",
+     f"LC_ALL=C; python3 -c 'pass' {T}"),
+    ("standalone arbitrary exported name", f"CUSTOM=1; cat {T}", f"LC_ALL=C; cat {T}"),
+    ("standalone PATH from substitution", f"PATH=$(printf /tmp/e); cat {T}",
+     f"LC_ALL=$(printf C); cat {T}"),
+    ("allexport short option", f"set -a; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport long option", f"set -o allexport; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport attached long option", f"set -oallexport; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport short cluster", f"set -ae; PYTHONPATH=/tmp/e; python3 -c 'pass' {T}",
+     f"LC_ALL=C; python3 -c 'pass' {T}"),
+    ("allexport newline", f"set -a\nLD_PRELOAD=/tmp/x.so\ncat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("append inline loader", f"LD_PRELOAD+=/tmp/x.so cat {T}",
+     f"LC_ALL+=C cat {T}"),
+    ("append inline module path", f"PYTHONPATH+=/tmp/e python3 -c 'pass' {T}",
+     f"LC_ALL+=C python3 -c 'pass' {T}"),
+    ("append standalone exported loader", f"LD_PRELOAD+=/tmp/x.so; cat {T}",
+     f"LC_ALL+=C; cat {T}"),
+    ("append export loader", f"export LD_PRELOAD+=/tmp/x.so; cat {T}",
+     f"export LC_ALL+=C; cat {T}"),
 ]
 
 
@@ -185,19 +253,38 @@ def cls(cmd):
 def test_every_hidden_output_is_a_write():
     missed = []
     for name, write, _ in PAIRS:
-        v = cls(write)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_PRELOAD": "", "PYTHONPATH": "", "CUSTOM": ""}):
+            if name.startswith("allexport"):
+                os.environ.pop("LD_PRELOAD", None)
+                os.environ.pop("PYTHONPATH", None)
+            v = cls(write)
         if v.classification != "write":
             missed.append(f"{name}: {write!r} -> {v.classification}")
     check("hidden_outputs_are_writes", not missed, "\n  " + "\n  ".join(missed))
 
 
-def test_the_same_verb_reading_the_gate_is_not_a_write():
+def test_read_and_opaque_counterparts_keep_their_contract():
     over = []
+    # #529: an interpreter is opaque even when its fixture only prints. The refusal is
+    # intentional; modeled read-only commands must still read rather than being swept in.
+    opaque = {
+        "perl -i", "perl -pi cluster", "interpreter module path",
+        "standalone module path then reader", "allexport short cluster",
+        "append inline module path",
+    }
     for name, _, read in PAIRS:
-        v = cls(read)
-        if v.classification == "write":
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_PRELOAD": "", "PYTHONPATH": "", "CUSTOM": ""}):
+            v = cls(read)
+        if name in opaque:
+            if v.classification != "write" or v.rule != g.RULE_OUT_OF_GRAMMAR:
+                over.append(f"{name}: opaque interpreter must be out of grammar, got {v}")
+        elif v.classification == "write":
             over.append(f"{name}: {read!r} -> write ({v.marker})")
-    check("reads_stay_reads", not over, "\n  " + "\n  ".join(over))
+    for cmd in (f"set -e; cat {T}", f"set -euo pipefail; cat {T}", f"unset X; cat {T}"):
+        v = cls(cmd)
+        if v.classification == "write":
+            over.append(f"shell builtin preamble: {cmd!r} -> write ({v.marker})")
+    check("read_counterparts_keep_their_contract", not over, "\n  " + "\n  ".join(over))
 
 
 def test_the_known_writers_still_write():
@@ -224,11 +311,102 @@ def test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer():
         check(f"passive:{read[:30]}", v.classification != "write", str(v))
 
 
+def test_file_double_dash_operand_fails_closed():
+    # Bash reads a file named -C here. Scanning past every -- deliberately accepts this
+    # over-refusal because -- can instead be an option's argument before a real compile flag.
+    v = cls(f"cd {D} && file -m /tmp/magic -- -C")
+    check("double_dash_operand_fails_closed", v.classification == "write", str(v))
+
+
+def test_file_non_option_expansion_stays_read():
+    v = cls(f"cd {D} && file x{{-C,}} -m /tmp/magic")
+    check("non_option_expansion_stays_read", v.classification != "write", str(v))
+
+def test_nm2_and_nm2b_fail_closed_at_the_base_lexer():
+    # Original #485 specimens, compared against the shell itself, not another tokenizer.
+    for name, template in (
+        ("NM2", "printf %s $'it\\'s <<EOF'\nprintf x > {gate}\nEOF'"),
+        ("NM2b", "printf %s $'it\\'s'\nprintf x > {gate}\n:'"),
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            gate = os.path.join(td, "plugins", "kimi", "hooks", "pre_tool_use.py")
+            os.makedirs(os.path.dirname(gate))
+            cmd = template.format(gate=gate)
+            v = cls(cmd)
+            check(f"{name}_is_write_not_read", v.classification == "write", str(v))
+            check(f"{name}_base_lexer_out_of_grammar",
+                  v.rule == "governance-closure-out-of-grammar", str(v))
+            p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+            check(f"{name}_bash_really_writes", os.path.isfile(gate),
+                  f"rc={p.returncode} stderr={p.stderr}")
+
+
+def test_ansi_c_comment_and_heredoc_composition():
+    def check_bash_writes(name, template, base_lexer=True):
+        with tempfile.TemporaryDirectory() as td:
+            gate = os.path.join(td, "plugins", "kimi", "hooks", "pre_tool_use.py")
+            os.makedirs(os.path.dirname(gate))
+            cmd = template.format(gate=gate)
+            v = cls(cmd)
+            check(f"{name}_is_write_not_read", v.classification == "write", str(v))
+            if base_lexer:
+                check(f"{name}_base_lexer_out_of_grammar",
+                      v.rule == "governance-closure-out-of-grammar", str(v))
+            p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+            check(f"{name}_bash_really_writes", os.path.isfile(gate),
+                  f"rc={p.returncode} stderr={p.stderr}")
+
+    nm2b = "printf %s $'it\\'s'\necho x > {gate}\n:'"
+    for name, prefix in (
+        ("comment_prefix", "echo x # it's\n"),
+        ("heredoc_prefix", "cat <<PRE\nit's\nPRE\n"),
+    ):
+        check_bash_writes(name, prefix + nm2b)
+    check_bash_writes("command_substitution",
+                      "printf \"$(printf %s $'it\\'s')\"\necho x > {gate}",
+                      base_lexer=False)
+    v = cls("cat <<EOF\n$'\nEOF\ncat " + T)
+    check("heredoc_ansi_text_is_not_an_opener", v.classification == "read", str(v))
+    v = cls("echo \"$'\"; cat " + T)
+    check("double_quoted_ansi_text_is_not_an_opener", v.classification == "read", str(v))
+
+
+def test_ansi_c_fallback_cost_is_explicit():
+    # The conservative fallback costs a genuinely read-only ANSI-C path. That is a visible
+    # false positive, accepted by #485 rather than hidden by another desynchronized quote model.
+    v = cls(f"cat $'{T}'")
+    check("ansi_c_governed_read_costs_a_refusal", v.classification == "write", str(v))
+    v = cls("printf %s $'a\\tb' > /tmp/zz")
+    check("ansi_c_without_closure_vocabulary_stays_none", v.classification == "none", str(v))
+
+
+def test_safe_environment_prefixes_and_benign_unknowns():
+    for assignment in ("LC_ALL=C", "LANG=C", "TZ=UTC", "TERM=xterm", "COLUMNS=80", "LINES=40"):
+        for prefix in (f"{assignment} ", f"env {assignment} "):
+            v = cls(f"{prefix}cat {T}")
+            check(f"safe:{prefix}", v.classification != "write", str(v))
+    v = cls(f"r=$(printf /tmp/e); cat {T}")
+    check("unexported_command_substitution_temporary_is_read", v.classification != "write", str(v))
+    for cmd in (f"r+=/tmp/e; cat {T}", f"LC_ALL+=C cat {T}",
+                f"export LC_ALL+=C; cat {T}", f"set +a; LC_ALL=C; cat {T}"):
+        v = cls(cmd)
+        check(f"safe_append_or_allexport_disable:{cmd}", v.classification != "write", str(v))
+    for cmd in ("CUSTOM=1 cat /tmp/ordinary", "CUSTOM=1; cat /tmp/ordinary", "PATH=/tmp/e"):
+        v = cls(cmd)
+        check(f"unknown_env_benign_is_none:{cmd}", v.classification == "none", str(v))
+
+
 ALL = [
+    test_nm2_and_nm2b_fail_closed_at_the_base_lexer,
+    test_ansi_c_comment_and_heredoc_composition,
+    test_ansi_c_fallback_cost_is_explicit,
+    test_safe_environment_prefixes_and_benign_unknowns,
     test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer,
     test_every_hidden_output_is_a_write,
-    test_the_same_verb_reading_the_gate_is_not_a_write,
+    test_read_and_opaque_counterparts_keep_their_contract,
     test_the_known_writers_still_write,
+    test_file_double_dash_operand_fails_closed,
+    test_file_non_option_expansion_stays_read,
 ]
 
 if __name__ == "__main__":
