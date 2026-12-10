@@ -457,6 +457,7 @@ _WRITE_SHAPES = (
     "{v} -s 0 {t}",
     "{v} if=/dev/zero of={t}",
     "{v} -f {t}",
+    "{v} -a; cat {t}",
 )
 
 

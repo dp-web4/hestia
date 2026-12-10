@@ -19,6 +19,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "plugins" / "_shared"))
@@ -172,6 +173,51 @@ PAIRS = [
     ("xargs nice ./env cat", f"ls {D} | xargs nice ./env cat", f"ls {D} | xargs nice env cat"),
     ("find -exec env ./nice cat", f"find {D} -exec env ./nice cat {{}} +",
      f"find {D} -exec /usr/bin/env nice cat {{}} +"),
+    # #1360: environment prefixes can select code the read verb runs. Unknown names are out
+    # of grammar; the small locale/display allowlist keeps the corresponding read arms live.
+    ("inline LD_PRELOAD cat", f"LD_PRELOAD=/tmp/x.so cat {T}", f"LC_ALL=C cat {T}"),
+    ("inline LD_PRELOAD grep", f"LD_PRELOAD=/tmp/x.so grep x {T}", f"LC_ALL=C grep x {T}"),
+    ("env LD_PRELOAD head", f"env LD_PRELOAD=/tmp/x.so head {T}", f"env LC_ALL=C head {T}"),
+    ("outer environment inherited by xargs", f"ls {D} | LD_PRELOAD=/tmp/x.so xargs cat",
+     f"ls {D} | LC_ALL=C xargs cat"),
+    ("find -exec env LD_PRELOAD", f"find {D} -exec env LD_PRELOAD=/tmp/x.so cat {{}} +",
+     f"find {D} -exec env LC_ALL=C cat {{}} +"),
+    ("xargs env LD_PRELOAD", f"ls {D} | xargs env LD_PRELOAD=/tmp/x.so cat",
+     f"ls {D} | xargs env LC_ALL=C cat"),
+    ("env split-string", f"env -S 'LD_PRELOAD=/tmp/x.so cat {T}'", f"env LC_ALL=C cat {T}"),
+    ("interpreter module path", f"PYTHONPATH=/tmp python3 -c 'pass' {T}",
+     f"LC_ALL=C python3 -c 'pass' {T}"),
+    ("inline PATH selects the reader", f"PATH=/tmp cat {T}", f"LC_ALL=C cat {T}"),
+    ("exported loader variable", f"export LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"export LC_ALL=C; cat {T}"),
+    ("declared exported loader variable", f"declare -x LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"declare -x LC_ALL=C; cat {T}"),
+    ("standalone PATH then reader", f"PATH=/tmp/e; cat {T}", f"LC_ALL=C; cat {T}"),
+    ("standalone loader assignment then reader", f"LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("standalone module path then reader", f"PYTHONPATH=/tmp/e; python3 -c 'pass' {T}",
+     f"LC_ALL=C; python3 -c 'pass' {T}"),
+    ("standalone arbitrary exported name", f"CUSTOM=1; cat {T}", f"LC_ALL=C; cat {T}"),
+    ("standalone PATH from substitution", f"PATH=$(printf /tmp/e); cat {T}",
+     f"LC_ALL=$(printf C); cat {T}"),
+    ("allexport short option", f"set -a; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport long option", f"set -o allexport; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport attached long option", f"set -oallexport; LD_PRELOAD=/tmp/x.so; cat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("allexport short cluster", f"set -ae; PYTHONPATH=/tmp/e; python3 -c 'pass' {T}",
+     f"LC_ALL=C; python3 -c 'pass' {T}"),
+    ("allexport newline", f"set -a\nLD_PRELOAD=/tmp/x.so\ncat {T}",
+     f"LC_ALL=C; cat {T}"),
+    ("append inline loader", f"LD_PRELOAD+=/tmp/x.so cat {T}",
+     f"LC_ALL+=C cat {T}"),
+    ("append inline module path", f"PYTHONPATH+=/tmp/e python3 -c 'pass' {T}",
+     f"LC_ALL+=C python3 -c 'pass' {T}"),
+    ("append standalone exported loader", f"LD_PRELOAD+=/tmp/x.so; cat {T}",
+     f"LC_ALL+=C; cat {T}"),
+    ("append export loader", f"export LD_PRELOAD+=/tmp/x.so; cat {T}",
+     f"export LC_ALL+=C; cat {T}"),
 ]
 
 
@@ -187,7 +233,11 @@ def cls(cmd):
 def test_every_hidden_output_is_a_write():
     missed = []
     for name, write, _ in PAIRS:
-        v = cls(write)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_PRELOAD": "", "PYTHONPATH": "", "CUSTOM": ""}):
+            if name.startswith("allexport"):
+                os.environ.pop("LD_PRELOAD", None)
+                os.environ.pop("PYTHONPATH", None)
+            v = cls(write)
         if v.classification != "write":
             missed.append(f"{name}: {write!r} -> {v.classification}")
     check("hidden_outputs_are_writes", not missed, "\n  " + "\n  ".join(missed))
@@ -196,7 +246,8 @@ def test_every_hidden_output_is_a_write():
 def test_the_same_verb_reading_the_gate_is_not_a_write():
     over = []
     for name, _, read in PAIRS:
-        v = cls(read)
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_PRELOAD": "", "PYTHONPATH": "", "CUSTOM": ""}):
+            v = cls(read)
         if v.classification == "write":
             over.append(f"{name}: {read!r} -> write ({v.marker})")
     check("reads_stay_reads", not over, "\n  " + "\n  ".join(over))
@@ -284,10 +335,27 @@ def test_ansi_c_fallback_cost_is_explicit():
     check("ansi_c_without_closure_vocabulary_stays_none", v.classification == "none", str(v))
 
 
+def test_safe_environment_prefixes_and_benign_unknowns():
+    for assignment in ("LC_ALL=C", "LANG=C", "TZ=UTC", "TERM=xterm", "COLUMNS=80", "LINES=40"):
+        for prefix in (f"{assignment} ", f"env {assignment} "):
+            v = cls(f"{prefix}cat {T}")
+            check(f"safe:{prefix}", v.classification != "write", str(v))
+    v = cls(f"r=$(printf /tmp/e); cat {T}")
+    check("unexported_command_substitution_temporary_is_read", v.classification != "write", str(v))
+    for cmd in (f"r+=/tmp/e; cat {T}", f"LC_ALL+=C cat {T}",
+                f"export LC_ALL+=C; cat {T}", f"set +a; LC_ALL=C; cat {T}"):
+        v = cls(cmd)
+        check(f"safe_append_or_allexport_disable:{cmd}", v.classification != "write", str(v))
+    for cmd in ("CUSTOM=1 cat /tmp/ordinary", "CUSTOM=1; cat /tmp/ordinary", "PATH=/tmp/e"):
+        v = cls(cmd)
+        check(f"unknown_env_benign_is_none:{cmd}", v.classification == "none", str(v))
+
+
 ALL = [
     test_nm2_and_nm2b_fail_closed_at_the_base_lexer,
     test_ansi_c_comment_and_heredoc_composition,
     test_ansi_c_fallback_cost_is_explicit,
+    test_safe_environment_prefixes_and_benign_unknowns,
     test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer,
     test_every_hidden_output_is_a_write,
     test_the_same_verb_reading_the_gate_is_not_a_write,
