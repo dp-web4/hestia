@@ -9,7 +9,8 @@ sequence governance. Everything law-bearing is here, in ONE sequence, in this or
 
    0. launch     the seat's launch role against the roles its vault projection permits (#1084);
    1. closure    the governance closure: a read is witnessed; a write needs a human approval
-                 claimed with this call's invocation key, else `gate.self_access` (innate);
+                 claimed with this call's invocation key, else `gate.self_access` (innate; an unreadable patch writer gets its
+                 `gate.self_access.opaque_writer` sub-rule);
    2. egress     innate `egress.secret` over the egress surfaces the core's paths/command do
                  not cover (web-tool urls/prompts/queries, the MCP transport context);
    3. snapshot   the policy snapshot; with none, every act is DENIED (gate.degraded), reads
@@ -1146,14 +1147,11 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
     esc = (f" Escalation {esc_id} is open — a human decides out of band ({how}); re-issue the "
            f"write afterwards to claim the approval." if esc_id else "")
     if cv.rule == closure.RULE_OPAQUE_WRITER:
-        v = core.Verdict(
-            "deny",
-            "gate.self_access",
+        v = core._deny(
+            "gate.self_access.opaque_writer",
             f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}",
-            "Create or expose the patch in its own call first, then run the write separately "
-            "so its targets can be reviewed.",
-            True,
-            cv.resource or marker,
+            innate=True,
+            target=cv.resource or marker,
         )
     else:
         v = core._deny("gate.self_access",

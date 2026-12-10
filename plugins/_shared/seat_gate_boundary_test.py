@@ -765,6 +765,8 @@ def test_opaque_writer_text_offers_the_two_call_route():
             command = "git diff > /tmp/sage-fix.patch && git apply /tmp/sage-fix.patch"
             v, text, _ = run(seat, home, native(seat, "Bash", {"command": command}))
             check(f"{seat}-opaque-writer-still-denied", v == "deny", text)
+            check(f"{seat}-opaque-writer-uses-registered-subrule",
+                  "gate.self_access.opaque_writer" in text, text)
             check(f"{seat}-opaque-writer-explains-unreadable-patch",
                   "cannot read" in text and "sage-fix.patch" in text, text)
             check(f"{seat}-opaque-writer-offers-two-call-route",

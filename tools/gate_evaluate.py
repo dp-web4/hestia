@@ -264,7 +264,8 @@ def _dry(mechanism, gate, snapshot=None):
 def _routes(d, rec):
     """The lawful next steps for this answer. Never a rephrase that reaches the same resource."""
     routes = []
-    if rec["closure_write"] is not None and d.rule == "gate.self_access":
+    if rec["closure_write"] is not None and (
+            d.rule == "gate.self_access" or d.rule.startswith("gate.self_access.")):
         routes.append({"route": "escalation",
                        "what": "issue the act; the gate opens an escalation a human rules out of "
                                "band, and you re-issue the identical act to claim the approval",
