@@ -111,7 +111,7 @@ than presented as free.
   - `closure_output_writes_test`: **4 tests, 103 write/read pairs**;
   - `closure_read_tool_names_test` 8; `governance_closure_arms_test` 16/16; `closure_bsd_sed_test`
     and `closure_one_positional_cp_test` rc 0.
-- Builder strictly reproduces all eight patched files and `git apply --check` passes on the base.
+- Builder strictly reproduces all nine patched files and `git apply --check` passes on the base.
 - Not run: zsh, macOS bash 3.2, cargo (no Rust in the patch).
 
 ## Apply
