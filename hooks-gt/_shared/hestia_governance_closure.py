@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 8f95737c73c0844a515a2ecda1bd86b6e054285b1fc703cb15c8c898d810f658  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -660,7 +660,7 @@ _OPERATORS = tuple(sorted(
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "\n"})
 _WRAPPERS = frozenset({"sudo", "doas", "env", "command", "exec", "nohup", "nice", "time",
                        "stdbuf"})
-_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Shell-block / control-flow keywords: a simple command headed by one of these means the line
 # is a compound construct the write-position parser does not model — out of grammar.
 _SHELL_BLOCK_KEYWORDS = frozenset({
@@ -889,15 +889,39 @@ def _tokenize(cmd: str) -> list:
     return out
 
 
+# Environment prefixes are executable semantics, not decoration (#1360): loader/startup
+# variables can make a nominal reader run code, PATH selects the program, and an allowlist
+# does not need another patch whenever a new loader variable is named. Locale and display
+# facts do not select code or a destination. Everything else is out of grammar.
+_SAFE_ENV_NAMES = frozenset({"LANG", "TZ", "TERM", "COLUMNS", "LINES"})
+
+
+def _safe_env_assignment(word: str) -> bool:
+    name = re.split(r"\+?=", word, maxsplit=1)[0]
+    return name.startswith("LC_") or name in _SAFE_ENV_NAMES
+
+
 def _strip_wrappers(words: list) -> list:
     words = list(words)
     for _ in range(8):  # bounded; wrappers nest shallowly
         while words and _ASSIGN_RE.match(words[0]):
+            # A prefix always changes its child's environment. A standalone assignment
+            # reaches later children only when that name is already exported; shell
+            # temporaries such as r=$(...) stay in grammar.
+            if (not _safe_env_assignment(words[0])
+                    and (len(words) > 1
+                     or re.split(r"\+?=", words[0], maxsplit=1)[0] in os.environ)):
+                raise _OutOfGrammar()
             words.pop(0)
         if not words:
             return words
         head = os.path.basename(words[0])
         if head in _WRAPPERS:
+            if head == "env" and len(words) > 1 and words[1].startswith("-"):
+                # env -S hides a new argv in one word; -C changes the write cwd. Rather
+                # than stripping an option table as if every option were inert, keep all
+                # env options out of grammar. `env NAME=value command` stays in grammar.
+                raise _OutOfGrammar()
             words.pop(0)
             while words and words[0].startswith("-"):
                 opt = words.pop(0)
@@ -1412,6 +1436,28 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         return []
     name = os.path.basename(words[0])
     args = words[1:]
+
+    if name == "set":
+        # allexport makes every later bare assignment a child-environment mutation.
+        for i, arg in enumerate(args):
+            if arg == "--":
+                break
+            if arg == "-o" and i + 1 < len(args) and args[i + 1] == "allexport":
+                raise _OutOfGrammar()
+            if (arg.startswith("-") and not arg.startswith("--")
+                    and "a" in arg[1:]):
+                raise _OutOfGrammar()
+        return []
+
+    if name in ("export", "readonly", "declare", "typeset", "local"):
+        # An unsafe variable exported here reaches a LATER simple command, which the
+        # per-command prefix check cannot see. Declaration flags do not make the name inert:
+        # declare -x LD_PRELOAD=... is the same execution path as export LD_PRELOAD=....
+        for arg in args:
+            var = re.split(r"\+?=", arg, maxsplit=1)[0]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var) and not _safe_env_assignment(var):
+                raise _OutOfGrammar()
+        return []
 
     if name in ("cp", "mv", "install", "rsync"):
         ovals = ("-t", "--target-directory", "-S", "--suffix", "-m", "-o", "-g",
