@@ -7,7 +7,7 @@
   "files": [
     {
       "path": "hestia_gate_core.py",
-      "sha256": "dd6415b36a6322da580c60c62faa092708904d58a69477f8e7cde81d3441bac5",
+      "sha256": "2da5e1602c8d021f90ef02d2b595179589655cad03fb7a1c849b3553208b5e9a",
       "source": "plugins/_shared/hestia_gate_core.py"
     },
     {
@@ -38,5 +38,5 @@
   ],
   "engine": null,
   "requires": [],
-  "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58"
+  "gt_version": "8dc99df75556f4c1462d63a61315258ae030ffb43f59378d98fa019cb35ea4d6"
 }
