@@ -27,16 +27,12 @@ def once(text, old, new):
 
 
 def patch_core(src):
-    src = once(src, """import os
-import sys
-""", """import os
-import re
-import sys
-""")
+    if "import re\n" not in src:
+        src = once(src, "import os\n", "import os\nimport re\n")
     return once(src, '''def derive_success(event: dict) -> tuple[bool, Optional[str]]:
     """Best-effort success flag across the harnesses' outcome shapes."""
     forced = OUTCOME_EVENTS.get(event.get("hook_event_name"))
-    if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
+    if forced is False:  # PostToolUseFailure: the event IS the failure
         err = event.get("error")
         if isinstance(err, dict):
             err = err.get("message") or json.dumps(err)
@@ -63,13 +59,16 @@ def _exit_status(value) -> Optional[int]:
         return value
     if isinstance(value, str):
         text = value.strip()
-        if text.lstrip("-").isdigit():
-            return int(text)
+        if re.fullmatch(r"[+-]?[0-9]+", text):
+            try:
+                return int(text)
+            except (TypeError, ValueError, OverflowError):
+                return None
     return None
 
 
 _SHELL_RESULT_TOOLS = frozenset({"Bash", "Shell", "run_shell_command", "shell", "exec_command", "bash"})
-_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: (\\d+)\\s*$", re.MULTILINE)
+_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: ([+-]?[0-9]+)\\s*$", re.MULTILINE | re.ASCII)
 
 
 def _rendered_exit_status(tool_name, response) -> Optional[int]:
@@ -127,12 +126,15 @@ def derive_success(event: dict) -> tuple[bool, Optional[str]]:
             if status is None:
                 continue
             statuses.append(status)
-            if status != 0:
-                err = resp.get("stderr") or resp.get("message")
-                if isinstance(err, dict):
-                    err = err.get("message") or json.dumps(err)
-                detail = f": {err}" if err else ""
-                return False, f"exit status {status}{detail}"[:500]
+        if any(status != 0 for status in statuses):
+            status = next(status for status in statuses if status != 0)
+            err = resp.get("stderr") or resp.get("message")
+            if isinstance(err, dict):
+                err = err.get("message") or json.dumps(err)
+            detail = f": {err}" if err else ""
+            return False, f"exit status {status}{detail}"[:500]
+        if statuses:
+            return True, None
         if resp.get("interrupted") is True:
             return False, "tool interrupted"
     rendered = _rendered_exit_status(event.get("tool_name"), resp)
@@ -174,6 +176,35 @@ def patch_test(src):
                              "tool_response": {"exit_code": 0, "stderr": "warning only"}})
     check("B zero status with stderr is still success",
           zero and zero["success"] is True and zero["error"] is None, json.dumps(zero))
+    structured_zero = core.intent_from({**P["claude-code"][1],
+        "tool_response": {"exit_code": 0, "llmContent": "Exit Code: 1"}})
+    check("B structured zero decides before a rendered nonzero",
+          structured_zero and structured_zero["success"] is True, json.dumps(structured_zero))
+    structured_nonzero = core.intent_from({**P["claude-code"][1],
+        "tool_response": {"exit_code": 2, "llmContent": "Exit Code: 0"}})
+    check("B structured nonzero decides before a rendered zero",
+          structured_nonzero and structured_nonzero["success"] is False
+          and structured_nonzero["error"] == "exit status 2", json.dumps(structured_nonzero))
+    negative = core.intent_from({**P["claude-code"][1], "tool_response": {"exit_code": -9}})
+    check("B a signed negative status is failure",
+          negative and negative["success"] is False and negative["error"] == "exit status -9",
+          json.dumps(negative))
+    signed = core.intent_from({**P["claude-code"][1], "tool_response": {"returncode": "+9"}})
+    check("B a signed string status is failure",
+          signed and signed["success"] is False and signed["error"] == "exit status 9",
+          json.dumps(signed))
+    for malformed in ("--1", "²"):
+        fallback = core.intent_from({**P["claude-code"][1], "tool_response": {"returncode": malformed}})
+        check("B malformed status keeps the legacy fallback rather than raising",
+              fallback and fallback["success"] is True and fallback["error"] is None,
+              json.dumps(fallback))
+    negative_footer = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: -9"})
+    check("B a signed negative rendered footer is failure",
+          negative_footer and negative_footer["success"] is False
+          and negative_footer["error"] == "exit status -9", json.dumps(negative_footer))
+    unicode_footer = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: ²"})
+    check("B a non-ASCII footer is not parsed as a process status",
+          unicode_footer and unicode_footer["success"] is True, json.dumps(unicode_footer))
     boolean = core.intent_from({**P["claude-code"][1], "tool_response": {"exit_code": False}})
     check("B a boolean is not a process status",
           boolean and boolean["success"] is True, json.dumps(boolean))

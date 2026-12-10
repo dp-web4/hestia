@@ -2,7 +2,7 @@
 
 | file | sha256 |
 |---|---|
-| `74898a722e7fc32e25adbf7c8c18c2898ad19456a23fc22769514cbacf7a9955.patch` | `74898a722e7fc32e25adbf7c8c18c2898ad19456a23fc22769514cbacf7a9955` (base main `59f2478eb70314a26c1538c166d9e938738e73fc`) |
+| `3af56d807770b51e13999880eaf7065bd0c2c6dfb6ca53ef8c76846ea6831d88.patch` | `3af56d807770b51e13999880eaf7065bd0c2c6dfb6ca53ef8c76846ea6831d88` (base main `1f5ad1565a0bf1e80e38b4abdaedcf738475bb6d`) |
 
 ## The defect
 
@@ -12,10 +12,12 @@ that ran and exited nonzero is a well-formed tool call, so its process failure n
 ## The change
 
 - `derive_success` recognizes numeric `exit_code`, `exitCode`, `returncode`, and `return_code` fields, including
-  numeric strings and JSON-encoded response objects. Booleans are not process statuses.
-- Shell results with a documented `Exit Code: N` footer are recognized for native shell tools. The last label wins,
-  because the tool's own footer follows anything the command printed. Arbitrary output text is never searched for
-  a status.
+  signed ASCII numeric strings and JSON-encoded response objects. Booleans are not process statuses. Structured
+  status now decides before rendered text: structured zero is success even with `Exit Code: 1`, and structured
+  nonzero is failure even with `Exit Code: 0`. Malformed strings keep the legacy fallback rather than raising.
+- Shell results with a documented `Exit Code: N` footer are recognized for native shell tools, including signed
+  statuses. The last label wins, because the tool's own footer follows anything the command printed. Arbitrary
+  output text is never searched for a status, and non-ASCII digits are not accepted.
 - Nonzero status records `success=False` with `exit status N` and bounded stderr detail when available. Explicit
   interruption also records failure. Zero, stderr-only warnings, and missing status evidence keep their existing
   behavior; no status is inferred from an ordinary error message.
@@ -23,25 +25,26 @@ that ran and exited nonzero is a well-formed tool call, so its process failure n
 
 This is deliberately narrower than a claim that every outcome is now known: a harness that omits act-level status
 still gets the legacy best-effort answer. Denied-act decision records and live historical census work are separate
-from this patch.
+from this patch. The UNKNOWN wire/model for ambiguous output labels remains an owner-level design decision, and
+Claude failure-event registration remains with #1628; this update does not settle either one.
 
 ## Verification
 
-On base `59f2478e`, with the generated core loaded from the scratch overlay:
+On base `1f5ad156`, with the generated core loaded from the scratch overlay:
 
 - `hestia_witness_core_test.py`: **ALL CHECKS PASSED**. Structured field spellings, Gemini `llmContent` and
-  `returnDisplay`, Codex string responses, final-footer precedence, zero/interrupted/legacy controls, and four
-  end-to-end `hestia_record_outcome` calls all pass. The four outcome records carry `success=False` and join the
-  gate's original action.
-- The same revised suite against the unpatched core fails **exactly the 12 new failure-evidence checks**.
+  `returnDisplay`, Codex string responses, final-footer precedence, structured zero/nonzero precedence, signed
+  negative and positive statuses, malformed strings, non-ASCII digits, and four end-to-end
+  `hestia_record_outcome` calls all pass. The four outcome records carry `success=False` and join the gate's
+  original action.
+- The same revised suite against the unpatched core fails **exactly the 12 original failure-evidence checks**.
 - `hestia_witness_receipt_test.py`: **ALL CHECKS PASSED**.
-- `decision_witness_contract_test.py`: **PASS, 20 tests**.
-- `closure_read_tool_names_test.py`: **PASS, 8 tests**.
-- `one_gate_decide_contract_test.py`: **PASS, 25 tests + 31x4 shim-parity cells** with the core overlay.
+- `decision_witness_contract_test.py`: **PASS, 21 tests**. The isolated real-daemon arm was skipped because its
+  endpoint was unset.
 - `tools/hooks_gt.py check`: clean on the base. The builder strictly reproduces all eight patch files, including
   the hooks-gt copy and five manifests. `git apply --check` passes.
-- Real daemon arms were not run; all daemon traffic in these suites is loopback stub traffic.
-- Ruff is unavailable in this environment (`No module named ruff`).
+- `closure_read_tool_names_test.py` and `one_gate_decide_contract_test.py` were not rerun for this bounded status
+  slice. Ruff was not available (`No module named ruff`).
 
 ## Apply
 

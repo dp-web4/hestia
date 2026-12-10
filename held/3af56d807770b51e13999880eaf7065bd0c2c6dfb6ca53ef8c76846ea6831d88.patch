@@ -1,15 +1,15 @@
 diff --git a/plugins/_shared/hestia_witness_core.py b/plugins/_shared/hestia_witness_core.py
 --- a/plugins/_shared/hestia_witness_core.py
 +++ b/plugins/_shared/hestia_witness_core.py
-@@ -46,6 +46,7 @@
- import hashlib
+@@ -52,6 +52,7 @@
+ import http.client
  import json
  import os
 +import re
+ import socket
  import sys
  import time
- import urllib.error
-@@ -306,8 +307,52 @@
+@@ -412,15 +413,70 @@
      return None
  
  
@@ -24,13 +24,16 @@ diff --git a/plugins/_shared/hestia_witness_core.py b/plugins/_shared/hestia_wit
 +        return value
 +    if isinstance(value, str):
 +        text = value.strip()
-+        if text.lstrip("-").isdigit():
-+            return int(text)
++        if re.fullmatch(r"[+-]?[0-9]+", text):
++            try:
++                return int(text)
++            except (TypeError, ValueError, OverflowError):
++                return None
 +    return None
 +
 +
 +_SHELL_RESULT_TOOLS = frozenset({"Bash", "Shell", "run_shell_command", "shell", "exec_command", "bash"})
-+_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: (\d+)\s*$", re.MULTILINE)
++_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: ([+-]?[0-9]+)\s*$", re.MULTILINE | re.ASCII)
 +
 +
 +def _rendered_exit_status(tool_name, response) -> Optional[int]:
@@ -61,9 +64,10 @@ diff --git a/plugins/_shared/hestia_witness_core.py b/plugins/_shared/hestia_wit
 +    shell result's labeled exit footer is parsed; arbitrary output text is not searched.
 +    """
      forced = OUTCOME_EVENTS.get(event.get("hook_event_name"))
-     if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
+-    if forced is False:  # PostToolUseFailure: the event IS the failure
++    if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
          err = event.get("error")
-@@ -315,6 +360,14 @@
+         if isinstance(err, dict):
              err = err.get("message") or json.dumps(err)
          return False, str(err or "tool error")[:500]
      resp = event.get("tool_response")
@@ -78,7 +82,7 @@ diff --git a/plugins/_shared/hestia_witness_core.py b/plugins/_shared/hestia_wit
      if isinstance(resp, dict):
          if resp.get("is_error") or resp.get("isError"):
              err = resp.get("error") or resp.get("message") or "tool error"
-@@ -324,6 +377,24 @@
+@@ -430,6 +486,27 @@
              if isinstance(err, dict):
                  err = err.get("message") or json.dumps(err)
              return False, str(err)[:500]
@@ -87,12 +91,15 @@ diff --git a/plugins/_shared/hestia_witness_core.py b/plugins/_shared/hestia_wit
 +            if status is None:
 +                continue
 +            statuses.append(status)
-+            if status != 0:
-+                err = resp.get("stderr") or resp.get("message")
-+                if isinstance(err, dict):
-+                    err = err.get("message") or json.dumps(err)
-+                detail = f": {err}" if err else ""
-+                return False, f"exit status {status}{detail}"[:500]
++        if any(status != 0 for status in statuses):
++            status = next(status for status in statuses if status != 0)
++            err = resp.get("stderr") or resp.get("message")
++            if isinstance(err, dict):
++                err = err.get("message") or json.dumps(err)
++            detail = f": {err}" if err else ""
++            return False, f"exit status {status}{detail}"[:500]
++        if statuses:
++            return True, None
 +        if resp.get("interrupted") is True:
 +            return False, "tool interrupted"
 +    rendered = _rendered_exit_status(event.get("tool_name"), resp)
@@ -107,20 +114,20 @@ diff --git a/hooks-gt/_shared/hestia_witness_core.py b/hooks-gt/_shared/hestia_w
 --- a/hooks-gt/_shared/hestia_witness_core.py
 +++ b/hooks-gt/_shared/hestia_witness_core.py
 @@ -1,4 +1,4 @@
--# hestia-gt-sha256: 750c7197cd4fc8d7188b53ef7351712c73bc8c034bb039b321e55c69534eb777  (published ground truth; manifest: hooks-gt)
-+# hestia-gt-sha256: 426a4c77e67041426758dc54757ec1421613e876b09dd3fcbde89195fa24ba38  (published ground truth; manifest: hooks-gt)
+-# hestia-gt-sha256: c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 84d8187fc2da86552e68cabbb57c056535743aaf03ccfb2fd974ea7de2278811  (published ground truth; manifest: hooks-gt)
  """The outcome witness — ONE implementation for every harness; the shims only say who they are.
  
  WHY THIS EXISTS (findings/per-harness-witness-drift-2026-09-28.md; dp agreed all five
-@@ -47,6 +47,7 @@
- import hashlib
+@@ -53,6 +53,7 @@
+ import http.client
  import json
  import os
 +import re
+ import socket
  import sys
  import time
- import urllib.error
-@@ -307,8 +308,52 @@
+@@ -413,15 +414,70 @@
      return None
  
  
@@ -135,13 +142,16 @@ diff --git a/hooks-gt/_shared/hestia_witness_core.py b/hooks-gt/_shared/hestia_w
 +        return value
 +    if isinstance(value, str):
 +        text = value.strip()
-+        if text.lstrip("-").isdigit():
-+            return int(text)
++        if re.fullmatch(r"[+-]?[0-9]+", text):
++            try:
++                return int(text)
++            except (TypeError, ValueError, OverflowError):
++                return None
 +    return None
 +
 +
 +_SHELL_RESULT_TOOLS = frozenset({"Bash", "Shell", "run_shell_command", "shell", "exec_command", "bash"})
-+_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: (\d+)\s*$", re.MULTILINE)
++_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: ([+-]?[0-9]+)\s*$", re.MULTILINE | re.ASCII)
 +
 +
 +def _rendered_exit_status(tool_name, response) -> Optional[int]:
@@ -172,9 +182,10 @@ diff --git a/hooks-gt/_shared/hestia_witness_core.py b/hooks-gt/_shared/hestia_w
 +    shell result's labeled exit footer is parsed; arbitrary output text is not searched.
 +    """
      forced = OUTCOME_EVENTS.get(event.get("hook_event_name"))
-     if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
+-    if forced is False:  # PostToolUseFailure: the event IS the failure
++    if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
          err = event.get("error")
-@@ -316,6 +361,14 @@
+         if isinstance(err, dict):
              err = err.get("message") or json.dumps(err)
          return False, str(err or "tool error")[:500]
      resp = event.get("tool_response")
@@ -189,7 +200,7 @@ diff --git a/hooks-gt/_shared/hestia_witness_core.py b/hooks-gt/_shared/hestia_w
      if isinstance(resp, dict):
          if resp.get("is_error") or resp.get("isError"):
              err = resp.get("error") or resp.get("message") or "tool error"
-@@ -325,6 +378,24 @@
+@@ -431,6 +487,27 @@
              if isinstance(err, dict):
                  err = err.get("message") or json.dumps(err)
              return False, str(err)[:500]
@@ -198,12 +209,15 @@ diff --git a/hooks-gt/_shared/hestia_witness_core.py b/hooks-gt/_shared/hestia_w
 +            if status is None:
 +                continue
 +            statuses.append(status)
-+            if status != 0:
-+                err = resp.get("stderr") or resp.get("message")
-+                if isinstance(err, dict):
-+                    err = err.get("message") or json.dumps(err)
-+                detail = f": {err}" if err else ""
-+                return False, f"exit status {status}{detail}"[:500]
++        if any(status != 0 for status in statuses):
++            status = next(status for status in statuses if status != 0)
++            err = resp.get("stderr") or resp.get("message")
++            if isinstance(err, dict):
++                err = err.get("message") or json.dumps(err)
++            detail = f": {err}" if err else ""
++            return False, f"exit status {status}{detail}"[:500]
++        if statuses:
++            return True, None
 +        if resp.get("interrupted") is True:
 +            return False, "tool interrupted"
 +    rendered = _rendered_exit_status(event.get("tool_name"), resp)
@@ -221,15 +235,40 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
      },
      {
        "path": "hestia_witness_core.py",
--      "sha256": "750c7197cd4fc8d7188b53ef7351712c73bc8c034bb039b321e55c69534eb777",
-+      "sha256": "426a4c77e67041426758dc54757ec1421613e876b09dd3fcbde89195fa24ba38",
+-      "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e",
++      "sha256": "84d8187fc2da86552e68cabbb57c056535743aaf03ccfb2fd974ea7de2278811",
        "source": "plugins/_shared/hestia_witness_core.py"
      }
    ],
    "engine": null,
    "requires": [],
--  "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069"
-+  "gt_version": "f2d0dc04377cebf30f544a840975308fff48c74649b702cf176c6988c730a3c1"
+-  "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58"
++  "gt_version": "9e1dc057cd00fd358567f3a650842cbf0a7c8cb2e715dafdca5bf53df026cab1"
+ }
+diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
+--- a/hooks-gt/antigravity/manifest.json
++++ b/hooks-gt/antigravity/manifest.json
+@@ -23,7 +23,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "9e1dc057cd00fd358567f3a650842cbf0a7c8cb2e715dafdca5bf53df026cab1",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -47,10 +47,10 @@
+       },
+       {
+         "path": "hestia_witness_core.py",
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "84d8187fc2da86552e68cabbb57c056535743aaf03ccfb2fd974ea7de2278811"
+       }
+     ]
+   },
+   "requires": [],
+-  "gt_version": "38932572b7d50903f33d70173d2caefee2bee0f0413b7846cd0d89492aee6395"
++  "gt_version": "f4d421722503f24ad0c9c8587c62bfb3a370cb4ec2dcd5e667051b989a0fcb82"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -238,8 +277,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "f2d0dc04377cebf30f544a840975308fff48c74649b702cf176c6988c730a3c1",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "9e1dc057cd00fd358567f3a650842cbf0a7c8cb2e715dafdca5bf53df026cab1",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -247,8 +286,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        },
        {
          "path": "hestia_witness_core.py",
--        "sha256": "750c7197cd4fc8d7188b53ef7351712c73bc8c034bb039b321e55c69534eb777"
-+        "sha256": "426a4c77e67041426758dc54757ec1421613e876b09dd3fcbde89195fa24ba38"
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "84d8187fc2da86552e68cabbb57c056535743aaf03ccfb2fd974ea7de2278811"
        }
      ]
    },
@@ -256,8 +295,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "cbd883492ed6635518bed0e032296f50cbbaafd2e385a8db92ca92204cf4ff63"
-+  "gt_version": "09d4d5e71aa52bd3984dd1440633fc35eef0a28e2a3eb6fe272ad866e5b62de8"
+-  "gt_version": "9283af73dea9e4cf914fd4f93b3ca37ca043534e97b4ae1c91f8487a97cc53df"
++  "gt_version": "fa2d4e44809603c2ebed52331276a35e814630a4fcb12915efea29a802102582"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
@@ -266,8 +305,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "f2d0dc04377cebf30f544a840975308fff48c74649b702cf176c6988c730a3c1",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "9e1dc057cd00fd358567f3a650842cbf0a7c8cb2e715dafdca5bf53df026cab1",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -275,8 +314,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        },
        {
          "path": "hestia_witness_core.py",
--        "sha256": "750c7197cd4fc8d7188b53ef7351712c73bc8c034bb039b321e55c69534eb777"
-+        "sha256": "426a4c77e67041426758dc54757ec1421613e876b09dd3fcbde89195fa24ba38"
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "84d8187fc2da86552e68cabbb57c056535743aaf03ccfb2fd974ea7de2278811"
        }
      ]
    },
@@ -284,8 +323,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "4ac83b5081a460ab4e7dc453e58ff774996018710cb0e7a62cb82026a20b91c7"
-+  "gt_version": "075afcca82a55a4b391501ebd4101172119b734b7a8656eb173d2bf7df919e5c"
+-  "gt_version": "c24c30c98cda4dc040a7c14a1a1a0472527b8fbac277883d71b6bd0b17ed4a01"
++  "gt_version": "f01d4b4a584c63632af218f45217b871ec29143065ab00f5173807bd9df871ae"
  }
 diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
 --- a/hooks-gt/gemini/manifest.json
@@ -294,8 +333,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "f2d0dc04377cebf30f544a840975308fff48c74649b702cf176c6988c730a3c1",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "9e1dc057cd00fd358567f3a650842cbf0a7c8cb2e715dafdca5bf53df026cab1",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -303,14 +342,14 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
        },
        {
          "path": "hestia_witness_core.py",
--        "sha256": "750c7197cd4fc8d7188b53ef7351712c73bc8c034bb039b321e55c69534eb777"
-+        "sha256": "426a4c77e67041426758dc54757ec1421613e876b09dd3fcbde89195fa24ba38"
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "84d8187fc2da86552e68cabbb57c056535743aaf03ccfb2fd974ea7de2278811"
        }
      ]
    },
    "requires": [],
--  "gt_version": "3516ff0e8543bb9a2bb36cbe568caa2ffc900e976ddc79813f48fb93d40d4709"
-+  "gt_version": "fb50a2f0859f01d812a5f238e3a3c58c649009d4b3424874453f04a7c7f7dc5d"
+-  "gt_version": "52d040b4051e9985c60e0f7c31cf35dc4f8fe60674c0eab3d92596142e63161c"
++  "gt_version": "01357ab7ff205468210507bac59c6c7fa4b3c12b20f70b8a4a8cbe2e22b5a2ee"
  }
 diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 --- a/hooks-gt/kimi/manifest.json
@@ -319,8 +358,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "f2d0dc04377cebf30f544a840975308fff48c74649b702cf176c6988c730a3c1",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "9e1dc057cd00fd358567f3a650842cbf0a7c8cb2e715dafdca5bf53df026cab1",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -328,8 +367,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        },
        {
          "path": "hestia_witness_core.py",
--        "sha256": "750c7197cd4fc8d7188b53ef7351712c73bc8c034bb039b321e55c69534eb777"
-+        "sha256": "426a4c77e67041426758dc54757ec1421613e876b09dd3fcbde89195fa24ba38"
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "84d8187fc2da86552e68cabbb57c056535743aaf03ccfb2fd974ea7de2278811"
        }
      ]
    },
@@ -337,13 +376,13 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "edb260ca779f9f5019b61f38152e7302e84662a8a1afe9834156ecdf095e2d73"
-+  "gt_version": "8e9784cf60076d3fef3a2495f5e52d517a6519c2040d85e608bab10b5825c7c9"
+-  "gt_version": "6aa99e7e04ec7baba83ace203510d4e27f5f7f69b5c3b75152528221c4932799"
++  "gt_version": "bdc68d74cbf889c318e880164cf5754bab758b8ad36ce633022c550d8caf3ea5"
  }
 diff --git a/plugins/_shared/hestia_witness_core_test.py b/plugins/_shared/hestia_witness_core_test.py
 --- a/plugins/_shared/hestia_witness_core_test.py
 +++ b/plugins/_shared/hestia_witness_core_test.py
-@@ -170,6 +170,44 @@
+@@ -170,6 +170,73 @@
      bad_g = core.intent_from({**g_post, "tool_response": {"error": {"message": "EACCES"}}})
      check("B gemini AfterTool with an error is a failure",
            bad_g and bad_g["success"] is False and "EACCES" in bad_g["error"], json.dumps(bad_g))
@@ -375,6 +414,35 @@ diff --git a/plugins/_shared/hestia_witness_core_test.py b/plugins/_shared/hesti
 +                             "tool_response": {"exit_code": 0, "stderr": "warning only"}})
 +    check("B zero status with stderr is still success",
 +          zero and zero["success"] is True and zero["error"] is None, json.dumps(zero))
++    structured_zero = core.intent_from({**P["claude-code"][1],
++        "tool_response": {"exit_code": 0, "llmContent": "Exit Code: 1"}})
++    check("B structured zero decides before a rendered nonzero",
++          structured_zero and structured_zero["success"] is True, json.dumps(structured_zero))
++    structured_nonzero = core.intent_from({**P["claude-code"][1],
++        "tool_response": {"exit_code": 2, "llmContent": "Exit Code: 0"}})
++    check("B structured nonzero decides before a rendered zero",
++          structured_nonzero and structured_nonzero["success"] is False
++          and structured_nonzero["error"] == "exit status 2", json.dumps(structured_nonzero))
++    negative = core.intent_from({**P["claude-code"][1], "tool_response": {"exit_code": -9}})
++    check("B a signed negative status is failure",
++          negative and negative["success"] is False and negative["error"] == "exit status -9",
++          json.dumps(negative))
++    signed = core.intent_from({**P["claude-code"][1], "tool_response": {"returncode": "+9"}})
++    check("B a signed string status is failure",
++          signed and signed["success"] is False and signed["error"] == "exit status 9",
++          json.dumps(signed))
++    for malformed in ("--1", "²"):
++        fallback = core.intent_from({**P["claude-code"][1], "tool_response": {"returncode": malformed}})
++        check("B malformed status keeps the legacy fallback rather than raising",
++              fallback and fallback["success"] is True and fallback["error"] is None,
++              json.dumps(fallback))
++    negative_footer = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: -9"})
++    check("B a signed negative rendered footer is failure",
++          negative_footer and negative_footer["success"] is False
++          and negative_footer["error"] == "exit status -9", json.dumps(negative_footer))
++    unicode_footer = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: ²"})
++    check("B a non-ASCII footer is not parsed as a process status",
++          unicode_footer and unicode_footer["success"] is True, json.dumps(unicode_footer))
 +    boolean = core.intent_from({**P["claude-code"][1], "tool_response": {"exit_code": False}})
 +    check("B a boolean is not a process status",
 +          boolean and boolean["success"] is True, json.dumps(boolean))
@@ -388,7 +456,7 @@ diff --git a/plugins/_shared/hestia_witness_core_test.py b/plugins/_shared/hesti
      check("B a non-outcome event is not witnessed", core.intent_from({"hook_event_name": "SessionStart"}) is None)
      check("B gemini's absolute_path is the target", core.extract_target({"absolute_path": "/x/y"}) == "/x/y")
  
-@@ -203,6 +241,30 @@
+@@ -203,6 +270,30 @@
                    [c.get("plugin_id") for c in daemon.named("hestia_connect")] == [member],
                    json.dumps(daemon.named("hestia_connect")))
  
