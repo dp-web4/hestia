@@ -7,7 +7,7 @@
   "files": [
     {
       "path": "hestia-mesh.py",
-      "sha256": "287d8284f9c8899b23b7591796ed73e17e4e8ad580d09c4adc09d5fdeb6d3f4c",
+      "sha256": "4148dafa02ccd0d4cce9bae42c16f2ebe5a966bef38feb4c01e9a6c00224793d",
       "source": "plugins/member-mesh/hestia-mesh.py"
     },
     {
@@ -23,5 +23,5 @@
   ],
   "engine": null,
   "requires": [],
-  "gt_version": "8e2dcd12e5041bc3ad842c9403395feb14189da6821d6141a96d0dd59adc4db5"
+  "gt_version": "42245a742c20afaaf004de93eec25b1c6370c04efa19b28060b70f73c5ce2ff7"
 }

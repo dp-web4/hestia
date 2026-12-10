@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 287d8284f9c8899b23b7591796ed73e17e4e8ad580d09c4adc09d5fdeb6d3f4c  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 4148dafa02ccd0d4cce9bae42c16f2ebe5a966bef38feb4c01e9a6c00224793d  (published ground truth; manifest: hooks-gt)
 """hestia-mesh — member-mesh CLI for a local hestia member (Kimi's send/receive surface).
 
 Usage:
@@ -152,8 +152,8 @@ class Undetermined(Exception):
     reply had landed.
 
     This matters because rc decides what the CALLER does next. rc=1 invites a retry;
-    `send` has no idempotency key, so a retry after a committed write duplicates the
-    notice. rc=4 means: it may have landed, and a blind retry is not safe.
+    An UNKEYED `send` has no idempotency key, so a retry after a committed write duplicates the
+    notice. For an UNKEYED send, rc=4 means: it may have landed, and a blind retry is not safe.
 
     Deliberately NOT rc=1 and NOT rc=3. rc=3 is DaemonRefusal — "something answered and
     declined", which is a decision. This is the absence of one.
@@ -610,7 +610,11 @@ def main():
                       f"--operation-id {op_id!r}; the daemon will recover the first result.")
         else:
             advice = ("  The request may have been COMMITTED. This send has no operation id, "
-                      "so retrying may duplicate it. Check unanswered first.")
+                      "so retrying may duplicate it. Check unanswered for a bound response, "
+                      "not for proof of non-delivery: its default age window is six hours, "
+                      "it counts only review_request/reply, omits forwarded notices, and drops "
+                      "answered notices. A new operation id cannot deduplicate the original; "
+                      "do not blind-retry.")
         print(f"hestia-mesh: UNDETERMINED — {EP} did not answer in time: {u}\n{advice}",
               file=sys.stderr)
         sys.exit(4)

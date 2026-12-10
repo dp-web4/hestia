@@ -1131,16 +1131,27 @@ manifest_build_id() {
 warn_current_build_env() {
   [ "$MODE" = full ] || return 0
   [ "$OS" = Linux ] || return 0
-  [ -r "$HESTIA_HOME/current-build.json" ] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0
-  local expected="$HESTIA_HOME/current-build.json" actual
+  local expected="$HESTIA_HOME/current-build.json" actual authority assignment unit_home
+  authority="$expected"
+  unit_home=""
   actual="$(systemctl --user show "$UNIT" -p Environment --value 2>/dev/null || true)"
-  # The whole `NAME=value` entry, bounded by spaces (systemctl prints the Environment as
-  # space-separated assignments): not the path inside another variable, not a longer path.
+  # Match the daemon: an explicit authority wins; otherwise use the unit's home, falling
+  # back to this deploy's home. Only a readable absolute non-symlink regular file verifies.
+  for assignment in $actual; do
+    case "$assignment" in
+      HESTIA_CURRENT_BUILD_FILE=*) authority="${assignment#*=}" ;;
+      HESTIA_HOME=*) unit_home="${assignment#*=}" ;;
+    esac
+  done
   case " $actual " in
-    *" HESTIA_CURRENT_BUILD_FILE=$expected "*) ;;
-    *) log "WARN deployment authority: $UNIT does not export HESTIA_CURRENT_BUILD_FILE=$expected; the dashboard will read deployment: unknown" ;;
+    *" HESTIA_CURRENT_BUILD_FILE="*) ;;
+    *) [ -z "$unit_home" ] || authority="$unit_home/current-build.json" ;;
   esac
+  case "$authority" in
+    /*) [ -f "$authority" ] && [ ! -L "$authority" ] && [ -r "$authority" ] && return 0 ;;
+  esac
+  log "WARN deployment authority: $UNIT resolves ${authority:-<empty>}, which is not a readable absolute non-symlink regular file; dashboard may read deployment: unknown"
 }
 
 # What a hooks value means for the exit code, and how the tail is worded. ONE table for the

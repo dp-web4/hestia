@@ -11,9 +11,9 @@ rc=1. Measured 2026-08-18: a `send` binding a reply to notice 3049 exited rc=1 "
 out", and 3049 was discharged from `unanswered` immediately after. The write had landed.
 
 The cost is not the wrong word in a message. rc decides what the caller does next: rc=1
-invites a retry, `send` has no idempotency key, and a retry after a committed write
+invites a retry, an unkeyed `send` has no idempotency key, and a retry after a committed write
 duplicates the notice. So the CLI must distinguish "never left" (rc=1, safe to retry)
-from "no answer, may have landed" (rc=4, NOT safe to retry blind).
+from "no answer, may have landed" (rc=4, NOT safe to retry blind without an operation id).
 
 BOTH ARMS IN ONE TEST, on purpose. An exit code that is always 4 and an exit code that
 discriminates are indistinguishable from a single arm — and the pre-fix code passes any
@@ -101,7 +101,14 @@ class TimeoutIsUndetermined(unittest.TestCase):
         # must say the write may have landed, or the caller duplicates it.
         self.assertIn("UNDETERMINED", slow.stderr)
         self.assertIn("may have been COMMITTED", slow.stderr)
-        self.assertIn("Check unanswered first.", slow.stderr)
+        self.assertIn("Check unanswered for a bound response", slow.stderr)
+        self.assertIn("not for proof of non-delivery", slow.stderr)
+        self.assertIn("default age window is six hours", slow.stderr)
+        self.assertIn("counts only review_request/reply", slow.stderr)
+        self.assertIn("omits forwarded notices", slow.stderr)
+        self.assertIn("drops answered notices", slow.stderr)
+        self.assertIn("new operation id cannot deduplicate the original", slow.stderr)
+        self.assertIn("do not blind-retry", slow.stderr)
         self.assertNotIn("or peek", slow.stderr,
                          "peek has no unanswered fold and is not a retry-safety check (#1088)")
         self.assertNotIn("UNDETERMINED", refused.stderr)
