@@ -1482,13 +1482,14 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         return _positionals(args)
     if name == "touch":
         return _positionals(args, opts_with_value=("-d", "-t", "-r", "--date", "--reference"))
-    if name in ("python", "python3", "perl", "node", "ruby"):
+    if re.fullmatch(r"python[\d.]*|perl[\d.]*|node|ruby[\d.]*", name):
         # Direct script ARGV is a WRITE floor: governed paths handed TO the script may be written.
         # Flags/-c/stdin and heredoc bodies are separate grammar (#1146). args[0] is the SCRIPT,
         # not data handed to it; execution is not proven read-only (self-writers are separate work).
-        if not args or args[0].startswith("-"):
-            return []
-        return _positionals(args[1:])
+        if args and not args[0].startswith("-"):
+            return _positionals(args[1:]) + [
+                a.split("=", 1)[1] for a in args
+                if a.startswith("--") and "=" in a and a.split("=", 1)[1]]
     verb_out = _output_verb_write_targets(name, args, path_pinned)
     if verb_out is not None:
         return verb_out
