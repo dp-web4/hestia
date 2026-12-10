@@ -133,6 +133,206 @@ def main() -> int:
     d, off = denied(f"grep -e 'unbalanced {ws}/other/x")
     check("an unreadable line is judged as before, never less", d, off)
 
+    # ---- #1366: an EXACT directory grant does not authorise a recursive search beneath it ----
+    cache = os.path.expanduser("~/.cache")
+    os.makedirs(cache, exist_ok=True)
+    xbase = tempfile.mkdtemp(prefix="grep-exact-", dir=cache)
+    xws = f"{xbase}/ws"
+    os.makedirs(f"{xws}/granted/sub")
+    os.makedirs(f"{xws}/other")
+    open(f"{xws}/granted/f", "w").close()
+    exact_dir = (f"path:{xws}/granted",)
+    recursive_dir = (f"path:{xws}/granted/**",)
+
+    def reach_exact(c, sc):
+        return G.command_scope_reach(c, sc, xws, cwd=f"{xws}/granted")
+
+    searches = (
+        f"grep -r -n -I -E -s --max-count=20 -e needle -- {xws}/granted",
+        f"rg needle {xws}/granted",
+        f"git --no-pager -C {xws}/granted grep -n -I -E --max-count=20 -e needle -- {xws}/granted",
+    )
+    for c in searches:
+        ok, off, resolved = reach_exact(c, exact_dir)
+        check(f"an EXACT directory grant refuses recursive search: {c}",
+              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+              f"ok={ok} off={off} resolved={resolved}")
+        ok, off, _ = reach_exact(c, recursive_dir)
+        check(f"an explicitly recursive grant admits the same search: {c}", ok, off)
+        carried = f"bash <<'EOF'\n{c}\nEOF"
+        ok, off, resolved = reach_exact(carried, exact_dir)
+        check(f"a shell heredoc cannot hide recursive search from an EXACT grant: {c}",
+              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+              f"ok={ok} off={off} resolved={resolved}")
+        ok, off, _ = reach_exact(carried, recursive_dir)
+        check(f"a recursive grant admits the same shell-heredoc search: {c}", ok, off)
+    continued = "\\" + "\n"
+    slashes = "\\"
+    continuations = (
+        f"grep -r needle {continued}{xws}/granted",
+        f"grep -r needle {continued}   {xws}/granted",
+        f"grep {continued} -r needle {xws}/granted",
+        f"bash <<'EOF'\ngrep -r needle {continued}{xws}/granted\nEOF",
+    )
+    for c in continuations:
+        ok, off, resolved = reach_exact(c, exact_dir)
+        check(f"a backslash-newline continuation cannot hide recursive search: {c!r}",
+              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+              f"ok={ok} off={off} resolved={resolved}")
+        ok, off, _ = reach_exact(c, recursive_dir)
+        check(f"a recursive grant admits the continued search: {c!r}", ok, off)
+    boundary_searches = (
+        f"# note\n{searches[0]}",
+        f"# don't\n{searches[0]}",
+        f"true # note\n{searches[0]}",
+        f"# note {continued}{searches[0]}",
+        f"true # note {continued}{searches[0]}",
+        f"grep -r -e '#needle' {continued}{xws}/granted",
+        f"echo a {continued}#not-a-comment\n{searches[0]}",
+        *(f"echo a {slashes * n}\n{searches[0]}" for n in (2, 4, 6)),
+        f"bash <<'EOF'\necho a {slashes * 2}\n{searches[0]}\nEOF",
+    )
+    for c in boundary_searches:
+        ok, off, resolved = reach_exact(c, exact_dir)
+        check(f"comment and even-backslash boundaries preserve search refusal: {c!r}",
+              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+              f"ok={ok} off={off} resolved={resolved}")
+        ok, off, _ = reach_exact(c, recursive_dir)
+        check(f"a recursive grant admits the boundary search: {c!r}", ok, off)
+    ansi_searches = (
+        f"echo $'it\\'s'; {searches[0]}",
+        f"echo $'it\\'s'; grep -r needle {continued}{xws}/granted",
+        f"echo $'it\\'s'; \"grep\" -r needle {xws}/granted",
+        f"echo $'it\\'s'; \\grep -r needle {xws}/granted",
+        f"echo $'it\\'s'; 'grep' -r needle {xws}/granted",
+        f"echo $'it\\'s'; g\\rep -r needle {xws}/granted",
+        f"echo $'it\\'s'; gr''ep -r needle {xws}/granted",
+        f"echo $'it\\'s'; gr\"\"ep -r needle {xws}/granted",
+        f"echo $'it\\'s'; \"rg\" needle {xws}/granted",
+        f"echo $'it\\'s'\n\"grep\" -r needle {xws}/granted",
+        f"bash <<'EOF'\necho $'it\\'s'; \"grep\" -r needle {xws}/granted\nEOF",
+        f"echo ${continued}'\\'' ;grep ${continued}'-r' needle {xws}/granted # '",
+        f"echo ${continued}'\\'' ;grep ${continued}'-r' needle {xws}/granted \\'",
+        f"echo ${continued}'\\'' ;grep -{continued}r needle {xws}/granted # '",
+        f"echo ${continued}'\\'' ;g{continued}rep -r needle {xws}/granted # '",
+        f"echo ${continued}'\\'' ;grep ${continued}'\\x2dr' needle {xws}/granted # '",
+        f"x=${continued}'\\'' ;grep ${continued}'-r' needle {xws}/granted # '",
+        f"echo $$'\\'' x' ; grep -r needle {xws}/granted #'",
+        f"x=$$'\\'' y' ; grep -r needle {xws}/granted #'",
+        f"echo $${continued}'\\'' x' ; grep -r needle {xws}/granted #'",
+        f"echo ${continued}$'\\'' x' ; grep -r needle {xws}/granted #'",
+        f"echo $$$$'\\'' x' ; grep -r needle {xws}/granted #'",
+        f"echo $$'\\'' x' ; g{continued}rep -r needle {xws}/granted #'",
+    )
+    for c in ansi_searches:
+        ok, off, resolved = reach_exact(c, exact_dir)
+        check(f"ANSI-C quoting cannot hide a search from an EXACT grant: {c!r}",
+              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+              f"ok={ok} off={off} resolved={resolved}")
+        ok, off, _ = reach_exact(c, recursive_dir)
+        check(f"a recursive grant admits a search after ANSI-C text: {c!r}", ok, off)
+    ansi_option_searches = (
+        f"grep $'-r' needle {xws}/granted",
+        f"grep ${continued}'-r' needle {xws}/granted",
+        f"grep -${continued}'r' needle {xws}/granted",
+        f"grep ${continued}'--recursive' needle {xws}/granted",
+        f"grep -$'r' needle {xws}/granted",
+        f"grep $'\\x2dr' needle {xws}/granted",
+        f"grep $'\\055r' needle {xws}/granted",
+        f"grep $'-R' needle {xws}/granted",
+        f"grep $'--recursive' needle {xws}/granted",
+        f"grep --$'recursive' needle {xws}/granted",
+        f"grep $'-ir' needle {xws}/granted",
+        f"grep $'\\u002dr' needle {xws}/granted",
+        f"grep $'\\U0000002dr' needle {xws}/granted",
+        f"grep $'\\055\\162' needle {xws}/granted",
+        f"rg $'--max-depth=1' needle {xws}/granted",
+    )
+    for c in ansi_option_searches:
+        ok, off, resolved = reach_exact(c, exact_dir)
+        check(f"an ANSI-C-encoded recursive option cannot bypass an EXACT grant: {c!r}",
+              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+              f"ok={ok} off={off} resolved={resolved}")
+        ok, off, _ = reach_exact(c, recursive_dir)
+        check(f"a recursive grant admits the decoded option search: {c!r}", ok, off)
+    for scope in (exact_dir, recursive_dir):
+        ok, off, _ = reach_exact(f"rg $'--max-depth=0' needle {xws}/granted", scope)
+        check("an ANSI-C-encoded depth-zero ripgrep option stays nonrecursive", ok, off)
+    absolute_ansi = f"echo $'it\\'s'; /usr/local/bin/grep -r needle {xws}/granted"
+    ok, off, resolved = reach_exact(absolute_ansi, exact_dir)
+    check("an absolute quoted-search spelling cannot bypass the EXACT operand refusal",
+          not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+          f"ok={ok} off={off} resolved={resolved}")
+    benign_ansi = (
+        "git -C /nonexistent commit -m $'a\\nb'",
+        "git -C /nonexistent log --format=$'%h\\t%s' -1",
+        "printf $'x\\n'; git -C /nonexistent status",
+        "gh pr comment 1 --body $'review\\nok'",
+        "printf $'x\\n'; ls /nonexistent",
+        "printf $'a\\tb'",
+        "IFS=$'\\n' read -r x",
+        "printf \"%s\" \"\\$'literal\"",
+        "# $'comment text is not an ANSI-C opener\nprintf ok",
+        f"echo ${continued}'\\'' ok # '",
+        f"echo ${continued}${continued}'\\'' ;grep ${continued}'-r' needle {xws}/granted # '",
+        f"echo $$'a\\'b' ; grep -r needle {xws}/granted",
+    )
+    for c in benign_ansi:
+        for scope in (exact_dir, recursive_dir):
+            ok, off, _ = reach_exact(c, scope)
+            check(f"benign ANSI-C text and escaped dollar signs stay allowed: {c!r}", ok, off)
+    for c in (f"$'grep' -r needle {xws}/granted",
+              f"$'gr'ep -r needle {xws}/granted",
+              f"grep -r needle $'{xws}/granted'"):
+        for scope in (exact_dir, recursive_dir):
+            ok, off, resolved = reach_exact(c, scope)
+            check(f"an ANSI-C-decided program or path stays refused: {c!r}",
+                  not ok and (scope is exact_dir or resolved == G.UNENUMERATED_TARGET),
+                  f"ok={ok} off={off} resolved={resolved}")
+    for c in ("printf $'unterminated",
+              "printf $'\\U00110000'",
+              "printf $'\\uD800'",
+              "printf $'\\x01'",
+              "printf $'\\cß'",
+              f"printf $'\\cß'; grep -R needle {xws}/granted"):
+        for scope in (exact_dir, recursive_dir):
+            ok, off, resolved = reach_exact(c, scope)
+            check(f"an unterminated or unrepresentable ANSI-C string stays unenumerated: {c!r}",
+                  not ok and resolved == G.UNENUMERATED_TARGET,
+                  f"ok={ok} off={off} resolved={resolved}")
+    data_prose = f"cat > /tmp/exact-grant-prose <<'EOF'\n{searches[0]}\nEOF"
+    ok, off, _ = reach_exact(data_prose, exact_dir)
+    check("a recursive search written only as data-heredoc prose is not a reach", ok, off)
+    ok, off, resolved = reach_exact(
+        f"grep -r -e '{xws}/other/never-opened' -- {xws}/granted", exact_dir)
+    check("the exact-directory refusal is the operand, never the pattern",
+          not ok and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
+          f"ok={ok} off={off} resolved={resolved}")
+    exact_file = (f"path:{xws}/granted/f",)
+    for c in (f"grep -r -n -e needle -- {xws}/granted/f",
+              f"grep -n needle {xws}/granted/f"):
+        ok, off, _ = reach_exact(c, exact_file)
+        check(f"an EXACT file grant still admits its search: {c}", ok, off)
+    ok, off, _ = reach_exact(f"grep -r needle {xws}/granted", ("granted",))
+    check("a named repo grant keeps its recursive meaning", ok, off)
+    ok, off, _ = reach_exact(f"rg --max-depth=0 needle {xws}/granted", exact_dir)
+    check("ripgrep depth zero does not read beneath the exact directory", ok, off)
+    temp_root = tempfile.mkdtemp(prefix="grep-exact-temp-")
+    ok, off, _ = G.command_scope_reach(f"grep -r needle {temp_root}", (f"path:{temp_root}",),
+                                      xws, cwd=f"{xws}/granted")
+    check("the independent temp-root allowance is unchanged", ok, off)
+    home_root = f"{xbase}/member-home"
+    os.makedirs(home_root)
+    ok, off, _ = G.command_scope_reach(f"grep -r needle {home_root}", (f"path:{home_root}",),
+                                      xws, cwd=f"{xws}/granted", home_markers=(home_root,))
+    check("the independent member-home allowance is unchanged", ok, off)
+    outside_dir = f"{xbase}/outside-grant"
+    os.makedirs(outside_dir)
+    ok, off, resolved = reach_exact(f"grep -r needle {outside_dir}", (f"path:{outside_dir}",))
+    check("the issue's OUTSIDE-workspace exact directory is refused too",
+          not ok and os.path.realpath(resolved) == os.path.realpath(outside_dir),
+          f"ok={ok} off={off} resolved={resolved}")
+
     # ---- the same text as a pattern AND an operand: the operand is judged ----
     d, off = denied(f"grep '{ws}/other' {ws}/other")
     check("a path that is both the pattern and the operand is judged", d and off == "other", off)

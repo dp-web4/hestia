@@ -255,8 +255,11 @@ class Rig:
             f.write(f"""#!/usr/bin/env bash
 LOG="{self.state}/logs/stub-$(date +%Y%m%d-%H%M%S)-$$.log"
 IDS=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(sorted(n["id"] for n in d.get("notices",[]))))' "$1")
+# Read the mode BEFORE logging the fire. The test waits on the fire log and then flips the mode,
+# so a stub that logged first could run a fire meant as `down` under the next mode.
+MODE=$(cat "{self.mode}")
 echo "$IDS" >> "{self.fired}"
-case "$(cat "{self.mode}")" in
+case "$MODE" in
   down) printf '%s\\n' "{CREDITS}" > "$LOG"; exit 1 ;;
   # An ack-only batch: the template exits 0 WITHOUT starting a CLI, so no log is written.
   ackonly) exit 0 ;;
