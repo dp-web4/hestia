@@ -67,7 +67,8 @@ pub const DOORS_MAX: usize = 16;
 ///   grant can substitute the preset, so they are relaxable, which an invariant is not.
 pub const INVARIANT_RULES: &[&str] = &["egress.secret"];
 
-/// Rules whose refusal is about the LAW itself (the governance surface), not about the act.
+/// Base rules and their dot-separated subrules whose refusal is about the LAW itself
+/// (the governance surface), not about the act.
 pub const LAW_RULES: &[&str] = &["gate.self_access"];
 
 /// Where a verdict's feedback is true. Ordered from the narrowest node of the actor's goal tree
@@ -113,7 +114,10 @@ impl FeedbackLevel {
 pub fn level_for_rule(rule_id: &str) -> FeedbackLevel {
     if INVARIANT_RULES.contains(&rule_id) {
         FeedbackLevel::Invariant
-    } else if LAW_RULES.contains(&rule_id) {
+    } else if LAW_RULES
+        .iter()
+        .any(|rule| rule_id == *rule || rule_id.starts_with(&format!("{rule}.")))
+    {
         FeedbackLevel::Law
     } else {
         FeedbackLevel::Act
@@ -628,8 +632,21 @@ mod tests {
         assert!(daemon_doors(FeedbackLevel::Invariant).is_empty());
         let act: Vec<_> = daemon_doors(FeedbackLevel::Act).into_iter().map(|d| d.kind).collect();
         assert_eq!(act, ["modify_request", "escalate", "appeal"]);
-        assert_eq!(level_for_rule("gate.self_access"), FeedbackLevel::Law,
-            "the rule the law doors are for is classified law");
+        assert_eq!(
+            level_for_rule("gate.self_access"),
+            FeedbackLevel::Law,
+            "the rule the law doors are for is classified law"
+        );
+        assert_eq!(
+            level_for_rule("gate.self_access.opaque_writer"),
+            FeedbackLevel::Law,
+            "an opaque-writer subtype stays on the governance-escalation route"
+        );
+        assert_eq!(
+            level_for_rule("gate.self_accessibility"),
+            FeedbackLevel::Act,
+            "a shared string prefix alone is not the law-rule family"
+        );
     }
 
     #[test]
@@ -695,6 +712,10 @@ mod tests {
             FeedbackLevel::Goal
         );
         assert_eq!(resolve_level("gate.self_access", None), FeedbackLevel::Law);
+        assert_eq!(
+            resolve_level("gate.self_access.opaque_writer", None),
+            FeedbackLevel::Law
+        );
         // Infrastructure refusals and the daemon's own preset rules are act-level.
         for r in [
             "gate.degraded",

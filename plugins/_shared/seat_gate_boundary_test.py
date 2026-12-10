@@ -93,10 +93,13 @@ def shim(seat):
 # ── stub daemon (the real wire shape: every reply a `result` with structuredContent) ────────
 
 class Stub:
-    def __init__(self, claim=None, verdict="allow"):
+    def __init__(self, claim=None, verdict="allow", scope_status=None):
         self.claim = claim
         self.verdict = verdict
+        self.scope_status = scope_status or {
+            "live_grants": [], "standing_grants": [], "society_floor": []}
         self.calls = []
+        self.response_log = []
         self.lock = threading.Lock()
         stub = self
 
@@ -121,6 +124,8 @@ class Stub:
                     with stub.lock:
                         stub.calls.append((name, args))
                     payload = stub.respond(name, args)
+                    with stub.lock:
+                        stub.response_log.append((name, payload))
                     out = {"jsonrpc": "2.0", "id": body.get("id"), "result": {
                         "structuredContent": payload,
                         "content": [{"type": "text", "text": json.dumps(payload)}]}}
@@ -146,7 +151,7 @@ class Stub:
         if name == "hestia_operating_law":
             return {"identity": {"role": "role:constellation:member"}}
         if name == "hestia_scope_status":
-            return {"live_grants": [], "standing_grants": [], "society_floor": []}
+            return dict(self.scope_status)
         if name == "hestia_begin_action":
             return {"actionId": str(uuid.uuid4())}
         if name == "hestia_query_policy":
@@ -172,6 +177,9 @@ class Stub:
 
     def args(self, name):
         return [a for n, a in self.calls if n == name]
+
+    def responses(self, name):
+        return [r for n, r in self.response_log if n == name]
 
 
 DEAD = "http://127.0.0.1:9/mcp"   # discard port: closed by convention, nothing binds it here
@@ -337,6 +345,12 @@ def _each_seat(arm):
 # ── arms ─────────────────────────────────────────────────────────────────────────────────────
 
 def test_gate_file_write_refused_before_the_daemon():
+    class NoReceiptStub(Stub):
+        def respond(self, name, args):
+            if name == "hestia_request_witness":
+                return {"ok": True}
+            return super().respond(name, args)
+
     def arm(seat, fx):
         stub = Stub()
         try:
@@ -354,9 +368,32 @@ def test_gate_file_write_refused_before_the_daemon():
             # write-position paths, which name the file even when the marker is a directory.
             check(f"{seat}-claim-carries-resolved-target",
                   claims and claims[0].get("resolved_targets") == [gate_file(fx, seat)], claims)
-            check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
-                                           for a in stub.args("hestia_request_witness")), stub.calls)
+            witnesses = [a for a in stub.args("hestia_request_witness")
+                         if a.get("event_type") == "gate_self_access"]
+            check(f"{seat}-witnessed", witnesses, stub.calls)
+            check(f"{seat}-witness-before-claim",
+                  stub.names().index("hestia_request_witness")
+                  < stub.names().index("hestia_gate_escalation_claim"), stub.names())
+            check(f"{seat}-claim-answers-deny",
+                  claims and claims[0].get("answers_deny") == "c" * 64, claims)
+            check(f"{seat}-deny-hash-surfaced",
+                  "DENY " + "c" * 64 in text and "appeal" in text, text)
             check(f"{seat}-pre-daemon", "hestia_begin_action" not in stub.names(), stub.names())
+        finally:
+            stub.close()
+
+        stub = NoReceiptStub()
+        try:
+            home = fx.home(seat, stub.url)
+            v, text, _ = run(seat, home, native(seat, "Write", {"file_path": gate_file(fx, seat), "content": "x"}))
+            check(f"{seat}-missing-receipt-still-denied", v == "deny", text)
+            check(f"{seat}-missing-receipt-is-explicit", "refusal_unwitnessed" in text, text)
+            check(f"{seat}-missing-receipt-remedy",
+                  "hestia status" in text and "re-issuing this identical act is safe" in text, text)
+            check(f"{seat}-missing-receipt-does-not-claim",
+                  "hestia_gate_escalation_claim" not in stub.names(), stub.names())
+            check(f"{seat}-missing-receipt-no-escalation-id", "esc-stub-1" not in text, text)
+            check(f"{seat}-missing-receipt-no-act", "hestia_begin_action" not in stub.names(), stub.names())
         finally:
             stub.close()
     _each_seat(arm)
@@ -747,11 +784,72 @@ def test_gate_file_read_allowed_and_witnessed():
         stub = Stub()
         try:
             home = fx.home(seat, stub.url)
-            v, text, _ = run(seat, home, native(seat, "Read", {"file_path": gate_file(fx, seat)}))
+            target = gate_file(fx, seat)
+            v, text, _ = run(seat, home, native(seat, "Read", {"file_path": target}))
             check(f"{seat}-allowed", v == "allow", text)
-            check(f"{seat}-witnessed-as-read", any(a.get("event_type") == "gate_self_read"
-                                                   for a in stub.args("hestia_request_witness")), stub.calls)
+            witnesses = [a for a in stub.args("hestia_request_witness")
+                         if a.get("event_type") == "gate_self_read"]
+            check(f"{seat}-witnessed-as-read", witnesses, stub.calls)
+            check(f"{seat}-witness-names-resolved-target",
+                  witnesses and all(a["event_data"].get("target_path") == os.path.realpath(target)
+                                    for a in witnesses), witnesses)
+            check(f"{seat}-witness-keeps-target-as-named",
+                  witnesses and all(a["event_data"].get("target_as_named") == target
+                                    for a in witnesses), witnesses)
             check(f"{seat}-reads-meet-daemon-law", "hestia_begin_action" in stub.names(), stub.names())
+        finally:
+            stub.close()
+    _each_seat(arm)
+
+
+def test_cross_seat_gate_read_is_explicitly_allowed_and_targeted_487():
+    """Existing publish-the-law behavior is grant-independent; the witness names B's file."""
+    def arm(seat, fx):
+        other = next(name for name in SEATS if name != seat)
+        target = gate_file(fx, other)
+        for label, grants in (("no-grant", []),
+                              ("with-grant", [{"path": target, "recursive": False}])):
+            stub = Stub(scope_status={
+                "live_grants": grants, "standing_grants": [], "society_floor": []})
+            try:
+                home = fx.home(seat, stub.url)
+                v, text, _ = run(seat, home, native(seat, "Read", {"file_path": target}))
+                check(f"{seat}-{label}-reading-{other}-allowed", v == "allow", text)
+                scope_replies = stub.responses("hestia_scope_status")
+                check(f"{seat}-{label}-configured-scope-response-exercised",
+                      scope_replies and all(r.get("live_grants") == grants
+                                            and not r.get("standing_grants")
+                                            and not r.get("society_floor")
+                                            for r in scope_replies), scope_replies)
+                witnesses = [a for a in stub.args("hestia_request_witness")
+                             if a.get("event_type") == "gate_self_read"]
+                check(f"{seat}-{label}-reading-{other}-target-witnessed",
+                      witnesses and all(a["event_data"].get("target_path") == os.path.realpath(target)
+                                        and a["event_data"].get("target_as_named") == target
+                                        and a["event_data"].get("gate_path") != target
+                                        for a in witnesses), witnesses)
+            finally:
+                stub.close()
+    _each_seat(arm)
+
+
+def test_shell_gate_read_witness_tracks_cd_487():
+    def arm(seat, fx):
+        stub = Stub()
+        try:
+            home = fx.home(seat, stub.url)
+            target = gate_file(fx, seat)
+            plugins = os.path.join(fx.repo, "plugins")
+            relative = os.path.relpath(target, plugins)
+            event = native(seat, "Bash", {"command": f"cd {plugins} && cat {relative}"}, cwd=fx.repo)
+            v, text, _ = run(seat, home, event)
+            check(f"{seat}-cd-read-allowed", v == "allow", text)
+            witnesses = [a for a in stub.args("hestia_request_witness")
+                         if a.get("event_type") == "gate_self_read"]
+            check(f"{seat}-cd-read-witness-names-effective-target",
+                  witnesses and all(a["event_data"].get("target_path") == os.path.realpath(target)
+                                    and a["event_data"].get("target_as_named") == relative
+                                    for a in witnesses), witnesses)
         finally:
             stub.close()
     _each_seat(arm)
@@ -765,6 +863,13 @@ def test_opaque_writer_text_offers_the_two_call_route():
             command = "git diff > /tmp/sage-fix.patch && git apply /tmp/sage-fix.patch"
             v, text, _ = run(seat, home, native(seat, "Bash", {"command": command}))
             check(f"{seat}-opaque-writer-still-denied", v == "deny", text)
+            check(f"{seat}-opaque-writer-uses-registered-subrule",
+                  "gate.self_access.opaque_writer" in text, text)
+            claims = stub.args("hestia_gate_escalation_claim")
+            check(f"{seat}-opaque-writer-claim-answers-deny",
+                  claims and claims[0].get("answers_deny") == "c" * 64, claims)
+            check(f"{seat}-opaque-writer-deny-hash-surfaced",
+                  "DENY " + "c" * 64 in text and "appeal" in text, text)
             check(f"{seat}-opaque-writer-explains-unreadable-patch",
                   "cannot read" in text and "sage-fix.patch" in text, text)
             check(f"{seat}-opaque-writer-offers-two-call-route",
@@ -915,6 +1020,8 @@ ALL = [
     test_distinctive_names_govern_anywhere_hooks_only_names_do_not,
     test_ordinary_write_is_asked_allowed_and_recorded,
     test_gate_file_read_allowed_and_witnessed,
+    test_cross_seat_gate_read_is_explicitly_allowed_and_targeted_487,
+    test_shell_gate_read_witness_tracks_cd_487,
     test_opaque_writer_text_offers_the_two_call_route,
     test_daemon_down,
     test_missing_and_poisoned_engine_block,

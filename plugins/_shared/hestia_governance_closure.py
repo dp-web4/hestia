@@ -172,10 +172,11 @@ class ClosureVerdict:
     `resolved` are the other spellings of `resource` the match consulted — cwd-joined and
     realpath'd, only where they differ — so an alias that matched by its destination carries
     that destination to the escalation's price, not only the alias (Codex review of #1239).
-    `landing` is the one LOCATION the write reaches (#1247), what the daemon prices a member's
-    gate entry by: home-expanded, cwd-joined, realpath'd (`resolve_location`). It is a
-    separate field, not `resolved`, because the two answer different questions: `resolved`
-    lists every spelling the match consulted; `landing` names where the bytes go.
+    `landing` is the one LOCATION the access reaches (#1247): home-expanded, joined onto the
+    effective cwd, and realpath'd (`resolve_location`). Writes use it for daemon pricing; reads
+    use it for target evidence (#487). It is separate from `resolved`, because the two answer
+    different questions: `resolved` lists every spelling the match consulted; `landing` names
+    where the access lands.
     """
     classification: str            # "none" | "read" | "write"
     rule: Optional[str] = None     # rule id on "write" (and diagnostics on read-internal)
@@ -186,8 +187,8 @@ class ClosureVerdict:
     # The LOCATION the write reaches, as this classifier resolved it: home-expanded, joined
     # onto the caller's cwd when relative, realpath'd (symlinks and `..` resolved). `resource`
     # is the argument as written (it can be relative, or a name inside a `cd`); this is where it
-    # lands. Set on a resolved write only. It is what the daemon prices a member's gate entry
-    # from, by location, so the price never depends on how the act was spelled or summarised.
+    # lands. Set on a resolved read or write. For writes it is what the daemon prices a member's
+    # gate entry from, by location, so the price never depends on how the act was spelled or summarised.
     # (#1247 named this `resolved`; re-stacked on #1239, whose cleared `resolved` is the tuple
     # above, it is `landing`.)
     landing: Optional[str] = None
@@ -659,9 +660,9 @@ _OPERATORS = tuple(sorted(
 # match. Without that guarantee this set would need every fused spelling, which is not a
 # finite thing to maintain (#496).
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "\n"})
-_WRAPPERS = frozenset({"sudo", "doas", "env", "command", "exec", "nohup", "nice", "time",
+_WRAPPERS = frozenset({"sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "time",
                        "stdbuf"})
-_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Shell-block / control-flow keywords: a simple command headed by one of these means the line
 # is a compound construct the write-position parser does not model — out of grammar.
 _SHELL_BLOCK_KEYWORDS = frozenset({
@@ -741,10 +742,10 @@ class _OpaqueWriter(Exception):
 
 
 def _patch_write_targets(src_path: str, cwd=None) -> list:
-    """Extract write targets from a readable diff/mbox: `+++ `/`--- ` headers (a/ b/
-    prefixes stripped, /dev/null skipped) plus git `rename to`/`copy to`. `cwd` resolves
-    only the patch source; the paths inside the diff stay as written. Raises _OpaqueWriter
-    when the file cannot be read — the caller fails closed."""
+    """Extract write targets from unified/context headers, normal/ed `Index:` names,
+    header-only `diff --git` paths, and git `rename to`/`copy to`. `cwd` resolves only the
+    patch source; the paths inside the diff stay as written. Raises _OpaqueWriter when the
+    file cannot be read or a git header cannot be parsed — the caller fails closed."""
     try:
         with open(os.path.expanduser(_join_eff(cwd or "", src_path)), "r", encoding="utf-8",
                   errors="replace") as fh:
@@ -762,7 +763,23 @@ def _patch_write_targets(src_path: str, cwd=None) -> list:
             out.append(p)
         elif ln.startswith(("rename to ", "copy to ")):
             out.append(ln.split(" to ", 1)[1].strip())
+        elif ln.startswith("Index: "):
+            out.append(ln[7:].split("\t")[0].strip())  # patch takes a normal/ed diff's target here
+        elif ln.startswith("diff --git "):
+            # Header-only git hunks (empty new/deleted file, mode change) have no ---/+++ line.
+            rest = ln[11:].strip()
+            m = re.match(r'(?:a/)?(.+?) (?:b/)?(\1)$', rest) or re.match(r'a/(\S+) b/(\S+)$', rest)
+            if not m:
+                raise _OpaqueWriter("unparsed diff --git header")
+            out.extend([m.group(1), m.group(2)])
+        elif ln.startswith("*** ") and not _CTX_RANGE.match(ln):
+            p = ln[4:].split("\t")[0].strip()  # context diff old name
+            if p and p != "/dev/null":
+                out.append(p[2:] if p.startswith(("a/", "b/")) else p)
     return out
+
+
+_CTX_RANGE = re.compile(r"^\*\*\* \d+(?:,\d+)? \*\*\*\*\s*$")
 
 
 class _OutOfGrammar(Exception):
@@ -852,6 +869,13 @@ def _oog_simple_targets(words: list) -> list:
     if not stripped:
         return []
     head = os.path.basename(stripped[0])
+    if head in _SHELL_BLOCK_KEYWORDS:
+        remainder = _control_flow_remainder(stripped)
+        if remainder is None or (remainder and remainder[0] in _SHELL_BLOCK_KEYWORDS):
+            raise _OutOfGrammar()
+        if head == "for" and not remainder:
+            return [t for t in stripped[1:] if not _is_punct(t)]
+        return _oog_simple_targets(remainder) if remainder else []
     if head in _SUBSHELL_CMDS or head == "eval":
         return []
     if head in _OOG_READ_HEADS:
@@ -916,6 +940,8 @@ def _oog_simple_targets(words: list) -> list:
             return [t for t in words if not _is_punct(t)]
     try:
         out = _command_write_targets(words)
+    except _OutOfGrammar:
+        raise
     except Exception:   # _OpaqueWriter et al.: every token stays visible to the vocab scan
         return [t for t in words if not _is_punct(t)]
     if any(isinstance(t, str) and t.startswith("$") and "/" not in t for t in out):
@@ -941,13 +967,18 @@ def _oog_tokens(toks: list) -> list:
 
 def _vocab_tokens(command: str) -> list:
     """Write-capable tokens for the out-of-grammar path, not every read-only mention."""
+    if _has_ansi_c_quote(command):
+        return command.split()
     try:
-        toks = _tokenize(command)
+        toks = _tokenize(_strip_heredoc_bodies(command))
     except Exception:
         return command.split()
     if "$(" in command or "`" in command:
         return [t for t in toks if not _is_punct(t)]
-    out = _oog_tokens(toks)
+    try:
+        out = _oog_tokens(toks)
+    except _OutOfGrammar:
+        out = [t for t in toks if not _is_punct(t)]
     # An assignment-only segment has no command word, so _oog_tokens drops it -- but its value
     # is what an unresolved $NAME (word-split, unresolvable, ...) expands to. Keep it visible.
     out.extend(t for t in toks if isinstance(t, str) and _ASSIGN_RE.match(t))
@@ -1143,15 +1174,39 @@ def _tokenize(cmd: str) -> list:
     return out
 
 
+# Environment prefixes are executable semantics, not decoration (#1360): loader/startup
+# variables can make a nominal reader run code, PATH selects the program, and an allowlist
+# does not need another patch whenever a new loader variable is named. Locale and display
+# facts do not select code or a destination. Everything else is out of grammar.
+_SAFE_ENV_NAMES = frozenset({"LANG", "TZ", "TERM", "COLUMNS", "LINES"})
+
+
+def _safe_env_assignment(word: str) -> bool:
+    name = re.split(r"\+?=", word, maxsplit=1)[0]
+    return name.startswith("LC_") or name in _SAFE_ENV_NAMES
+
+
 def _strip_wrappers(words: list) -> list:
     words = list(words)
     for _ in range(8):  # bounded; wrappers nest shallowly
         while words and _ASSIGN_RE.match(words[0]):
+            # A prefix always changes its child's environment. A standalone assignment
+            # reaches later children only when that name is already exported; shell
+            # temporaries such as r=$(...) stay in grammar.
+            if (not _safe_env_assignment(words[0])
+                    and (len(words) > 1
+                     or re.split(r"\+?=", words[0], maxsplit=1)[0] in os.environ)):
+                raise _OutOfGrammar()
             words.pop(0)
         if not words:
             return words
         head = os.path.basename(words[0])
         if head in _WRAPPERS:
+            if head == "env" and len(words) > 1 and words[1].startswith("-"):
+                # env -S hides a new argv in one word; -C changes the write cwd. Rather
+                # than stripping an option table as if every option were inert, keep all
+                # env options out of grammar. `env NAME=value command` stays in grammar.
+                raise _OutOfGrammar()
             words.pop(0)
             while words and words[0].startswith("-"):
                 opt = words.pop(0)
@@ -1197,6 +1252,8 @@ def _opt_value(args: list, *names: str) -> Optional[str]:
         for n in names:
             if n.startswith("--") and a.startswith(n + "="):
                 return a[len(n) + 1:]
+            if not n.startswith("--") and a.startswith(n) and not a.startswith("--") and len(a) > len(n):
+                return a[len(n):]
     return None
 
 
@@ -1387,6 +1444,32 @@ _SED = (_table("nErsuz", rd="el", ex="f", ord="i"),
         _ltable("quiet silent posix debug sandbox regexp-extended separate unbuffered "
                 "null-data follow-symlinks " + _COMMON_LONG,
                 ord="in-place", rd="expression line-length", ex="file"))
+_PATCH = (_table("bceEflnNstTuvZmR", rd="pFgiDdBYzVx", wr="or"),
+          _ltable("backup context ed remove-empty-files force ignore-whitespace normal forward "
+                  "quiet silent batch set-time unified version reverse merge binary set-utc "
+                  "backup-if-mismatch no-backup-if-mismatch dry-run posix verbose "
+                  "follow-symlinks " + _COMMON_LONG,
+                  rd="prefix strip fuzz get input ifdef directory basename-prefix "
+                     "suffix version-control debug quoting-style reject-format read-only",
+                  wr="output reject-file", ord="merge"))
+
+
+def _patch_opts(args: list) -> tuple:
+    """Patch's real getopt contract: input/directory plus any output/reject destinations."""
+    extra, pos, seen, values = _parse_opts(args, *_PATCH)
+    if pos:
+        raise _OpaqueWriter("positional patch operands are not modelled")
+    if seen & {"-B", "--prefix", "--backup-prefix", "-Y", "--basename-prefix"}:
+        raise _OpaqueWriter("backup prefix")  # backup names outside the diff cannot be enumerated conservatively
+
+    dirs = values.get("-d", []) + values.get("--directory", [])
+    ins = values.get("-i", []) + values.get("--input", [])
+    if len(dirs) > 1 or len(ins) > 1:
+        raise _OpaqueWriter("repeated input/directory")  # repeated destination options have no single reviewable meaning
+
+    return ins[0] if ins else None, dirs[0] if dirs else None, extra
+
+
 _AWK = (_table("bcPrSOMntVhC", rd="Fve", ex="fEil", owr="dpo", ord="DL"),
         _ltable("characters-as-bytes traditional posix re-interval sandbox optimize "
                 "no-optimize use-lc-numeric bignum non-decimal-data copyright gen-pot csv "
@@ -1673,6 +1756,46 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     name = os.path.basename(words[0])
     args = words[1:]
 
+    if name == "enable":
+        # Loading or disabling builtins changes what later names execute.
+        raise _OutOfGrammar()
+
+    if name == "shopt":
+        if "allexport" in args:
+            set_opt = any(a == "-s" or (a.startswith("-") and not a.startswith("--")
+                                      and "s" in a[1:]) for a in args)
+            unset = any(a == "-u" or (a.startswith("-") and not a.startswith("--")
+                                     and "u" in a[1:]) for a in args)
+            query = any(a in ("-q", "-p") or (a.startswith("-") and not a.startswith("--")
+                                             and ("q" in a[1:] or "p" in a[1:])) for a in args)
+            if set_opt or (not unset and not query):
+                raise _OutOfGrammar()
+        return []
+
+    if name == "set":
+        # allexport makes every later bare assignment a child-environment mutation.
+        for i, arg in enumerate(args):
+            if _has_subst(arg):
+                raise _OutOfGrammar()
+            if arg == "--":
+                break
+            if arg == "-o" and i + 1 < len(args) and args[i + 1] == "allexport":
+                raise _OutOfGrammar()
+            if (arg.startswith("-") and not arg.startswith("--")
+                    and "a" in arg[1:]):
+                raise _OutOfGrammar()
+        return []
+
+    if name in ("export", "readonly", "declare", "typeset", "local"):
+        # An unsafe variable exported here reaches a LATER simple command, which the
+        # per-command prefix check cannot see. Declaration flags do not make the name inert:
+        # declare -x LD_PRELOAD=... is the same execution path as export LD_PRELOAD=....
+        for arg in args:
+            var = re.split(r"\+?=", arg, maxsplit=1)[0]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var) and not _safe_env_assignment(var):
+                raise _OutOfGrammar()
+        return []
+
     if name in ("cp", "mv", "install", "rsync"):
         ovals = ("-t", "--target-directory", "-S", "--suffix", "-m", "-o", "-g",
                  "--mode", "--owner", "--group", "--backup")
@@ -1690,13 +1813,22 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     if name == "dd":
         return [a[3:] for a in args if a.startswith("of=")]
     if name == "patch":
-        # The write set lives inside the patch CONTENT. Resolve it: read the named input
-        # (-i/--input or the `<` stdin source threaded by the caller) and extract its
-        # targets. No readable input -> _OpaqueWriter -> unconditional fail-close.
-        pin = _opt_value(args, "-i", "--input") or stdin_src
+        # -d changes where patch reads -i and where its targets land. The shell has already
+        # opened a `<` source, so stdin stays with the shell's cwd instead.
+        try:
+            pin, directory, extra = _patch_opts(args)
+        except _OutOfGrammar:
+            raise _OpaqueWriter("patch options outside the modelled grammar")
+        patch_cwd = _join_eff(cwd or "", directory) if directory else cwd
+        source_cwd = patch_cwd if pin is not None else cwd
+        pin = pin or stdin_src
         if not pin:
             raise _OpaqueWriter()
-        return _patch_write_targets(pin, cwd=cwd)
+        targets = _patch_write_targets(pin, cwd=source_cwd) + [w for w in extra if w != "-"]
+        if directory:
+            targets = [os.path.abspath(os.path.expanduser(_join_eff(patch_cwd, t)))
+                       for t in targets]
+        return targets
     if name == "sed":
         # #1348: parsed against sed's option table (any spelling of -e/-f/-i), and a script
         # with a `w`/`W` command or `s///w` is out of grammar: it names a file to write.
@@ -1736,13 +1868,14 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         return _positionals(args)
     if name == "touch":
         return _positionals(args, opts_with_value=("-d", "-t", "-r", "--date", "--reference"))
-    if name in ("python", "python3", "perl", "node", "ruby"):
+    if re.fullmatch(r"python[\d.]*|perl[\d.]*|node|ruby[\d.]*", name):
         # Direct script ARGV is a WRITE floor: governed paths handed TO the script may be written.
         # Flags/-c/stdin and heredoc bodies are separate grammar (#1146). args[0] is the SCRIPT,
         # not data handed to it; execution is not proven read-only (self-writers are separate work).
-        if not args or args[0].startswith("-"):
-            return []
-        return _positionals(args[1:])
+        if args and not args[0].startswith("-"):
+            return _positionals(args[1:]) + [
+                a.split("=", 1)[1] for a in args
+                if a.startswith("--") and "=" in a and a.split("=", 1)[1]]
     verb_out = _output_verb_write_targets(name, args, path_pinned)
     if verb_out is not None:
         return verb_out
@@ -1883,20 +2016,48 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
 
 
 def _future_link_target(eff, cwd, target, links):
-    compare_base = eff or cwd or ""
+    compare_base = eff if (os.path.isabs(eff) or eff.startswith("~")) else \
+        (os.path.normpath(os.path.join(cwd or "", eff)) if cwd and eff else (eff or cwd or ""))
     for index in range(len(links) - 1, -1, -1):
-        dest, src, link_base = links[index]
-        root = os.path.abspath(os.path.expanduser(_join_eff(link_base, dest)))
-        candidate = os.path.abspath(os.path.expanduser(_join_eff(compare_base, target)))
-        if candidate != root and not candidate.startswith(root.rstrip(os.sep) + os.sep):
-            continue
-        source = os.path.abspath(os.path.expanduser(_join_eff(link_base, src)))
-        suffix = candidate[len(root):].lstrip(os.sep)
+        dest, src, link_base, symbolic = links[index]
+        dest_path = os.path.expanduser(_join_eff(link_base, dest))
+        root = (os.path.normpath(os.path.join(
+            os.path.realpath(os.path.dirname(dest_path)), os.path.basename(dest_path)))
+            if symbolic else os.path.realpath(dest_path))
+        candidate_path = os.path.expanduser(_join_eff(compare_base, target))
+        lexical = os.path.normpath(os.path.abspath(candidate_path))
+        suffix = None
+        if symbolic:
+            prefix = lexical
+            while True:
+                resolved = os.path.normpath(os.path.join(
+                    os.path.realpath(os.path.dirname(prefix)), os.path.basename(prefix)))
+                if resolved == root:
+                    suffix = lexical[len(prefix):].lstrip(os.sep)
+                    break
+                parent = os.path.dirname(prefix)
+                if parent == prefix:
+                    break
+                prefix = parent
+        if suffix is None:
+            candidate = os.path.realpath(candidate_path)
+            if candidate != root and not candidate.startswith(root.rstrip(os.sep) + os.sep):
+                continue
+            suffix = candidate[len(root):].lstrip(os.sep)
+        source_base = os.path.dirname(root) if symbolic else link_base
+        source = (os.path.realpath(os.path.expanduser(_join_eff(source_base, src))) if symbolic
+                  else os.path.abspath(os.path.expanduser(_join_eff(source_base, src))))
         mapped = os.path.normpath(os.path.join(source, suffix)) if suffix else source
         # Resolve chains recursively. Dropping the link just used guarantees termination, even
         # when two destinations point at one another.
         return _future_link_target(link_base, "", mapped, links[:index])
     return _join_eff(eff, target)
+
+
+def _future_link_forms(eff, cwd, target, links):
+    original = _join_eff(eff, target)
+    mapped = _future_link_target(eff, cwd, target, links)
+    return (original,) if mapped == original else (original, mapped)
 
 
 def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
@@ -1948,31 +2109,53 @@ def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
             eff = d if (os.path.isabs(d) or d.startswith("~")) \
                 else os.path.normpath(os.path.join(eff or ".", d))
         return eff
-    for tg in _command_write_targets(words, stdin_src, path_pinned, cwd=eff or cwd):  # may raise
+    # Content-borne writers (patch -d, git apply) read their input relative to the
+    # EFFECTIVE directory: the event cwd composed with any cd so far. Targets keep their
+    # relative spelling (joined with eff only), so a relative target still carries its
+    # cwd-joined form downstream (claim_self_write, write_verdicts).
+    run_dir = eff if (os.path.isabs(eff) or eff.startswith("~")) else \
+        (os.path.normpath(os.path.join(cwd, eff)) if cwd and eff else (eff or cwd))
+    for tg in _command_write_targets(words, stdin_src, path_pinned, cwd=run_dir):  # may raise
         if _AMBIGUOUS_LITERAL in tg or _AMBIGUOUS_LITERAL in eff:
             raise _OpaqueWriter("literal-expansion")
         if _has_subst(tg):
             raise _OutOfGrammar()  # substitution in a write position
-        targets.append(_future_link_target(eff, cwd, tg, future_ln or []))
+        targets.extend(_future_link_forms(eff, cwd, tg, future_ln or []))
     if base == "ln" and future_ln is not None:
+        link_cwd = eff if (os.path.isabs(eff) or eff.startswith("~")) else \
+            (os.path.normpath(os.path.join(cwd or "", eff)) if cwd and eff else (eff or cwd or ""))
         args = stripped[1:]
         pos = _positionals(args, opts_with_value=("-t", "--target-directory", "-S", "--suffix"))
         tdir = _opt_value(args, "-t", "--target-directory")
         sources = pos if tdir else (pos[:-1] or pos)
+        short_options = [a[1:] for a in args if a.startswith("-") and not a.startswith("--")]
+        no_target_directory = any(
+            a.startswith("--") and len(a) >= 5 and "no-target-directory".startswith(a[2:])
+            for a in args) or any("T" in a for a in short_options)
+        no_dereference = any(
+            a.startswith("--") and len(a) >= 5 and "no-dereference".startswith(a[2:])
+            for a in args) or any("n" in a for a in short_options)
         if tdir:
             destinations = [os.path.join(tdir, os.path.basename(src)) for src in sources]
         elif len(pos) == 1:
             destinations = [os.path.basename(pos[0])]
         elif len(pos) == 2:
-            destinations = [pos[-1]]
+            candidate = pos[-1]
+            resolved = os.path.expanduser(_join_eff(link_cwd, candidate))
+            descend = (os.path.isdir(resolved) and not no_target_directory
+                       and not (no_dereference and os.path.islink(resolved)))
+            destinations = ([os.path.join(candidate, os.path.basename(pos[0]))]
+                            if descend else [candidate])
         else:
             destinations = [os.path.join(pos[-1], os.path.basename(src)) for src in sources]
+        symbolic = any(a == "--symbolic" or (a.startswith("-") and not a.startswith("--")
+                       and "s" in a[1:]) for a in args)
         for src, dest in zip(sources, destinations):
             if _has_subst(src) or _has_subst(dest):
                 raise _OutOfGrammar()
             # A link created now cannot be realpath'd yet. Later targets under its destination
             # resolve to the source; unrelated later targets stay ordinary writes.
-            future_ln.append((dest, src, eff or cwd or ""))
+            future_ln.append((dest, src, link_cwd, symbolic))
     return eff
 
 
@@ -2003,8 +2186,80 @@ def _strip_heredoc_bodies(command: str) -> str:
     return "\n".join(out)
 
 
+def _has_ansi_c_quote(command: str) -> bool:
+    """Whether an UNQUOTED `$'` opens an ANSI-C quote (#485); unsure -> True.
+
+    POSIX shlex does not model that form. In particular, an apostrophe inside it is literal to
+    Bash but closes the quote to shlex, so a later write can land in a heredoc body or outside
+    the command the classifier sees. Detect it at the BASE boundary and make it undecidable
+    rather than return a different program as read. Ordinary quoted strings do not trigger it.
+
+    ONE scan tracks quotes, comments and heredoc bodies together, the way Bash's lexer does, so
+    a quote inside a comment or heredoc body cannot hide a later opener or manufacture one, and
+    a `<<WORD` or `#` spelled inside quotes, after a backslash, or mid-word cannot open a fake
+    heredoc or comment that swallows the rest. Where this scan cannot tell what Bash would do
+    (an unterminated heredoc, `<<` on a line holding `((`, a comment holding a backtick), it
+    answers True: out of grammar, never read.
+    """
+    quote, i, n, pending = None, 0, len(command), []
+    while i < n:
+        c = command[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote is None:
+            if c == "\n" and pending:
+                j = i + 1
+                for strip, delim, expands in pending:
+                    while True:
+                        k = command.find("\n", j)
+                        line = command[j:] if k < 0 else command[j:k]
+                        if expands and line.endswith("\\"):
+                            return True  # Bash joins \<newline> in an unquoted body
+                        if (line.lstrip("\t") if strip else line) == delim:
+                            j = n if k < 0 else k + 1
+                            break
+                        if k < 0:
+                            return True  # unterminated heredoc body
+                        j = k + 1
+                pending, i = [], j
+                continue
+            if c == "#" and (i == 0 or command[i - 1] in " \t\r\n;|&("):
+                eol = command.find("\n", i)
+                if "`" in (command[i:] if eol < 0 else command[i:eol]):
+                    return True  # Bash ends a comment inside backticks at the backtick
+                if eol < 0:
+                    return False
+                i = eol
+                continue
+            if c == "$":
+                j = i + 1
+                while j + 1 < n and command[j] == "\\" and command[j + 1] == "\n":
+                    j += 2
+                if j < n and command[j] == "'":
+                    return True
+            if c == "<" and command.startswith("<<", i) and (i == 0 or command[i - 1] != "<") \
+                    and not command.startswith("<<<", i):
+                m = _HEREDOC_OP.match(command, i)
+                if not m or (m.end() < n and command[m.end()] not in " \t\r\n;&|<>()"):
+                    return True  # a delimiter word this scan does not model (\EOF, "E F", EOF-1)
+                if "((" in command[command.rfind("\n", 0, i) + 1:i]:
+                    return True  # may be an arithmetic shift, not a heredoc
+                pending.append((command.startswith("<<-", i), m.group(2), not m.group(1)))
+                i = m.end()
+                continue
+        if c == "'":
+            quote = None if quote == "'" else ("'" if quote is None else quote)
+        elif c == '"':
+            quote = None if quote == '"' else ('"' if quote is None else quote)
+        i += 1
+    return False
+
+
 def _bash_write_targets(command: str, cwd=None) -> list:
     """Union the write targets of every bounded literal-assignment variant."""
+    if _has_ansi_c_quote(command):
+        raise _OutOfGrammar()
     toks = _tokenize(_strip_heredoc_bodies(command))
     path_pinned = not _PATH_WORD.search(command)
     if "'" in command:
@@ -2034,7 +2289,7 @@ def _bash_write_targets_resolved(toks: list, path_pinned: bool, cwd=None) -> lis
     deferred_oog = False
     future_ln = []
     stdin_src = None  # `< file` source for the current simple command (patch input)
-    eff = ""  # relative cwd accumulator; cd within this command line adjusts it
+    eff = ""  # relative cwd accumulator; _flush_simple_command composes it with the event cwd
     # A bare name run by find -exec / xargs is found through PATH; the wrapper pins it only
     # when no word of this line (heredoc bodies included) names PATH (Nova, #1356).
     i = 0
@@ -2072,7 +2327,7 @@ def _bash_write_targets_resolved(toks: list, path_pinned: bool, cwd=None) -> lis
                         raise _OpaqueWriter("literal-expansion")
                     if _has_subst(nxt):
                         raise _OutOfGrammar(targets)  # unresolved redirect (write) position
-                    targets.append(_future_link_target(eff, cwd, nxt, future_ln))
+                    targets.extend(_future_link_forms(eff, cwd, nxt, future_ln))
                     i += 2
                     continue
                 i += 1
@@ -2177,6 +2432,124 @@ def _read_position_mentions(tool_name: str, tool_input: Any) -> list:
     return out
 
 
+def _read_position_mentions_with_cwd(tool_name: str, tool_input: Any, cwd: Optional[str]) -> list:
+    """`(mention, effective_cwd)` pairs, with invocation-cwd evidence always retained.
+
+    A shell-builtin `cd` changes the effective cwd only where its success governs the read, or
+    where its target exists and is executable at classification. Only `|| exit` proves the
+    preceding chain; `return` at top level and other ORs do not. Conditional `&&` chains otherwise
+    end at `;` or a newline. Later statements may change cwd again, but a `cd` on the right of a
+    non-exit `||` stays unproven. That reset favors provable evidence over the likely successful
+    location. Extra operands and `command -v`/`-V` do not move the shell. External wrapper commands,
+    redirect operands and `cd -`/computed dirs leave invocation cwd in force. A target removed or
+    renamed by an earlier command remains a classification-time residual.
+    """
+    fallback = lambda: [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
+    if not isinstance(tool_input, dict) or tool_name not in (_BASH_TOOLS | _COMPOSED_READ_TOOLS):
+        return fallback()
+    cmd = tool_input.get("command")
+    if not isinstance(cmd, str) or not cmd.strip() or "<<" in cmd:
+        return fallback()
+    try:
+        toks = _tokenize(cmd)
+    except Exception:
+        return fallback()
+
+    def or_exit(index):
+        j = index + 1
+        if j >= len(toks):
+            return False
+        if toks[j] != "exit":
+            return False
+        j += 1
+        if j < len(toks) and toks[j].isdigit():
+            j += 1
+        return j == len(toks) or toks[j] in (";", "\n")
+
+    out, simple = [], []
+    eff, prev_sep, conditional_cd, cd_allowed = cwd or "", None, False, True
+    or_proven = False
+
+    def flush(after):
+        nonlocal eff, conditional_cd, cd_allowed
+        if not simple:
+            return
+        out.extend((w, eff) for w in simple if not _is_punct(w))
+        clean, skip = [], False
+        for t in simple:
+            if skip:
+                skip = False
+                continue
+            if t in ("<", ">", "<<", "<<<", ">>", "<&", ">&", "<>", ">|", "&>", "&>>"):
+                if clean and clean[-1].isdigit():
+                    clean.pop()
+                skip = True
+                continue
+            if not _is_punct(t):
+                clean.append(t)
+        i = 0
+        while i < len(clean) and _ASSIGN_RE.match(clean[i]):
+            i += 1
+        while i < len(clean) and clean[i] in ("command", "time", "builtin"):
+            wrapper = clean[i]
+            i += 1
+            while i < len(clean) and clean[i].startswith("-") and clean[i] != "-":
+                if wrapper == "command" and any(c in "vV" for c in clean[i].lstrip("-")):
+                    return
+                i += 1
+        if i >= len(clean) or clean[i] != "cd":
+            return
+        stripped = clean[i:]
+        rest = [a for a in stripped[1:] if not a.startswith("-")]
+        if len(rest) > 1:
+            return
+        if not rest or rest[0] == "-" or _has_subst(rest[0]):
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+            return
+        if not cd_allowed:
+            return
+        if prev_sep == "||" and not or_proven:
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+            return
+        if prev_sep == "&&" and after in (";", "\n"):
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+            return
+        d = rest[0]
+        nxt = d if (os.path.isabs(d) or d.startswith("~")) \
+            else os.path.normpath(os.path.join(eff or ".", d))
+        guarded = prev_sep == "&&" or after in ("&&", "||")
+        if not guarded:
+            try:
+                expanded = os.path.expanduser(nxt)
+                exists = os.path.isdir(expanded) and os.access(expanded, os.X_OK)
+            except Exception:
+                exists = False
+            if not exists:
+                return
+        eff = nxt
+        conditional_cd = conditional_cd or prev_sep == "&&" or after == "&&"
+
+    for index, t in enumerate(toks):
+        if t not in _SEPARATORS:
+            simple.append(t)
+            continue
+        flush(t)
+        simple = []
+        or_proven = t == "||" and or_exit(index)
+        if t in ("|", "|&", "&", "(", ")") or (t == "||" and not or_proven):
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+        elif t == "||":
+            conditional_cd = False
+        elif t in (";", "\n"):
+            if conditional_cd:
+                eff = cwd or ""
+            conditional_cd, cd_allowed = False, True
+        prev_sep = t
+    flush(None)
+    out.extend(fallback())
+    return list(dict.fromkeys(out))
+
+
 def _resolve_closure(closure: Optional[Closure]):
     try:
         if closure is None:
@@ -2262,10 +2635,11 @@ def classify(tool_name: str, tool_input: Any, *, cwd: Optional[str] = None,
     # Phase 2 — READ mentions. Internal errors here must NOT block (reads cannot mutate the
     # closure; failing closed here is the FP loop). Nothing write-shaped can reach this phase.
     try:
-        for t in _read_position_mentions(tool_name, tool_input):
-            marker = closure.match(t, cwd=cwd, position="read")
+        for t, at_cwd in _read_position_mentions_with_cwd(tool_name, tool_input, cwd):
+            marker = closure.match(t, cwd=at_cwd, position="read")
             if marker:
-                return ClosureVerdict("read", None, marker, t, src)
+                return ClosureVerdict("read", None, marker, t, src,
+                                      landing=resolve_location(t, at_cwd))
     except Exception:  # noqa: BLE001 — deliberate: read-side failure stays "read", never "write"
         return ClosureVerdict("read", RULE_READ_INTERNAL, None, None, src)
 
