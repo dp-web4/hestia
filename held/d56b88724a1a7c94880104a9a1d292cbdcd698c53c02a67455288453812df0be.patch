@@ -1,0 +1,448 @@
+diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hestia_governance_closure.py
+--- a/plugins/_shared/hestia_governance_closure.py
++++ b/plugins/_shared/hestia_governance_closure.py
+@@ -304,6 +304,30 @@
+                 pass
+         return cands
+
++    def _match_ancestor(self, candidate: str) -> Optional[str]:
++        """A proper marker prefix in normalized, case-folded absolute or relative form."""
++        expanded = os.path.expanduser(candidate)
++        absolute = os.path.isabs(expanded)
++        real = (os.path.realpath(expanded) if absolute
++                else os.path.normpath(expanded)).replace("\\", "/")
++        segs = tuple(segment.casefold() for segment in _segments(real))
++        for pat in self.dir_markers:
++            folded = tuple(segment.casefold() for segment in pat)
++            for width in range(1, len(folded)):
++                if width <= len(segs) and all(
++                        folded[i] == "*" or folded[i] == segs[len(segs) - width + i]
++                        for i in range(width)):
++                    return "/".join(pat)
++            if absolute:
++                literal = []
++                for segment in pat:
++                    if segment == "*":
++                        break
++                    literal.append(segment)
++                if literal and os.path.isdir(os.path.join(real, *literal)):
++                    return "/".join(pat)
++        return None
++
+     def match(self, target: str, *, cwd: Optional[str] = None,
+               position: str = "write") -> Optional[str]:
+         """The matched closure element, or None, over every form in `forms`."""
+@@ -311,6 +335,10 @@
+             hit = self._match_segments(_segments(c), position)
+             if hit:
+                 return hit
++            if position == "write":
++                hit = self._match_ancestor(c)
++                if hit:
++                    return hit
+         return None
+
+
+@@ -1493,6 +1521,22 @@
+         if i >= len(args):
+             return []
+         sub, rest = args[i], args[i + 1:]
++        # `git -C <dir>` runs the subcommand THERE, so a relative pathspec or output file is
++        # rooted at <dir>, not at the shell's cwd. Several `-C` chain, each relative to the
++        # one before. A computed <dir> stays in the target, where a write position refuses it.
++        git_c, j = None, 0
++        while j < i:
++            if args[j] == "-C" and j + 1 < i:
++                step = args[j + 1]
++                git_c = step if git_c is None or os.path.isabs(step) or step.startswith("~") \
++                    else os.path.join(git_c, step)
++            j += 2 if args[j] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
++
++        def rooted(targets):
++            if not git_c:
++                return targets
++            return [t if os.path.isabs(t) or t.startswith("~") else os.path.join(git_c, t)
++                    for t in targets]
+         if sub in ("apply", "am"):
+             if sub == "apply":
+                 # --stat/--numstat/--summary/--check never write: they inspect the patch and
+@@ -1562,7 +1606,7 @@
+             # Only explicit pathspec overwrite (`checkout [-|tree-ish] -- paths`); a branch
+             # switch is not a targeted closure write.
+             if "--" in rest:
+-                return rest[rest.index("--") + 1:]
++                return rooted(rest[rest.index("--") + 1:])
+             return []
+         if sub in ("rm", "mv"):
+             options_end = rest.index("--") if "--" in rest else len(rest)
+@@ -1572,11 +1616,11 @@
+                     a == "--pathspec-from-file" or a.startswith("--pathspec-from-file=")
+                     for a in rest[:options_end]):
+                 raise _OpaqueWriter()
+-            return _positionals(rest)
++            return rooted(_positionals(rest))
+         if sub == "restore":
+-            return _positionals(rest, opts_with_value=("-s", "--source"))
++            return rooted(_positionals(rest, opts_with_value=("-s", "--source")))
+         if sub == "clean":
+-            return _positionals(rest)
++            return rooted(_positionals(rest))
+         # #1348: any subcommand writes through `--output[=F]` / `--output-directory`, and git's
+         # parser accepts unique abbreviations (`--out=F`); plus `-o` where it means output.
+         out = []
+@@ -1594,7 +1638,7 @@
+                     and not a.startswith("--")]
+         if sub == "bundle" and rest[:1] == ["create"] and len(rest) > 1:
+             out.append(rest[1])
+-        return out
++        return rooted(out)
+     return []
+
+
+diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/hestia_governance_closure.py
+--- a/hooks-gt/_shared/hestia_governance_closure.py
++++ b/hooks-gt/_shared/hestia_governance_closure.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-# hestia-gt-sha256: ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 024a2beed74e4db568b53a37c73833e13d50b943e88b91067d410f6a14c874c4  (published ground truth; manifest: hooks-gt)
+ """hestia_governance_closure — ONE governance-access classifier for every harness shim.
+
+ PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
+@@ -305,6 +305,30 @@
+                 pass
+         return cands
+
++    def _match_ancestor(self, candidate: str) -> Optional[str]:
++        """A proper marker prefix in normalized, case-folded absolute or relative form."""
++        expanded = os.path.expanduser(candidate)
++        absolute = os.path.isabs(expanded)
++        real = (os.path.realpath(expanded) if absolute
++                else os.path.normpath(expanded)).replace("\\", "/")
++        segs = tuple(segment.casefold() for segment in _segments(real))
++        for pat in self.dir_markers:
++            folded = tuple(segment.casefold() for segment in pat)
++            for width in range(1, len(folded)):
++                if width <= len(segs) and all(
++                        folded[i] == "*" or folded[i] == segs[len(segs) - width + i]
++                        for i in range(width)):
++                    return "/".join(pat)
++            if absolute:
++                literal = []
++                for segment in pat:
++                    if segment == "*":
++                        break
++                    literal.append(segment)
++                if literal and os.path.isdir(os.path.join(real, *literal)):
++                    return "/".join(pat)
++        return None
++
+     def match(self, target: str, *, cwd: Optional[str] = None,
+               position: str = "write") -> Optional[str]:
+         """The matched closure element, or None, over every form in `forms`."""
+@@ -312,6 +336,10 @@
+             hit = self._match_segments(_segments(c), position)
+             if hit:
+                 return hit
++            if position == "write":
++                hit = self._match_ancestor(c)
++                if hit:
++                    return hit
+         return None
+
+
+@@ -1494,6 +1522,22 @@
+         if i >= len(args):
+             return []
+         sub, rest = args[i], args[i + 1:]
++        # `git -C <dir>` runs the subcommand THERE, so a relative pathspec or output file is
++        # rooted at <dir>, not at the shell's cwd. Several `-C` chain, each relative to the
++        # one before. A computed <dir> stays in the target, where a write position refuses it.
++        git_c, j = None, 0
++        while j < i:
++            if args[j] == "-C" and j + 1 < i:
++                step = args[j + 1]
++                git_c = step if git_c is None or os.path.isabs(step) or step.startswith("~") \
++                    else os.path.join(git_c, step)
++            j += 2 if args[j] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
++
++        def rooted(targets):
++            if not git_c:
++                return targets
++            return [t if os.path.isabs(t) or t.startswith("~") else os.path.join(git_c, t)
++                    for t in targets]
+         if sub in ("apply", "am"):
+             if sub == "apply":
+                 # --stat/--numstat/--summary/--check never write: they inspect the patch and
+@@ -1563,7 +1607,7 @@
+             # Only explicit pathspec overwrite (`checkout [-|tree-ish] -- paths`); a branch
+             # switch is not a targeted closure write.
+             if "--" in rest:
+-                return rest[rest.index("--") + 1:]
++                return rooted(rest[rest.index("--") + 1:])
+             return []
+         if sub in ("rm", "mv"):
+             options_end = rest.index("--") if "--" in rest else len(rest)
+@@ -1573,11 +1617,11 @@
+                     a == "--pathspec-from-file" or a.startswith("--pathspec-from-file=")
+                     for a in rest[:options_end]):
+                 raise _OpaqueWriter()
+-            return _positionals(rest)
++            return rooted(_positionals(rest))
+         if sub == "restore":
+-            return _positionals(rest, opts_with_value=("-s", "--source"))
++            return rooted(_positionals(rest, opts_with_value=("-s", "--source")))
+         if sub == "clean":
+-            return _positionals(rest)
++            return rooted(_positionals(rest))
+         # #1348: any subcommand writes through `--output[=F]` / `--output-directory`, and git's
+         # parser accepts unique abbreviations (`--out=F`); plus `-o` where it means output.
+         out = []
+@@ -1595,7 +1639,7 @@
+                     and not a.startswith("--")]
+         if sub == "bundle" and rest[:1] == ["create"] and len(rest) > 1:
+             out.append(rest[1])
+-        return out
++        return rooted(out)
+     return []
+
+
+diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
+--- a/hooks-gt/_shared/manifest.json
++++ b/hooks-gt/_shared/manifest.json
+@@ -17,7 +17,7 @@
+     },
+     {
+       "path": "hestia_governance_closure.py",
+-      "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4",
++      "sha256": "024a2beed74e4db568b53a37c73833e13d50b943e88b91067d410f6a14c874c4",
+       "source": "plugins/_shared/hestia_governance_closure.py"
+     },
+     {
+@@ -38,5 +38,5 @@
+   ],
+   "engine": null,
+   "requires": [],
+-  "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58"
++  "gt_version": "e411f18fb7c995ae3133228d236bcc516328aaee53d2319acd6e7c1ac68c1797"
+ }
+diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
+--- a/hooks-gt/antigravity/manifest.json
++++ b/hooks-gt/antigravity/manifest.json
+@@ -23,7 +23,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "e411f18fb7c995ae3133228d236bcc516328aaee53d2319acd6e7c1ac68c1797",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -35,7 +35,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "024a2beed74e4db568b53a37c73833e13d50b943e88b91067d410f6a14c874c4"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -52,5 +52,5 @@
+     ]
+   },
+   "requires": [],
+-  "gt_version": "38932572b7d50903f33d70173d2caefee2bee0f0413b7846cd0d89492aee6395"
++  "gt_version": "3a02f315a6679d11950983402a1dbfc81de732311bbd360c974fb2c9099cfce3"
+ }
+diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
+--- a/hooks-gt/claude-code/manifest.json
++++ b/hooks-gt/claude-code/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "e411f18fb7c995ae3133228d236bcc516328aaee53d2319acd6e7c1ac68c1797",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "024a2beed74e4db568b53a37c73833e13d50b943e88b91067d410f6a14c874c4"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "9283af73dea9e4cf914fd4f93b3ca37ca043534e97b4ae1c91f8487a97cc53df"
++  "gt_version": "186946a5c6c45308bdf3de54777993388f72cc6c4309025f2bb4d5abcbd502a2"
+ }
+diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
+--- a/hooks-gt/codex/manifest.json
++++ b/hooks-gt/codex/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "e411f18fb7c995ae3133228d236bcc516328aaee53d2319acd6e7c1ac68c1797",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "024a2beed74e4db568b53a37c73833e13d50b943e88b91067d410f6a14c874c4"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "c24c30c98cda4dc040a7c14a1a1a0472527b8fbac277883d71b6bd0b17ed4a01"
++  "gt_version": "7dfbe15edc2e92c2dc1d28bb01a0b3432751ecfb5838583880f916964bb88bfb"
+ }
+diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
+--- a/hooks-gt/gemini/manifest.json
++++ b/hooks-gt/gemini/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "e411f18fb7c995ae3133228d236bcc516328aaee53d2319acd6e7c1ac68c1797",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "024a2beed74e4db568b53a37c73833e13d50b943e88b91067d410f6a14c874c4"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -62,5 +62,5 @@
+     ]
+   },
+   "requires": [],
+-  "gt_version": "52d040b4051e9985c60e0f7c31cf35dc4f8fe60674c0eab3d92596142e63161c"
++  "gt_version": "b40013ecca49e2d4c5da4eef214c7fc31674f0ec949b76cdfd74808543f10fca"
+ }
+diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
+--- a/hooks-gt/kimi/manifest.json
++++ b/hooks-gt/kimi/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "e411f18fb7c995ae3133228d236bcc516328aaee53d2319acd6e7c1ac68c1797",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "024a2beed74e4db568b53a37c73833e13d50b943e88b91067d410f6a14c874c4"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "6aa99e7e04ec7baba83ace203510d4e27f5f7f69b5c3b75152528221c4932799"
++  "gt_version": "30e76987087013af73510917d63515d152ed0bcb6201e77c7188f2dc05ebfcf6"
+ }
+diff --git a/plugins/_shared/hestia_governance_closure_test.py b/plugins/_shared/hestia_governance_closure_test.py
+--- a/plugins/_shared/hestia_governance_closure_test.py
++++ b/plugins/_shared/hestia_governance_closure_test.py
+@@ -140,6 +140,68 @@
+     check("truncate_write", v2.classification == "write", str(v2))
+     v3 = cls("Bash", {"command": "ln -sf /tmp/evil.py plugins/kimi/hooks/pre_tool_use.py"})
+     check("ln_write", v3.classification == "write", str(v3))
++
++
++def test_ancestor_moves_are_closure_writes():
++    for command in (
++            "mv plugins/kimi /tmp/k",
++            "mv plugins/kimi plugins/kimi.bak",
++            "mv plugins plugins.bak",
++            "cp -r plugins/kimi plugins/kimi2",
++            "mv plugins/kimi/hooks /tmp/h"):
++        v = cls("Bash", {"command": command}, cwd="/w/hestia")
++        check(f"ancestor-write: {command}", v.classification == "write", str(v))
++
++    root = tempfile.mkdtemp(prefix="hgc-ancestor-repo-")
++    os.makedirs(os.path.join(root, "plugins"))
++    v = cls("Bash", {"command": "git checkout -q origin/main -- ."}, cwd=root)
++    check("repo-root-checkout-is-write", v.classification == "write", str(v))
++    v = cls("Bash", {"command": "ls"}, cwd=root)
++    check("repo-root-read-is-not-write", v.classification != "write", str(v))
++
++    for label, command in (
++            ("absolute", f"mv {root}/plugins /tmp/x"),
++            ("absolute-rm", f"rm -rf {root}/plugins"),
++            ("case-fold", f"mv {root}/PLUGINS /tmp/x"),
++            ("normalized-dotdot", f"mv {root}/plugins/kimi/../kimi /tmp/x"),
++            ("git-C-root", f"git -C {root} checkout -- ."),
++            ("git-C-case-fold", f"git -C {root} checkout -- PLUGINS"),
++            # The sibling pathspec verbs, and a chained `-C`: all rooted like `checkout`.
++            ("git-C-restore", f"git -C {root} restore -- ."),
++            ("git-C-restore-source", f"git -C {root} restore --source=HEAD~5 -- ."),
++            ("git-C-rm", f"git -C {root} rm -r -- ."),
++            ("git-C-mv", f"git -C {root} mv plugins /tmp/x"),
++            ("git-C-clean", f"git -C {root} clean -fd plugins"),
++            ("git-C-chained", f"git -C {os.path.dirname(root)} -C {os.path.basename(root)} restore -- ."),
++            ("git-C-with-config", f"git -c core.pager=cat -C {root} checkout -- .")):
++        v = cls("Bash", {"command": command}, cwd="/")
++        check(f"absolute-ancestor-{label}-is-write", v.classification == "write", str(v))
++
++    linked = tempfile.mkdtemp(prefix="hgc-ancestor-links-")
++    root_link = os.path.join(linked, "root-link")
++    plugins_link = os.path.join(linked, "plugins-link")
++    os.symlink(root, root_link)
++    os.symlink(os.path.join(root, "plugins"), plugins_link)
++    for label, command in (
++            ("root-link", f"mv {root_link}/plugins /tmp/x"),
++            ("through-link", f"mv {plugins_link}/kimi /tmp/x")):
++        v = cls("Bash", {"command": command}, cwd="/")
++        check(f"symlinked-ancestor-{label}-is-write", v.classification == "write", str(v))
++
++    # The same verbs with `-C` at a directory that holds nothing governed stay as they were.
++    plain = tempfile.mkdtemp(prefix="hgc-ancestor-plain-")
++    for label, command in (
++            ("restore", f"git -C {plain} restore -- ."),
++            ("rm", f"git -C {plain} rm -r -- ."),
++            ("checkout", f"git -C {plain} checkout -- .")):
++        v = cls("Bash", {"command": command}, cwd=root)
++        check(f"git-C-elsewhere-{label}-is-not-invented", v.classification != "write", str(v))
++
++    v = cls("Bash", {"command": "mv /tmp/ordinary-a /tmp/ordinary-b"}, cwd="/")
++    check("ordinary-absolute-move-is-not-invented", v.classification != "write", str(v))
++    empty = tempfile.mkdtemp(prefix="hgc-ancestor-empty-")
++    v = cls("Bash", {"command": "git checkout -q origin/main -- ."}, cwd=empty)
++    check("unrelated-root-is-not-invented", v.classification != "write", str(v))
+
+
+ def test_fd_dup_is_not_a_file_target():
+@@ -775,6 +837,7 @@
+     test_sed_in_place_on_gate_is_write_without_i_is_read,
+     test_git_checkout_pathspec_into_hooks_is_write,
+     test_chmod_truncate_ln_targets_are_write,
++    test_ancestor_moves_are_closure_writes,
+     test_fd_dup_is_not_a_file_target,
+     test_heredoc_body_naming_gate_is_read_not_write,
+     test_here_string_is_not_a_heredoc_13545,
