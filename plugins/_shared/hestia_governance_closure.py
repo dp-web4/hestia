@@ -1622,20 +1622,48 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
 
 
 def _future_link_target(eff, cwd, target, links):
-    compare_base = eff or cwd or ""
+    compare_base = eff if (os.path.isabs(eff) or eff.startswith("~")) else \
+        (os.path.normpath(os.path.join(cwd or "", eff)) if cwd and eff else (eff or cwd or ""))
     for index in range(len(links) - 1, -1, -1):
-        dest, src, link_base = links[index]
-        root = os.path.abspath(os.path.expanduser(_join_eff(link_base, dest)))
-        candidate = os.path.abspath(os.path.expanduser(_join_eff(compare_base, target)))
-        if candidate != root and not candidate.startswith(root.rstrip(os.sep) + os.sep):
-            continue
-        source = os.path.abspath(os.path.expanduser(_join_eff(link_base, src)))
-        suffix = candidate[len(root):].lstrip(os.sep)
+        dest, src, link_base, symbolic = links[index]
+        dest_path = os.path.expanduser(_join_eff(link_base, dest))
+        root = (os.path.normpath(os.path.join(
+            os.path.realpath(os.path.dirname(dest_path)), os.path.basename(dest_path)))
+            if symbolic else os.path.realpath(dest_path))
+        candidate_path = os.path.expanduser(_join_eff(compare_base, target))
+        lexical = os.path.normpath(os.path.abspath(candidate_path))
+        suffix = None
+        if symbolic:
+            prefix = lexical
+            while True:
+                resolved = os.path.normpath(os.path.join(
+                    os.path.realpath(os.path.dirname(prefix)), os.path.basename(prefix)))
+                if resolved == root:
+                    suffix = lexical[len(prefix):].lstrip(os.sep)
+                    break
+                parent = os.path.dirname(prefix)
+                if parent == prefix:
+                    break
+                prefix = parent
+        if suffix is None:
+            candidate = os.path.realpath(candidate_path)
+            if candidate != root and not candidate.startswith(root.rstrip(os.sep) + os.sep):
+                continue
+            suffix = candidate[len(root):].lstrip(os.sep)
+        source_base = os.path.dirname(root) if symbolic else link_base
+        source = (os.path.realpath(os.path.expanduser(_join_eff(source_base, src))) if symbolic
+                  else os.path.abspath(os.path.expanduser(_join_eff(source_base, src))))
         mapped = os.path.normpath(os.path.join(source, suffix)) if suffix else source
         # Resolve chains recursively. Dropping the link just used guarantees termination, even
         # when two destinations point at one another.
         return _future_link_target(link_base, "", mapped, links[:index])
     return _join_eff(eff, target)
+
+
+def _future_link_forms(eff, cwd, target, links):
+    original = _join_eff(eff, target)
+    mapped = _future_link_target(eff, cwd, target, links)
+    return (original,) if mapped == original else (original, mapped)
 
 
 def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
@@ -1690,26 +1718,42 @@ def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
     for tg in _command_write_targets(words, stdin_src, path_pinned, cwd=eff or cwd):  # may raise
         if _has_subst(tg):
             raise _OutOfGrammar()  # substitution in a write position
-        targets.append(_future_link_target(eff, cwd, tg, future_ln or []))
+        targets.extend(_future_link_forms(eff, cwd, tg, future_ln or []))
     if base == "ln" and future_ln is not None:
+        link_cwd = eff if (os.path.isabs(eff) or eff.startswith("~")) else \
+            (os.path.normpath(os.path.join(cwd or "", eff)) if cwd and eff else (eff or cwd or ""))
         args = stripped[1:]
         pos = _positionals(args, opts_with_value=("-t", "--target-directory", "-S", "--suffix"))
         tdir = _opt_value(args, "-t", "--target-directory")
         sources = pos if tdir else (pos[:-1] or pos)
+        short_options = [a[1:] for a in args if a.startswith("-") and not a.startswith("--")]
+        no_target_directory = any(
+            a.startswith("--") and len(a) >= 5 and "no-target-directory".startswith(a[2:])
+            for a in args) or any("T" in a for a in short_options)
+        no_dereference = any(
+            a.startswith("--") and len(a) >= 5 and "no-dereference".startswith(a[2:])
+            for a in args) or any("n" in a for a in short_options)
         if tdir:
             destinations = [os.path.join(tdir, os.path.basename(src)) for src in sources]
         elif len(pos) == 1:
             destinations = [os.path.basename(pos[0])]
         elif len(pos) == 2:
-            destinations = [pos[-1]]
+            candidate = pos[-1]
+            resolved = os.path.expanduser(_join_eff(link_cwd, candidate))
+            descend = (os.path.isdir(resolved) and not no_target_directory
+                       and not (no_dereference and os.path.islink(resolved)))
+            destinations = ([os.path.join(candidate, os.path.basename(pos[0]))]
+                            if descend else [candidate])
         else:
             destinations = [os.path.join(pos[-1], os.path.basename(src)) for src in sources]
+        symbolic = any(a == "--symbolic" or (a.startswith("-") and not a.startswith("--")
+                       and "s" in a[1:]) for a in args)
         for src, dest in zip(sources, destinations):
             if _has_subst(src) or _has_subst(dest):
                 raise _OutOfGrammar()
             # A link created now cannot be realpath'd yet. Later targets under its destination
             # resolve to the source; unrelated later targets stay ordinary writes.
-            future_ln.append((dest, src, eff or cwd or ""))
+            future_ln.append((dest, src, link_cwd, symbolic))
     return eff
 
 
@@ -1791,7 +1835,7 @@ def _bash_write_targets(command: str, cwd=None) -> list:
                 if nxt is not None and nxt not in _SEPARATORS and not _is_punct(nxt):
                     if _has_subst(nxt):
                         raise _OutOfGrammar()  # substitution in a redirect (write) position
-                    targets.append(_future_link_target(eff, cwd, nxt, future_ln))
+                    targets.extend(_future_link_forms(eff, cwd, nxt, future_ln))
                     i += 2
                     continue
                 i += 1

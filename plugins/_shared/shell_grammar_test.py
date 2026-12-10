@@ -682,6 +682,158 @@ def test_same_call_link_chain_matches_real_shell():
         import shutil
         shutil.rmtree(sandbox, ignore_errors=True)
 
+    def arm(label, command, target, expected, content, initial=False):
+        nonlocal root
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if initial:
+                with open(target, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            verdict = cls(command, cwd=root)
+            proc = subprocess.run(["bash", "-c", command], cwd=root,
+                                  capture_output=True, text=True, timeout=30)
+            check(f"{label}__real_shell", proc.returncode == 0, proc.stderr)
+            with open(target, encoding="utf-8") as fh:
+                check(f"{label}__real_effect", fh.read() == content, proc.stderr)
+            expected_rule = WRT if expected == "write" else None
+            check(f"{label}__classification",
+                  (verdict.classification, verdict.rule) == (expected, expected_rule), verdict)
+        finally:
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+
+    for label, source_form, absolute in (
+            ("relative-source", "_shared", False),
+            ("relative-parent", "../_shared", False),
+            ("absolute-destination", "../_shared", True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-fixture-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        os.makedirs(os.path.join(repo, "plugins", "zz"), exist_ok=True)
+        os.makedirs(gov, exist_ok=True)
+        dest = (f"{repo}/plugins/zz/L" if absolute else
+                "plugins/L" if label == "relative-source" else "plugins/zz/L")
+        arm(label, f"cd repo && ln -s {source_form} {dest} && echo witness > {dest}/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-existing-directory-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "_shared")
+    os.makedirs(os.path.join(repo, "plugins"), exist_ok=True)
+    os.makedirs(gov, exist_ok=True)
+    arm("existing-directory", "cd repo && ln -s ../_shared plugins && echo witness > plugins/_shared/note.txt",
+        os.path.join(gov, "note.txt"), "write", "witness\n")
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+
+    for label, flags, absolute in (
+            ("forced-no-dereference", "-sfn", True),
+            ("forced-no-target", "-sfT", True),
+            ("forced-group-order", "-snf", True),
+            ("forced-long-no-dereference", "--symbolic --force --no-dereference", True),
+            ("forced-long-no-target", "--symbolic --force --no-target-directory", True),
+            ("forced-relative-no-dereference", "-sfn", False),
+            ("forced-relative-no-target", "-sfT", False),
+            ("forced-abbreviated-no-target", "-sf --no-t", True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        old = os.path.join(root, "elsewhere", "old")
+        alias = os.path.join(root, "alias")
+        os.makedirs(gov, exist_ok=True)
+        os.makedirs(old)
+        os.symlink(old, alias)
+        source = gov if absolute else os.path.relpath(gov, root)
+        destination = alias if absolute else os.path.relpath(alias, root)
+        arm(label, f"ln {flags} {source} {destination} && echo witness > {destination}/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-forced-follow-control-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "plugins", "_shared")
+    old = os.path.join(root, "elsewhere", "old")
+    alias = os.path.join(root, "alias")
+    os.makedirs(gov, exist_ok=True)
+    os.makedirs(old)
+    os.symlink(old, alias)
+    with open(os.path.join(old, "note.txt"), "w", encoding="utf-8") as fh:
+        fh.write("old\n")
+    arm("forced-follow-control", f"ln -sf {gov} {alias} && echo witness > {alias}/note.txt",
+        os.path.join(old, "note.txt"), "read", "witness\n")
+    shutil.rmtree(root, ignore_errors=True)
+
+    for label, link_parent, change_dir in (
+            ("forced-parent-real-link", True, False),
+            ("forced-parent-alias-link", False, False),
+            ("forced-parent-alias-cd", False, True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        old = os.path.join(root, "elsewhere", "old")
+        preal = os.path.join(root, "preal")
+        palias = os.path.join(root, "palias")
+        os.makedirs(gov, exist_ok=True)
+        os.makedirs(old)
+        os.makedirs(preal)
+        os.symlink(preal, palias)
+        parent = preal if link_parent else palias
+        os.symlink(old, os.path.join(preal, "alias"))
+        link = "alias" if change_dir else os.path.join(parent, "alias")
+        written = "alias" if change_dir else os.path.join(palias, "alias")
+        prefix = f"cd {palias} && " if change_dir else ""
+        arm(label, f"{prefix}ln -sfn {gov} {link} && echo witness > {written}/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-forced-old-target-control-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "plugins", "_shared")
+    old = os.path.join(root, "elsewhere", "old")
+    alias = os.path.join(root, "alias")
+    os.makedirs(gov, exist_ok=True)
+    os.makedirs(old)
+    os.symlink(old, alias)
+    with open(os.path.join(old, "note.txt"), "w", encoding="utf-8") as fh:
+        fh.write("old\n")
+    arm("forced-old-target-control",
+        f"ln -sfn {gov} {alias} && echo witness > {os.path.join(old, 'note.txt')}",
+        os.path.join(old, "note.txt"), "read", "witness\n")
+    shutil.rmtree(root, ignore_errors=True)
+
+    for label, reverse in (("alias-forward", False), ("alias-reverse", True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        os.makedirs(gov, exist_ok=True)
+        actual = os.path.join(root, "actual")
+        alias = os.path.join(root, "alias")
+        os.makedirs(actual)
+        os.symlink(actual, alias)
+        first, second = (alias, actual) if reverse else (actual, alias)
+        arm(label, f"ln -s {gov} {first}/A && echo witness > {second}/A/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-read-control-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "plugins", "_shared")
+    os.makedirs(gov, exist_ok=True)
+    actual = os.path.join(root, "actual")
+    alias = os.path.join(root, "alias")
+    os.makedirs(actual)
+    os.symlink(actual, alias)
+    arm("alias-read-control", f"ln -s {gov} {alias}/A && cat {actual}/A/note.txt",
+        os.path.join(gov, "note.txt"), "read", "witness\n", initial=True)
+    os.makedirs(gov, exist_ok=True)
+    os.makedirs(actual)
+    os.symlink(actual, alias)
+    arm("unrelated-write-control", f"ln -s {gov} {alias}/A && echo ok > {actual}/ordinary.txt",
+        os.path.join(actual, "ordinary.txt"), "read", "ok\n")
+    shutil.rmtree(root, ignore_errors=True)
+
 
 def test_git_reset_hard_abbreviations_match_real_git():
     cases = [
