@@ -20583,8 +20583,8 @@ mod tests {
                 "plugin_id": "codex",
                 "session_id": session_of["codex"],
                 "tool_name": "Edit",
-                "marker": "pre_tool_use.py",
-                "act": "Edit -> pre_tool_use.py",
+                "marker": "seat_gate_boundary_test.py",
+                "act": "Edit -> seat_gate_boundary_test.py",
             }),
         )
         .await
@@ -20858,12 +20858,10 @@ mod tests {
     /// The other half of the same mechanism: a ruling that does NOT authorise anything must not
     /// read like one that does.
     ///
-    /// `pre_tool_use.py` draws `Bar::SovereignPlusPeer` (`bar_for`), which one peer does not meet
-    /// — approved, recorded, and claimable by nobody. The first cut of the arm above asserted the
-    /// claimable wording inside `if row["claimable"]`, opened exactly this marker, and therefore
-    /// never ran the branch it existed to check. The bar is the variable, so it is the axis.
+    /// `pre_tool_use.py` draws `Bar::SovereignPlusPeer` (`bar_for`). A peer approval cannot
+    /// satisfy that bar, so the door refuses before a terminal row or disposition-lane grant.
     #[tokio::test]
-    async fn a_ruling_short_of_its_bar_is_not_rendered_as_a_grant() {
+    async fn a_peer_approval_short_of_its_bar_leaves_no_grant_or_terminal_row() {
         let (dir, shared) = make_shared_state();
         let asker = tool_connect(
             &shared,
@@ -20896,36 +20894,33 @@ mod tests {
         )
         .await
         .unwrap();
-        tool_gate_arbitrate_escalation(
+        let esc_id = opened["escalation_id"].as_str().unwrap();
+        let error = tool_gate_arbitrate_escalation(
             &shared,
             &json!({
-                "escalation_id": opened["escalation_id"].as_str().unwrap(),
+                "escalation_id": esc_id,
                 "approve": true,
                 "reason": "one peer, on a two-factor marker",
                 "session_id": peer,
             }),
         )
         .await
-        .unwrap();
-
-        let body = std::fs::read_to_string(
-            dir.path()
-                .join(super::DISPOSITION_LANE_DIR)
-                .join("claude-code.jsonl"),
-        )
-        .expect("a ruling short of its bar is still a ruling, and still reaches the asker");
-        let row: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
-        assert_eq!(row["decision"], "approved", "{row}");
-        assert_eq!(
-            row["claimable"], false,
-            "approved is not the same fact as claimable: {row}"
-        );
-        let render = row["render"].as_str().unwrap();
+        .expect_err("a peer approval short of its bar must be refused");
+        assert!(error.to_string().contains("cannot meet the required"), "{error}");
         assert!(
-            render.to_lowercase().contains("do not re-issue")
-                && !render.contains("RE-ISSUE THE SAME WRITE"),
-            "the asker must not be told to spend a grant that authorises nothing: {render}"
+            !dir.path()
+                .join(super::DISPOSITION_LANE_DIR)
+                .join("claude-code.jsonl")
+                .exists(),
+            "a refused approval must not emit a terminal disposition"
         );
+        let s = shared.lock().await;
+        let esc = s.gate_escalations.get(esc_id).unwrap();
+        assert!(matches!(
+            esc.status_at(crate::server::gate_escalation::now_secs()),
+            crate::server::gate_escalation::Status::Pending
+        ));
+        assert!(esc.factors.is_empty(), "the refused approval adds no factor");
     }
 
     /// Two members with live sessions and one escalation opened by the first — the fixture
@@ -22454,8 +22449,8 @@ mod ladder_evidence_tests {
         let first = open_as(&state, MARKER, "Bash: cp /tmp/a plugins/codex/hooks/pre_tool_use.py",
                             Some(&asker.to_string())).await;
         tool_gate_arbitrate_escalation(&state, &json!({
-            "escalation_id": first, "approve": true, "session_id": peer.to_string(),
-            "reason": "read the diff; it is a comment correction inside one file",
+            "escalation_id": first, "approve": false, "session_id": peer.to_string(),
+            "reason": "peer denial supplies a decided prior without meeting a sovereign bar",
         })).await.unwrap();
         let subject = open_as(&state, MARKER, "Bash: cp /tmp/b plugins/kimi/hooks/pre_tool_use.py",
                               Some(&asker.to_string())).await;
@@ -22463,7 +22458,7 @@ mod ladder_evidence_tests {
         let r = tool_escalation_evidence(&state, &json!({"escalation_id": subject})).await.unwrap();
         let prior = &r["evidence"]["prior_on_this_marker"];
         assert!(prior["opened"].as_u64().unwrap() >= 1, "the earlier ask is precedent: {prior}");
-        assert_eq!(prior["approved"], json!(1), "and how it was decided: {prior}");
+        assert_eq!(prior["denied"], json!(1), "and how it was decided: {prior}");
         // The control that makes the count mean something: the subject's own rows must not
         // inflate its own history, or every first-time ask would look like a repeat offender.
         let rows = prior["rows"].as_array().unwrap();
@@ -25791,18 +25786,27 @@ fn deliver_invitations(
 /// (`self_withdrawn`); the approve leg carries a placeholder because NOT-SAME forbids naming
 /// the asker there. The operator rules through the dashboard (`operator_session`) and does
 /// not need this line.
-fn how_to_decide(id: &str, asker: &str) -> String {
+fn how_to_decide(id: &str, asker: &str, bar: Bar) -> String {
+    let peer = if bar == Bar::SovereignPlusPeer {
+        format!(
+            "a peer corroborates: hestia gate corroborate {id} --as <peer-seat> \
+             --stance concur --argument '...' (evidence only; the operator decides)"
+        )
+    } else {
+        format!(
+            "a peer rules: hestia gate approve {id} --as <peer-seat> --reason '...' \
+             (or: hestia gate deny {id} --as <peer-seat> --reason '...')"
+        )
+    };
     format!(
-        "a peer rules: hestia gate approve {id} --as <peer-seat> --reason '...' \
-         (or: hestia gate deny {id} --as <peer-seat> --reason '...'); \
-         the asker retires its own: hestia gate deny {id} --as {asker} --reason '...'. \
+        "{peer}; the asker retires its own: hestia gate deny {id} --as {asker} --reason '...'. \
          Without --as the CLI asserts 'hestia-cli', which every ruling refuses as unrecognised."
     )
 }
 
 #[cfg(test)]
 mod how_to_decide_tests {
-    use super::how_to_decide;
+    use super::{how_to_decide, Bar};
 
     /// Every `hestia gate` command in the recipe carries `--as`. The CLI's default identity
     /// is refused by the arbiter, so a recipe without it is a dead instruction — the state
@@ -25812,7 +25816,7 @@ mod how_to_decide_tests {
     /// does not.
     #[test]
     fn every_command_in_the_recipe_carries_as() {
-        let s = how_to_decide("abc123", "claude-code");
+        let s = how_to_decide("abc123", "claude-code", Bar::SingleApprover);
         let legs: Vec<&str> = s.split("hestia gate ").skip(1).collect();
         assert!(legs.len() >= 2, "recipe names fewer than two commands: {s}");
         for leg in &legs {
@@ -25821,6 +25825,14 @@ mod how_to_decide_tests {
         }
         assert!(s.contains("deny abc123 --as claude-code"), "deny leg must name the asker: {s}");
         assert!(!s.contains("approve abc123 --as claude-code"), "approve leg must NOT name the asker (NOT-SAME): {s}");
+    }
+
+    #[test]
+    fn sovereign_bar_points_peers_to_corroboration_not_an_insufficient_approval() {
+        let s = how_to_decide("abc123", "claude-code", Bar::SovereignPlusPeer);
+        assert!(s.contains("hestia gate corroborate abc123 --as <peer-seat>"), "{s}");
+        assert!(s.contains("evidence only") && s.contains("operator decides"), "{s}");
+        assert!(!s.contains("approve abc123"), "{s}");
     }
 }
 
@@ -26106,7 +26118,7 @@ async fn tool_gate_escalation_open(state: &SharedState, args: &Value) -> ToolRes
         "invited_peers": invited,
         "invitations": invitations,
         "asker_basis": if asker_is_proven { "session" } else { "asserted" },
-        "how_to_decide": how_to_decide(&esc.id, &esc.plugin_id),
+        "how_to_decide": how_to_decide(&esc.id, &esc.plugin_id, esc.bar),
         "on_timeout": "DENIED — no decision within the window is a refusal, not a retry",
         // Say plainly when nobody was asked, and WHY. Silence would read as "asked, and they
         // agreed"; the withheld case reading as the empty-registry case would be worse still —
@@ -29160,7 +29172,7 @@ record is not repriced; this ask needs its own approval at the stronger bar.",
                 "invited_peers": inv.invited,
                 "invitations": invitations,
                 "asker_basis": if asker_is_proven { "session" } else { "asserted" },
-                "how_to_decide": how_to_decide(&esc.id, &esc.plugin_id),
+                "how_to_decide": how_to_decide(&esc.id, &esc.plugin_id, esc.bar),
                 // TELL THE ASKER HOW TO WAIT, because the notice does not reach a live seat.
                 //
                 // dp, 2026-08-27: "the escalation instructions should include the suggestion
