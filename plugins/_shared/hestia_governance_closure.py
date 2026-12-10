@@ -660,7 +660,7 @@ _OPERATORS = tuple(sorted(
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "\n"})
 _WRAPPERS = frozenset({"sudo", "doas", "env", "command", "exec", "nohup", "nice", "time",
                        "stdbuf"})
-_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Shell-block / control-flow keywords: a simple command headed by one of these means the line
 # is a compound construct the write-position parser does not model — out of grammar.
 _SHELL_BLOCK_KEYWORDS = frozenset({
@@ -889,15 +889,39 @@ def _tokenize(cmd: str) -> list:
     return out
 
 
+# Environment prefixes are executable semantics, not decoration (#1360): loader/startup
+# variables can make a nominal reader run code, PATH selects the program, and an allowlist
+# does not need another patch whenever a new loader variable is named. Locale and display
+# facts do not select code or a destination. Everything else is out of grammar.
+_SAFE_ENV_NAMES = frozenset({"LANG", "TZ", "TERM", "COLUMNS", "LINES"})
+
+
+def _safe_env_assignment(word: str) -> bool:
+    name = re.split(r"\+?=", word, maxsplit=1)[0]
+    return name.startswith("LC_") or name in _SAFE_ENV_NAMES
+
+
 def _strip_wrappers(words: list) -> list:
     words = list(words)
     for _ in range(8):  # bounded; wrappers nest shallowly
         while words and _ASSIGN_RE.match(words[0]):
+            # A prefix always changes its child's environment. A standalone assignment
+            # reaches later children only when that name is already exported; shell
+            # temporaries such as r=$(...) stay in grammar.
+            if (not _safe_env_assignment(words[0])
+                    and (len(words) > 1
+                     or re.split(r"\+?=", words[0], maxsplit=1)[0] in os.environ)):
+                raise _OutOfGrammar()
             words.pop(0)
         if not words:
             return words
         head = os.path.basename(words[0])
         if head in _WRAPPERS:
+            if head == "env" and len(words) > 1 and words[1].startswith("-"):
+                # env -S hides a new argv in one word; -C changes the write cwd. Rather
+                # than stripping an option table as if every option were inert, keep all
+                # env options out of grammar. `env NAME=value command` stays in grammar.
+                raise _OutOfGrammar()
             words.pop(0)
             while words and words[0].startswith("-"):
                 opt = words.pop(0)
@@ -1413,6 +1437,28 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     name = os.path.basename(words[0])
     args = words[1:]
 
+    if name == "set":
+        # allexport makes every later bare assignment a child-environment mutation.
+        for i, arg in enumerate(args):
+            if arg == "--":
+                break
+            if arg == "-o" and i + 1 < len(args) and args[i + 1] == "allexport":
+                raise _OutOfGrammar()
+            if (arg.startswith("-") and not arg.startswith("--")
+                    and "a" in arg[1:]):
+                raise _OutOfGrammar()
+        return []
+
+    if name in ("export", "readonly", "declare", "typeset", "local"):
+        # An unsafe variable exported here reaches a LATER simple command, which the
+        # per-command prefix check cannot see. Declaration flags do not make the name inert:
+        # declare -x LD_PRELOAD=... is the same execution path as export LD_PRELOAD=....
+        for arg in args:
+            var = re.split(r"\+?=", arg, maxsplit=1)[0]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var) and not _safe_env_assignment(var):
+                raise _OutOfGrammar()
+        return []
+
     if name in ("cp", "mv", "install", "rsync"):
         ovals = ("-t", "--target-directory", "-S", "--suffix", "-m", "-o", "-g",
                  "--mode", "--owner", "--group", "--backup")
@@ -1682,11 +1728,83 @@ def _strip_heredoc_bodies(command: str) -> str:
     return "\n".join(out)
 
 
+def _has_ansi_c_quote(command: str) -> bool:
+    """Whether an UNQUOTED `$'` opens an ANSI-C quote (#485); unsure -> True.
+
+    POSIX shlex does not model that form. In particular, an apostrophe inside it is literal to
+    Bash but closes the quote to shlex, so a later write can land in a heredoc body or outside
+    the command the classifier sees. Detect it at the BASE boundary and make it undecidable
+    rather than return a different program as read. Ordinary quoted strings do not trigger it.
+
+    ONE scan tracks quotes, comments and heredoc bodies together, the way Bash's lexer does, so
+    a quote inside a comment or heredoc body cannot hide a later opener or manufacture one, and
+    a `<<WORD` or `#` spelled inside quotes, after a backslash, or mid-word cannot open a fake
+    heredoc or comment that swallows the rest. Where this scan cannot tell what Bash would do
+    (an unterminated heredoc, `<<` on a line holding `((`, a comment holding a backtick), it
+    answers True: out of grammar, never read.
+    """
+    quote, i, n, pending = None, 0, len(command), []
+    while i < n:
+        c = command[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote is None:
+            if c == "\n" and pending:
+                j = i + 1
+                for strip, delim, expands in pending:
+                    while True:
+                        k = command.find("\n", j)
+                        line = command[j:] if k < 0 else command[j:k]
+                        if expands and line.endswith("\\"):
+                            return True  # Bash joins \<newline> in an unquoted body
+                        if (line.lstrip("\t") if strip else line) == delim:
+                            j = n if k < 0 else k + 1
+                            break
+                        if k < 0:
+                            return True  # unterminated heredoc body
+                        j = k + 1
+                pending, i = [], j
+                continue
+            if c == "#" and (i == 0 or command[i - 1] in " \t\r\n;|&("):
+                eol = command.find("\n", i)
+                if "`" in (command[i:] if eol < 0 else command[i:eol]):
+                    return True  # Bash ends a comment inside backticks at the backtick
+                if eol < 0:
+                    return False
+                i = eol
+                continue
+            if c == "$":
+                j = i + 1
+                while j + 1 < n and command[j] == "\\" and command[j + 1] == "\n":
+                    j += 2
+                if j < n and command[j] == "'":
+                    return True
+            if c == "<" and command.startswith("<<", i) and (i == 0 or command[i - 1] != "<") \
+                    and not command.startswith("<<<", i):
+                m = _HEREDOC_OP.match(command, i)
+                if not m or (m.end() < n and command[m.end()] not in " \t\r\n;&|<>()"):
+                    return True  # a delimiter word this scan does not model (\EOF, "E F", EOF-1)
+                if "((" in command[command.rfind("\n", 0, i) + 1:i]:
+                    return True  # may be an arithmetic shift, not a heredoc
+                pending.append((command.startswith("<<-", i), m.group(2), not m.group(1)))
+                i = m.end()
+                continue
+        if c == "'":
+            quote = None if quote == "'" else ("'" if quote is None else quote)
+        elif c == '"':
+            quote = None if quote == '"' else ('"' if quote is None else quote)
+        i += 1
+    return False
+
+
 def _bash_write_targets(command: str) -> list:
     """All write-position arguments across a compound command: redirect targets plus each
     simple command's write positions, each resolved against the cd-tracked effective cwd.
     Raises on tokenizer failure (caller -> unparseable posture) and raises _OutOfGrammar on
     any out-of-grammar construct (caller -> out-of-grammar posture)."""
+    if _has_ansi_c_quote(command):
+        raise _OutOfGrammar()
     toks = _tokenize(_strip_heredoc_bodies(command))
     targets, cur = [], []
     # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
