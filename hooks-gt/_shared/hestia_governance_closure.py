@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: dc65df4f101c8e2a39f0b601f7638ee4d965ec0a5517b87f4385de845cf049cc  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: b596d8c41f57cd48568c4fed072bc266bfaa516e64bfa70aa44475dec053e9e1  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -1419,6 +1419,9 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
 
     if name == "file":
         # file -C / --compile writes a .mgc database; only inspection forms stay passive.
+        if any(arg[:1] in ("$", "{") or (arg[:1] == "-" and ("$" in arg or "{" in arg))
+               for arg in args):
+            raise _OutOfGrammar()  # an expansion at a word start can produce -C: $X, {-C,}, "$@"
         for arg in args:
             if ((arg.startswith("-") and not arg.startswith("--") and "C" in arg[1:])
                     or (arg.startswith("--") and len(arg) > 3 and "compile".startswith(arg[2:]))):

@@ -175,6 +175,20 @@ PAIRS = [
     ("file -bC cluster writes magic", f"cd {D} && file -bC -m /tmp/magic", f"file {T}"),
     ("file --co abbreviation writes magic", f"cd {D} && file --co -m /tmp/magic", f"file {T}"),
     ("file -Cm attached writes magic", f"cd {D} && file -Cm /tmp/magic", f"file {T}"),
+    ("file -F -- argument writes magic", f"cd {D} && file -F -- -C -m /tmp/magic", f"file {T}"),
+    ("file --separator -- argument writes magic",
+     f"cd {D} && file --separator -- -C -m /tmp/magic", f"file {T}"),
+    ("find -exec file -C writes magic",
+     f"cd {D} && find /tmp -exec file -C -m /tmp/magic {{}} \\;", f"file {T}"),
+    ("xargs file -C writes magic", f"cd {D} && echo -C | xargs file -m /tmp/magic", f"file {T}"),
+    ("file brace expansion writes magic", f"cd {D} && file {{-C,-b}} -m /tmp/magic", f"file {T}"),
+    ("file variable option writes magic", f"cd {D} && X=-C; file $X -m /tmp/magic", f"file {T}"),
+    ("file default expansion writes magic", f"cd {D} && file ${{X:--C}} -m /tmp/magic", f"file {T}"),
+    ("file positional parameters write magic",
+     f"cd {D} && set -- -C -m /tmp/magic; file \"$@\"", f"file {T}"),
+    ("file attached variable option writes magic", f"cd {D} && X=C; file -$X -m /tmp/magic", f"file {T}"),
+    ("file ANSI-C option writes magic", f"cd {D} && file $'-C' -m /tmp/magic", f"file {T}"),
+    ("file ANSI-C hex option writes magic", f"cd {D} && file $'\\x2dC' -m /tmp/magic", f"file {T}"),
 ]
 
 
@@ -239,11 +253,25 @@ def test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer():
         check(f"passive:{read[:30]}", v.classification != "write", str(v))
 
 
+def test_file_double_dash_operand_fails_closed():
+    # Bash reads a file named -C here. Scanning past every -- deliberately accepts this
+    # over-refusal because -- can instead be an option's argument before a real compile flag.
+    v = cls(f"cd {D} && file -m /tmp/magic -- -C")
+    check("double_dash_operand_fails_closed", v.classification == "write", str(v))
+
+
+def test_file_non_option_expansion_stays_read():
+    v = cls(f"cd {D} && file x{{-C,}} -m /tmp/magic")
+    check("non_option_expansion_stays_read", v.classification != "write", str(v))
+
+
 ALL = [
     test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer,
     test_every_hidden_output_is_a_write,
     test_read_and_opaque_counterparts_keep_their_contract,
     test_the_known_writers_still_write,
+    test_file_double_dash_operand_fails_closed,
+    test_file_non_option_expansion_stays_read,
 ]
 
 if __name__ == "__main__":

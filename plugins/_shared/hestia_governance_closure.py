@@ -1418,6 +1418,9 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
 
     if name == "file":
         # file -C / --compile writes a .mgc database; only inspection forms stay passive.
+        if any(arg[:1] in ("$", "{") or (arg[:1] == "-" and ("$" in arg or "{" in arg))
+               for arg in args):
+            raise _OutOfGrammar()  # an expansion at a word start can produce -C: $X, {-C,}, "$@"
         for arg in args:
             if ((arg.startswith("-") and not arg.startswith("--") and "C" in arg[1:])
                     or (arg.startswith("--") and len(arg) > 3 and "compile".startswith(arg[2:]))):
