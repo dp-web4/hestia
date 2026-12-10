@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: e842dd53ba27fbd2c5151de072c1bd9d0fbd4318199e0e6d49db4d5a2fdce1cc  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: dc65df4f101c8e2a39f0b601f7638ee4d965ec0a5517b87f4385de845cf049cc  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -1214,6 +1214,8 @@ def _inner_is_passive(words: list, path_pinned: bool = False) -> bool:
             return False
         prev = os.path.basename(w)
     prog = stripped[0]
+    if os.path.basename(prog) == "file":
+        return False  # -C/--compile writes .mgc; this predicate sees only the program name.
     if os.path.basename(prog) not in _PASSIVE_VERBS:
         return False
     return _is_trusted_program(prog, path_pinned)
@@ -1417,8 +1419,7 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
 
     if name == "file":
         # file -C / --compile writes a .mgc database; only inspection forms stay passive.
-        options_end = args.index("--") if "--" in args else len(args)
-        for arg in args[:options_end]:
+        for arg in args:
             if ((arg.startswith("-") and not arg.startswith("--") and "C" in arg[1:])
                     or (arg.startswith("--") and len(arg) > 3 and "compile".startswith(arg[2:]))):
                 raise _OutOfGrammar()
