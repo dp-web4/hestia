@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the held patch for hestia #622: a committed deny is an appealable refusal.
+"""Build the held patch for hestia #622: a committed deny carries its receipt hash.
 
 argv: <hestia worktree at the base> <out dir>
 Writes: single_gate_rev.py, one_gate_decide_contract_test_rev.py, seat_gate_boundary_test_rev.py
@@ -44,11 +44,6 @@ def patch_gate(src):
 """, """        return replace(d, evidence_committed=True, receipt_status=receipt.status,
                        deny_hash=receipt.entry_hash if d.decision == "deny" else None)
 """)
-    src = once(src, """    return replace(d, evidence_committed=False, receipt_status=receipt.status,
-                   anomaly=d.anomaly or d.decision != "deny")
-""", """    return replace(d, evidence_committed=False, receipt_status=receipt.status,
-                   anomaly=True)
-""")
     src = once(src, '''    the daemon wrote it — that is its steering text — followed by the remedy when it does not
     already carry it."""
 ''', '''    the daemon wrote it — that is its steering text — followed by the remedy when it does not
@@ -73,11 +68,10 @@ def patch_gate(src):
         text = f"{text.rstrip('.')}. {remedy}"
     lines.append(text)
     if deny_hash:
-        if rule.startswith("mrh.") or rule in ("gate.self_access", "egress.secret") \
-                or "Do NOT appeal this" in remedy:
-            lines.append(f"DENY {deny_hash} (this denial's chain hash).")
-        else:
+        if remedy == _remedy("society.safety"):
             lines.append(f"DENY {deny_hash} — appeal with this chain hash.")
+        else:
+            lines.append(f"DENY {deny_hash} (this denial's chain hash).")
     elif verb == "deny":
         lines.append("UNRECORDED — the deny stands. Retry once the record is reachable to get an appeal hash.")
     return "\\n".join(lines)
@@ -86,7 +80,7 @@ def patch_gate(src):
 
 def patch_test(src):
     src = once(src, """def test_the_key_from_the_raw_event_reaches_every_join(m, g, wc, home):
-""", """def test_the_deny_receipt_is_an_appealable_refusal_622(m, g, wc, home):
+""", """def test_the_deny_receipt_carries_recourse_evidence_622(m, g, wc, home):
     def decided(policy):
         stub = Stub(policy)
         try:
@@ -106,7 +100,8 @@ def patch_test(src):
     d, rendered = decided(Policy(query=lambda a: "deny", witness="refuse-all"))
     check("uncommitted-deny-has-no-hash", d.decision == "deny" and not d.evidence_committed
           and d.receipt_status == "refused" and d.deny_hash is None, d)
-    check("uncommitted-deny-is-integrity-anomaly", d.anomaly and d.verdict_available, d)
+    check("uncommitted-decided-deny-preserves-main-channel",
+          not d.anomaly and d.verdict_available, d)
     check("uncommitted-deny-says-record-is-unavailable",
           "UNRECORDED — the deny stands." in rendered and "DENY " not in rendered, rendered)
     check("uncommitted-deny-offers-retry",
@@ -133,6 +128,24 @@ def patch_test(src):
           and "appeal with this chain hash" not in rendered, rendered)
     check("committed-scope-keeps-negative-appeal-guidance", "Do NOT appeal this" in rendered, rendered)
 
+    for rule, remedy in g.core.REMEDIES.items():
+        if rule == "society.safety":
+            continue
+        committed = g.GateDecision("deny", rule=rule, reason="committed test deny",
+                                   remedy=remedy.text, deny_hash="d" * 64)
+        rendered = g.render(committed)
+        check(f"committed-{rule}-hash-is-evidence-not-appeal-direction",
+              f"DENY {'d' * 64} (this denial's chain hash)." in rendered
+              and "appeal with this chain hash" not in rendered, rendered)
+
+    future_fault = g.GateDecision(
+        "deny", rule="gate.future_fault", reason="infrastructure failed",
+        remedy="Do not appeal with hestia_appeal; it cannot repair infrastructure.", deny_hash="d" * 64)
+    rendered = g.render(future_fault)
+    check("new-rule-defaults-to-evidence-despite-appeal-mention",
+          f"DENY {'d' * 64} (this denial's chain hash)." in rendered
+          and "appeal with this chain hash" not in rendered, rendered)
+
     daemon_reason = g.GateDecision("deny", rule="x",
                                    reason="hestia: deny [x] — appeal with hestia_appeal <chain hash>")
     rendered = g.render(daemon_reason)
@@ -143,8 +156,9 @@ def patch_test(src):
     d, rendered = decided(Policy(witness="refuse-allow"))
     check("committed-replacement-deny-hash", d.rule == "gate.evidence_uncommitted"
           and d.evidence_committed and d.deny_hash == "b" * 64, d)
-    check("committed-replacement-deny-is-appealable",
-          f"DENY {'b' * 64} — appeal with this chain hash." in rendered, rendered)
+    check("committed-replacement-deny-hash-is-evidence-not-appeal-direction",
+          f"DENY {'b' * 64} (this denial's chain hash)." in rendered
+          and "appeal with this chain hash" not in rendered, rendered)
 
     d, rendered = decided(Policy(witness="refuse-all"))
     check("uncommitted-replacement-deny-has-no-hash", d.rule == "gate.evidence_uncommitted"
@@ -162,7 +176,7 @@ def patch_test(src):
 def test_the_key_from_the_raw_event_reaches_every_join(m, g, wc, home):
 """)
     return once(src, """    test_the_key_from_the_raw_event_reaches_every_join,
-""", """    test_the_deny_receipt_is_an_appealable_refusal_622,
+""", """    test_the_deny_receipt_carries_recourse_evidence_622,
     test_the_key_from_the_raw_event_reaches_every_join,
 """)
 
@@ -181,8 +195,9 @@ def patch_seat(src):
         check(f"{seat}-unrecorded-deny-has-no-appeal-hash",
               "UNRECORDED — the deny stands." in text and "DENY " not in text
               and "chain hash" not in text and "hestia_appeal" not in text, text)
-        expected_channel = "policy-json" if seat == "antigravity" else "exit2"
-        check(f"{seat}-unrecorded-deny-is-an-anomaly", channel == expected_channel, channel)
+        expected_channel = "policy-json" if seat in ("gemini", "antigravity") else "exit2"
+        check(f"{seat}-unrecorded-decided-deny-preserves-policy-channel",
+              channel == expected_channel, channel)
 """)
 
 
