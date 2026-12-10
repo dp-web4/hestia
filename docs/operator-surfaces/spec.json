@@ -1106,6 +1106,43 @@
         }
       },
       "notes": "Marking answered is an attestation (the bound recipient replied), not a permit: it frees the member's unanswered budget and is witnessed once (409 after). Nothing in the outbox has left the machine in this slice."
+    },
+    {
+      "id": "screen-descriptions",
+      "title": "Operator screens described as data, for clients that draw them without per-screen code",
+      "place": "activity",
+      "kind": "read",
+      "risk": "low",
+      "routes": [
+        "GET /api/screens",
+        "GET /api/screens/:id"
+      ],
+      "rules": [
+        "signed-in-only",
+        "unknown-not-fine",
+        "no-secret-values"
+      ],
+      "surfaces": {
+        "dashboard": {
+          "status": "excluded",
+          "why": "the dashboard draws its own screens and is the reference the descriptions are built from; it has no use for a description of itself"
+        },
+        "app": {
+          "status": "planned",
+          "why": "the Tauri app has its own screens today. The consumer is the Slint app (app-slint/, #1833), which this spec does not check as a surface yet: it has no per-screen code to check, and every action it sends is one of the routes in the capabilities above, taken from a description"
+        }
+      },
+      "obligations": [
+        "a description is built only from the read routes the dashboard already calls, and adds no write route: an action in it names an existing route, where that route's own rules apply",
+        "the value-revealing reads (GET /api/vault/:name, GET /api/config/seat/:id) are never called to build a description; a seat-config editor names GET /api/config/seat/:id as its prefill, and the client makes that recorded read itself when the operator opens the editor",
+        "every view and every route the dashboard page uses is described or explained: core/src/server/http/screens/more.rs checks the page against a table and fails on drift",
+        "a client sends nothing to a plain-http address on another machine until the operator accepts that address, each run",
+        "every question the dashboard page puts before acting (confirm / prompt) is asked by a description: the same file checks the page against a second table and fails on drift",
+        "an override the daemon asks to be confirmed (retiring a live member, granting ahead of a first connect) is never sent first: it is a described follow-up, sent only after the daemon's refusal and the operator's yes",
+        "a client draws a block kind it does not know as a visible notice, never as nothing, and refuses an action that needs an input type it does not know",
+        "a client sends an action only to a path under /api/ on the daemon it signed in to"
+      ],
+      "notes": "Format: docs/SCREEN_DESCRIPTIONS.md. Vocabulary version: hestia_wire::SCREEN_VOCABULARY."
     }
   ],
   "unsurfaced": [
