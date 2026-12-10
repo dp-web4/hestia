@@ -2,7 +2,9 @@
 
 | file | sha256 |
 |---|---|
-| `370a9e6094a37281e8c63e67362276d25756e9e417bc2f4f3d90574604214807.patch` | `370a9e6094a37281e8c63e67362276d25756e9e417bc2f4f3d90574604214807` (base main `75eaeed4e7beac534f0c7f926bf2caa5d18a9b4b`) |
+| `e513d7f58ac4cbbefcc10f67c5e00a38848e6f7c2046669e4d3dfd5fad3dd4de.patch` | `e513d7f58ac4cbbefcc10f67c5e00a38848e6f7c2046669e4d3dfd5fad3dd4de` (base main `e058b3f40306211e6c14e60be9b4e91acf7ba06f`) |
+
+**Re-cut 2026-12-10 on main `e058b3f4`** (was `370a9e60…4807` on `75eaeed4`). Main merged several backlog PRs and changed shared gate sources and generated manifests, but not the closure source or the anchored edits. The builder strictly reconstructed all nine patch files, a second build was byte-identical, and `git apply --check` passed. The held substitution suite passed **219 rows**, and the real-seat boundary suite passed **19 tests x 5 seats** with only the generated closure overlaid. The decision-contract run hit the same **13 scope-fixture failures with and without the candidate** under the temporary worktree path; it is not claimed as candidate acceptance evidence. The earlier passing 27-contract + 31x4 result on `75eaeed4` remains historical. The large real-Bash differential, broader local suites, and Cargo were not re-run. Statements below that name `75eaeed4` describe the previous base.
 
 **Re-cut 2026-12-07 on main `75eaeed4`** (was `bc7dfda1…042d` on `4f04115c`). #1821 merged and changed the generated mirror's antigravity manifest, and every held patch carries manifest hunks. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 219 rows; 108 rows fail on unpatched main); the gate probe on 5 seats (every substitution row denied `gate.self_access`, the quoted read still allowed); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 27 + 31x4, `claim_self_write_test` 45/45; the eight closure suites; `git apply --check`; a second build is byte-identical. The generated closure is byte-identical to the previous cut's, so the real-Bash differential (594 to 0 of 733) is unchanged and was not re-run. Still nine patch files. Statements below that name `4f04115c` describe the previous base.
 
@@ -105,8 +107,8 @@ HUB, Linux, bash 5.3, on base `ffb87767`, against the closure the builder genera
   The same file against unpatched main fails 108 rows, and against the first cut 13 (the
   delimiter rows), so it bites.
 - With only the closure overlaid, run from inside the tree: `seat_gate_boundary_test` 19 x 5;
-  `one_gate_decide_contract_test` 26 + 31x4 (real-daemon arm skipped); `claim_self_write_test`
-  45/45.
+  `one_gate_decide_contract_test` 26 + 31x4 on the named historical base (27 + 31x4 on main
+  `8ebab99d` through `75eaeed4`; real-daemon arm skipped); `claim_self_write_test` 45/45.
 - With the closure preloaded: `hestia_governance_closure_test` 39; `shell_grammar_test` 5
   suites; `cross_harness_closure_test` 4/4; `closure_output_writes_test` 4 tests / 103 pairs;
   `closure_read_tool_names_test` 8; `governance_closure_arms_test` 16/16;

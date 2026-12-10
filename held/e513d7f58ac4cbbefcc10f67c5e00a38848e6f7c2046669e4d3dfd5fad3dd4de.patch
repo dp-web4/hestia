@@ -567,8 +567,8 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
    ],
    "engine": null,
    "requires": [],
--  "gt_version": "aab44a70ccb14a42a357d826c1333dbfede4afe1740c9caff7288f6eb4d86b00"
-+  "gt_version": "9771fac1f15519607843cf4b43a123b7ee8bfd56c1f881cbb16f54450d278e6e"
+-  "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d"
++  "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5"
  }
 diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
 --- a/hooks-gt/antigravity/manifest.json
@@ -577,8 +577,8 @@ diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "aab44a70ccb14a42a357d826c1333dbfede4afe1740c9caff7288f6eb4d86b00",
-+    "gt_version": "9771fac1f15519607843cf4b43a123b7ee8bfd56c1f881cbb16f54450d278e6e",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -595,8 +595,8 @@ diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.
      ]
    },
    "requires": [],
--  "gt_version": "57a006e58dbedc8d81070a6b62ff331d58aad44e42855aa13022ca1cfba0b612"
-+  "gt_version": "0537e4f85c8c743a281fcb43184a4b03042ff7cf15f7fb0b4e7880eec25c8430"
+-  "gt_version": "1fdda4796bb5b601c0b540fe0f26ee1b7e60811cd98f9b62206e4559012f7667"
++  "gt_version": "001525f7dd3db0acfb577aa3387a920233d8f70e0b6059dc51fbdaf8320294c4"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -605,8 +605,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "aab44a70ccb14a42a357d826c1333dbfede4afe1740c9caff7288f6eb4d86b00",
-+    "gt_version": "9771fac1f15519607843cf4b43a123b7ee8bfd56c1f881cbb16f54450d278e6e",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -623,8 +623,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "00f35bbacd6bbfa334d1223b2d08d064f694a5d295b03b487514557b01eff26b"
-+  "gt_version": "d48d877005f0f784ee6f06d9f4666f1e26d00b4866a934cecfcf7fe7b4722c71"
+-  "gt_version": "a437ac7d36b9e144c1fd519e958bf1c8455e623a84021fa5eeeb343775d7caa2"
++  "gt_version": "eac4ffb6977479c4d3f1e0d5843d08e6b3d91ced17a366db6825d543331465b2"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
@@ -633,8 +633,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "aab44a70ccb14a42a357d826c1333dbfede4afe1740c9caff7288f6eb4d86b00",
-+    "gt_version": "9771fac1f15519607843cf4b43a123b7ee8bfd56c1f881cbb16f54450d278e6e",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -651,8 +651,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "7d989993c15a6069be956737252ca6295ee323b3abcb67a5d4e62d36bec0589f"
-+  "gt_version": "504927073016b502a995b0eb7e24e17115558b210e14e860c4df152f479730c8"
+-  "gt_version": "074e353212da2fa2fff9015872801e1c6d975956cc3159468462499e8bde2186"
++  "gt_version": "b68678f910291b148fd7be98bdfea12b0d7853a31b44ec5263b49c37e77f6ce6"
  }
 diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
 --- a/hooks-gt/gemini/manifest.json
@@ -661,8 +661,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "aab44a70ccb14a42a357d826c1333dbfede4afe1740c9caff7288f6eb4d86b00",
-+    "gt_version": "9771fac1f15519607843cf4b43a123b7ee8bfd56c1f881cbb16f54450d278e6e",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -679,8 +679,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
      ]
    },
    "requires": [],
--  "gt_version": "671ca82de4ea1033aac579a58a72e712914caadedc72c5815fff3da9823745f7"
-+  "gt_version": "0258dcb69c31302dba923ba3dc8fa5121a4afb0b3b8ad04ce1ce40494fe32c8d"
+-  "gt_version": "623c98172248487dabc6a400ab6af22a3aaf39cff87107fc998ebf53e30991dc"
++  "gt_version": "3224180ab2711f8255238bd3f186b4f1f2470e7eb0b789326a347bae884a7b82"
  }
 diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 --- a/hooks-gt/kimi/manifest.json
@@ -689,8 +689,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "aab44a70ccb14a42a357d826c1333dbfede4afe1740c9caff7288f6eb4d86b00",
-+    "gt_version": "9771fac1f15519607843cf4b43a123b7ee8bfd56c1f881cbb16f54450d278e6e",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -707,8 +707,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "f5d25224181d8e8bb6a25c76327b82b7a7fa73c137a5784c1e13fa37ab8fda43"
-+  "gt_version": "8771a6b9a9abe20f8b9d3726fbf91d8550df8ebd439a1aa91e56567f4b88e623"
+-  "gt_version": "cbd431f31edb989beab8cebf3019c096c4893a601045c197047ed3489aba37ea"
++  "gt_version": "14489588cba2c3d368a440e1a3d0b6a44b2ca2ef57396bc6f513a7c8f457be0d"
  }
 diff --git a/tools/closure_quoted_substitution_test.py b/tools/closure_quoted_substitution_test.py
 new file mode 100755
