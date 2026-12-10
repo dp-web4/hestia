@@ -1289,6 +1289,8 @@ def _e2e_root(tmp: Path):
     (root / "deploy").mkdir(parents=True)
     for f in ("install-members.sh", "register-members.py"):
         shutil.copy(REPO / "deploy" / f, root / "deploy" / f)
+    (root / "tools").mkdir()
+    shutil.copy(REPO / "tools" / "registration_resolver.py", root / "tools" / "registration_resolver.py")
     shutil.copytree(REPO / "plugins" / "_shared", root / "plugins" / "_shared")
     shutil.copytree(REPO / "plugins" / "member-mesh", root / "plugins" / "member-mesh",
                     ignore=shutil.ignore_patterns("__pycache__", "tests"))
@@ -1434,6 +1436,32 @@ def test_mesh_runtime_refuses_unsafe_names_and_symlinks_before_any_write():
     assert (dest / "hestia-mesh.py").is_symlink() and (dest / "hestia-mesh.py").read_text() == "operator's file\n"
 
 
+def test_mesh_runtime_refuses_ambiguous_duplicate_hook_targets():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        root, home, env = _e2e_root(tmp)
+        dest = home / ".claude" / "hooks" / "hestia"
+        elsewhere = tmp / "elsewhere"
+        dest.mkdir(parents=True)
+        elsewhere.mkdir()
+        settings = {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": _mesh_cmd("claude-code", dest, "session-mesh-inbox.sh")},
+            {"type": "command", "command": _mesh_cmd("claude-code", elsewhere, "session-mesh-inbox.sh")},
+        ]}]}}
+        (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+        p = subprocess.run(["bash", str(root / "deploy" / "install-members.sh")],
+                           capture_output=True, text=True, env=env)
+        out = p.stdout + p.stderr
+        assert p.returncode == 0, out[-3000:]
+        assert "skip  member mesh — multiple registered targets for session-mesh-inbox.sh" in out, out[-3000:]
+        for directory in (dest, elsewhere):
+            for base in _MESH_FILES + ("hestia-mesh.py",):
+                assert not (directory / base).exists(), f"ambiguous mesh target installed {directory / base}"
+        auth = json.loads((Path(env["HESTIA_HOME"]) / "current-build.json").read_text())
+        files = [f["file"] for m in auth["members"] if m["member"] == "claude-code" for f in m["files"]]
+        assert not set(files) & set(_MESH_FILES + ("hestia-mesh.py",)), files
+
+
 def test_install_members_reports_a_foreign_narrow_gate_and_widens_an_owned_one():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -1470,7 +1498,7 @@ def test_install_names_the_seat_document_step_and_never_fails_on_it():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         root, home, env = _e2e_root(tmp)
-        (root / "tools").mkdir()
+        (root / "tools").mkdir(exist_ok=True)
         shutil.copy(REPO / "tools" / "seed_seat_config.py", root / "tools" / "seed_seat_config.py")
         p = subprocess.run(["bash", str(root / "deploy" / "install-members.sh")], capture_output=True,
                            text=True, env=env)
@@ -2915,16 +2943,17 @@ def test_hooks_root_an_explicit_stale_target_list_still_refuses():
         assert cfg.read_bytes() == before
 
 
-def _installer_json_reader(home: Path, expects: Path) -> list[str]:
-    """install-members.sh's OWN registration reader, run verbatim (the heredoc after `reg_out=`),
-    against a home: its `basename<TAB>path` lines."""
-    sh = (REPO / "deploy" / "install-members.sh").read_text()
-    start = sh.index("<<'PY'\n", sh.index('reg_out="$(python3 - "$expects"')) + len("<<'PY'\n")
-    src = sh[start:sh.index("\nPY\n", start)]
-    e = dict(os.environ, HOME=str(home))
-    r = subprocess.run([sys.executable, "-", str(expects)], input=src, capture_output=True, text=True, env=e)
-    assert r.returncode == 0, (r.returncode, r.stderr)
-    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+def _installer_resolved_rows(home: Path, expects: Path) -> list[str]:
+    """The installer's canonical resolver, against a home: basename<TAB>path rows."""
+    r = subprocess.run(
+        [sys.executable, str(REPO / "tools" / "registration_resolver.py"), str(expects),
+         "--home", str(home)],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    result = json.loads(r.stdout)
+    assert result["complete"], result
+    return [f"{target['basename']}\t{target['path']}" for target in result["targets"]]
 
 
 def test_antigravity_witness_target_is_the_file_not_the_file_and_its_semicolon():
@@ -2952,8 +2981,8 @@ def test_antigravity_witness_target_is_the_file_not_the_file_and_its_semicolon()
         cfg = json.loads((tmp / ".gemini" / "config" / "hooks.json").read_text())
         post = [h["command"] for g in cfg["hooks"]["PostToolUse"] for h in g["hooks"]]
         assert len(post) == 1 and "/witness.py;" in post[0], post
-        # the installer's reader, which refreshes a REGISTERED hook's file, must read the same name
-        seen = dict(ln.split("\t") for ln in _installer_json_reader(tmp, plugins / "antigravity" / "expects.json"))
+        # the installer's canonical resolver must read the same registered target
+        seen = dict(ln.split("\t") for ln in _installer_resolved_rows(tmp, plugins / "antigravity" / "expects.json"))
         assert set(seen) == {"pre_tool_use.py", "witness.py"}, seen
         assert seen["witness.py"] == dict((b, t) for _, b, t in rows)["witness.py"], seen
 
@@ -3009,6 +3038,7 @@ TESTS = [
     test_install_members_end_to_end_in_an_isolated_home,
     test_mesh_runtime_loss_refuses_a_local_tuning_and_upgrades_a_banner_only_copy,
     test_mesh_runtime_refuses_unsafe_names_and_symlinks_before_any_write,
+    test_mesh_runtime_refuses_ambiguous_duplicate_hook_targets,
     test_install_members_reports_a_foreign_narrow_gate_and_widens_an_owned_one,
     test_install_names_the_seat_document_step_and_never_fails_on_it,
     test_a_short_registered_timeout_is_reconciled_in_every_reader,
