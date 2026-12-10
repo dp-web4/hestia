@@ -1,0 +1,405 @@
+diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hestia_governance_closure.py
+--- a/plugins/_shared/hestia_governance_closure.py
++++ b/plugins/_shared/hestia_governance_closure.py
+@@ -172,10 +172,11 @@
+     `resolved` are the other spellings of `resource` the match consulted — cwd-joined and
+     realpath'd, only where they differ — so an alias that matched by its destination carries
+     that destination to the escalation's price, not only the alias (Codex review of #1239).
+-    `landing` is the one LOCATION the write reaches (#1247), what the daemon prices a member's
+-    gate entry by: home-expanded, cwd-joined, realpath'd (`resolve_location`). It is a
+-    separate field, not `resolved`, because the two answer different questions: `resolved`
+-    lists every spelling the match consulted; `landing` names where the bytes go.
++    `landing` is the one LOCATION the access reaches (#1247): home-expanded, joined onto the
++    effective cwd, and realpath'd (`resolve_location`). Writes use it for daemon pricing; reads
++    use it for target evidence (#487). It is separate from `resolved`, because the two answer
++    different questions: `resolved` lists every spelling the match consulted; `landing` names
++    where the access lands.
+     """
+     classification: str            # "none" | "read" | "write"
+     rule: Optional[str] = None     # rule id on "write" (and diagnostics on read-internal)
+@@ -186,8 +187,8 @@
+     # The LOCATION the write reaches, as this classifier resolved it: home-expanded, joined
+     # onto the caller's cwd when relative, realpath'd (symlinks and `..` resolved). `resource`
+     # is the argument as written (it can be relative, or a name inside a `cd`); this is where it
+-    # lands. Set on a resolved write only. It is what the daemon prices a member's gate entry
+-    # from, by location, so the price never depends on how the act was spelled or summarised.
++    # lands. Set on a resolved read or write. For writes it is what the daemon prices a member's
++    # gate entry from, by location, so the price never depends on how the act was spelled or summarised.
+     # (#1247 named this `resolved`; re-stacked on #1239, whose cleared `resolved` is the tuple
+     # above, it is `landing`.)
+     landing: Optional[str] = None
+@@ -1835,6 +1836,124 @@
+     return out
+ 
+ 
++def _read_position_mentions_with_cwd(tool_name: str, tool_input: Any, cwd: Optional[str]) -> list:
++    """`(mention, effective_cwd)` pairs, with invocation-cwd evidence always retained.
++
++    A shell-builtin `cd` changes the effective cwd only where its success governs the read, or
++    where its target exists and is executable at classification. Only `|| exit` proves the
++    preceding chain; `return` at top level and other ORs do not. Conditional `&&` chains otherwise
++    end at `;` or a newline. Later statements may change cwd again, but a `cd` on the right of a
++    non-exit `||` stays unproven. That reset favors provable evidence over the likely successful
++    location. Extra operands and `command -v`/`-V` do not move the shell. External wrapper commands,
++    redirect operands and `cd -`/computed dirs leave invocation cwd in force. A target removed or
++    renamed by an earlier command remains a classification-time residual.
++    """
++    fallback = lambda: [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
++    if not isinstance(tool_input, dict) or tool_name not in (_BASH_TOOLS | _COMPOSED_READ_TOOLS):
++        return fallback()
++    cmd = tool_input.get("command")
++    if not isinstance(cmd, str) or not cmd.strip() or "<<" in cmd:
++        return fallback()
++    try:
++        toks = _tokenize(cmd)
++    except Exception:
++        return fallback()
++
++    def or_exit(index):
++        j = index + 1
++        if j >= len(toks):
++            return False
++        if toks[j] != "exit":
++            return False
++        j += 1
++        if j < len(toks) and toks[j].isdigit():
++            j += 1
++        return j == len(toks) or toks[j] in (";", "\n")
++
++    out, simple = [], []
++    eff, prev_sep, conditional_cd, cd_allowed = cwd or "", None, False, True
++    or_proven = False
++
++    def flush(after):
++        nonlocal eff, conditional_cd, cd_allowed
++        if not simple:
++            return
++        out.extend((w, eff) for w in simple if not _is_punct(w))
++        clean, skip = [], False
++        for t in simple:
++            if skip:
++                skip = False
++                continue
++            if t in ("<", ">", "<<", "<<<", ">>", "<&", ">&", "<>", ">|", "&>", "&>>"):
++                if clean and clean[-1].isdigit():
++                    clean.pop()
++                skip = True
++                continue
++            if not _is_punct(t):
++                clean.append(t)
++        i = 0
++        while i < len(clean) and _ASSIGN_RE.match(clean[i]):
++            i += 1
++        while i < len(clean) and clean[i] in ("command", "time", "builtin"):
++            wrapper = clean[i]
++            i += 1
++            while i < len(clean) and clean[i].startswith("-") and clean[i] != "-":
++                if wrapper == "command" and any(c in "vV" for c in clean[i].lstrip("-")):
++                    return
++                i += 1
++        if i >= len(clean) or clean[i] != "cd":
++            return
++        stripped = clean[i:]
++        rest = [a for a in stripped[1:] if not a.startswith("-")]
++        if len(rest) > 1:
++            return
++        if not rest or rest[0] == "-" or _has_subst(rest[0]):
++            eff, conditional_cd, cd_allowed = cwd or "", False, False
++            return
++        if not cd_allowed:
++            return
++        if prev_sep == "||" and not or_proven:
++            eff, conditional_cd, cd_allowed = cwd or "", False, False
++            return
++        if prev_sep == "&&" and after in (";", "\n"):
++            eff, conditional_cd, cd_allowed = cwd or "", False, False
++            return
++        d = rest[0]
++        nxt = d if (os.path.isabs(d) or d.startswith("~")) \
++            else os.path.normpath(os.path.join(eff or ".", d))
++        guarded = prev_sep == "&&" or after in ("&&", "||")
++        if not guarded:
++            try:
++                expanded = os.path.expanduser(nxt)
++                exists = os.path.isdir(expanded) and os.access(expanded, os.X_OK)
++            except Exception:
++                exists = False
++            if not exists:
++                return
++        eff = nxt
++        conditional_cd = conditional_cd or prev_sep == "&&" or after == "&&"
++
++    for index, t in enumerate(toks):
++        if t not in _SEPARATORS:
++            simple.append(t)
++            continue
++        flush(t)
++        simple = []
++        or_proven = t == "||" and or_exit(index)
++        if t in ("|", "|&", "&", "(", ")") or (t == "||" and not or_proven):
++            eff, conditional_cd, cd_allowed = cwd or "", False, False
++        elif t == "||":
++            conditional_cd = False
++        elif t in (";", "\n"):
++            if conditional_cd:
++                eff = cwd or ""
++            conditional_cd, cd_allowed = False, True
++        prev_sep = t
++    flush(None)
++    out.extend(fallback())
++    return list(dict.fromkeys(out))
++
++
+ def _resolve_closure(closure: Optional[Closure]):
+     try:
+         if closure is None:
+@@ -1920,10 +2039,11 @@
+     # Phase 2 — READ mentions. Internal errors here must NOT block (reads cannot mutate the
+     # closure; failing closed here is the FP loop). Nothing write-shaped can reach this phase.
+     try:
+-        for t in _read_position_mentions(tool_name, tool_input):
+-            marker = closure.match(t, cwd=cwd, position="read")
++        for t, at_cwd in _read_position_mentions_with_cwd(tool_name, tool_input, cwd):
++            marker = closure.match(t, cwd=at_cwd, position="read")
+             if marker:
+-                return ClosureVerdict("read", None, marker, t, src)
++                return ClosureVerdict("read", None, marker, t, src,
++                                      landing=resolve_location(t, at_cwd))
+     except Exception:  # noqa: BLE001 — deliberate: read-side failure stays "read", never "write"
+         return ClosureVerdict("read", RULE_READ_INTERNAL, None, None, src)
+ 
+diff --git a/plugins/_shared/hestia_single_gate.py b/plugins/_shared/hestia_single_gate.py
+--- a/plugins/_shared/hestia_single_gate.py
++++ b/plugins/_shared/hestia_single_gate.py
+@@ -1095,8 +1095,7 @@
+                      role=_role(inv), gate_path=prof.gate_path or "",
+                      client_name=_client_name(prof), host_session_id=ev.session_id,
+                      deadline=inv.phase_deadline,
+-                     target_path=(closure.resolve_location(cv.resource, ev.cwd)
+-                                  if cv.resource else None),
++                     target_path=cv.landing,
+                      target_as_named=cv.resource)
+         except Exception:  # noqa: BLE001
+             pass
+diff --git a/plugins/_shared/hestia_governance_closure_test.py b/plugins/_shared/hestia_governance_closure_test.py
+--- a/plugins/_shared/hestia_governance_closure_test.py
++++ b/plugins/_shared/hestia_governance_closure_test.py
+@@ -21,7 +21,7 @@
+ 
+ FLOOR = g.LITERAL_FLOOR
+ _REAL_WRITE_TARGETS = g._write_position_targets
+-_REAL_READ_MENTIONS = g._read_position_mentions
++_REAL_READ_MENTIONS = g._read_position_mentions_with_cwd
+ 
+ 
+ def check(name, cond, detail=""):
+@@ -48,6 +48,137 @@
+     check("find_is_read", v.classification == "read", str(v))
+     v2 = cls("Bash", {"command": "grep -rn _touches_self plugins/kimi/hooks/ | head -5"})
+     check("grep_is_read", v2.classification == "read", str(v2))
++
++
++def test_read_landing_tracks_literal_cd_487():
++    root = tempfile.mkdtemp(prefix="hgc-read-cd-")
++    target = os.path.join(root, "plugins", "kimi", "hooks", "pre_tool_use.py")
++    os.makedirs(os.path.dirname(target), exist_ok=True)
++    open(target, "w").close()
++    v = cls("Bash", {"command": "cd plugins && cat kimi/hooks/pre_tool_use.py"}, cwd=root)
++    check("cd_read_is_read", v.classification == "read", str(v))
++    check("cd_read_keeps_raw_mention", v.resource == "kimi/hooks/pre_tool_use.py", str(v))
++    check("cd_read_landing_is_effective_target", v.landing == os.path.realpath(target), str(v))
++
++
++def test_read_landing_does_not_leak_cd_across_shell_scopes():
++    root = tempfile.mkdtemp(prefix="hgc-read-scope-")
++    target = os.path.join(root, "plugins", "kimi", "hooks", "pre_tool_use.py")
++    os.makedirs(os.path.dirname(target), exist_ok=True)
++    open(target, "w").close()
++    for command in (
++        "(cd /elsewhere); cat plugins/kimi/hooks/pre_tool_use.py",
++        "cd /elsewhere | true; cat plugins/kimi/hooks/pre_tool_use.py",
++        "cd plugins || exit 1; cat kimi/hooks/pre_tool_use.py",
++        "cd plugins && grep 'a|b' kimi/hooks/pre_tool_use.py",
++    ):
++        v = cls("Bash", {"command": command}, cwd=root)
++        check("scoped_cd_read_is_read", v.classification == "read", str(v))
++        check("scoped_cd_keeps_invocation_landing", v.landing == os.path.realpath(target), str(v))
++
++
++def test_read_landing_proves_conditional_cd_and_keeps_path_evidence():
++    root = tempfile.mkdtemp(prefix="hgc-read-conditional-")
++    notes = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
++    shared = os.path.join(root, "plugins", "_shared", "notes.md")
++    for target in (notes, shared):
++        os.makedirs(os.path.dirname(target), exist_ok=True)
++        open(target, "w").close()
++    rows = (
++        ("ls | wc -l; cd plugins && cat kimi/hooks/notes.txt", root, notes),
++        ("true || exit 1; cd plugins && cat kimi/hooks/notes.txt", root, notes),
++        ("cd /nonexist 2>/dev/null || true; cat hooks/notes.txt", f"{root}/plugins/kimi", notes),
++        ("true || cd /tmp; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /tmp & cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /tmp&cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /tmp & wait; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("false && cd /tmp; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd ..; cd - >/dev/null; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd ..; cd -; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd /nonexist 2>/dev/null || return 2; cat hooks/notes.txt", f"{root}/plugins/kimi", notes),
++        ("cd plugins && cat kimi/hooks/notes.txt | head", root, notes),
++        ("cd plugins && cat kimi/hooks/notes.txt |& head", root, notes),
++        ("cd 2>/dev/null plugins && cat kimi/hooks/notes.txt", root, notes),
++        ("cd /tmp && echo ok; cat _shared/notes.md", f"{root}/plugins", shared),
++        ("cd plugins && echo ok && cat kimi/hooks/notes.txt", root, notes),
++    )
++    for command, cwd, target in rows:
++        v = cls("Bash", {"command": command}, cwd=cwd)
++        check("conditional_cd_read_is_read", v.classification == "read", f"{command}: {v}")
++        check("conditional_cd_landing", v.landing == os.path.realpath(target), f"{command}: {v}")
++    for tool, tool_input in (
++        ("search", {"command": "grep -rn x .", "path": "_shared/notes.md"}),
++        ("git_read", {"command": "log", "path": "_shared/notes.md"}),
++        ("Bash", {"command": "ls", "file_path": "_shared/notes.md"}),
++    ):
++        v = cls(tool, tool_input, cwd=f"{root}/plugins")
++        check("path_key_read_is_read", v.classification == "read", f"{tool}: {v}")
++        check("path_key_landing", v.landing == os.path.realpath(shared), f"{tool}: {v}")
++
++
++def test_read_landing_rejects_false_cd_proof_487():
++    root = tempfile.mkdtemp(prefix="hgc-read-failed-cd-")
++    actual = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
++    os.makedirs(os.path.dirname(actual), exist_ok=True)
++    open(actual, "w").close()
++    external_target = os.path.join(root, "plugins", "other")
++    os.makedirs(external_target)
++    invocation = os.path.join(root, "plugins", "kimi")
++    missing = os.path.join(root, "missing", "plugins", "kimi")
++    for command in (
++        f"cd {missing}; cat hooks/notes.txt",
++        f"cd {missing}\ncat hooks/notes.txt",
++        f"cd {missing} || return 2; cat hooks/notes.txt",
++    ):
++        v = cls("Bash", {"command": command}, cwd=invocation)
++        check("failed_cd_read_is_read", v.classification == "read", f"{command}: {v}")
++        check("failed_cd_keeps_actual_landing", v.landing == os.path.realpath(actual),
++              f"{command}: {v}")
++    for head in ("env", "nohup", "nice", "timeout 9", "stdbuf -oL"):
++        command = f"{head} cd {external_target}; cat hooks/notes.txt"
++        v = cls("Bash", {"command": command}, cwd=invocation)
++        check("external_cd_read_is_read", v.classification == "read", f"{command}: {v}")
++        check("external_cd_does_not_move_shell", v.landing == os.path.realpath(actual),
++              f"{command}: {v}")
++    for head in ("builtin", "command", "time"):
++        command = f"{head} cd plugins && cat kimi/hooks/notes.txt"
++        v = cls("Bash", {"command": command}, cwd=root)
++        check("builtin_cd_read_is_read", v.classification == "read", f"{command}: {v}")
++        check("builtin_cd_moves_shell", v.landing == os.path.realpath(actual), f"{command}: {v}")
++    command = "cd plugins && cd kimi || exit 1; cat hooks/notes.txt"
++    v = cls("Bash", {"command": command}, cwd=root)
++    check("exit_guarded_chain_is_read", v.classification == "read", str(v))
++    check("exit_guard_proves_whole_and_chain", v.landing == os.path.realpath(actual), str(v))
++
++
++def test_read_landing_requires_real_cd_success_487():
++    root = tempfile.mkdtemp(prefix="hgc-read-unsuccessful-cd-")
++    actual = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
++    invocation = os.path.join(root, "plugins", "kimi")
++    wrong = os.path.join(root, "plugins", "zz")
++    locked = os.path.join(root, "plugins", "locked")
++    for target in (actual, os.path.join(wrong, "hooks", "notes.txt"),
++                   os.path.join(locked, "hooks", "notes.txt")):
++        os.makedirs(os.path.dirname(target), exist_ok=True)
++        open(target, "w").close()
++    for command in (
++        f"cd {wrong} extra 2>/dev/null; cat hooks/notes.txt",
++        f"command -v cd {wrong} >/dev/null; cat hooks/notes.txt",
++        f"command -V cd {wrong} >/dev/null; cat hooks/notes.txt",
++    ):
++        v = cls("Bash", {"command": command}, cwd=invocation)
++        check("unsuccessful_cd_read_is_read", v.classification == "read", f"{command}: {v}")
++        check("unsuccessful_cd_keeps_actual_landing", v.landing == os.path.realpath(actual),
++              f"{command}: {v}")
++    real_access = g.os.access
++    g.os.access = lambda path, mode: False if os.path.abspath(path) == locked else real_access(path, mode)
++    try:
++        command = f"cd {locked} 2>/dev/null; cat hooks/notes.txt"
++        v = cls("Bash", {"command": command}, cwd=invocation)
++    finally:
++        g.os.access = real_access
++    check("unexecutable_cd_read_is_read", v.classification == "read", str(v))
++    check("unexecutable_cd_keeps_actual_landing", v.landing == os.path.realpath(actual), str(v))
+ 
+ 
+ def test_chained_benign_rm_not_write_unless_target_in_closure():
+@@ -264,16 +395,16 @@
+ 
+ 
+ def test_internal_error_on_read_path_stays_read():
+-    def boom(tool, ti):
++    def boom(tool, ti, cwd=None):
+         raise RuntimeError("read scanner bug")
+-    g._read_position_mentions = boom
++    g._read_position_mentions_with_cwd = boom
+     try:
+         v = cls("Bash", {"command": "echo hello"})
+         check("read_error_stays_read", v.classification == "read", str(v))
+         check("read_error_not_write", v.classification != "write", str(v))
+         check("read_error_rule", v.rule == g.RULE_READ_INTERNAL, str(v))
+     finally:
+-        g._read_position_mentions = _REAL_READ_MENTIONS
++        g._read_position_mentions_with_cwd = _REAL_READ_MENTIONS
+ 
+ 
+ def test_classify_never_raises_on_garbage_input():
+@@ -765,6 +896,11 @@
+     test_fused_operator_runs_do_not_hide_a_write_496,
+     test_496_pins_do_not_refuse_benign_forms,
+     test_readonly_find_naming_hook_is_read,
++    test_read_landing_tracks_literal_cd_487,
++    test_read_landing_does_not_leak_cd_across_shell_scopes,
++    test_read_landing_proves_conditional_cd_and_keeps_path_evidence,
++    test_read_landing_rejects_false_cd_proof_487,
++    test_read_landing_requires_real_cd_success_487,
+     test_chained_benign_rm_not_write_unless_target_in_closure,
+     test_edit_write_parity,
+     test_bash_redirect_into_hooks_is_write,
+diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_gate_boundary_test.py
+--- a/plugins/_shared/seat_gate_boundary_test.py
++++ b/plugins/_shared/seat_gate_boundary_test.py
+@@ -804,6 +804,28 @@
+     _each_seat(arm)
+ 
+ 
++def test_shell_gate_read_witness_tracks_cd_487():
++    def arm(seat, fx):
++        stub = Stub()
++        try:
++            home = fx.home(seat, stub.url)
++            target = gate_file(fx, seat)
++            plugins = os.path.join(fx.repo, "plugins")
++            relative = os.path.relpath(target, plugins)
++            event = native(seat, "Bash", {"command": f"cd {plugins} && cat {relative}"}, cwd=fx.repo)
++            v, text, _ = run(seat, home, event)
++            check(f"{seat}-cd-read-allowed", v == "allow", text)
++            witnesses = [a for a in stub.args("hestia_request_witness")
++                         if a.get("event_type") == "gate_self_read"]
++            check(f"{seat}-cd-read-witness-names-effective-target",
++                  witnesses and all(a["event_data"].get("target_path") == os.path.realpath(target)
++                                    and a["event_data"].get("target_as_named") == relative
++                                    for a in witnesses), witnesses)
++        finally:
++            stub.close()
++    _each_seat(arm)
++
++
+ def test_daemon_down():
+     def arm(seat, fx):
+         home = fx.home(seat, DEAD)
+@@ -943,6 +965,7 @@
+     test_ordinary_write_is_asked_allowed_and_recorded,
+     test_gate_file_read_allowed_and_witnessed,
+     test_cross_seat_gate_read_is_explicitly_allowed_and_targeted_487,
++    test_shell_gate_read_witness_tracks_cd_487,
+     test_daemon_down,
+     test_missing_and_poisoned_engine_block,
+     test_decision_time_internal_error_denies_in_every_rollout,
