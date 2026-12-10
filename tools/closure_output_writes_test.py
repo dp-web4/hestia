@@ -170,6 +170,11 @@ PAIRS = [
     ("xargs nice ./env cat", f"ls {D} | xargs nice ./env cat", f"ls {D} | xargs nice env cat"),
     ("find -exec env ./nice cat", f"find {D} -exec env ./nice cat {{}} +",
      f"find {D} -exec /usr/bin/env nice cat {{}} +"),
+    ("file -C writes magic", f"cd {D} && file -C -m /tmp/magic", f"file {T}"),
+    ("file --compile writes magic", f"cd {D} && file --compile -m /tmp/magic", f"file {T}"),
+    ("file -bC cluster writes magic", f"cd {D} && file -bC -m /tmp/magic", f"file {T}"),
+    ("file --co abbreviation writes magic", f"cd {D} && file --co -m /tmp/magic", f"file {T}"),
+    ("file -Cm attached writes magic", f"cd {D} && file -Cm /tmp/magic", f"file {T}"),
 ]
 
 

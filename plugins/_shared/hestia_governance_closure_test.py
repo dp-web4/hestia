@@ -799,9 +799,29 @@ def test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529():
           v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
 
 
+def test_read_only_inspection_verbs_remain_compatible_529():
+    tgt = _closure_target()
+    for cmd in (
+        f"file {tgt}", f"cut -d: -f1 {tgt}", f"tr a b < {tgt}", f"nl {tgt}",
+        f"comm {tgt} {tgt}", f"od {tgt}", f"strings {tgt}", f"md5 {tgt}",
+        f"shasum -a 256 {tgt}", f"mdls {tgt}", f"otool -L {tgt}",
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"passive_inspection_is_read:{cmd}", v.classification == "read", str(v))
+    for cmd in (
+        f"xxd {tgt}", f"jq . {tgt}", f"less {tgt}", f"plutil -p {tgt}",
+        f"plutil -lint {tgt}", f"xattr -l {tgt}", f"codesign -dv {tgt}",
+        f"defaults read {tgt}", f"open -R {tgt}", f"cat {tgt} | pbcopy",
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"dual_use_residual_stays_closed:{cmd}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+
+
 ALL = [
     test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529,
     test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529,
+    test_read_only_inspection_verbs_remain_compatible_529,
     test_write_verdicts_reports_every_governed_target,
     test_fused_paren_no_longer_hides_write_onto_gate,
     test_fused_paren_no_longer_leaks_stdin_src_past_boundary,

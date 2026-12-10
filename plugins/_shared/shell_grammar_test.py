@@ -457,6 +457,7 @@ _WRITE_SHAPES = (
     "{v} {t}",
     "{v} /tmp/y {t}",
     "{v} -sf /tmp/y {t}",
+    "{v} -C -m /tmp/magic {t}",
     "{v} 0644 {t}",
     "{v} -i s/a/b/ {t}",
     "{v} -s 0 {t}",

@@ -1152,7 +1152,9 @@ _AWK_WRITE = re.compile(r"\bprintf?\b[^;{}]*?(?:>|\|)|\|\s*getline|\bsystem\s*\(
 _PASSIVE_VERBS = frozenset({"grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "ls",
                             "stat", "sha256sum", "sha1sum", "md5sum", "b2sum", "cksum",
                             "echo", "printf", "basename", "dirname", "realpath", "readlink",
-                            "du", "test", "[", "true", "diff", "cmp"})
+                            "du", "test", "[", "true", "diff", "cmp",
+                            "file", "cut", "nl", "comm", "od", "strings", "tr", "md5",
+                            "shasum", "mdls", "otool"})
 #: find primaries: name -> (arity, kind). kind None = read; "w" = writes its first argument.
 _FIND_PRIMARIES = dict(
     [(p, (0, None)) for p in (
@@ -1411,6 +1413,14 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         return []
     name = os.path.basename(words[0])
     args = words[1:]
+
+    if name == "file":
+        # file -C / --compile writes a .mgc database; only inspection forms stay passive.
+        options_end = args.index("--") if "--" in args else len(args)
+        for arg in args[:options_end]:
+            if ((arg.startswith("-") and not arg.startswith("--") and "C" in arg[1:])
+                    or (arg.startswith("--") and len(arg) > 3 and "compile".startswith(arg[2:]))):
+                raise _OutOfGrammar()
 
     if name in ("cp", "mv", "install", "rsync"):
         ovals = ("-t", "--target-directory", "-S", "--suffix", "-m", "-o", "-g",
