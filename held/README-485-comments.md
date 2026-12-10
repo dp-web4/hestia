@@ -2,9 +2,11 @@
 
 | file | sha256 |
 |---|---|
-| `5b85b201e2a35990baa35b58db53f764eb226b11b96fda3ddfd431a5c37123ff.patch` | `5b85b201e2a35990baa35b58db53f764eb226b11b96fda3ddfd431a5c37123ff` |
+| `42dd0bb4229b36fcaadd5d56023759e21e39264e480a2003b2450b78a8d6c1e1.patch` | `42dd0bb4229b36fcaadd5d56023759e21e39264e480a2003b2450b78a8d6c1e1` |
 
-Base: main `75eaeed4e7beac534f0c7f926bf2caa5d18a9b4b`.
+Base: main `1f5ad1565a0bf1e80e38b4abdaedcf738475bb6d`.
+
+**Re-cut 2026-12-10 on main `1f5ad156`** (was `5b85b201…23ff` on `75eaeed4`). Main advanced the shared gate core and generated manifests, so the held patch needed regeneration. The closure source is byte-identical between the two bases, and the anchored edits and generated closure are unchanged. The builder strictly reconstructed all nine patch files and `git apply --check` passed. The four focused comment/quote tests passed against the generated module. The broader local suites, large real-Bash differential, and Cargo were not re-run; their previous evidence remains below. Statements below that name `75eaeed4` describe the previous base.
 
 **Re-cut 2026-12-07 on main `75eaeed4`** (was `94b591ed…c57c` on `4f04115c`). #1821 merged and changed the generated mirror's antigravity manifest, and every held patch carries manifest hunks. **The anchored edits are unchanged**: only the base and the regenerated ground-truth files differ. Reviews of the logic carry over; the hash to apply is this one. Re-run on this base: the held test (PASS, 4 tests; the same file fails 2 tests on unpatched main); with only the closure overlaid, `seat_gate_boundary_test` 19 tests x 5 seats, `one_gate_decide_contract_test` 27 + 31x4, `claim_self_write_test` 45/45; the eight closure suites with the closure preloaded; `git apply --check`. The generated closure is byte-identical to the previous cut's, so the real-Bash differential figure (369 of 37,354, all the class #1755 covers) is unchanged and was not re-run. Statements below that name `4f04115c` describe the previous base.
 
