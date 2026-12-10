@@ -24,7 +24,7 @@ it can fail:
  11. asker + 20 sibling rows  -> the asker's ruling is rendered although 20 rows for another
                                  session follow it (bound AFTER addressing; GPT, f5baa33)
  13. bounded first drain      -> >20 addressed rows + an OLD unaddressed row before first firing:
-                                 the old row is never rendered on any pass; a later one is
+                                 neither that row nor a later unaddressed one is rendered
  12. cursor identity          -> `a/b` and `a_b` (and two ids sharing 120 characters) keep
                                  separate cursors
   9. BYSTANDER FIRST           -> a co-seat session fires before the asker: it renders nothing
@@ -36,8 +36,11 @@ it can fail:
                                  silence, which is true of the correct hook and the broken one
                                  alike. The order is the axis, so the order is the test.
  10. first sight               -> a session that has never read the lane renders what NAMES it
-                                 (its ruling may predate its first hook event) and does not
-                                 inherit unaddressed backlog written before it existed
+                                 (its ruling may predate its first hook event) and never renders
+                                 an unaddressed row, whether written before or after first sight
+ 14. stale/unproven approval   -> no live re-issue instruction without claimability and an applicable
+                                 horizon; decided_at re-issue outer cap and malformed-horizon cases
+ 15. no session_id             -> a session-less hook cannot inherit a session-addressed ruling
 
 Arm 2 is the whole mechanism; arm 4 proves it is not "print the lane every time"; arm 9 proves
 one session's read cannot cost another its mail.
@@ -50,6 +53,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -70,7 +74,8 @@ def teardown_module(module=None) -> None:
 
 
 def line(render: str, for_session=SESSION, **extra) -> str:
-    row = {"escalation_id": "e" * 16, "decision": "approved", "render": render}
+    row = {"escalation_id": "e" * 16, "decision": "approved", "render": render,
+           "claimable": True, "pre_migration_horizon": time.time() + 600}
     if for_session is not None:
         row["for_session"] = for_session
     row.update(extra)
@@ -308,15 +313,15 @@ def test_first_sight_takes_what_names_it_and_no_backlog() -> None:
               "[10] and not the backlog that predates it")
         seat.write(line("UNADDRESSED after this session was reading", for_session=None))
         _, later = seat.context()
-        check(bool(later) and "after this session was reading" in (later.get("additionalContext") or ""),
-              "[10] an unaddressed line written LATER is delivered, because now it may be ours")
+        check(later is None,
+              "[10] an unaddressed line is never delivered, even after first sight (#1780)")
 
 
 def test_bounded_drain_never_inherits_the_preexisting_backlog() -> None:
     """GPT re-review of e053cc4, composed exactly: a fresh session, 21 rows addressed to it, then an
     OLD unaddressed row, all written before its first firing. The first pass renders 20 and writes
-    a cursor; the second must render the 21st and NOT the old unaddressed row -- which the cursor's
-    mere existence used to admit. Control: an unaddressed row appended AFTER first sight shows."""
+    a cursor; the second must render the 21st and NOT the old unaddressed row. #1780 extends the
+    same rule to unaddressed rows appended after first sight."""
     with tempfile.TemporaryDirectory() as raw:
         seat = Seat(raw)
         seat.write(*[line(f"OWN ruling {i:02d}.") for i in range(21)],
@@ -332,11 +337,78 @@ def test_bounded_drain_never_inherits_the_preexisting_backlog() -> None:
               "[13] and the pre-existing unaddressed row is NEVER rendered, on any bounded pass")
         seat.write(line("LATER unaddressed, after first sight", for_session=None))
         _, later = seat.context()
-        check(bool(later) and "LATER unaddressed" in (later.get("additionalContext") or ""),
-              "[13] control: an unaddressed row appended after first sight IS delivered")
+        check(later is None, "[13] a later unaddressed row is not delivered either (#1780)")
         cur = json.loads(cursor_file(seat).read_text())
         check(isinstance(cur.get("boundary"), int) and cur["boundary"] > 0,
               f"[13] the first-sight boundary is persisted with the cursor: {cur}")
+
+
+def test_stale_or_unproven_claim_instructions_are_not_delivered() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        seat = Seat(raw)
+        seat.write(line("APPROVED expired; RE-ISSUE THE SAME WRITE",
+                        pre_migration_horizon=time.time() - 1))
+        rc, expired = seat.context()
+        check(rc == 0 and expired is None, "[14] an approval past its horizon is not an instruction")
+
+        seat.write(line("APPROVED with no horizon; RE-ISSUE THE SAME WRITE",
+                        pre_migration_horizon=None))
+        _, no_horizon = seat.context()
+        check(no_horizon is None, "[14] a claim instruction needs a recorded live horizon")
+
+        seat.write(line("APPROVED with no claimability; RE-ISSUE THE SAME WRITE", claimable=None))
+        _, no_claimability = seat.context()
+        check(no_claimability is None, "[14] a legacy approval cannot assert claimability by omission")
+
+        seat.write(line("APPROVED still live; re-issue the same write",
+                        pre_migration_horizon=time.time() + 600))
+        _, live = seat.context()
+        check(bool(live) and "still live" in (live.get("additionalContext") or ""),
+              "[14] control: a live, addressed approval is delivered")
+
+        now = int(time.time())
+        seat.write(line("APPROVED decided horizon passed; exact re-issue still observes",
+                        pre_migration_horizon=now - 1,
+                        pre_migration_horizon_basis="decided_at", expires_at=now + 300))
+        _, revivable = seat.context()
+        revivable_text = (revivable or {}).get("additionalContext") or ""
+        check("exact re-issue still observes" in revivable_text
+              and "decision-anchored horizon below has passed" in revivable_text,
+              "[14] a decided-basis row remains deliverable before the re-issue outer cap (#366)")
+
+        seat.write(line("APPROVED past the outer cap; RE-ISSUE THE SAME WRITE",
+                        pre_migration_horizon=now - 1200,
+                        pre_migration_horizon_basis="decided_at", expires_at=now - 601))
+        _, dead = seat.context()
+        check(dead is None, "[14] a decided-basis row past expires_at+600 is not delivered")
+
+        seat.write(line("APPROVED observed horizon passed; RE-ISSUE THE SAME WRITE",
+                        pre_migration_horizon=now - 1,
+                        pre_migration_horizon_basis="observed_at", expires_at=now + 300))
+        _, observed = seat.context()
+        check(observed is None, "[14] an observed-basis row keeps its recorded horizon")
+
+        for malformed in (None, True, "x", float("nan"), float("inf"), 2**64):
+            seat.write(line("APPROVED malformed recorded horizon; RE-ISSUE THE SAME WRITE",
+                            pre_migration_horizon=malformed,
+                            pre_migration_horizon_basis="decided_at", expires_at=now + 300))
+            _, malformed_delivery = seat.context()
+            check(malformed_delivery is None,
+                  f"[14] decided-basis recorded horizon {malformed!r} is not delivered")
+
+
+def test_session_less_hook_cannot_inherit_an_addressed_ruling() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        seat = Seat(raw)
+        seat.write("")
+        assert seat.context(session="") == (0, None)
+        seat.write(line("APPROVED addressed to the real session"))
+        rc, anonymous = seat.context(session="")
+        check(rc == 0 and anonymous is None,
+              "[15] a hook without session_id cannot consume a session-addressed approval")
+        _, own = seat.context()
+        check(bool(own) and "real session" in (own.get("additionalContext") or ""),
+              "[15] control: the named session still receives its ruling")
 
 
 if __name__ == "__main__":
@@ -353,6 +425,8 @@ if __name__ == "__main__":
     test_asker_ruling_survives_twenty_sibling_rows()
     test_cursor_identity_does_not_collide()
     test_bounded_drain_never_inherits_the_preexisting_backlog()
+    test_stale_or_unproven_claim_instructions_are_not_delivered()
+    test_session_less_hook_cannot_inherit_an_addressed_ruling()
     if FAILURES:
         print(f"FAILED: {len(FAILURES)}", file=sys.stderr)
         sys.exit(1)

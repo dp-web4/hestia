@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: d1a09ad4f456e834c1430d17b68c79447901be74fc124645e0c44a8399e1346f  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 87f4d01ec54989c49fb229294ec4698ebaa7c077b318bdc0ff5241928ba79d7c  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -209,6 +209,12 @@ class Remedy:
 
 REMEDIES: dict[str, Remedy] = {
     # ── scope ────────────────────────────────────────────────────────────────────────────
+    "runtime.python_ambient_import": Remedy(
+        "For ad-hoc Python outside a declared trusted package root, prefer `python3 -I` so the "
+        "script directory, user site-packages, and PYTHON* environment cannot change what gets "
+        "imported. If local sibling imports are intentional, run from the declared package root "
+        "instead; -I is hygiene, not a sandbox.",
+    ),
     "mrh.path": Remedy(
         "Adjust to work within scope. If the path is genuinely needed: when this refusal names "
         "a scope request id, the gate already opened it for you — a NOT-SAME peer decides it "
@@ -311,6 +317,11 @@ REMEDIES: dict[str, Remedy] = {
         "the behaviour this rule exists to make visible, and it scores BELOW plain compliance.",
         ("hestia_gate_escalation_open", "hestia_gate_escalation_claim"),
     ),
+    "gate.self_access.opaque_writer": Remedy(
+        "Create or expose the patch in its own call first, then run the write separately "
+        "so its targets can be reviewed.",
+        (),
+    ),
     # ── society safety ───────────────────────────────────────────────────────────────────
     "society.safety": Remedy(
         "This is society law, not a local rule — it binds every member equally. If it blocks "
@@ -347,6 +358,11 @@ REMEDIES: dict[str, Remedy] = {
     "invocation.superseded": Remedy(
         "This call's approval was re-delivered to another invocation of the same act. Do not "
         "retry this call; the invocation that reclaimed the approval carries it.",
+        (),
+    ),
+    "gate.event_context_unresolved": Remedy(
+        "Supply an explicit working directory (run_command Cwd), exactly one workspace root, "
+        "or an absolute file path.",
         (),
     ),
     "gate.evidence_uncommitted": Remedy(
@@ -992,6 +1008,271 @@ def _literal(word: str) -> bool:
     return "$" not in word and "`" not in word
 
 
+_EGRESS_PUNCT = "();<>|&"
+
+
+def _shell_liveness(command: str, words: list) -> Optional[list]:
+    """For each of shlex's `words`, whether the shell would EXPAND anything in it: an unescaped `$` or
+    backtick outside single quotes (hestia #1330, second half). shlex drops the quoting, so `_literal`
+    alone refused `--body 'the `credentials` file'` and `"the \\`credentials\\` file"`, where the
+    shell expands nothing (measured on McNugget 2026-10-31: every issue body with markdown code).
+
+    A scan of the raw command that mirrors shlex's own word values (posix, punctuation_chars,
+    whitespace_split, `#` comments) and records liveness by the SHELL's rules: inside single quotes
+    nothing is live; inside double quotes `\\$` and `\\``` are literal and `\\\\` is one backslash (so
+    `"\\\\`x`"` is live); unquoted, a backslash makes the next character literal. It returns None,
+    and the caller keeps `_literal`, whenever its words differ from shlex's in any way, so a form
+    this scan does not model can only be judged as strictly as before."""
+    vals, lives = [], []
+    cur, live, have = [], False, False
+    i, n = 0, len(command)
+
+    def flush():
+        nonlocal cur, live, have
+        if have:
+            vals.append("".join(cur))
+            lives.append(live)
+        cur, live, have = [], False, False
+
+    while i < n:
+        c = command[i]
+        if c in " \t\r\n":
+            flush()
+            i += 1
+            continue
+        if c == "#" and not have:
+            j = command.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c in _EGRESS_PUNCT:
+            flush()
+            j = i
+            while j < n and command[j] in _EGRESS_PUNCT:
+                j += 1
+            vals.append(command[i:j])
+            lives.append(False)
+            i = j
+            continue
+        have = True
+        if c == "\\":
+            if i + 1 >= n:
+                return None
+            cur.append(command[i + 1])
+            i += 2
+            continue
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            cur.append(command[i + 1:j])
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while True:
+                if i >= n:
+                    return None
+                d = command[i]
+                if d == '"':
+                    i += 1
+                    break
+                if d == "\\" and i + 1 < n and command[i + 1] in '\\"':
+                    cur.append(command[i + 1])
+                    i += 2
+                    continue
+                if d == "\\" and i + 1 < n and command[i + 1] in "$`":
+                    cur.append(d + command[i + 1])      # shlex keeps the backslash; the shell expands nothing
+                    i += 2
+                    continue
+                if d in "$`":
+                    live = True
+                cur.append(d)
+                i += 1
+            continue
+        if c in "$`":
+            live = True
+        cur.append(c)
+        i += 1
+    flush()
+    return lives if vals == list(words) else None
+
+
+#: The only heredoc consumers whose body Gate 1a may leave unswept: they copy it to stdout or a file
+#: and run nothing. Matched on the consumer's first word exactly (no env prefix, no `sudo`, no
+#: `xargs`), so anything that could hand the body to a program keeps it swept.
+_EGRESS_DATA_WRITERS = frozenset({"cat", "tee"})
+#: What may follow the heredoc in the same act for its body to stay unswept: one `gh` command whose
+#: parsed argv cannot open an editor or browser, prompt for missing data, or select a PR through the local
+#: branch, optionally piped into a reader that runs nothing. Every command must name its repo explicitly:
+#: without one, gh asks git which repo this is, and a heredoc in the same act may have written `.git/config`.
+#: Unknown flags stay swept, so a later gh version cannot add a local-execution flag into this exemption.
+_GH_LATER_REPO = frozenset({"-R", "--repo"})
+_GH_LATER_BODY = frozenset({"-b", "--body", "-F", "--body-file"})
+_GH_LATER_EDIT = frozenset({
+    "--add-assignee", "--add-label", "--add-project", "-m", "--milestone",
+    "--remove-assignee", "--remove-label", "--remove-project", "-t", "--title",
+})
+_GH_LATER_REVIEW_ACTIONS = frozenset({"-a", "--approve", "-c", "--comment", "-r", "--request-changes"})
+_GH_LATER_OPTIONS = {
+    ("issue", "create"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | frozenset({
+            "-a", "--assignee", "-l", "--label", "-m", "--milestone", "-p", "--project",
+            "--recover", "-T", "--template", "-t", "--title",
+        }), frozenset()),
+    ("issue", "comment"): (
+        _GH_LATER_REPO | _GH_LATER_BODY,
+        frozenset({"--create-if-none", "--delete-last", "--edit-last", "--yes"})),
+    ("issue", "edit"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | _GH_LATER_EDIT, frozenset({"--remove-milestone"})),
+    ("pr", "comment"): (
+        _GH_LATER_REPO | _GH_LATER_BODY,
+        frozenset({"--create-if-none", "--delete-last", "--edit-last", "--yes"})),
+    ("pr", "review"): (_GH_LATER_REPO | _GH_LATER_BODY, _GH_LATER_REVIEW_ACTIONS),
+    ("pr", "edit"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | _GH_LATER_EDIT | frozenset({
+            "--add-reviewer", "--remove-reviewer", "-B", "--base",
+        }), frozenset({"--remove-milestone"})),
+}
+
+
+def _egress_inert_later(line: str) -> bool:
+    """Whether one later line is a noninteractive gh data consumer, with no local execution."""
+    if "\n" in line or re.search(r"[;&`$()<>]", line):
+        return False
+    if re.search(r"\|\||(?:^|\s)#|[{}*?\[]", line):
+        return False
+    try:
+        lex = shlex.shlex(line, posix=True, punctuation_chars="|")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        words = list(lex)
+    except ValueError:
+        return False
+    if not words or words.count("|") > 1:
+        return False
+    if "|" in words:
+        cut = words.index("|")
+        pipe = words[cut + 1:]
+        words = words[:cut]
+        if not pipe or pipe[0] not in ("tail", "head", "wc") \
+                or not all(re.fullmatch(r"-?[\w]+", w) for w in pipe[1:]):
+            return False
+    if len(words) < 3 or words[0] != "gh":
+        return False
+    key = tuple(words[1:3])
+    entry = _GH_LATER_OPTIONS.get(key)
+    if entry is None:
+        return False
+    values, bools = entry
+    args = words[3:]
+    seen, positional = set(), []
+    repo = ""
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            positional.extend(args[i + 1:])
+            break
+        name, eq, value = w.partition("=")
+        if name in values:
+            if not eq:
+                i += 1
+                if i >= len(args) or (args[i].startswith("-") and args[i] != "-"):
+                    return False
+                value = args[i]
+            if not value:
+                return False
+            if name in _GH_LATER_REPO:
+                if not re.fullmatch(r"(?:[^/\s]+/)?[^/\s]+/[^/\s]+", value):
+                    return False
+                repo = value
+            seen.add(name)
+        elif w in bools and not eq:
+            seen.add(w)
+        elif w.startswith("-"):
+            return False
+        else:
+            positional.append(w)
+        i += 1
+    if not repo or any(not word for word in positional):
+        return False
+    if key == ("issue", "create"):
+        return not positional and bool(seen & _GH_LATER_BODY) and bool(seen & {"-t", "--title"})
+    if key[1] == "comment":
+        return bool(positional) and (bool(seen & _GH_LATER_BODY)
+                                    or "--delete-last" in seen and "--yes" in seen)
+    if key[1] == "review":
+        return bool(positional) and bool(seen & _GH_LATER_REVIEW_ACTIONS) and (
+            not seen & {"-c", "--comment", "-r", "--request-changes"}
+            or bool(seen & _GH_LATER_BODY))
+    return bool(positional) and bool(seen - _GH_LATER_REPO)
+
+
+def _egress_pure_writer(before: str, after: str) -> bool:
+    """Whether a heredoc opened between `before` and `after` on one line feeds a pure data writer whose
+    output goes nowhere that runs it: the consumer is exactly `cat`/`tee`, with no earlier command,
+    group, subshell or substitution on its line (`hash -p /bin/sh cat; cat`, `(cat <<'EOF' …) | sh`,
+    `x=$(cat <<'EOF' …)`), and no later pipe, chain, background, substitution or redirection-from."""
+    if re.search(r"[|;&`$()<{}]", after) or re.search(r"[|;&`$()<{}]", before):
+        return False
+    seg = before
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    return bool(words) and words[0] in _EGRESS_DATA_WRITERS
+
+
+def _egress_heredoc_data_removed(cmd: str) -> str:
+    """The command with the body of ONE quoted-delimiter heredoc written by a pure data writer removed
+    (hestia #1330, second half). `cat > notes.md <<'EOF'` with "rotating the credentials" in its body
+    was refused egress.secret, though the body is text the shell never runs or expands, and the same
+    bytes written with the Write tool are not swept (a local file's contents are not egress).
+
+    ENDING THE BODY LATER THAN BASH IS THE UNSAFE DIRECTION (nomad's review of eb2db327, where three
+    shapes got a real read past this): whatever bash runs in the gap would be dropped. So the body is
+    dropped only when all of these hold, and otherwise the command is swept exactly as written:
+    - exactly one heredoc in the command, quoted (`<<'W'`, `<<"W"`, `<<\\W`, `<<-` forms), its
+      delimiter word followed only by a space, a tab or the end of the line (`<<'EOF'x` is `EOFx` to
+      bash), no carriage return anywhere, and no backslash ending the heredoc line (bash continues it:
+      `<<'EOF' \\` + `; cat key` is a command);
+    - its consumer is a pure data writer (`_egress_pure_writer`);
+    - the physical heredoc line leaves no quote open: an open quote continues bash's command
+      line, so the next physical line is command text, not necessarily heredoc data;
+    - it opens on line 1, so no earlier function, alias, hash or exec can change the consumer;
+    - every later line is empty or inert (`_egress_inert_later`): writing `s.sh` and running it in the
+      same act is not the Write-then-Bash split the premise rests on.
+    The heredoc's own line and every later line are always swept."""
+    if "<<" not in cmd or "\r" in cmd:
+        return cmd
+    lines = cmd.split("\n")
+    found = [(k, m) for k, ln in enumerate(lines)
+             for m in _HEREDOC_OP.finditer(ln) if not _quoted_at(ln, m.start())]
+    if len(found) != 1:
+        return cmd
+    k, m = found[0]
+    line = lines[k]
+    if _quoted_at(line, len(line)):
+        return cmd
+    dash, word = m.group(1), m.group(4)
+    if not (m.group(2) or m.group(3)):
+        return cmd                                   # unquoted: the shell expands the body
+    if re.search(r"(?<!\\)(?:\\\\)*\\$", line) or not re.match(r"(?:[ \t]|$)", line[m.end():]):
+        return cmd
+    if not _egress_pure_writer(line[:m.start()], line[m.end():]):
+        return cmd
+    if k != 0:
+        return cmd
+    j = k + 1
+    while j < len(lines) and (lines[j].lstrip("\t") if dash else lines[j]) != word:
+        j += 1
+    if j >= len(lines):
+        return cmd                                   # unterminated
+    if not all(not ln.strip() or _egress_inert_later(ln) for ln in lines[j + 1:]):
+        return cmd
+    return "\n".join(lines[:k + 1] + lines[j:])
+
+
 def _prose_flag_counts(prev: str, bools: frozenset) -> bool:
     """A prose flag is the flag only if the word before it is not an option waiting for its value:
     a non-option word (the program, a subcommand, a positional, or the value of an earlier option),
@@ -1009,16 +1290,27 @@ def egress_command_text(command: str) -> str:
     not literal (it could expand to a secret's contents) and stays swept; so does the whole raw
     command when it cannot be tokenized. Each segment (`_SEGMENT_BREAKS`) is resolved on its own:
     the program, then its subcommand words (git's own leading options allowed), then the flags.
-    `--` ends the exemptions for the rest of its segment: after it every word is an operand."""
+    `--` ends the exemptions for the rest of its segment: after it every word is an operand.
+
+    Second half (2026-10-31): a quoted-delimiter heredoc body written by `cat`/`tee` is data and is
+    not swept (`_egress_heredoc_data_removed`), and a value is literal by the SHELL's quoting, not by
+    whether shlex's output holds a `$` or backtick (`_shell_liveness`); either falls back to the
+    rule above wherever it does not model the command."""
+    command = _egress_heredoc_data_removed(command)
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         words = list(lex)
     except ValueError:
         return command
+    lives = _shell_liveness(command, words)
+
+    def unexpanding(idx: int, value: str) -> bool:
+        return (not lives[idx]) if lives is not None else _literal(value)
+
     kept = []
     prog, sub, entry, prev, skip_next, git_value, done = None, [], None, "", False, False, False
-    for w in words:
+    for idx, w in enumerate(words):
         if w in _SEGMENT_BREAKS:
             prog, sub, entry, prev, skip_next, git_value, done = None, [], None, "", False, False, False
             kept.append(w)
@@ -1026,7 +1318,7 @@ def egress_command_text(command: str) -> str:
         if skip_next:
             skip_next = False
             prev = w
-            if _literal(w):
+            if unexpanding(idx, w):
                 continue                    # the literal prose value: not a path, not swept
             kept.append(w)
             continue
@@ -1068,7 +1360,7 @@ def egress_command_text(command: str) -> str:
         name, eq, val = w.partition("=")
         if w in flags and _prose_flag_counts(prev, bools):
             skip_next = True
-        elif (eq and name in flags and name.startswith("--") and _literal(val)
+        elif (eq and name in flags and name.startswith("--") and unexpanding(idx, val)
               and _prose_flag_counts(prev, bools)):
             kept[-1] = name + "="
         prev = w
@@ -2055,12 +2347,14 @@ _LIT_DOLLAR, _LIT_TICK, _BRACE = "\x00", "\x02", "\x03"
 #: quotes (no field splitting, no globbing at that use) — evidence the literal rule needs before a
 #: whitespace value may bind, and that a data position needs before an expansion is one argument.
 _DQ_REF = "\x04"
+#: An UNQUOTED opening brace in a word: prose-filter evidence only, not an enumeration claim.
+_BRACE_OPEN = "\x05"
 #: `$'…'` (ANSI-C) and `$"…"` (locale) quoting rewrite their content; never modelled. The word
 #: carries this unbound parameter reference, so wherever it is judged as a path it is
 #: unenumerated (`ANSI-C` is not an identifier: no assignment can ever bind it).
 _ANSI_C_MARK = "${ANSI-C}"
 #: Every byte the lexer uses as an IN-BAND marker (`_LIT_DOLLAR`, `\x01` in `_path_shaped`,
-#: `_LIT_TICK`, `_BRACE`, `_DQ_REF`) plus one spare. A command that already contains one could
+#: `_LIT_TICK`, `_BRACE`, `_DQ_REF`, `_BRACE_OPEN`). A command that already contains one could
 #: forge quote / literal evidence (Codex 20554: `cat \x04$S` read as a quoted use), so such a
 #: command is UNENUMERATED before any marker is inserted. (`_ANSI_C_MARK` is spelled in shell
 #: syntax; forging it only makes a word unenumerated, the strict direction.)
@@ -2200,8 +2494,10 @@ def _tokenize(text: str) -> list:
             continue
         if c in "*?[":
             uglob = True
-        if c == "{" and _BRACE_EXPANSION.match(text, i):
-            buf.append(_BRACE)                   # brace expansion: never modelled (dp, 2026-10-10)
+        if c == "{":
+            buf.append(_BRACE_OPEN)               # any unquoted open: prose filter stays conservative
+            if _BRACE_EXPANSION.match(text, i):
+                buf.append(_BRACE)               # brace expansion: never modelled (dp, 2026-10-10)
         buf.append(c)
         in_word = True
         i += 1
@@ -2235,6 +2531,243 @@ def _shell_words(cmd: str, depth: int = 0, origin=None) -> list:
                 extra.extend(_shell_words(_strip_data_heredocs(body), depth + 1,
                                           i if origin is None else origin))
     return toks + extra
+
+
+#: #1329: network operands are data only for a whole simple command whose output grammar is
+#: understood. Unknown options, abbreviations and implicit downloads retain the old path judgment.
+_URL_HEADS = frozenset(("curl", "http", "https"))
+_HTTPIE_HEADS = frozenset(("http", "https", "xh", "xhs"))
+_HOSTPORT = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+                       r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])"
+                       r":\d{1,5}(?:[/?#]|$)")
+_URL_WITH_SCHEME = re.compile(r"^(?:https?|ftp|ftps)://", re.IGNORECASE)
+_CURL_FLAG_LONG = frozenset((
+    "--silent", "--show-error", "--location", "--location-trusted", "--fail",
+    "--fail-with-body", "--fail-early", "--insecure", "--include", "--head", "--verbose",
+    "--get", "--no-buffer", "--compressed", "--http1.0", "--http1.1", "--http2",
+    "--http3", "--ipv4", "--ipv6", "--globoff", "--remote-time", "--progress-bar",
+    "--no-progress-meter", "--create-dirs", "--ssl", "--ssl-reqd", "--tlsv1.2",
+    "--tlsv1.3", "--disable", "--raw", "--no-keepalive", "--path-as-is",
+))
+_CURL_VALUE_LONG = frozenset((
+    "--output", "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+    "--json", "--request", "--user-agent", "--user", "--referer", "--max-time",
+    "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time", "--write-out",
+    "--cookie", "--form", "--range", "--resolve", "--proxy", "--oauth2-bearer",
+    "--max-redirs", "--limit-rate", "--max-filesize", "--speed-time", "--speed-limit",
+    "--cacert", "--interface", "--cert", "--key", "--upload-file", "--proxy-user",
+    "--continue-at", "--form-string", "--tls-max", "--dump-header", "--cookie-jar",
+))
+_HTTPIE_FLAG_LONG = frozenset((
+    "--body", "--headers", "--verbose", "--follow", "--stream", "--quiet",
+    "--check-status", "--ignore-stdin", "--offline", "--form", "--json", "--multipart",
+))
+_HTTPIE_VALUE_LONG = frozenset((
+    "--output", "--auth", "--auth-type", "--timeout", "--pretty", "--style", "--print",
+    "--verify", "--max-redirects", "--proxy", "--cert", "--cert-key", "--format-options",
+))
+_CURL_FLAG_SHORT = frozenset("sSLfkiIvGNqgjlnBZMVhRp0123456#")
+_CURL_VALUE_SHORT = frozenset("XHduAebmErTwxUCFyYzQtPowcD")
+_HTTPIE_FLAG_SHORT = frozenset("bhvFf")
+_HTTPIE_VALUE_SHORT = frozenset("oap")
+
+
+def _network_url(value: str) -> bool:
+    return ".." not in value.split("/") and bool(
+        _URL_WITH_SCHEME.match(value) or _HOSTPORT.match(value))
+
+
+def _client_config_unknown(head: str, first_arg: Optional[str], prefix_unknown: bool) -> bool:
+    if head == "curl" and first_arg == "-q":
+        return False
+    if prefix_unknown:
+        return True
+    if head == "curl":
+        if os.name != "posix":
+            return True
+        homes = [os.environ.get("CURL_HOME"), os.path.expanduser("~")]
+        if any(h and (os.path.isfile(os.path.join(h, ".curlrc"))
+                      or os.path.isfile(os.path.join(h, ".config", "curlrc"))) for h in homes):
+            return True
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        return bool(xdg and (os.path.isfile(os.path.join(xdg, "curlrc"))
+                             or os.path.isfile(os.path.join(xdg, ".curlrc"))))
+    config = os.environ.get("HTTPIE_CONFIG_DIR")
+    if config:
+        return os.path.isfile(os.path.join(config, "config.json"))
+    candidates = []
+    if os.environ.get("XDG_CONFIG_HOME"):
+        candidates.append(os.path.join(os.environ["XDG_CONFIG_HOME"], "httpie"))
+    home = os.path.expanduser("~")
+    candidates.extend((os.path.join(home, ".config", "httpie"), os.path.join(home, ".httpie")))
+    return any(os.path.isfile(os.path.join(config, "config.json")) for config in candidates)
+
+
+_CLIENT_CONFIG_NAME_PATTERN = r"(?:HOME|CURL_HOME|XDG_CONFIG_HOME|HTTPIE_CONFIG_DIR|XH_CONFIG_DIR)"
+_CLIENT_CONFIG_WORD = re.compile(
+    rf"(?<![A-Za-z0-9_]){_CLIENT_CONFIG_NAME_PATTERN}(?![A-Za-z0-9_])"
+)
+_CLIENT_CONFIG_PRINTF_ATTACHED = re.compile(
+    rf"(?<![A-Za-z0-9_])-v{_CLIENT_CONFIG_NAME_PATTERN}(?![A-Za-z0-9_])"
+)
+_CLIENT_CONFIG_MUTATOR_HEADS = frozenset((
+    "export", "declare", "local", "typeset", "readonly", "eval", "set", "builtin", "command",
+))
+
+
+def _client_config_expansion(value: str) -> bool:
+    return any(marker in value for marker in ("$", "`", _BRACE, _ANSI_C_MARK, _DQ_REF))
+
+
+_CLIENT_CONFIG_TRANSPARENT_HEADS = frozenset((
+    "builtin", "command", "{", _BRACE_OPEN + "{", "!", "time",
+    "if", "then", "elif", "else", "do", "while", "until", "function",
+))
+
+
+def _client_config_changed(toks, at: int) -> bool:
+    prose = None
+    command_head = None
+    assigning_printf = False
+    after_transparent = skip_name = False
+    for kind, word, _uglob in toks[:at]:
+        if kind in ("sep", "mark"):
+            after_transparent = skip_name = False
+            prose = None
+            command_head = None
+            assigning_printf = False
+            continue
+        if kind != "word":
+            continue
+        if prose is None:
+            if skip_name:
+                skip_name = False
+                continue
+            if word in _CLIENT_CONFIG_TRANSPARENT_HEADS:
+                after_transparent = True
+                skip_name = word == "function"
+                continue
+            if after_transparent and word.startswith("-"):
+                continue
+            after_transparent = False
+            command_head = word
+            if word in (".", "source", "eval"):
+                return True
+            prose = word if word in ("echo", "printf") else ""
+        attached_printf = _CLIENT_CONFIG_PRINTF_ATTACHED.search(word)
+        if prose == "printf" and (word == "-v" or attached_printf):
+            assigning_printf = True
+        assignment_name, has_assignment, _value = word.partition("=")
+        expanded_name = has_assignment and _client_config_expansion(assignment_name)
+        expanded_mutation = _client_config_expansion(word) and (
+            assigning_printf or command_head in _CLIENT_CONFIG_MUTATOR_HEADS)
+        if (not _CLIENT_CONFIG_WORD.search(word) and not attached_printf
+                and not expanded_name and not expanded_mutation):
+            continue
+        if prose in ("echo", "printf") and not assigning_printf:
+            continue
+        return True
+    return False
+
+
+def _url_data_words(toks, at: int, head: str, prefix_unknown: bool = False) -> set:
+    if _client_config_changed(toks, at):
+        return set()
+    for kind, word, _uglob in reversed(toks[:at]):
+        if kind in ("sep", "mark"):
+            break
+        if kind == "word" and (os.path.basename(word) in _HEREDOC_WRAPPERS
+                               or re.match(r"^(?:HOME|CURL_HOME|XDG_CONFIG_HOME|HTTPIE_CONFIG_DIR)=", word)):
+            prefix_unknown = True
+            break
+    args = []
+    skip = False
+    for idx in range(at + 1, len(toks)):
+        kind, word, uglob = toks[idx]
+        if kind in ("sep", "mark"):
+            break
+        if kind == "op":
+            skip = True
+            continue
+        if kind != "word":
+            continue
+        if skip:
+            skip = False
+            continue
+        if uglob or _BRACE in word:
+            return set()
+        try:
+            spans = _expansion_spans(word)
+            value = _word_value(word)
+        except _Unmodelled:
+            return set()
+        if spans and (spans[0][0] == 0 or word.startswith("-")):
+            return set()
+        args.append((idx, value))
+    if _client_config_unknown(head, args[0][1] if args else None, prefix_unknown):
+        return set()
+
+    curl = head == "curl"
+    flag_long = _CURL_FLAG_LONG if curl else _HTTPIE_FLAG_LONG
+    value_long = _CURL_VALUE_LONG if curl else _HTTPIE_VALUE_LONG
+    flag_short = _CURL_FLAG_SHORT if curl else _HTTPIE_FLAG_SHORT
+    value_short = _CURL_VALUE_SHORT if curl else _HTTPIE_VALUE_SHORT
+    operands, outputs, write_outs = [], [], []
+    i = 0
+    while i < len(args):
+        idx, word = args[i]
+        if word == "--":
+            operands.extend(args[i + 1:])
+            break
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            if name in flag_long and not eq:
+                i += 1
+                continue
+            if name not in value_long:
+                return set()
+            if not eq:
+                i += 1
+                if i >= len(args):
+                    return set()
+                value = args[i][1]
+            if name in ("--write-out",):
+                write_outs.append(value)
+            if name == "--output":
+                outputs.append(value)
+            i += 1
+            continue
+        if word.startswith("-") and word != "-":
+            body, j = word[1:], 0
+            while j < len(body):
+                letter = body[j]
+                if letter in flag_short:
+                    j += 1
+                    continue
+                if letter not in value_short:
+                    return set()
+                value = body[j + 1:]
+                if not value:
+                    i += 1
+                    if i >= len(args):
+                        return set()
+                    value = args[i][1]
+                if letter == "w":
+                    write_outs.append(value)
+                if letter == "o":
+                    outputs.append(value)
+                break
+            i += 1
+            continue
+        operands.append((idx, word))
+        i += 1
+    if any(fmt.startswith("@") or "%output{" in fmt or "%{output" in fmt for fmt in write_outs):
+        return set()
+    urls = [(idx, word) for idx, word in operands if _network_url(word)]
+    if any("#" in output for output in outputs) and any(
+            "[" in url or "{" in url for _, url in urls):
+        return set()
+    return {idx for idx, _ in urls}
 
 
 #: DEFAULT-JUDGE (Codex re-review of #1232; dp: "the shell is a grammar, and skip-lists keep
@@ -2536,7 +3069,8 @@ def _word_value(value: str, known=None) -> str:
             raise _Unenumerated(_expansion_kind(ref))
         last = b
     out.append(value[last:])
-    return ("".join(out).replace(_DQ_REF, "").replace(_LIT_DOLLAR, "$").replace(_LIT_TICK, "`"))
+    return ("".join(out).replace(_DQ_REF, "").replace(_BRACE_OPEN, "")
+            .replace(_LIT_DOLLAR, "$").replace(_LIT_TICK, "`"))
 
 
 def _path_shaped(value: str, uglob: bool) -> bool:
@@ -2560,6 +3094,7 @@ class _Found:
         self.dirs_unknown = None    # why a directory change cannot be followed
         self.known = {}             # names bound to ONE literal so far (`_literal_names`)
         self.patterns = []          # literal grep-family PATTERN values (`_PATTERN_HEADS`, #1241)
+        self.user_switch = False    # a user-switching wrapper makes client config unknowable
 
 
 #: THE SINGLE-LITERAL-ASSIGNMENT RULE (dp's ruling, 2026-10-11, measured on #1232 first: ~45% of
@@ -2919,6 +3454,8 @@ def _outside_candidates(cmd: str, cwd: str = "", depth: int = 0, found=None) -> 
                     bind["pending"] = (name, _word_value(val))
                 continue
             base = os.path.basename(w)
+            if base in ("su", "runuser", "sudo", "doas", "pkexec", "setpriv", "machinectl"):
+                found.user_switch = True
             if base in _STDIN_ARGV:
                 found.unenum.append(f"argv built from stdin (`{base}`)")
             if base in _HEREDOC_WRAPPERS or w.isdigit() or re.fullmatch(r"\d+[smhd]?", w) \
@@ -2930,6 +3467,12 @@ def _outside_candidates(cmd: str, cwd: str = "", depth: int = 0, found=None) -> 
                 found.unenum.append(f"an expansion handed to `{base}` in "
                                     f"${state['env_expansion']}")
             state["head"], state["spec"] = base, _CMD_SPECS.get(base, {})
+            if base in _URL_HEADS:
+                state["spec"] = {"value_opts": (
+                    _CURL_VALUE_LONG | _CURL_VALUE_SHORT if base == "curl"
+                    else _HTTPIE_VALUE_LONG | _HTTPIE_VALUE_SHORT)}
+            state["url_data"] = (_url_data_words(toks, idx, base, found.user_switch)
+                                 if base in _URL_HEADS else set())
             if "/" in w or w.startswith("."):
                 emit(w, uglob)                             # a program run by path is a reach
             if base in ("export", "local", "declare", "typeset", "readonly"):
@@ -3119,6 +3662,9 @@ def _outside_candidates(cmd: str, cwd: str = "", depth: int = 0, found=None) -> 
         mode = spec.get("positional")
         if mode == "code":
             code(w)                                        # `eval "…"`, `watch '…'`
+            continue
+        if idx in state.get("url_data", ()) and not uglob:
+            data(w)
             continue
         # An UNQUOTED glob is expanded by the shell BEFORE the command sees its arguments, so no
         # (command, position) exception can make it a string or a pattern: `tr /x/* y` and
@@ -3351,6 +3897,241 @@ def _only_pattern_text(text: str, patterns, judged) -> bool:
     return bool(text) and any(text in p_ for p_ in patterns) and not any(text in j for j in judged)
 
 
+def _recursive_search_words(words: list) -> bool:
+    """Whether this argv is a search that reads descendants of its directory operands."""
+    prog = os.path.basename(words[0])
+    args = words[1:]
+    if prog == "rg":
+        depth = None
+        for i, word in enumerate(args):
+            if word == "--max-depth" and i + 1 < len(args):
+                depth = args[i + 1]
+            elif word.startswith("--max-depth="):
+                depth = word.split("=", 1)[1]
+        return depth != "0"
+    if prog in ("grep", "egrep", "fgrep", "zgrep"):
+        return _has_flag(prog, frozenset({"-r", "-R", "--recursive", "--dereference-recursive"}), args)
+    if prog != "git":
+        return False
+    i = 0
+    while i < len(args):
+        word = args[i]
+        if word in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            i += 2
+        elif word.startswith("-"):
+            i += 1
+        else:
+            break
+    return i < len(args) and args[i] == "grep"
+
+
+def _ansi_c_word(body):
+    """Emit one shell word carrying the value bash gives a complete $'...' body."""
+    simple = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+              "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        e = body[i + 1]
+        if e in simple:
+            out.append(simple[e])
+            i += 2
+        elif e in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(chr(int(body[i + 1:j], 8) & 0xFF))
+            i = j
+        elif e in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[e]
+            j = i + 2
+            while j < n and j < i + 2 + width and body[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j == i + 2:
+                out.append(body[i:i + 2])
+            else:
+                value = int(body[i + 2:j], 16)
+                try:
+                    if 0xD800 <= value <= 0xDFFF:
+                        raise ValueError("surrogate")
+                    out.append(chr(value))
+                except (ValueError, OverflowError) as exc:
+                    raise _Unmodelled("invalid ANSI-C escape") from exc
+            i = j
+        elif e == "c" and i + 2 < n:
+            control = body[i + 2]
+            if not control.isascii():
+                raise _Unmodelled("non-ASCII ANSI-C control escape")
+            out.append(chr(ord(control.upper()) ^ 0x40) if control != "?" else "\x7f")
+            i += 3
+        else:
+            out.append(body[i:i + 2])
+            i += 2
+    value = "".join(out).split("\x00", 1)[0]
+    if _MARKER_BYTES.search(value):
+        raise _Unmodelled("ANSI-C value contains a lexer marker")
+    return shlex.quote(value)
+
+
+def _exact_grant_recursive_search(cmd: str, scopes, workspace: str, cwd: Optional[str] = None,
+                                  home_markers=None) -> Optional[tuple]:
+    """The first recursive-search operand admitted only by an EXACT directory grant (#1366).
+
+    `path:<dir>` judges the directory object, not the files a recursive reader reaches beneath
+    it. Search operands come from the same grammar as the other scope passes, so pattern text is
+    not mistaken for a path. Named repo grants, explicit recursive grants, exact FILE grants,
+    temp roots and member homes keep their existing meaning. Only absolute operands are handled
+    here; relative candidates retain the existing relative-pass judgement. Command newlines are
+    explicit segment breaks, so shell-heredoc bodies retained by the caller's scan are judged too.
+    Continuations join before complete ANSI-C strings become their decoded shell words, so an
+    opener split across a backslash-newline is still decoded. Unterminated or unrepresentable
+    strings refuse as unenumerated.
+    """
+    roots = _scope_roots_with_reach(scopes, workspace)
+    if not roots:
+        return None
+    repo_scopes, _ = _scope_parts(scopes, workspace)
+    ws = os.path.realpath(os.path.expanduser(workspace)).replace("\\", "/").rstrip("/")
+    profile = HarnessProfile(member_id="command-scope", identity_path="",
+                             home_markers=tuple(home_markers or ()))
+    def join_continuations(text):
+        out, quote, comment = [], None, False
+        i = 0
+        while i < len(text):
+            if text[i] == "\\" and quote != "'" and not comment:
+                j = i
+                while j < len(text) and text[j] == "\\":
+                    j += 1
+                if j == len(text):
+                    out.append(text[i:j])
+                    i = j
+                    continue
+                pairs = (j - i) // 2 * 2
+                out.append(text[i:i + pairs])
+                if text[j] == "\n":
+                    i = j + 1 if (j - i) % 2 else j
+                    continue
+                if (j - i) % 2:
+                    out.append(text[j - 1:j + 1])
+                    i = j + 1
+                else:
+                    i = j
+                continue
+            c = text[i]
+            k = i + 1
+            while c == "$" and text[k:k + 2] == "\\\n":
+                k += 2
+            if c == "$" and text[k:k + 1] == "$" and quote != "'" and not comment:
+                out.append("$$")
+                i = k + 1
+                continue
+            if c == "$" and text[k:k + 1] == "'" and quote is None and not comment:
+                j = k + 1
+                while j < len(text) and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= len(text):
+                    out.append("$" + text[k:])
+                    break
+                out.append("$" + text[k:j + 1])
+                i = j + 1
+                continue
+            previous = out[-1][-1] if out and out[-1] else ""
+            if c == "#" and quote is None and not comment \
+                    and (not previous or previous.isspace() or previous in ";|&()"):
+                comment = True
+            elif c == "'" and quote != '"' and not comment:
+                quote = None if quote == "'" else "'" if quote is None else quote
+            elif c == '"' and quote != "'" and not comment:
+                quote = None if quote == '"' else '"' if quote is None else quote
+            elif c == "\n":
+                comment = False
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    def decode_ansi_c(text):
+        out, quote, comment = [], None, False
+        i = 0
+        while i < len(text):
+            c = text[i]
+            previous = out[-1][-1] if out and out[-1] else ""
+            if comment:
+                out.append(c)
+                comment = c != "\n"
+                i += 1
+                continue
+            if c == "#" and quote is None \
+                    and (not previous or previous.isspace() or previous in ";|&()"):
+                comment = True
+                out.append(c)
+                i += 1
+                continue
+            if c == "\\" and quote != "'" and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if quote != "'" and c == "$" and text[i + 1:i + 2] == "$":
+                out.append("$$")
+                i += 2
+                continue
+            if quote is None and c == "$" and text[i + 1:i + 2] == "'":
+                j = i + 2
+                while j < len(text) and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= len(text):
+                    raise _Unmodelled("unterminated $'")
+                out.append(_ansi_c_word(text[i + 2:j]))
+                i = j + 1
+                continue
+            if c == "'" and quote != '"':
+                quote = None if quote == "'" else "'"
+            elif c == '"' and quote != "'":
+                quote = None if quote == '"' else '"'
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    try:
+        cmd = decode_ansi_c(join_continuations(cmd))
+    except _Unmodelled:
+        return "$'", UNENUMERATED_TARGET
+    for seg in _reach_segments(cmd.replace("\n", "\n;")):
+        words = [word for word, _quoted in seg]
+        if not words or not _recursive_search_words(words):
+            continue
+        try:
+            candidates = _outside_candidates(shlex.join(words), cwd or "")
+        except _Unmodelled:
+            continue
+        for spelling, kind, _globbed in candidates:
+            if kind != "abs":
+                continue
+            target = os.path.realpath(os.path.normpath(spelling)).replace("\\", "/").rstrip("/") or "/"
+            if not os.path.isdir(target):
+                continue
+
+            def covers(root, recursive):
+                root = root or "/"
+                return target == root or (recursive and (root == "/" or target.startswith(root + "/")))
+
+            if any(recursive and covers(root, True) for root, recursive in roots):
+                continue
+            if not any(not recursive and target == (root or "/") for root, recursive in roots):
+                continue
+            named = False
+            if ws and (target == ws or target.startswith(ws + "/")):
+                segment = target[len(ws):].lstrip("/").split("/", 1)[0]
+                named = bool(segment) and segment in repo_scopes
+            if named or path_in_scope(target, (), workspace, profile, cwd):
+                continue
+            return spelling, target
+    return None
+
+
 def command_scope_reach(cmd: str, scopes, workspace: str, cwd: Optional[str] = None,
                         forbidden=None, home_markers=None):
     """Returns (ok, offending_token, resolved_path). See `_command_scope_reach_one`; a command
@@ -3430,16 +4211,21 @@ def _command_scope_reach_one(cmd: str, scopes, workspace: str, cwd: Optional[str
     # (`cat <root>/lib/link/x`), because the exemption was lexical. A caller-controlled
     # environment must not become authority.
     patterns, judged_words = _grammar_patterns(cmd, cwd)
-    # THE TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every DATA heredoc
-    # body removed (`_strip_data_heredocs`). Before this they read the raw command, so prose in a
-    # quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a scope request for the
-    # workspace's parent. A body the shell runs, an interpreter's path literals and every `$( )` in
-    # an unquoted-delimiter body are kept by that function, so they stay judged. A heredoc it cannot
-    # read leaves the raw text here: pass 3 refuses that act as unenumerated anyway.
+    # THE EXACT-SEARCH AND TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every
+    # DATA heredoc body removed (`_strip_data_heredocs`). Before the text passes they read the raw
+    # command, so prose in a quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a
+    # scope request for the workspace's parent. A body the shell runs, an interpreter's path literals
+    # and every `$( )` in an unquoted-delimiter body are kept by that function, so they stay judged.
+    # The exact-grant search check uses this scan too: a shell heredoc cannot hide a recursive read,
+    # while the same search written as data prose is not a reach. An unreadable heredoc leaves the raw
+    # text here: pass 3 refuses that act as unenumerated anyway.
     try:
         scan = _strip_data_heredocs(cmd)
     except _Unmodelled:
         scan = cmd
+    exact_search = _exact_grant_recursive_search(scan, scopes, workspace, cwd, home_markers)
+    if exact_search is not None:
+        return False, exact_search[0], exact_search[1]
     for after in scan.split(workspace)[1:]:
         # Resolve the whole token before reading a segment off it (kimi #940 B7). Taking the
         # head lexically let `cat <ws>/repo-a/../repo-b/secret` pass on `repo-a` while
@@ -3471,19 +4257,253 @@ def _command_scope_reach_one(cmd: str, scopes, workspace: str, cwd: Optional[str
                 continue
             return (False,) + refused
 
+    cwd = (cwd or os.getcwd()).replace("\\", "/")
+    bases = [cwd] + [f"{ws}/{s}" for s in repo_scopes]
+    cwd_path = os.path.normpath(cwd).replace("\\", "/")
+    event_cwd = cwd_path
+    event_cwd_explicit = False
+    wrapper, wrapper_option = None, None
+    wrapper_option_error = False
+
+    # #1609: outside the workspace and every path grant, a slashless file operand resolves in
+    # this cwd just as its `./` spelling does. Existing read operands retain the existence vote:
+    # an existing in-scope interpretation wins, and a missing name is not a new scope request.
+    # A write names its destination even before that file exists, so judge it in the event cwd
+    # rather than inventing an in-scope destination under another plausible base.
+    if not (cwd_path == ws or cwd_path.startswith(ws + "/")
+            or _within_path_grant(cwd_path, scopes, workspace)):
+        bare = []
+
+        def add_bare(word, uglob, write):
+            if not word or word == "-" or _path_shaped(word, uglob):
+                return
+            try:
+                value = _word_value(word)
+            except _Unenumerated:
+                return
+            if value and value != "-" and not _path_shaped(value, False):
+                bare.append((value, write, event_cwd, event_cwd_explicit))
+
+        def finish_bare_command():
+            if head == "cp":
+                for i, (word, uglob) in enumerate(operands):
+                    add_bare(word, uglob, not cp_target and i == len(operands) - 1)
+            elif head == "tee":
+                for word, uglob in operands:
+                    add_bare(word, uglob, True)
+            elif head == "cat":
+                for word, uglob in operands:
+                    add_bare(word, uglob, False)
+            elif head == "rm":
+                for word, uglob in operands:
+                    add_bare(word, uglob, True)
+
+        head, operands, cp_target = None, [], False
+        redirect, pending, opts_done = None, None, False
+        try:
+            bare_tokens = _shell_words(scan)
+        except _Unmodelled:
+            bare_tokens = []                     # pass 3 returns the ordinary unenumerated refusal
+        def apply_wrapper_option(kind, value):
+            nonlocal event_cwd, event_cwd_explicit, bare_tokens, wrapper_option_error
+            try:
+                value = _word_value(value)
+                if kind == "split":
+                    bare_tokens[i + 1:i + 1] = _shell_words(value)
+                elif kind == "chdir":
+                    if event_cwd is not None or os.path.isabs(value):
+                        event_cwd = os.path.normpath(os.path.join(
+                            event_cwd or "", value)).replace("\\", "/")
+                    event_cwd_explicit = True
+            except (_Unmodelled, _Unenumerated):
+                wrapper_option_error = True
+                if kind == "chdir":
+                    event_cwd = None
+                    event_cwd_explicit = True
+
+        wrapper_value_options = {
+            "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"},
+            "doas": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"},
+            "env": {"-u"},
+            "exec": {"-a"},
+            "timeout": {"-s", "-k", "--signal", "--kill-after"},
+            "stdbuf": {"-i", "-o", "-e"},
+            "nice": {"-n", "--adjustment"},
+            "ionice": {"-c", "-n", "-p"},
+        }
+        env_long_options = ("--split-string", "--chdir", "--unset")
+        for i, (kind, word, uglob) in enumerate(bare_tokens):
+            if kind == "sep" or (kind == "word" and head is None
+                                 and word.replace(_BRACE_OPEN, "") in _SHELL_KEYWORDS):
+                finish_bare_command()
+                head, operands, cp_target = None, [], False
+                redirect, pending, opts_done = None, None, False
+                wrapper, wrapper_option = None, None
+                event_cwd = cwd_path
+                event_cwd_explicit = False
+                continue
+            if kind == "mark":
+                continue
+            if redirect is not None:
+                if redirect != "skip":
+                    add_bare(word, uglob, redirect == "write")
+                redirect = None
+                continue
+            if kind == "op":
+                if word.startswith(("<<", "<&", ">&")):
+                    redirect = "skip"
+                else:
+                    redirect = "read" if word == "<" else "write"
+                continue
+            if kind != "word":
+                continue
+            if head is None:
+                if wrapper_option is not None:
+                    kind = wrapper_option
+                    wrapper_option = None
+                    apply_wrapper_option(kind, word)
+                    continue
+                name, eq, value = word.partition("=")
+                base = os.path.basename(word)
+                if wrapper == "env":
+                    if name.startswith("--") and len(name) > 2:
+                        hits = [option for option in env_long_options if option.startswith(name)]
+                        if len(hits) == 1:
+                            name = hits[0]
+                    if re.fullmatch(r"-[iv0]+u", word):
+                        wrapper_option = "skip"
+                        continue
+                    attached = re.fullmatch(r"-[iv0]*([SC])(.*)", word, re.S)
+                    if attached:
+                        kind = "split" if attached.group(1) == "S" else "chdir"
+                        if attached.group(2):
+                            apply_wrapper_option(kind, attached.group(2))
+                        else:
+                            wrapper_option = kind
+                        continue
+                    if name == "--unset":
+                        if not eq:
+                            wrapper_option = "skip"
+                        continue
+                    if name == "--split-string":
+                        if eq:
+                            apply_wrapper_option("split", value)
+                        else:
+                            wrapper_option = "split"
+                        continue
+                    if name == "--chdir":
+                        if eq:
+                            apply_wrapper_option("chdir", value)
+                        else:
+                            wrapper_option = "chdir"
+                        continue
+                if wrapper in wrapper_value_options and base in wrapper_value_options[wrapper]:
+                    wrapper_option = "skip"
+                    continue
+                if eq and name.isidentifier():
+                    continue
+                if base in _HEREDOC_WRAPPERS:
+                    wrapper = base
+                    continue
+                if base in _CMD_SPECS or base in ("cat", "rm", "cp", "tee", "true", "false"):
+                    head = base
+                    wrapper = None
+                    continue
+                if wrapper is None:
+                    head = base
+                    continue
+                if word.isdigit() or re.fullmatch(r"\d+[smhd]?", word) \
+                        or (word.startswith("-") and len(word) > 1):
+                    continue
+            if pending is not None:
+                if pending == "target":
+                    add_bare(word, uglob, True)
+                pending = None
+                continue
+            if word == "--" and not opts_done:
+                opts_done = True
+                continue
+            if word.startswith("-") and len(word) > 1 and not opts_done:
+                name, eq, value = word.partition("=")
+                if head == "cp":
+                    if name in ("-t", "--target-directory"):
+                        cp_target = True
+                        if eq:
+                            add_bare(value, uglob, True)
+                        else:
+                            pending = "target"
+                    elif name in ("-S", "--suffix") and not eq:
+                        pending = "data"
+                    elif name.startswith("-t") and not name.startswith("--") and len(name) > 2:
+                        cp_target = True
+                        add_bare(name[2:], uglob, True)
+                continue
+            if head in ("cat", "cp", "rm", "tee"):
+                operands.append((word, uglob))
+        finish_bare_command()
+
+        if wrapper_option_error and not lift_unenum:
+            return False, f"{_UNMODELLED_PREFIX}an env -S/-C value the gate cannot read>", UNENUMERATED_TARGET
+        seen_bare = set()
+        for value, write, operand_cwd, operand_cwd_explicit in bare:
+            if (value, write, operand_cwd, operand_cwd_explicit) in seen_bare:
+                continue
+            if len(seen_bare) >= SCOPE_JUDGE_BUDGET:
+                if lift_overflow:
+                    break
+                return False, _INCOMPLETE, OVERFLOW_TARGET
+            seen_bare.add((value, write, operand_cwd, operand_cwd_explicit))
+            if operand_cwd is None:
+                continue
+            event_candidate = os.path.normpath(os.path.join(operand_cwd, value)).replace("\\", "/")
+            if write:
+                refused = _outside_reach_refused(event_candidate, scopes, workspace, cwd,
+                                                 egress, home_markers)
+                if refused is not None:
+                    return (False,) + refused
+                continue
+            if not os.path.lexists(event_candidate):
+                continue
+            refused = None
+            if operand_cwd_explicit:
+                read_bases = [operand_cwd]
+            else:
+                read_bases = bases + [root for root, _recursive in
+                                      _scope_roots_with_reach(scopes, workspace)]
+            for base in dict.fromkeys(read_bases):
+                cand = os.path.normpath(os.path.join(base, value)).replace("\\", "/")
+                if not os.path.lexists(cand):
+                    continue
+                r = _outside_reach_refused(cand, scopes, workspace, cwd, egress, home_markers)
+                if r is None:
+                    refused = None
+                    break
+                refused = refused or r
+            if refused is not None:
+                return (False,) + refused
+
     # Pass 2 — relative tokens. The event cwd is NOT reliable: the engine may run each command
     # with a per-command workdir the event does not carry (observed live via the Codex gate —
     # event cwd = session launch dir while the command ran inside a granted repo). So a token
     # is judged by its PLAUSIBLE interpretations — the event cwd plus every granted repo root —
     # voting by what EXISTS: an existing in-scope interpretation passes; an existing
     # out-of-scope one with no in-scope alternative denies; a token that exists nowhere is not
-    # a reach.
-    cwd = (cwd or os.getcwd()).replace("\\", "/")
-    bases = [cwd] + [f"{ws}/{s}" for s in repo_scopes]
+    # a reach. The bare file operands above are the outside-cwd exception to the skip below.
     oos_names = {r for r in _all_repos(workspace) if r not in repo_scopes}
     probes = 0
     seen2 = set()
-    for raw in re.split(r"""[\s;|&<>()'"`]+""", scan):
+    # Filter literal prose only when no unquoted glob or opening brace exists anywhere:
+    # shlex loses quoting provenance, and filtering such a command could hide shell expansion.
+    # Any unquoted `{` gets a separate marker; the enumeration regex remains unchanged.
+    # Unparseable shell retains the original scan and is refused by pass 3 as before.
+    prose_scan = scan
+    try:
+        if not any(uglob or _BRACE_OPEN in word for kind, word, uglob in _shell_words(scan)
+                   if kind == "word"):
+            prose_scan = egress_command_text(scan)
+    except _Unmodelled:
+        pass
+    for raw in re.split(r"""[\s;|&<>()'"`]+""", prose_scan):
         for tok in raw.split("="):
             tok = tok.strip()
             if not tok or tok.startswith(("-", "/")) or ":" in tok or tok.strip(".") == "":
@@ -3855,6 +4875,258 @@ def scope_roots_with_modes(policy: AgentPolicy, workspace: str) -> tuple:
     return tuple(out)
 
 
+def _shell_without_comments(text: str) -> str:
+    out = []
+    quote = None
+    escaped = False
+    comment = False
+    word_start = True
+    for char in text:
+        if comment:
+            if char == "\n":
+                comment = False
+                word_start = True
+                out.append(char)
+            else:
+                out.append(" ")
+            continue
+        if escaped:
+            out.append(char)
+            escaped = False
+            word_start = False
+            continue
+        if quote is not None:
+            out.append(char)
+            if char == quote:
+                quote = None
+            continue
+        if char == "\\":
+            out.append(char)
+            escaped = True
+            word_start = False
+            continue
+        if char in ("'", '"'):
+            quote = char
+            out.append(char)
+            word_start = False
+            continue
+        if char == "#" and word_start:
+            comment = True
+            out.append(" ")
+            continue
+        out.append(char)
+        word_start = char.isspace() or char in ";|&()"
+    return "".join(out)
+
+
+def _python_invocations(command: Optional[str], cwd: str) -> list[tuple]:
+    """Parse direct interpreter command positions as `(isolated, script_dir, cwd, PYTHONPATH)`."""
+    if not command:
+        return []
+    try:
+        command = _shell_without_comments(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;\n")
+        lexer.whitespace = " \t\r\f\v"
+        lexer.commenters = ""
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError:
+        return []
+    segments = [[]]
+    separators = []
+    for word in words:
+        if re.fullmatch(r"(?:[&|;]|\n)+", word):
+            separators.append(word)
+            segments.append([])
+        else:
+            segments[-1].append(word)
+
+    invocations = []
+    current_cwd = os.path.realpath(cwd)
+    alternate_cwds = []
+    current_pythonpath = None
+    skip_next = False
+    for segment_index, segment in enumerate(segments):
+        if skip_next:
+            if not segment:
+                continue
+            skip_next = False
+            continue
+        if not segment:
+            continue
+        previous_separator = separators[segment_index - 1] if segment_index else None
+        i = 0
+        pythonpath = current_pythonpath
+        while i < len(segment) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", segment[i]):
+            name, value = segment[i].split("=", 1)
+            if name == "PYTHONPATH":
+                pythonpath = value
+            i += 1
+        if i < len(segment) and segment[i] == "env":
+            i += 1
+            while i < len(segment):
+                arg = segment[i]
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", arg):
+                    name, value = arg.split("=", 1)
+                    if name == "PYTHONPATH":
+                        pythonpath = value
+                    i += 1
+                elif arg in ("-u", "--unset") and i + 1 < len(segment):
+                    if segment[i + 1] == "PYTHONPATH":
+                        pythonpath = None
+                    i += 2
+                elif arg == "--":
+                    i += 1
+                    break
+                elif arg.startswith("-"):
+                    i += 1
+                else:
+                    break
+        if i >= len(segment):
+            if segment[0] != "env":
+                current_pythonpath = pythonpath
+            continue
+        if segment[i] in ("export", "local", "declare", "typeset", "readonly"):
+            for arg in segment[i + 1:]:
+                name, eq, value = arg.partition("=")
+                if eq and name == "PYTHONPATH":
+                    current_pythonpath = value
+            continue
+        if segment[i] == "unset":
+            if any(arg == "PYTHONPATH" for arg in segment[i + 1:]):
+                current_pythonpath = None
+            continue
+        if segment[i] == "cd":
+            next_separator = (separators[segment_index]
+                              if segment_index < len(separators) else None)
+            if len(segment) == i + 2 and next_separator in ("&&", "||", ";", "\n"):
+                possible = list(dict.fromkeys([current_cwd] + alternate_cwds))
+                targets = [os.path.realpath(os.path.join(c, os.path.expanduser(segment[i + 1])))
+                           for c in possible]
+                if previous_separator in ("&&", "||") or next_separator == "||":
+                    keep = possible + targets
+                else:
+                    keep = [target if os.path.isdir(target) else original
+                            for original, target in zip(possible, targets)]
+                    if (not any(os.path.isdir(target) for target in targets)
+                            and next_separator == "&&" and segment_index == 0):
+                        skip_next = True
+                keep = list(dict.fromkeys(keep))
+                current_cwd, alternate_cwds = keep[0], keep[1:]
+            continue
+        program = (os.path.basename(os.path.realpath(os.path.join(current_cwd, segment[i])))
+                   if "/" in segment[i] else segment[i])
+        if not re.fullmatch(r"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)*)?(?:-dbg)?", program):
+            continue
+
+        isolated = False
+        script = None
+        stop_at_cwd = False
+        j = i + 1
+        while j < len(segment):
+            arg = segment[j]
+            if arg in ("-c", "-m"):
+                stop_at_cwd = True
+                break
+            if arg in ("-W", "-X", "--check-hash-based-pycs"):
+                j += 2
+                continue
+            if arg == "--":
+                j += 1
+                if j < len(segment):
+                    script = segment[j]
+                break
+            if arg == "-":
+                break
+            if arg.startswith("-") and not arg.startswith("--"):
+                takes_separate_value = False
+                for offset, option in enumerate(arg[1:]):
+                    if option == "I":
+                        isolated = True
+                    elif option in ("c", "m"):
+                        stop_at_cwd = True
+                        break
+                    elif option in ("W", "X"):
+                        takes_separate_value = offset == len(arg) - 2
+                        break
+                if stop_at_cwd:
+                    break
+                j += 2 if takes_separate_value else 1
+                continue
+            if arg.startswith("--"):
+                j += 1
+                continue
+            script = arg
+            break
+        for invocation_cwd in dict.fromkeys([current_cwd] + alternate_cwds):
+            script_dir = None
+            if script and not stop_at_cwd:
+                script_dir = os.path.dirname(os.path.realpath(os.path.join(invocation_cwd, script)))
+            invocations.append((isolated, script_dir, invocation_cwd, pythonpath))
+    return invocations
+
+
+def _python_invocation(command: Optional[str], cwd: str) -> tuple:
+    """`(has_python, isolated, script_dir)` for the first direct Python invocation."""
+    invocations = _python_invocations(command, cwd)
+    if not invocations:
+        return (False, True, None)
+    isolated, script_dir, _cwd, _pythonpath = invocations[0]
+    return (True, isolated, script_dir)
+
+
+def _declared_package_root(cwd: str, workspace: str, scopes) -> Optional[str]:
+    """The nearest root carrying both an explicit path grant and package/source evidence."""
+    current = os.path.realpath(cwd)
+    evidence_dir = current
+    workspace = os.path.realpath(workspace)
+    markers = ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile", ".git")
+    while True:
+        if any(os.path.exists(os.path.join(current, marker)) for marker in markers):
+            return current if _within_path_grant(evidence_dir, scopes, workspace) else None
+        if current == workspace or os.path.dirname(current) == current:
+            return None
+        current = os.path.dirname(current)
+
+
+def python_ambient_import_verdict(command: Optional[str], cwd: str, workspace: str, scopes) -> Optional[Verdict]:
+    """Warn when non-isolated Python runs without a declared trusted package root.
+
+    Trust requires an explicit `path:` grant that reaches the actual script/import directory
+    AND package evidence, never a marker or an exact grant on an ancestor alone. Existing denies
+    keep precedence: this is called only after scope has admitted the act. Only direct interpreter
+    commands are parsed; `sh -c`, `uv run`, command substitution, `if`/`while` bodies, subshells,
+    `pushd`, and heredoc-fed interpreters are outside this advisory, so no warning is not proof
+    of import safety.
+    """
+    for isolated, script_dir, invocation_cwd, pythonpath in _python_invocations(command, cwd):
+        if isolated:
+            continue
+        evidence_dir = script_dir or invocation_cwd
+        untrusted_pythonpath = None
+        path_entries = pythonpath.split(os.pathsep) if pythonpath is not None else ()
+        for entry in path_entries:
+            candidate = (invocation_cwd if not entry else os.path.realpath(
+                os.path.join(invocation_cwd, os.path.expanduser(entry))))
+            if _declared_package_root(candidate, workspace, scopes) is None:
+                untrusted_pythonpath = candidate
+                break
+        if (untrusted_pythonpath is None
+                and _declared_package_root(evidence_dir, workspace, scopes) is not None):
+            continue
+        evidence_dir = untrusted_pythonpath or evidence_dir
+        rule = "runtime.python_ambient_import"
+        return Verdict(
+            "warn",
+            rule,
+            f"Python is running without -I in a directory with no explicitly granted package root "
+            f"(script/import directory: {evidence_dir}); ambient module shadowing can change the effective program",
+            REMEDIES[rule].text,
+            target=evidence_dir,
+        )
+    return None
+
+
 def evaluate(event: NormalizedEvent, profile: HarnessProfile,
              workspace: Optional[str] = None,
              policy: Optional[AgentPolicy] = None) -> Verdict:
@@ -3927,7 +5199,8 @@ def evaluate(event: NormalizedEvent, profile: HarnessProfile,
         if not pol.stale:
             # Gate 1a swept only what link_reach reached; past its bound the rest is unchecked, so an
             # unscoped allow still refuses it (Nova's #1435 review: innate checks are never relaxed by scope).
-            return link_reach_too_wide(event) or ALLOW
+            return link_reach_too_wide(event) or python_ambient_import_verdict(
+                event.command, event.cwd or ws, ws, scopes) or ALLOW
         # Stale + unscoped: drop the wildcard so it cannot match downstream, and evaluate the
         # remaining standing scope normally. Fails narrow, which is the direction a replica may
         # move in.
@@ -4059,7 +5332,8 @@ def evaluate(event: NormalizedEvent, profile: HarnessProfile,
     _repos, _roots = _scope_parts(scopes, ws)
     _wsr = os.path.realpath(os.path.expanduser(ws)).rstrip("/")
     within = tuple(_roots) + tuple(os.path.join(_wsr, r) for r in _repos if r and r != AgentPolicy.UNSCOPED)
-    return link_reach_too_wide(event, within) or ALLOW
+    return link_reach_too_wide(event, within) or python_ambient_import_verdict(
+        event.command, event.cwd or ws, ws, scopes) or ALLOW
 
 
 # ── The ratified degraded mode (Sprint F — PRD §7.1 criterion 9) ────────────────────────
