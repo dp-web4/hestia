@@ -10079,8 +10079,9 @@ fn resolve_scope_pointer(s: &super::state::ServerState, pointer: &str) -> Value 
 ///
 /// * an ELIGIBLE NOT-SAME peer's ruling CAN DECIDE: a peer factor would meet the bar, the
 ///   asker is proven, and the request is open;
-/// * a peer ruling cannot decide (sovereign bar, unproven asker, or already settled):
-///   corroboration is the useful answer and is evidence only.
+/// * on a live sovereign-bar row, a peer approval is refused without a factor, corroboration
+///   adds evidence, and a peer denial still decides;
+/// * an unproven asker or already-settled row gets no ruling offer; `why` names the state.
 ///
 /// The resolver does not authenticate its reader. Eligibility is checked by the arbitrate door,
 /// so a true answer is a conditional statement about an eligible peer, never a promise that the
@@ -10105,8 +10106,8 @@ fn peer_answer(esc: &crate::server::gate_escalation::Escalation, now: u64) -> Va
         let why = if !open {
             "already settled: a factor now is a record for later readers, not a decision"
         } else if !suffices {
-            "sovereign_plus_peer: only an operator factor meets this bar; a peer ruling is \
-             recorded but authorises nothing"
+            "sovereign_plus_peer: only an operator factor meets this bar. A peer approval is \
+             refused and records nothing, so corroborate instead. A peer deny still decides."
         } else {
             "asker_basis is asserted: no peer may rule it (#128); the operator decides"
         };
@@ -20430,6 +20431,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_arbitration_discovery_separates_eligibility_from_approval_authority() {
+        let (_dir, shared) = make_shared_state();
+        let mut session_of = std::collections::HashMap::new();
+        for id in ["kimi-code", "codex"] {
+            let r = tool_connect(&shared, &json!({ "plugin_id": id, "host_agent": "h" }))
+                .await
+                .unwrap();
+            session_of.insert(id, r["sessionId"].as_str().unwrap().to_string());
+        }
+
+        for (marker, bar, expected_may_approve) in [
+            ("seat_gate_boundary_test.py", "single_approver", true),
+            ("pre_tool_use.py", "sovereign_plus_peer", false),
+        ] {
+            let opened = tool_gate_escalation_open(
+                &shared,
+                &json!({
+                    "plugin_id": "codex",
+                    "session_id": session_of["codex"],
+                    "tool_name": "Edit",
+                    "marker": marker,
+                    "act": format!("Edit -> {marker}"),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(opened["bar"], bar);
+            let esc_id = opened["escalation_id"].as_str().unwrap().to_string();
+
+            let pending = tool_gate_pending_escalations(
+                &shared,
+                &json!({ "session_id": session_of["kimi-code"] }),
+            )
+            .await
+            .unwrap();
+            let item = pending["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["escalation_id"] == esc_id)
+                .cloned()
+                .unwrap();
+            assert_eq!(
+                item["you_may_rule"], true,
+                "NOT-SAME eligibility remains direction-blind: {item}"
+            );
+            assert_eq!(item["you_may_approve"], expected_may_approve, "{item}");
+
+            if !expected_may_approve {
+                let body = {
+                    let s = shared.lock().await;
+                    resolve_escalation_pointer(&s, &esc_id)
+                };
+                let why = body["peer_answer"]["why"].as_str().unwrap();
+                assert!(
+                    why.contains(
+                        "A peer approval is refused and records nothing, so corroborate instead."
+                    ),
+                    "{body}"
+                );
+                assert!(why.contains("A peer deny still decides."), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn peer_arbitration_respects_sovereign_plus_peer_bar() {
         let (_dir, shared) = make_shared_state();
         let mut session_of = std::collections::HashMap::new();
@@ -29647,6 +29714,7 @@ async fn tool_gate_pending_escalations(state: &SharedState, args: &Value) -> Too
                     Eligibility::Eligible { .. }
                 )
             });
+            let may_approve = may_rule.map(|may| may && e.peer_ruling_suffices());
             json!({
                 "escalation_id": e.id,
                 "asked_by": e.plugin_id,
@@ -29685,6 +29753,10 @@ async fn tool_gate_pending_escalations(state: &SharedState, args: &Value) -> Too
                 "opened_at": e.opened_at,
                 "secs_remaining": e.secs_remaining(now),
                 "you_may_rule": may_rule,
+                // Eligibility is direction-blind: a peer may still deny a sovereign-bar row.
+                // Approval separately requires a peer ruling to satisfy the bar. Both fields
+                // remain null for an unattributed reader.
+                "you_may_approve": may_approve,
                 // The evidence already present, dissent included — the #367 landing
                 // surface's pre-decision half. dp's ruling makes dissent evidence
                 // "surfaced to the live UI"; a queue that hides the factor set would show
@@ -29742,12 +29814,15 @@ async fn tool_gate_pending_escalations(state: &SharedState, args: &Value) -> Too
         "you": caller.as_ref().map(|c| json!({"plugin_id": c.plugin_id, "role": c.role_lct})),
         "caveat": if caller.is_none() {
             "UNATTRIBUTED caller — pass your session_id from hestia_connect and each entry will \
-             say whether you may rule it. Without it, `you_may_rule` is null, which is not the \
-             same as false."
+             say whether you may rule or approve it. Without it, `you_may_rule` and \
+             `you_may_approve` are null, which is not the same as false."
         } else {
             "you_may_rule reflects NOT-SAME over the asker BASIS: an `asserted` asker (no \
              session at open) is false for every peer regardless of identity — only the \
-             sovereign can decide it (#128). And a true still means a same-UID peer at A1"
+             sovereign can decide it (#128). `you_may_approve` additionally requires a peer \
+             approval to meet the bar: on sovereign_plus_peer it is false, so corroborate \
+             instead; an eligible peer may still deny. Either true still means a same-UID peer \
+             at A1"
         },
     }))
 }
