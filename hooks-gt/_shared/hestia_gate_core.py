@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: a080cfb2ab9301a5f3c2bb15bd6d3492cf33ed527c89c8f011bac38e3f2e6169  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 87f4d01ec54989c49fb229294ec4698ebaa7c077b318bdc0ff5241928ba79d7c  (published ground truth; manifest: hooks-gt)
 """hestia_gate_core — ONE policy gate. Harnesses get adapter shims, not their own gates.
 
 dp, 2026-08-02:
@@ -1008,6 +1008,271 @@ def _literal(word: str) -> bool:
     return "$" not in word and "`" not in word
 
 
+_EGRESS_PUNCT = "();<>|&"
+
+
+def _shell_liveness(command: str, words: list) -> Optional[list]:
+    """For each of shlex's `words`, whether the shell would EXPAND anything in it: an unescaped `$` or
+    backtick outside single quotes (hestia #1330, second half). shlex drops the quoting, so `_literal`
+    alone refused `--body 'the `credentials` file'` and `"the \\`credentials\\` file"`, where the
+    shell expands nothing (measured on McNugget 2026-10-31: every issue body with markdown code).
+
+    A scan of the raw command that mirrors shlex's own word values (posix, punctuation_chars,
+    whitespace_split, `#` comments) and records liveness by the SHELL's rules: inside single quotes
+    nothing is live; inside double quotes `\\$` and `\\``` are literal and `\\\\` is one backslash (so
+    `"\\\\`x`"` is live); unquoted, a backslash makes the next character literal. It returns None,
+    and the caller keeps `_literal`, whenever its words differ from shlex's in any way, so a form
+    this scan does not model can only be judged as strictly as before."""
+    vals, lives = [], []
+    cur, live, have = [], False, False
+    i, n = 0, len(command)
+
+    def flush():
+        nonlocal cur, live, have
+        if have:
+            vals.append("".join(cur))
+            lives.append(live)
+        cur, live, have = [], False, False
+
+    while i < n:
+        c = command[i]
+        if c in " \t\r\n":
+            flush()
+            i += 1
+            continue
+        if c == "#" and not have:
+            j = command.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c in _EGRESS_PUNCT:
+            flush()
+            j = i
+            while j < n and command[j] in _EGRESS_PUNCT:
+                j += 1
+            vals.append(command[i:j])
+            lives.append(False)
+            i = j
+            continue
+        have = True
+        if c == "\\":
+            if i + 1 >= n:
+                return None
+            cur.append(command[i + 1])
+            i += 2
+            continue
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            cur.append(command[i + 1:j])
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while True:
+                if i >= n:
+                    return None
+                d = command[i]
+                if d == '"':
+                    i += 1
+                    break
+                if d == "\\" and i + 1 < n and command[i + 1] in '\\"':
+                    cur.append(command[i + 1])
+                    i += 2
+                    continue
+                if d == "\\" and i + 1 < n and command[i + 1] in "$`":
+                    cur.append(d + command[i + 1])      # shlex keeps the backslash; the shell expands nothing
+                    i += 2
+                    continue
+                if d in "$`":
+                    live = True
+                cur.append(d)
+                i += 1
+            continue
+        if c in "$`":
+            live = True
+        cur.append(c)
+        i += 1
+    flush()
+    return lives if vals == list(words) else None
+
+
+#: The only heredoc consumers whose body Gate 1a may leave unswept: they copy it to stdout or a file
+#: and run nothing. Matched on the consumer's first word exactly (no env prefix, no `sudo`, no
+#: `xargs`), so anything that could hand the body to a program keeps it swept.
+_EGRESS_DATA_WRITERS = frozenset({"cat", "tee"})
+#: What may follow the heredoc in the same act for its body to stay unswept: one `gh` command whose
+#: parsed argv cannot open an editor or browser, prompt for missing data, or select a PR through the local
+#: branch, optionally piped into a reader that runs nothing. Every command must name its repo explicitly:
+#: without one, gh asks git which repo this is, and a heredoc in the same act may have written `.git/config`.
+#: Unknown flags stay swept, so a later gh version cannot add a local-execution flag into this exemption.
+_GH_LATER_REPO = frozenset({"-R", "--repo"})
+_GH_LATER_BODY = frozenset({"-b", "--body", "-F", "--body-file"})
+_GH_LATER_EDIT = frozenset({
+    "--add-assignee", "--add-label", "--add-project", "-m", "--milestone",
+    "--remove-assignee", "--remove-label", "--remove-project", "-t", "--title",
+})
+_GH_LATER_REVIEW_ACTIONS = frozenset({"-a", "--approve", "-c", "--comment", "-r", "--request-changes"})
+_GH_LATER_OPTIONS = {
+    ("issue", "create"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | frozenset({
+            "-a", "--assignee", "-l", "--label", "-m", "--milestone", "-p", "--project",
+            "--recover", "-T", "--template", "-t", "--title",
+        }), frozenset()),
+    ("issue", "comment"): (
+        _GH_LATER_REPO | _GH_LATER_BODY,
+        frozenset({"--create-if-none", "--delete-last", "--edit-last", "--yes"})),
+    ("issue", "edit"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | _GH_LATER_EDIT, frozenset({"--remove-milestone"})),
+    ("pr", "comment"): (
+        _GH_LATER_REPO | _GH_LATER_BODY,
+        frozenset({"--create-if-none", "--delete-last", "--edit-last", "--yes"})),
+    ("pr", "review"): (_GH_LATER_REPO | _GH_LATER_BODY, _GH_LATER_REVIEW_ACTIONS),
+    ("pr", "edit"): (
+        _GH_LATER_REPO | _GH_LATER_BODY | _GH_LATER_EDIT | frozenset({
+            "--add-reviewer", "--remove-reviewer", "-B", "--base",
+        }), frozenset({"--remove-milestone"})),
+}
+
+
+def _egress_inert_later(line: str) -> bool:
+    """Whether one later line is a noninteractive gh data consumer, with no local execution."""
+    if "\n" in line or re.search(r"[;&`$()<>]", line):
+        return False
+    if re.search(r"\|\||(?:^|\s)#|[{}*?\[]", line):
+        return False
+    try:
+        lex = shlex.shlex(line, posix=True, punctuation_chars="|")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        words = list(lex)
+    except ValueError:
+        return False
+    if not words or words.count("|") > 1:
+        return False
+    if "|" in words:
+        cut = words.index("|")
+        pipe = words[cut + 1:]
+        words = words[:cut]
+        if not pipe or pipe[0] not in ("tail", "head", "wc") \
+                or not all(re.fullmatch(r"-?[\w]+", w) for w in pipe[1:]):
+            return False
+    if len(words) < 3 or words[0] != "gh":
+        return False
+    key = tuple(words[1:3])
+    entry = _GH_LATER_OPTIONS.get(key)
+    if entry is None:
+        return False
+    values, bools = entry
+    args = words[3:]
+    seen, positional = set(), []
+    repo = ""
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            positional.extend(args[i + 1:])
+            break
+        name, eq, value = w.partition("=")
+        if name in values:
+            if not eq:
+                i += 1
+                if i >= len(args) or (args[i].startswith("-") and args[i] != "-"):
+                    return False
+                value = args[i]
+            if not value:
+                return False
+            if name in _GH_LATER_REPO:
+                if not re.fullmatch(r"(?:[^/\s]+/)?[^/\s]+/[^/\s]+", value):
+                    return False
+                repo = value
+            seen.add(name)
+        elif w in bools and not eq:
+            seen.add(w)
+        elif w.startswith("-"):
+            return False
+        else:
+            positional.append(w)
+        i += 1
+    if not repo or any(not word for word in positional):
+        return False
+    if key == ("issue", "create"):
+        return not positional and bool(seen & _GH_LATER_BODY) and bool(seen & {"-t", "--title"})
+    if key[1] == "comment":
+        return bool(positional) and (bool(seen & _GH_LATER_BODY)
+                                    or "--delete-last" in seen and "--yes" in seen)
+    if key[1] == "review":
+        return bool(positional) and bool(seen & _GH_LATER_REVIEW_ACTIONS) and (
+            not seen & {"-c", "--comment", "-r", "--request-changes"}
+            or bool(seen & _GH_LATER_BODY))
+    return bool(positional) and bool(seen - _GH_LATER_REPO)
+
+
+def _egress_pure_writer(before: str, after: str) -> bool:
+    """Whether a heredoc opened between `before` and `after` on one line feeds a pure data writer whose
+    output goes nowhere that runs it: the consumer is exactly `cat`/`tee`, with no earlier command,
+    group, subshell or substitution on its line (`hash -p /bin/sh cat; cat`, `(cat <<'EOF' …) | sh`,
+    `x=$(cat <<'EOF' …)`), and no later pipe, chain, background, substitution or redirection-from."""
+    if re.search(r"[|;&`$()<{}]", after) or re.search(r"[|;&`$()<{}]", before):
+        return False
+    seg = before
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    return bool(words) and words[0] in _EGRESS_DATA_WRITERS
+
+
+def _egress_heredoc_data_removed(cmd: str) -> str:
+    """The command with the body of ONE quoted-delimiter heredoc written by a pure data writer removed
+    (hestia #1330, second half). `cat > notes.md <<'EOF'` with "rotating the credentials" in its body
+    was refused egress.secret, though the body is text the shell never runs or expands, and the same
+    bytes written with the Write tool are not swept (a local file's contents are not egress).
+
+    ENDING THE BODY LATER THAN BASH IS THE UNSAFE DIRECTION (nomad's review of eb2db327, where three
+    shapes got a real read past this): whatever bash runs in the gap would be dropped. So the body is
+    dropped only when all of these hold, and otherwise the command is swept exactly as written:
+    - exactly one heredoc in the command, quoted (`<<'W'`, `<<"W"`, `<<\\W`, `<<-` forms), its
+      delimiter word followed only by a space, a tab or the end of the line (`<<'EOF'x` is `EOFx` to
+      bash), no carriage return anywhere, and no backslash ending the heredoc line (bash continues it:
+      `<<'EOF' \\` + `; cat key` is a command);
+    - its consumer is a pure data writer (`_egress_pure_writer`);
+    - the physical heredoc line leaves no quote open: an open quote continues bash's command
+      line, so the next physical line is command text, not necessarily heredoc data;
+    - it opens on line 1, so no earlier function, alias, hash or exec can change the consumer;
+    - every later line is empty or inert (`_egress_inert_later`): writing `s.sh` and running it in the
+      same act is not the Write-then-Bash split the premise rests on.
+    The heredoc's own line and every later line are always swept."""
+    if "<<" not in cmd or "\r" in cmd:
+        return cmd
+    lines = cmd.split("\n")
+    found = [(k, m) for k, ln in enumerate(lines)
+             for m in _HEREDOC_OP.finditer(ln) if not _quoted_at(ln, m.start())]
+    if len(found) != 1:
+        return cmd
+    k, m = found[0]
+    line = lines[k]
+    if _quoted_at(line, len(line)):
+        return cmd
+    dash, word = m.group(1), m.group(4)
+    if not (m.group(2) or m.group(3)):
+        return cmd                                   # unquoted: the shell expands the body
+    if re.search(r"(?<!\\)(?:\\\\)*\\$", line) or not re.match(r"(?:[ \t]|$)", line[m.end():]):
+        return cmd
+    if not _egress_pure_writer(line[:m.start()], line[m.end():]):
+        return cmd
+    if k != 0:
+        return cmd
+    j = k + 1
+    while j < len(lines) and (lines[j].lstrip("\t") if dash else lines[j]) != word:
+        j += 1
+    if j >= len(lines):
+        return cmd                                   # unterminated
+    if not all(not ln.strip() or _egress_inert_later(ln) for ln in lines[j + 1:]):
+        return cmd
+    return "\n".join(lines[:k + 1] + lines[j:])
+
+
 def _prose_flag_counts(prev: str, bools: frozenset) -> bool:
     """A prose flag is the flag only if the word before it is not an option waiting for its value:
     a non-option word (the program, a subcommand, a positional, or the value of an earlier option),
@@ -1025,16 +1290,27 @@ def egress_command_text(command: str) -> str:
     not literal (it could expand to a secret's contents) and stays swept; so does the whole raw
     command when it cannot be tokenized. Each segment (`_SEGMENT_BREAKS`) is resolved on its own:
     the program, then its subcommand words (git's own leading options allowed), then the flags.
-    `--` ends the exemptions for the rest of its segment: after it every word is an operand."""
+    `--` ends the exemptions for the rest of its segment: after it every word is an operand.
+
+    Second half (2026-10-31): a quoted-delimiter heredoc body written by `cat`/`tee` is data and is
+    not swept (`_egress_heredoc_data_removed`), and a value is literal by the SHELL's quoting, not by
+    whether shlex's output holds a `$` or backtick (`_shell_liveness`); either falls back to the
+    rule above wherever it does not model the command."""
+    command = _egress_heredoc_data_removed(command)
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         words = list(lex)
     except ValueError:
         return command
+    lives = _shell_liveness(command, words)
+
+    def unexpanding(idx: int, value: str) -> bool:
+        return (not lives[idx]) if lives is not None else _literal(value)
+
     kept = []
     prog, sub, entry, prev, skip_next, git_value, done = None, [], None, "", False, False, False
-    for w in words:
+    for idx, w in enumerate(words):
         if w in _SEGMENT_BREAKS:
             prog, sub, entry, prev, skip_next, git_value, done = None, [], None, "", False, False, False
             kept.append(w)
@@ -1042,7 +1318,7 @@ def egress_command_text(command: str) -> str:
         if skip_next:
             skip_next = False
             prev = w
-            if _literal(w):
+            if unexpanding(idx, w):
                 continue                    # the literal prose value: not a path, not swept
             kept.append(w)
             continue
@@ -1084,7 +1360,7 @@ def egress_command_text(command: str) -> str:
         name, eq, val = w.partition("=")
         if w in flags and _prose_flag_counts(prev, bools):
             skip_next = True
-        elif (eq and name in flags and name.startswith("--") and _literal(val)
+        elif (eq and name in flags and name.startswith("--") and unexpanding(idx, val)
               and _prose_flag_counts(prev, bools)):
             kept[-1] = name + "="
         prev = w
@@ -3621,6 +3897,241 @@ def _only_pattern_text(text: str, patterns, judged) -> bool:
     return bool(text) and any(text in p_ for p_ in patterns) and not any(text in j for j in judged)
 
 
+def _recursive_search_words(words: list) -> bool:
+    """Whether this argv is a search that reads descendants of its directory operands."""
+    prog = os.path.basename(words[0])
+    args = words[1:]
+    if prog == "rg":
+        depth = None
+        for i, word in enumerate(args):
+            if word == "--max-depth" and i + 1 < len(args):
+                depth = args[i + 1]
+            elif word.startswith("--max-depth="):
+                depth = word.split("=", 1)[1]
+        return depth != "0"
+    if prog in ("grep", "egrep", "fgrep", "zgrep"):
+        return _has_flag(prog, frozenset({"-r", "-R", "--recursive", "--dereference-recursive"}), args)
+    if prog != "git":
+        return False
+    i = 0
+    while i < len(args):
+        word = args[i]
+        if word in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            i += 2
+        elif word.startswith("-"):
+            i += 1
+        else:
+            break
+    return i < len(args) and args[i] == "grep"
+
+
+def _ansi_c_word(body):
+    """Emit one shell word carrying the value bash gives a complete $'...' body."""
+    simple = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+              "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        e = body[i + 1]
+        if e in simple:
+            out.append(simple[e])
+            i += 2
+        elif e in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(chr(int(body[i + 1:j], 8) & 0xFF))
+            i = j
+        elif e in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[e]
+            j = i + 2
+            while j < n and j < i + 2 + width and body[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j == i + 2:
+                out.append(body[i:i + 2])
+            else:
+                value = int(body[i + 2:j], 16)
+                try:
+                    if 0xD800 <= value <= 0xDFFF:
+                        raise ValueError("surrogate")
+                    out.append(chr(value))
+                except (ValueError, OverflowError) as exc:
+                    raise _Unmodelled("invalid ANSI-C escape") from exc
+            i = j
+        elif e == "c" and i + 2 < n:
+            control = body[i + 2]
+            if not control.isascii():
+                raise _Unmodelled("non-ASCII ANSI-C control escape")
+            out.append(chr(ord(control.upper()) ^ 0x40) if control != "?" else "\x7f")
+            i += 3
+        else:
+            out.append(body[i:i + 2])
+            i += 2
+    value = "".join(out).split("\x00", 1)[0]
+    if _MARKER_BYTES.search(value):
+        raise _Unmodelled("ANSI-C value contains a lexer marker")
+    return shlex.quote(value)
+
+
+def _exact_grant_recursive_search(cmd: str, scopes, workspace: str, cwd: Optional[str] = None,
+                                  home_markers=None) -> Optional[tuple]:
+    """The first recursive-search operand admitted only by an EXACT directory grant (#1366).
+
+    `path:<dir>` judges the directory object, not the files a recursive reader reaches beneath
+    it. Search operands come from the same grammar as the other scope passes, so pattern text is
+    not mistaken for a path. Named repo grants, explicit recursive grants, exact FILE grants,
+    temp roots and member homes keep their existing meaning. Only absolute operands are handled
+    here; relative candidates retain the existing relative-pass judgement. Command newlines are
+    explicit segment breaks, so shell-heredoc bodies retained by the caller's scan are judged too.
+    Continuations join before complete ANSI-C strings become their decoded shell words, so an
+    opener split across a backslash-newline is still decoded. Unterminated or unrepresentable
+    strings refuse as unenumerated.
+    """
+    roots = _scope_roots_with_reach(scopes, workspace)
+    if not roots:
+        return None
+    repo_scopes, _ = _scope_parts(scopes, workspace)
+    ws = os.path.realpath(os.path.expanduser(workspace)).replace("\\", "/").rstrip("/")
+    profile = HarnessProfile(member_id="command-scope", identity_path="",
+                             home_markers=tuple(home_markers or ()))
+    def join_continuations(text):
+        out, quote, comment = [], None, False
+        i = 0
+        while i < len(text):
+            if text[i] == "\\" and quote != "'" and not comment:
+                j = i
+                while j < len(text) and text[j] == "\\":
+                    j += 1
+                if j == len(text):
+                    out.append(text[i:j])
+                    i = j
+                    continue
+                pairs = (j - i) // 2 * 2
+                out.append(text[i:i + pairs])
+                if text[j] == "\n":
+                    i = j + 1 if (j - i) % 2 else j
+                    continue
+                if (j - i) % 2:
+                    out.append(text[j - 1:j + 1])
+                    i = j + 1
+                else:
+                    i = j
+                continue
+            c = text[i]
+            k = i + 1
+            while c == "$" and text[k:k + 2] == "\\\n":
+                k += 2
+            if c == "$" and text[k:k + 1] == "$" and quote != "'" and not comment:
+                out.append("$$")
+                i = k + 1
+                continue
+            if c == "$" and text[k:k + 1] == "'" and quote is None and not comment:
+                j = k + 1
+                while j < len(text) and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= len(text):
+                    out.append("$" + text[k:])
+                    break
+                out.append("$" + text[k:j + 1])
+                i = j + 1
+                continue
+            previous = out[-1][-1] if out and out[-1] else ""
+            if c == "#" and quote is None and not comment \
+                    and (not previous or previous.isspace() or previous in ";|&()"):
+                comment = True
+            elif c == "'" and quote != '"' and not comment:
+                quote = None if quote == "'" else "'" if quote is None else quote
+            elif c == '"' and quote != "'" and not comment:
+                quote = None if quote == '"' else '"' if quote is None else quote
+            elif c == "\n":
+                comment = False
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    def decode_ansi_c(text):
+        out, quote, comment = [], None, False
+        i = 0
+        while i < len(text):
+            c = text[i]
+            previous = out[-1][-1] if out and out[-1] else ""
+            if comment:
+                out.append(c)
+                comment = c != "\n"
+                i += 1
+                continue
+            if c == "#" and quote is None \
+                    and (not previous or previous.isspace() or previous in ";|&()"):
+                comment = True
+                out.append(c)
+                i += 1
+                continue
+            if c == "\\" and quote != "'" and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if quote != "'" and c == "$" and text[i + 1:i + 2] == "$":
+                out.append("$$")
+                i += 2
+                continue
+            if quote is None and c == "$" and text[i + 1:i + 2] == "'":
+                j = i + 2
+                while j < len(text) and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= len(text):
+                    raise _Unmodelled("unterminated $'")
+                out.append(_ansi_c_word(text[i + 2:j]))
+                i = j + 1
+                continue
+            if c == "'" and quote != '"':
+                quote = None if quote == "'" else "'"
+            elif c == '"' and quote != "'":
+                quote = None if quote == '"' else '"'
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    try:
+        cmd = decode_ansi_c(join_continuations(cmd))
+    except _Unmodelled:
+        return "$'", UNENUMERATED_TARGET
+    for seg in _reach_segments(cmd.replace("\n", "\n;")):
+        words = [word for word, _quoted in seg]
+        if not words or not _recursive_search_words(words):
+            continue
+        try:
+            candidates = _outside_candidates(shlex.join(words), cwd or "")
+        except _Unmodelled:
+            continue
+        for spelling, kind, _globbed in candidates:
+            if kind != "abs":
+                continue
+            target = os.path.realpath(os.path.normpath(spelling)).replace("\\", "/").rstrip("/") or "/"
+            if not os.path.isdir(target):
+                continue
+
+            def covers(root, recursive):
+                root = root or "/"
+                return target == root or (recursive and (root == "/" or target.startswith(root + "/")))
+
+            if any(recursive and covers(root, True) for root, recursive in roots):
+                continue
+            if not any(not recursive and target == (root or "/") for root, recursive in roots):
+                continue
+            named = False
+            if ws and (target == ws or target.startswith(ws + "/")):
+                segment = target[len(ws):].lstrip("/").split("/", 1)[0]
+                named = bool(segment) and segment in repo_scopes
+            if named or path_in_scope(target, (), workspace, profile, cwd):
+                continue
+            return spelling, target
+    return None
+
+
 def command_scope_reach(cmd: str, scopes, workspace: str, cwd: Optional[str] = None,
                         forbidden=None, home_markers=None):
     """Returns (ok, offending_token, resolved_path). See `_command_scope_reach_one`; a command
@@ -3700,16 +4211,21 @@ def _command_scope_reach_one(cmd: str, scopes, workspace: str, cwd: Optional[str
     # (`cat <root>/lib/link/x`), because the exemption was lexical. A caller-controlled
     # environment must not become authority.
     patterns, judged_words = _grammar_patterns(cmd, cwd)
-    # THE TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every DATA heredoc
-    # body removed (`_strip_data_heredocs`). Before this they read the raw command, so prose in a
-    # quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a scope request for the
-    # workspace's parent. A body the shell runs, an interpreter's path literals and every `$( )` in
-    # an unquoted-delimiter body are kept by that function, so they stay judged. A heredoc it cannot
-    # read leaves the raw text here: pass 3 refuses that act as unenumerated anyway.
+    # THE EXACT-SEARCH AND TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every
+    # DATA heredoc body removed (`_strip_data_heredocs`). Before the text passes they read the raw
+    # command, so prose in a quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a
+    # scope request for the workspace's parent. A body the shell runs, an interpreter's path literals
+    # and every `$( )` in an unquoted-delimiter body are kept by that function, so they stay judged.
+    # The exact-grant search check uses this scan too: a shell heredoc cannot hide a recursive read,
+    # while the same search written as data prose is not a reach. An unreadable heredoc leaves the raw
+    # text here: pass 3 refuses that act as unenumerated anyway.
     try:
         scan = _strip_data_heredocs(cmd)
     except _Unmodelled:
         scan = cmd
+    exact_search = _exact_grant_recursive_search(scan, scopes, workspace, cwd, home_markers)
+    if exact_search is not None:
+        return False, exact_search[0], exact_search[1]
     for after in scan.split(workspace)[1:]:
         # Resolve the whole token before reading a segment off it (kimi #940 B7). Taking the
         # head lexically let `cat <ws>/repo-a/../repo-b/secret` pass on `repo-a` while

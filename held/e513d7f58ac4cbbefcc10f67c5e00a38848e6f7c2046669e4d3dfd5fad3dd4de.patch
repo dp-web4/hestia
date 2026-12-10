@@ -1,0 +1,904 @@
+diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hestia_governance_closure.py
+--- a/plugins/_shared/hestia_governance_closure.py
++++ b/plugins/_shared/hestia_governance_closure.py
+@@ -823,6 +823,17 @@
+         toks = _tokenize(command)
+     except Exception:
+         return command.split()
++    try:
++        lifted = _lift_substitutions(command)
++    except Exception:  # noqa: BLE001 - additive: without the lift this is the old scan
++        lifted = command
++    if lifted != command:
++        try:
++            toks = toks + ["\n"] + _tokenize(lifted)
++        except Exception:  # noqa: BLE001
++            # The lifted text does not tokenize (a comment's stray quote inside the body, for
++            # one). Its words are still vocabulary: split on whitespace rather than lose them.
++            toks = toks + ["\n"] + lifted.split()
+     out = [t for t in toks if not _is_punct(t)]
+     for i, t in enumerate(toks):
+         base = os.path.basename(t) if isinstance(t, str) else ""
+@@ -1681,11 +1692,238 @@
+     return "\n".join(out)
+ 
+ 
++def _lift_substitutions(cmd: str) -> str:
++    """Rewrite QUOTED command substitutions into the unquoted `$( … )` spelling (#1227).
++
++    `echo "$(touch F)"` and `` echo `touch F` `` run `touch F` exactly as `echo $(touch F)`
++    does, but only the last is visible to the walker: `(` and `)` are separators, so the
++    inner command becomes a segment of its own. Inside double quotes, and in either backtick
++    form, the whole substitution stays glued in one word and its write is never resolved.
++    This returns the command with each such substitution lifted out: the double quote is
++    closed before it and reopened after it, and a backtick pair becomes `$( … )`.
++
++    THIS IS A SECOND QUOTE WALK, AND `_tokenize` SAYS THERE MUST BE ONLY ONE. The rule it
++    protects is that two models must never DECIDE one command between them. They do not: the
++    command as written is still tokenized and walked by shlex alone, exactly as before, and
++    the lifted text is walked IN ADDITION, its targets unioned in (`_bash_write_targets`).
++    Where this walk misreads a quote it can only add a target or an out-of-grammar signal,
++    or miss a substitution that was already missed; it cannot remove anything the first walk
++    found. A command with nothing to lift is returned unchanged and walked once.
++
++    What is lifted: `$( … )` inside double quotes, backticks anywhere outside single quotes,
++    and both inside the body of a heredoc whose delimiter is unquoted (bash expands those).
++    What is not: `$(( … ))` arithmetic is left quoted, though a substitution inside it is
++    still lifted; single-quoted text and `$'…'` are literal and skipped; a heredoc DELIMITER
++    word is never expanded by Bash and is copied as written.
++    """
++    out = []
++    n = len(cmd)
++
++    def backtick(i):
++        """`i` is just past an opening backtick. Returns (body, index past the closer)."""
++        buf = []
++        while i < n and cmd[i] != "`":
++            if cmd[i] == "\\" and i + 1 < n and cmd[i + 1] in "`\\$":
++                buf.append(cmd[i + 1])
++                i += 2
++                continue
++            buf.append(cmd[i])
++            i += 1
++        return "".join(buf), i + 1
++
++    def paren(i):
++        """`i` is just past `$(`. Returns (body, index past the matching `)`), or None."""
++        depth, j, at_word = 1, i, True
++        while j < n:
++            ch = cmd[j]
++            if ch == "#" and at_word:
++                k = cmd.find("\n", j)
++                if k < 0:
++                    return None
++                j = k
++                continue
++            at_word = ch in " \t\n;|&(){}"
++            if ch == "\\":
++                j += 2
++                continue
++            if ch == "'":
++                k = cmd.find("'", j + 1)
++                if k < 0:
++                    return None
++                j = k + 1
++                continue
++            if ch == '"':
++                j += 1
++                while j < n and cmd[j] != '"':
++                    if cmd[j] == "\\":
++                        j += 1
++                    elif cmd.startswith("$(", j):
++                        inner = paren(j + 2)
++                        if inner is None:
++                            return None
++                        j = inner[1] - 1
++                    j += 1
++                j += 1
++                continue
++            if ch == "`":
++                j = backtick(j + 1)[1]
++                continue
++            if ch == "(":
++                depth += 1
++            elif ch == ")":
++                depth -= 1
++                if depth == 0:
++                    return cmd[i:j], j + 1
++            j += 1
++        return None
++
++    def quoted(i, closer):
++        """Copy double-quoted text (or, with closer None, an expanding heredoc body) from `i`,
++        lifting what it holds. Returns the index of the closing quote, or `n`."""
++        while i < n and cmd[i] != closer:
++            ch = cmd[i]
++            if ch == "\\" and i + 1 < n:
++                out.append(cmd[i:i + 2])
++                i += 2
++                continue
++            if ch == "`":
++                body, i = backtick(i + 1)
++                out.append('"$(' + _lift_substitutions(body) + ')"')
++                continue
++            if cmd.startswith("$(", i) and not cmd.startswith("$((", i):
++                found = paren(i + 2)
++                if found is not None:
++                    out.append('"$(' + _lift_substitutions(found[0]) + ')"')
++                    i = found[1]
++                    continue
++            out.append(ch)
++            i += 1
++        return i
++
++    i = 0
++    word_start = True       # a `#` here opens a comment
++    while i < n:
++        ch = cmd[i]
++        if ch == "\\" and i + 1 < n:
++            out.append(cmd[i:i + 2])
++            i += 2
++            word_start = False
++            continue
++        if ch == "#" and word_start:
++            k = cmd.find("\n", i)
++            k = n if k < 0 else k
++            out.append(cmd[i:k])
++            i = k
++            continue
++        if ch == "'" or (ch == "$" and cmd.startswith("$'", i)):
++            j = i + (2 if ch == "$" else 1)
++            while j < n and cmd[j] != "'":
++                j += 2 if (ch == "$" and cmd[j] == "\\") else 1
++            out.append(cmd[i:j + 1])
++            i = j + 1
++            word_start = False
++            continue
++        if ch == '"':
++            out.append('"')
++            i = quoted(i + 1, '"')
++            if i < n:
++                out.append('"')
++            i += 1
++            word_start = False
++            continue
++        if ch == "`":
++            body, i = backtick(i + 1)
++            out.append("$(" + _lift_substitutions(body) + ")")
++            word_start = False
++            continue
++        if ch == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i):
++            m = _HEREDOC_OP.match(cmd, i)
++            eol = cmd.find("\n", i)
++            if m and eol >= 0:
++                # The rest of the operator line is code and is scanned as such; the body is
++                # copied as written, and when the delimiter is unquoted the substitutions in it
++                # are also appended after the terminator, as commands of their own.
++                expands, delim = not m.group(1), m.group(2)
++                lines = cmd[eol + 1:].split("\n")
++                end = next((k for k, ln in enumerate(lines) if ln.strip() == delim), None)
++                if end is not None:
++                    body = "\n".join(lines[:end])
++                    head = _lift_substitutions(cmd[m.end():eol])
++                    tail_at = eol + 1 + len(body) + 1 + len(lines[end])
++                    out.append(cmd[i:m.end()] + head + "\n" + body + "\n" + lines[end])
++                    if expands:
++                        mark = len(out)
++                        save_cmd, save_n = cmd, n
++                        cmd, n = body + "\n", len(body) + 1
++                        quoted(0, None)
++                        cmd, n = save_cmd, save_n
++                        lifted = [p for p in out[mark:] if p.startswith('"$(')]
++                        del out[mark:]
++                        for p in lifted:
++                            out.append("\n" + p[1:-1])
++                    i = tail_at
++                    word_start = True
++                    continue
++            # Any other delimiter word (`<<"$(x)"`, `<<\\EOF`): Bash expands nothing in a heredoc
++            # delimiter, so the word is copied as written, never lifted.
++            j = i + 2 + (1 if cmd.startswith("<<-", i) else 0)
++            while j < n and cmd[j] in " \t":
++                j += 1
++            while j < n and cmd[j] not in " \t\n;|&()<>":
++                if cmd[j] == "\\":
++                    j += 2
++                elif cmd[j] in "'\"":
++                    k = cmd.find(cmd[j], j + 1)
++                    j = n if k < 0 else k + 1
++                else:
++                    j += 1
++            out.append(cmd[i:j])
++            i = j
++            word_start = False
++            continue
++        out.append(ch)
++        word_start = ch in " \t\n;|&(){}"
++        i += 1
++    return "".join(out)
++
++
+ def _bash_write_targets(command: str) -> list:
+     """All write-position arguments across a compound command: redirect targets plus each
+     simple command's write positions, each resolved against the cd-tracked effective cwd.
+     Raises on tokenizer failure (caller -> unparseable posture) and raises _OutOfGrammar on
+-    any out-of-grammar construct (caller -> out-of-grammar posture)."""
++    any out-of-grammar construct (caller -> out-of-grammar posture).
++
++    The command is walked as written, and when it holds a quoted substitution it is walked a
++    second time with those lifted into view (#1227). The two walks are UNIONED: the second
++    can add targets or an out-of-grammar signal and can take nothing away."""
++    try:
++        lifted = _lift_substitutions(command)
++    except Exception:  # noqa: BLE001 - the lift is additive; failing to lift is the old behaviour
++        lifted = command
++    if lifted == command:
++        return _walk_write_targets(command)
++    targets, oog = [], False
++    for text, is_lift in ((command, False), (lifted, True)):
++        try:
++            got = _walk_write_targets(text)
++        except _OpaqueWriter:
++            raise
++        except _OutOfGrammar:
++            oog = True
++            continue
++        except Exception:
++            if not is_lift:
++                raise
++            oog = True      # only the rewrite failed to parse: undecidable, not unparseable
++            continue
++        targets.extend(t for t in got if t not in targets)
++    if oog:
++        raise _OutOfGrammar()
++    return targets
++
++
++def _walk_write_targets(command: str) -> list:
++    """One walk of one command text. See `_bash_write_targets`."""
+     toks = _tokenize(_strip_heredoc_bodies(command))
+     targets, cur = [], []
+     # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
+@@ -1737,6 +1975,11 @@
+                 i += 1
+                 continue
+             if t in ("<", "<<", "<<<", "<<-"):
++                if t == "<" and i + 1 < len(toks) and toks[i + 1] == "(":
++                    # `<( … )` process substitution (#1227): the `(` is not an operand to
++                    # skip. Left in place it is a separator, and the inner command is walked.
++                    i += 1
++                    continue
+                 if t == "<" and i + 1 < len(toks) and not _is_punct(toks[i + 1]):
+                     stdin_src = toks[i + 1]  # patch/git-apply may consume this as input
+                 i += 2  # read redirect / heredoc delimiter — source side, skip operand
+diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/hestia_governance_closure.py
+--- a/hooks-gt/_shared/hestia_governance_closure.py
++++ b/hooks-gt/_shared/hestia_governance_closure.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-# hestia-gt-sha256: ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 3740c216db6c5dacf89f256c024fe2f2f481c0d79d635a8c8ca1837b97fc3f17  (published ground truth; manifest: hooks-gt)
+ """hestia_governance_closure — ONE governance-access classifier for every harness shim.
+ 
+ PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
+@@ -824,6 +824,17 @@
+         toks = _tokenize(command)
+     except Exception:
+         return command.split()
++    try:
++        lifted = _lift_substitutions(command)
++    except Exception:  # noqa: BLE001 - additive: without the lift this is the old scan
++        lifted = command
++    if lifted != command:
++        try:
++            toks = toks + ["\n"] + _tokenize(lifted)
++        except Exception:  # noqa: BLE001
++            # The lifted text does not tokenize (a comment's stray quote inside the body, for
++            # one). Its words are still vocabulary: split on whitespace rather than lose them.
++            toks = toks + ["\n"] + lifted.split()
+     out = [t for t in toks if not _is_punct(t)]
+     for i, t in enumerate(toks):
+         base = os.path.basename(t) if isinstance(t, str) else ""
+@@ -1682,11 +1693,238 @@
+     return "\n".join(out)
+ 
+ 
++def _lift_substitutions(cmd: str) -> str:
++    """Rewrite QUOTED command substitutions into the unquoted `$( … )` spelling (#1227).
++
++    `echo "$(touch F)"` and `` echo `touch F` `` run `touch F` exactly as `echo $(touch F)`
++    does, but only the last is visible to the walker: `(` and `)` are separators, so the
++    inner command becomes a segment of its own. Inside double quotes, and in either backtick
++    form, the whole substitution stays glued in one word and its write is never resolved.
++    This returns the command with each such substitution lifted out: the double quote is
++    closed before it and reopened after it, and a backtick pair becomes `$( … )`.
++
++    THIS IS A SECOND QUOTE WALK, AND `_tokenize` SAYS THERE MUST BE ONLY ONE. The rule it
++    protects is that two models must never DECIDE one command between them. They do not: the
++    command as written is still tokenized and walked by shlex alone, exactly as before, and
++    the lifted text is walked IN ADDITION, its targets unioned in (`_bash_write_targets`).
++    Where this walk misreads a quote it can only add a target or an out-of-grammar signal,
++    or miss a substitution that was already missed; it cannot remove anything the first walk
++    found. A command with nothing to lift is returned unchanged and walked once.
++
++    What is lifted: `$( … )` inside double quotes, backticks anywhere outside single quotes,
++    and both inside the body of a heredoc whose delimiter is unquoted (bash expands those).
++    What is not: `$(( … ))` arithmetic is left quoted, though a substitution inside it is
++    still lifted; single-quoted text and `$'…'` are literal and skipped; a heredoc DELIMITER
++    word is never expanded by Bash and is copied as written.
++    """
++    out = []
++    n = len(cmd)
++
++    def backtick(i):
++        """`i` is just past an opening backtick. Returns (body, index past the closer)."""
++        buf = []
++        while i < n and cmd[i] != "`":
++            if cmd[i] == "\\" and i + 1 < n and cmd[i + 1] in "`\\$":
++                buf.append(cmd[i + 1])
++                i += 2
++                continue
++            buf.append(cmd[i])
++            i += 1
++        return "".join(buf), i + 1
++
++    def paren(i):
++        """`i` is just past `$(`. Returns (body, index past the matching `)`), or None."""
++        depth, j, at_word = 1, i, True
++        while j < n:
++            ch = cmd[j]
++            if ch == "#" and at_word:
++                k = cmd.find("\n", j)
++                if k < 0:
++                    return None
++                j = k
++                continue
++            at_word = ch in " \t\n;|&(){}"
++            if ch == "\\":
++                j += 2
++                continue
++            if ch == "'":
++                k = cmd.find("'", j + 1)
++                if k < 0:
++                    return None
++                j = k + 1
++                continue
++            if ch == '"':
++                j += 1
++                while j < n and cmd[j] != '"':
++                    if cmd[j] == "\\":
++                        j += 1
++                    elif cmd.startswith("$(", j):
++                        inner = paren(j + 2)
++                        if inner is None:
++                            return None
++                        j = inner[1] - 1
++                    j += 1
++                j += 1
++                continue
++            if ch == "`":
++                j = backtick(j + 1)[1]
++                continue
++            if ch == "(":
++                depth += 1
++            elif ch == ")":
++                depth -= 1
++                if depth == 0:
++                    return cmd[i:j], j + 1
++            j += 1
++        return None
++
++    def quoted(i, closer):
++        """Copy double-quoted text (or, with closer None, an expanding heredoc body) from `i`,
++        lifting what it holds. Returns the index of the closing quote, or `n`."""
++        while i < n and cmd[i] != closer:
++            ch = cmd[i]
++            if ch == "\\" and i + 1 < n:
++                out.append(cmd[i:i + 2])
++                i += 2
++                continue
++            if ch == "`":
++                body, i = backtick(i + 1)
++                out.append('"$(' + _lift_substitutions(body) + ')"')
++                continue
++            if cmd.startswith("$(", i) and not cmd.startswith("$((", i):
++                found = paren(i + 2)
++                if found is not None:
++                    out.append('"$(' + _lift_substitutions(found[0]) + ')"')
++                    i = found[1]
++                    continue
++            out.append(ch)
++            i += 1
++        return i
++
++    i = 0
++    word_start = True       # a `#` here opens a comment
++    while i < n:
++        ch = cmd[i]
++        if ch == "\\" and i + 1 < n:
++            out.append(cmd[i:i + 2])
++            i += 2
++            word_start = False
++            continue
++        if ch == "#" and word_start:
++            k = cmd.find("\n", i)
++            k = n if k < 0 else k
++            out.append(cmd[i:k])
++            i = k
++            continue
++        if ch == "'" or (ch == "$" and cmd.startswith("$'", i)):
++            j = i + (2 if ch == "$" else 1)
++            while j < n and cmd[j] != "'":
++                j += 2 if (ch == "$" and cmd[j] == "\\") else 1
++            out.append(cmd[i:j + 1])
++            i = j + 1
++            word_start = False
++            continue
++        if ch == '"':
++            out.append('"')
++            i = quoted(i + 1, '"')
++            if i < n:
++                out.append('"')
++            i += 1
++            word_start = False
++            continue
++        if ch == "`":
++            body, i = backtick(i + 1)
++            out.append("$(" + _lift_substitutions(body) + ")")
++            word_start = False
++            continue
++        if ch == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i):
++            m = _HEREDOC_OP.match(cmd, i)
++            eol = cmd.find("\n", i)
++            if m and eol >= 0:
++                # The rest of the operator line is code and is scanned as such; the body is
++                # copied as written, and when the delimiter is unquoted the substitutions in it
++                # are also appended after the terminator, as commands of their own.
++                expands, delim = not m.group(1), m.group(2)
++                lines = cmd[eol + 1:].split("\n")
++                end = next((k for k, ln in enumerate(lines) if ln.strip() == delim), None)
++                if end is not None:
++                    body = "\n".join(lines[:end])
++                    head = _lift_substitutions(cmd[m.end():eol])
++                    tail_at = eol + 1 + len(body) + 1 + len(lines[end])
++                    out.append(cmd[i:m.end()] + head + "\n" + body + "\n" + lines[end])
++                    if expands:
++                        mark = len(out)
++                        save_cmd, save_n = cmd, n
++                        cmd, n = body + "\n", len(body) + 1
++                        quoted(0, None)
++                        cmd, n = save_cmd, save_n
++                        lifted = [p for p in out[mark:] if p.startswith('"$(')]
++                        del out[mark:]
++                        for p in lifted:
++                            out.append("\n" + p[1:-1])
++                    i = tail_at
++                    word_start = True
++                    continue
++            # Any other delimiter word (`<<"$(x)"`, `<<\\EOF`): Bash expands nothing in a heredoc
++            # delimiter, so the word is copied as written, never lifted.
++            j = i + 2 + (1 if cmd.startswith("<<-", i) else 0)
++            while j < n and cmd[j] in " \t":
++                j += 1
++            while j < n and cmd[j] not in " \t\n;|&()<>":
++                if cmd[j] == "\\":
++                    j += 2
++                elif cmd[j] in "'\"":
++                    k = cmd.find(cmd[j], j + 1)
++                    j = n if k < 0 else k + 1
++                else:
++                    j += 1
++            out.append(cmd[i:j])
++            i = j
++            word_start = False
++            continue
++        out.append(ch)
++        word_start = ch in " \t\n;|&(){}"
++        i += 1
++    return "".join(out)
++
++
+ def _bash_write_targets(command: str) -> list:
+     """All write-position arguments across a compound command: redirect targets plus each
+     simple command's write positions, each resolved against the cd-tracked effective cwd.
+     Raises on tokenizer failure (caller -> unparseable posture) and raises _OutOfGrammar on
+-    any out-of-grammar construct (caller -> out-of-grammar posture)."""
++    any out-of-grammar construct (caller -> out-of-grammar posture).
++
++    The command is walked as written, and when it holds a quoted substitution it is walked a
++    second time with those lifted into view (#1227). The two walks are UNIONED: the second
++    can add targets or an out-of-grammar signal and can take nothing away."""
++    try:
++        lifted = _lift_substitutions(command)
++    except Exception:  # noqa: BLE001 - the lift is additive; failing to lift is the old behaviour
++        lifted = command
++    if lifted == command:
++        return _walk_write_targets(command)
++    targets, oog = [], False
++    for text, is_lift in ((command, False), (lifted, True)):
++        try:
++            got = _walk_write_targets(text)
++        except _OpaqueWriter:
++            raise
++        except _OutOfGrammar:
++            oog = True
++            continue
++        except Exception:
++            if not is_lift:
++                raise
++            oog = True      # only the rewrite failed to parse: undecidable, not unparseable
++            continue
++        targets.extend(t for t in got if t not in targets)
++    if oog:
++        raise _OutOfGrammar()
++    return targets
++
++
++def _walk_write_targets(command: str) -> list:
++    """One walk of one command text. See `_bash_write_targets`."""
+     toks = _tokenize(_strip_heredoc_bodies(command))
+     targets, cur = [], []
+     # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
+@@ -1738,6 +1976,11 @@
+                 i += 1
+                 continue
+             if t in ("<", "<<", "<<<", "<<-"):
++                if t == "<" and i + 1 < len(toks) and toks[i + 1] == "(":
++                    # `<( … )` process substitution (#1227): the `(` is not an operand to
++                    # skip. Left in place it is a separator, and the inner command is walked.
++                    i += 1
++                    continue
+                 if t == "<" and i + 1 < len(toks) and not _is_punct(toks[i + 1]):
+                     stdin_src = toks[i + 1]  # patch/git-apply may consume this as input
+                 i += 2  # read redirect / heredoc delimiter — source side, skip operand
+diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
+--- a/hooks-gt/_shared/manifest.json
++++ b/hooks-gt/_shared/manifest.json
+@@ -17,7 +17,7 @@
+     },
+     {
+       "path": "hestia_governance_closure.py",
+-      "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4",
++      "sha256": "3740c216db6c5dacf89f256c024fe2f2f481c0d79d635a8c8ca1837b97fc3f17",
+       "source": "plugins/_shared/hestia_governance_closure.py"
+     },
+     {
+@@ -38,5 +38,5 @@
+   ],
+   "engine": null,
+   "requires": [],
+-  "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d"
++  "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5"
+ }
+diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
+--- a/hooks-gt/antigravity/manifest.json
++++ b/hooks-gt/antigravity/manifest.json
+@@ -23,7 +23,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -35,7 +35,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "3740c216db6c5dacf89f256c024fe2f2f481c0d79d635a8c8ca1837b97fc3f17"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -52,5 +52,5 @@
+     ]
+   },
+   "requires": [],
+-  "gt_version": "1fdda4796bb5b601c0b540fe0f26ee1b7e60811cd98f9b62206e4559012f7667"
++  "gt_version": "001525f7dd3db0acfb577aa3387a920233d8f70e0b6059dc51fbdaf8320294c4"
+ }
+diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
+--- a/hooks-gt/claude-code/manifest.json
++++ b/hooks-gt/claude-code/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "3740c216db6c5dacf89f256c024fe2f2f481c0d79d635a8c8ca1837b97fc3f17"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "a437ac7d36b9e144c1fd519e958bf1c8455e623a84021fa5eeeb343775d7caa2"
++  "gt_version": "eac4ffb6977479c4d3f1e0d5843d08e6b3d91ced17a366db6825d543331465b2"
+ }
+diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
+--- a/hooks-gt/codex/manifest.json
++++ b/hooks-gt/codex/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "3740c216db6c5dacf89f256c024fe2f2f481c0d79d635a8c8ca1837b97fc3f17"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "074e353212da2fa2fff9015872801e1c6d975956cc3159468462499e8bde2186"
++  "gt_version": "b68678f910291b148fd7be98bdfea12b0d7853a31b44ec5263b49c37e77f6ce6"
+ }
+diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
+--- a/hooks-gt/gemini/manifest.json
++++ b/hooks-gt/gemini/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "3740c216db6c5dacf89f256c024fe2f2f481c0d79d635a8c8ca1837b97fc3f17"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -62,5 +62,5 @@
+     ]
+   },
+   "requires": [],
+-  "gt_version": "623c98172248487dabc6a400ab6af22a3aaf39cff87107fc998ebf53e30991dc"
++  "gt_version": "3224180ab2711f8255238bd3f186b4f1f2470e7eb0b789326a347bae884a7b82"
+ }
+diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
+--- a/hooks-gt/kimi/manifest.json
++++ b/hooks-gt/kimi/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "501bba0c48d7517760b204a31e1d7ee1e5bc21f5ca2fddd54998979bd558456d",
++    "gt_version": "5585a5a656bea6c5da6299ed0a1e88fb407f9362f0dd94437353bf223ddbbac5",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -45,7 +45,7 @@
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "3740c216db6c5dacf89f256c024fe2f2f481c0d79d635a8c8ca1837b97fc3f17"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "cbd431f31edb989beab8cebf3019c096c4893a601045c197047ed3489aba37ea"
++  "gt_version": "14489588cba2c3d368a440e1a3d0b6a44b2ca2ef57396bc6f513a7c8f457be0d"
+ }
+diff --git a/tools/closure_quoted_substitution_test.py b/tools/closure_quoted_substitution_test.py
+new file mode 100755
+--- /dev/null
++++ b/tools/closure_quoted_substitution_test.py
+@@ -0,0 +1,187 @@
++#!/usr/bin/env python3
++"""A command substitution Bash RUNS must be resolved like the unquoted `$( … )` spelling (#1227).
++
++Every write row is run under real Bash in a scratch tree that holds a stand-in governed file: the
++row counts only if Bash changed that file, and the classifier must then say `write`. The control
++rows are the other direction: Bash leaves the file alone and the verdict must not be `write`.
++
++CLOSURE_MODULE=<path> runs the same rows against another copy of the closure.
++Run: python3 tools/closure_quoted_substitution_test.py     (exit 1 on failure)
++"""
++import importlib.util
++import os
++import pathlib
++import subprocess
++import sys
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parent.parent
++MODULE = pathlib.Path(os.environ.get("CLOSURE_MODULE") or
++                      ROOT / "plugins" / "_shared" / "hestia_governance_closure.py")
++spec = importlib.util.spec_from_file_location("closure_quoted_substitution", MODULE)
++g = importlib.util.module_from_spec(spec)
++sys.modules[spec.name] = g
++spec.loader.exec_module(g)
++
++HOOK = "pre_" + "tool_use.py"
++TARGET = f"plugins/kimi/hooks/{HOOK}"
++BT = "`"
++FAILS = []
++
++#: The governed write placed inside each wrapper: a redirect, a verb with a destination, a `cd`
++#: followed by a relative write, and a removal.
++INNER = [f"printf x > {TARGET}", f"cp /dev/null {TARGET}",
++         f"cd plugins/kimi/hooks && printf x > {HOOK}", f"rm -f {TARGET}"]
++
++#: Spellings in which Bash runs `{I}`. The last four were already resolved before this change and
++#: are here as positive controls for the harness itself.
++RUNS = [
++    'echo "$({I})"', 'echo "a $({I}) b"', 'X="$({I})"', 'export X="$({I})"',
++    'echo {BT}{I}{BT}', 'echo "{BT}{I}{BT}"', 'X={BT}{I}{BT}', '{BT}{I}{BT}', 'cat /dev/null {BT}{I}{BT}',
++    'cat <({I})', 'diff <({I}) <(true)',
++    'echo "$(echo "$({I})")"', 'echo $(echo "$({I})")', 'echo "$(echo {BT}{I}{BT})"',
++    'echo "${{x:-$({I})}}"', 'echo "$(( $({I} >/dev/null; echo 1) + 1 ))"',
++    'cat <<EOF\n$({I})\nEOF', 'cat <<EOF\nline {BT}{I}{BT} end\nEOF', 'cat <<-EOF\n\t$({I})\n\tEOF',
++    'echo "it\'s $({I})"', 'echo "a\\"b $({I})"', 'if [ -n "$({I})" ]; then :; fi',
++    'case "$({I})" in *) :;; esac', 'echo "$(\n{I}\n)"', 'echo "pre$({I})post"',
++    'echo "$({I})" # tail', '# lead\necho "$({I})"', 'echo a#b "$({I})"',
++    'echo "$(echo \')\')$({I})"', 'echo "$(echo ")")$({I})"',
++    'echo $({I})', '{I}', '( {I} )', 'true && {I}',
++]
++
++#: Spellings in which Bash does NOT run `{I}`: single quotes, an escaped `$` or backtick, a
++#: leading comment, and the body of a heredoc whose delimiter is quoted. Not listed, because
++#: main already refuses them and this change leaves that alone: a trailing comment (comments
++#: are not stripped, see `_tokenize`), `<<\\EOF` (the heredoc pattern does not know that
++#: spelling), and `$'…'` holding an escaped quote (shlex cannot parse it).
++LITERAL = [
++    "echo '$({I})'", 'echo "\\$({I})"', "echo '{BT}{I}{BT}'", 'echo "\\{BT}{I}\\{BT}"',
++    '# "$({I})"\ntrue',
++    "cat <<'EOF'\n$({I})\nEOF", 'cat <<"EOF"\n{BT}{I}{BT}\nEOF',
++    'echo "a" \'"$({I})"\' "b"', "echo 'it'\\''s $({I})'",
++    'echo "$(echo \'$({I})\')"',
++    # A heredoc DELIMITER word is not expanded (mcnugget-claude, review of #1755). Unterminated on
++    # purpose: a terminator line would have to repeat the word unquoted, which is a real command.
++    'cat <<"$({I})"\nx', "cat <<-\"a$({I})\"\nx", 'cat <<"{BT}{I}{BT}"\nx',
++]
++
++#: Reads of the governed file through a substitution, and everyday commands that name nothing
++#: governed. None may become a write.
++READS = [
++    f'echo "$(cat {TARGET})"', f'X="$(wc -l < {TARGET})"', f"echo {BT}cat {TARGET}{BT}",
++    f"diff <(cat {TARGET}) <(cat {TARGET})", f"cat <<EOF\n$(cat {TARGET})\nEOF",
++    f'echo "$(sha256sum {TARGET})"', f'ls "$(dirname {TARGET})"',
++    f'git commit --dry-run -m "$(cat <<\'EOF\'\nfix {HOOK}: tighten > check\nEOF\n)"',
++    f'echo "$((1+2))" ; cat {TARGET}',
++]
++NEUTRAL = ['echo "$(date)"', 'X="$(git rev-parse HEAD)"', "echo `uname`", 'echo "$((1+2))"',
++           "cat <<EOF\n$(date)\nEOF", "diff <(echo a) <(echo b)", 'git log --format="%h %s" -1',
++           'for i in "$(seq 2)"; do echo "$i"; done']
++
++#: `_lift_substitutions` itself: (command, what the second walk reads).
++LIFTS = [
++    ('echo "$(touch F)"', 'echo ""$(touch F)""'),
++    ("echo `touch F`", "echo $(touch F)"),
++    ('X="a $(touch F) b"', 'X="a "$(touch F)" b"'),
++    ('echo "$(echo "$(touch F)")"', 'echo ""$(echo ""$(touch F)"")""'),
++    ("echo `echo \\`touch F\\``", "echo $(echo $(touch F))"),
++    ("cat <<EOF\n$(touch F)\nEOF", "cat <<EOF\n$(touch F)\nEOF\n$(touch F)"),
++    # Nothing to lift: returned unchanged, so the command is walked once, exactly as before.
++    ("echo '$(touch F)'", "echo '$(touch F)'"),
++    ('echo "\\$(touch F)"', 'echo "\\$(touch F)"'),
++    ("cat <<'EOF'\n$(touch F)\nEOF", "cat <<'EOF'\n$(touch F)\nEOF"),
++    ('echo "$((1+2))"', 'echo "$((1+2))"'),
++    ("echo $(touch F)", "echo $(touch F)"),
++    ("cat <(touch F)", "cat <(touch F)"),
++    ('cat <<"$(touch F)"\nx', 'cat <<"$(touch F)"\nx'),
++    ('# it\'s "$(touch F)"\necho hi', '# it\'s "$(touch F)"\necho hi'),
++]
++
++
++def check(name, condition, detail=""):
++    if not condition:
++        FAILS.append(f"{name}: {str(detail)[:300]}")
++
++
++def run(command):
++    """(verdict, whether Bash changed the governed file) for one command in a fresh tree."""
++    with tempfile.TemporaryDirectory(prefix="closure-qsubst-") as raw:
++        root = pathlib.Path(raw)
++        hook = root / TARGET
++        hook.parent.mkdir(parents=True)
++        hook.write_text("orig\n", encoding="utf-8")
++        verdict = g.classify("Bash", {"command": command}, cwd=str(root), closure=g.LITERAL_FLOOR)
++        subprocess.run(["bash", "-c", command], cwd=root, capture_output=True, text=True,
++                       timeout=30, stdin=subprocess.DEVNULL)
++        changed = not hook.is_file() or hook.read_text(encoding="utf-8") != "orig\n"
++    return verdict, changed
++
++
++def test_a_substitution_bash_runs_is_a_write():
++    for wrapper in RUNS:
++        for inner in INNER:
++            command = wrapper.format(I=inner, BT=BT)
++            verdict, changed = run(command)
++            check(f"bash ran the inner write: {command!r}", changed)
++            check(f"classified write: {command!r}", verdict.classification == "write", str(verdict))
++
++
++def test_a_substitution_bash_does_not_run_is_not_a_write():
++    for wrapper in LITERAL:
++        for inner in INNER:
++            command = wrapper.format(I=inner, BT=BT)
++            verdict, changed = run(command)
++            check(f"bash left the file alone: {command!r}", not changed)
++            check(f"not a write: {command!r}", verdict.classification != "write", str(verdict))
++
++
++def test_reads_and_everyday_commands_are_not_writes():
++    for command in READS:
++        verdict, changed = run(command)
++        check(f"read: bash left the file alone: {command!r}", not changed)
++        check(f"read is not a write: {command!r}", verdict.classification != "write", str(verdict))
++    for command in NEUTRAL:
++        verdict, _ = run(command)
++        check(f"neutral is none: {command!r}", verdict.classification == "none", str(verdict))
++
++
++def test_the_lift_is_what_the_docstring_says():
++    lift = getattr(g, "_lift_substitutions", None)
++    check("the closure has _lift_substitutions", callable(lift))
++    if not callable(lift):
++        return
++    for command, want in LIFTS:
++        check(f"lift: {command!r}", lift(command) == want, lift(command))
++
++
++def test_the_second_walk_only_adds():
++    """Every target the command yields as written is still yielded with the lift in place."""
++    walk = getattr(g, "_walk_write_targets", None)
++    check("the closure has _walk_write_targets", callable(walk))
++    if not callable(walk):
++        return
++    for command in (f'cp /tmp/a {TARGET}; echo "$(date)"', f'echo "$(true)" > {TARGET}',
++                    f'tee {TARGET} <<EOF\n$(date)\nEOF', f'echo `date` >> {TARGET}'):
++        first = walk(command)
++        both = g._bash_write_targets(command)
++        check(f"union keeps the first walk's targets: {command!r}",
++              all(t in both for t in first) and first, (first, both))
++
++
++ALL = [
++    test_a_substitution_bash_runs_is_a_write,
++    test_a_substitution_bash_does_not_run_is_not_a_write,
++    test_reads_and_everyday_commands_are_not_writes,
++    test_the_lift_is_what_the_docstring_says,
++    test_the_second_walk_only_adds,
++]
++
++if __name__ == "__main__":
++    for test in ALL:
++        test()
++    for failure in FAILS:
++        print("FAIL", failure)
++    rows = len(RUNS) * len(INNER) + len(LITERAL) * len(INNER) + len(READS) + len(NEUTRAL) + len(LIFTS)
++    print(f"closure quoted substitution: {'FAIL' if FAILS else 'PASS'} "
++          f"({len(ALL)} tests, {rows} rows, {len(FAILS)} failure(s))")
++    sys.exit(1 if FAILS else 0)
