@@ -61,6 +61,11 @@ def patch_gate(src):
     return "\\n".join(lines)
 """, """    deny_hash = getattr(decision, "deny_hash", None) if verb == "deny" else None
     if verb == "deny" and not deny_hash:
+        head, separator, tail = text.partition(" — ")
+        tail = " ".join(
+            sentence for sentence in re.split(r"(?<=[.!?])\\s+", tail)
+            if "chain hash" not in sentence and "deny_hash" not in sentence)
+        text = head + (separator + tail if tail else "")
         remedy = " ".join(
             sentence for sentence in re.split(r"(?<=[.!?])\\s+", remedy)
             if "chain hash" not in sentence and "deny_hash" not in sentence)
@@ -68,7 +73,11 @@ def patch_gate(src):
         text = f"{text.rstrip('.')}. {remedy}"
     lines.append(text)
     if deny_hash:
-        lines.append(f"DENY {deny_hash} — appeal with this chain hash.")
+        if rule.startswith("mrh.") or rule in ("gate.self_access", "egress.secret") \
+                or "Do NOT appeal this" in remedy:
+            lines.append(f"DENY {deny_hash} (this denial's chain hash).")
+        else:
+            lines.append(f"DENY {deny_hash} — appeal with this chain hash.")
     elif verb == "deny":
         lines.append("UNRECORDED — the deny stands. Retry once the record is reachable to get an appeal hash.")
     return "\\n".join(lines)
@@ -116,6 +125,21 @@ def patch_test(src):
     check("uncommitted-scope-has-no-fabricated-hash",
           "chain hash" not in rendered and "UNRECORDED — the deny stands." in rendered, rendered)
 
+    committed_scope = g.GateDecision("deny", rule="mrh.path", reason="outside the granted roots",
+                                     remedy=g.core.REMEDIES["mrh.path"].text, deny_hash="c" * 64)
+    rendered = g.render(committed_scope)
+    check("committed-scope-hash-is-evidence-not-appeal-direction",
+          f"DENY {'c' * 64} (this denial's chain hash)." in rendered
+          and "appeal with this chain hash" not in rendered, rendered)
+    check("committed-scope-keeps-negative-appeal-guidance", "Do NOT appeal this" in rendered, rendered)
+
+    daemon_reason = g.GateDecision("deny", rule="x",
+                                   reason="hestia: deny [x] — appeal with hestia_appeal <chain hash>")
+    rendered = g.render(daemon_reason)
+    check("uncommitted-daemon-reason-drops-unavailable-appeal",
+          "hestia_appeal" not in rendered and "chain hash" not in rendered
+          and "UNRECORDED — the deny stands." in rendered and "hestia: deny [x]" in rendered, rendered)
+
     d, rendered = decided(Policy(witness="refuse-allow"))
     check("committed-replacement-deny-hash", d.rule == "gate.evidence_uncommitted"
           and d.evidence_committed and d.deny_hash == "b" * 64, d)
@@ -145,8 +169,9 @@ def test_the_key_from_the_raw_event_reaches_every_join(m, g, wc, home):
 
 def patch_seat(src):
     src = once(src, """            check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
-""", """            check(f"{seat}-denial-is-appealable",
-                  f"DENY {'b' * 64} — appeal with this chain hash." in text, text)
+""", """            check(f"{seat}-denial-hash-is-evidence",
+                  f"DENY {'b' * 64} (this denial's chain hash)." in text
+                  and "appeal with this chain hash" not in text, text)
             check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
 """)
     return once(src, """        v, text, _ = run(seat, home, native(seat, "Write", {"file_path": gate_file(fx, seat), "content": "x"}))
@@ -156,7 +181,8 @@ def patch_seat(src):
         check(f"{seat}-unrecorded-deny-has-no-appeal-hash",
               "UNRECORDED — the deny stands." in text and "DENY " not in text
               and "chain hash" not in text and "hestia_appeal" not in text, text)
-        check(f"{seat}-unrecorded-deny-is-an-anomaly", channel == "exit2", channel)
+        expected_channel = "policy-json" if seat == "antigravity" else "exit2"
+        check(f"{seat}-unrecorded-deny-is-an-anomaly", channel == expected_channel, channel)
 """)
 
 
