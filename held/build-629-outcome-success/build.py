@@ -72,9 +72,9 @@ _SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: ([+-]?[0-9]+)\\s*$", re.MULTILINE |
 
 
 def _rendered_exit_status(tool_name, response) -> Optional[int]:
-    """Read a shell tool's labeled result footer, never an arbitrary number in its output.
+    """Read a native shell tool's labeled exit status, never an arbitrary number.
 
-    The last label wins: the tool's own footer follows anything the command printed.
+    The last label wins; for Gemini that is the documented footer after command output.
     """
     if tool_name not in _SHELL_RESULT_TOOLS:
         return None
@@ -86,7 +86,7 @@ def _rendered_exit_status(tool_name, response) -> Optional[int]:
             continue
         matches = _SHELL_EXIT_RE.findall(text)
         if matches:
-            return int(matches[-1])
+            return _exit_status(matches[-1])
     return None
 
 
@@ -94,8 +94,8 @@ def derive_success(event: dict) -> tuple[bool, Optional[str]]:
     """Best-effort success flag across the harnesses' outcome shapes.
 
     An explicit nonzero process status is a failed act even when the tool envelope itself was
-    well formed. Missing status evidence keeps the legacy best-effort answer. Only a documented
-    shell result's labeled exit footer is parsed; arbitrary output text is not searched.
+    well formed. Missing status evidence keeps the legacy best-effort answer. Only labeled Exit
+    Code lines in native shell results are parsed; arbitrary unlabeled numbers are ignored.
     """
     forced = OUTCOME_EVENTS.get(event.get("hook_event_name"))
     if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
@@ -205,6 +205,13 @@ def patch_test(src):
     unicode_footer = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: ²"})
     check("B a non-ASCII footer is not parsed as a process status",
           unicode_footer and unicode_footer["success"] is True, json.dumps(unicode_footer))
+    for name, event, response in (
+            ("string", P["codex"][1], "Exit Code: " + "9" * 5000),
+            ("llm-content", P["gemini"][1], {"llmContent": "Exit Code: " + "9" * 5000})):
+        oversized = core.intent_from({**event, "tool_response": response})
+        check(f"B an oversized rendered status keeps the legacy fallback: {name}",
+              oversized and oversized["success"] is True and oversized["error"] is None,
+              json.dumps(oversized))
     boolean = core.intent_from({**P["claude-code"][1], "tool_response": {"exit_code": False}})
     check("B a boolean is not a process status",
           boolean and boolean["success"] is True, json.dumps(boolean))

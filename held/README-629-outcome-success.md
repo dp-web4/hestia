@@ -2,7 +2,7 @@
 
 | file | sha256 |
 |---|---|
-| `3af56d807770b51e13999880eaf7065bd0c2c6dfb6ca53ef8c76846ea6831d88.patch` | `3af56d807770b51e13999880eaf7065bd0c2c6dfb6ca53ef8c76846ea6831d88` (base main `1f5ad1565a0bf1e80e38b4abdaedcf738475bb6d`) |
+| `ecfce79cb383ed85d14f5ab2a4bbecfb8455569c7705f8500269218b5cb7322e.patch` | `ecfce79cb383ed85d14f5ab2a4bbecfb8455569c7705f8500269218b5cb7322e` (base main `1f5ad1565a0bf1e80e38b4abdaedcf738475bb6d`) |
 
 ## The defect
 
@@ -15,9 +15,12 @@ that ran and exited nonzero is a well-formed tool call, so its process failure n
   signed ASCII numeric strings and JSON-encoded response objects. Booleans are not process statuses. Structured
   status now decides before rendered text: structured zero is success even with `Exit Code: 1`, and structured
   nonzero is failure even with `Exit Code: 0`. Malformed strings keep the legacy fallback rather than raising.
-- Shell results with a documented `Exit Code: N` footer are recognized for native shell tools, including signed
-  statuses. The last label wins, because the tool's own footer follows anything the command printed. Arbitrary
-  output text is never searched for a status, and non-ASCII digits are not accepted.
+- Gemini shell results with a documented `Exit Code: N` footer are recognized for native shell tools, including
+  signed statuses. The last label wins, because Gemini's footer follows anything the command printed. Synthetic
+  Codex-shaped strings exercise the same parser, but no live Codex `PostToolUse` payload was available; this is
+  not live Codex coverage, and Codex label placement remains an open compatibility question. Arbitrary unlabeled
+  numbers are ignored, non-ASCII digits are not accepted, and oversized numeric labels keep the legacy fallback
+  rather than raising.
 - Nonzero status records `success=False` with `exit status N` and bounded stderr detail when available. Explicit
   interruption also records failure. Zero, stderr-only warnings, and missing status evidence keep their existing
   behavior; no status is inferred from an ordinary error message.
@@ -33,18 +36,21 @@ Claude failure-event registration remains with #1628; this update does not settl
 On base `1f5ad156`, with the generated core loaded from the scratch overlay:
 
 - `hestia_witness_core_test.py`: **ALL CHECKS PASSED**. Structured field spellings, Gemini `llmContent` and
-  `returnDisplay`, Codex string responses, final-footer precedence, structured zero/nonzero precedence, signed
-  negative and positive statuses, malformed strings, non-ASCII digits, and four end-to-end
-  `hestia_record_outcome` calls all pass. The four outcome records carry `success=False` and join the gate's
-  original action.
-- The same revised suite against the unpatched core fails **exactly the 12 original failure-evidence checks**.
+  `returnDisplay`, synthetic Codex-shaped strings, final-footer precedence, structured zero/nonzero precedence,
+  signed statuses, malformed strings, non-ASCII digits, oversized string and `llmContent` statuses, and four
+  end-to-end `hestia_record_outcome` calls all pass. The outcome records join the gate's original action.
+- Against reviewed head `93cb38bd`, the revised suite raises the reported 4300-digit `ValueError` at the new
+  5000-digit arm. Against the unpatched base it fails **exactly 16 failure-evidence checks**; the new oversized
+  fallback arms pass there.
 - `hestia_witness_receipt_test.py`: **ALL CHECKS PASSED**.
-- `decision_witness_contract_test.py`: **PASS, 21 tests**. The isolated real-daemon arm was skipped because its
+- `decision_witness_contract_test.py`: **PASS, 20 tests**. The isolated real-daemon arm was skipped because its
   endpoint was unset.
+- `closure_read_tool_names_test.py`: **PASS, 8 tests**. `one_gate_decide_contract_test.py` with the generated core
+  overlay: **PASS, 25 tests + 31x4 shim-parity cells**; its real-daemon arm was also skipped because its endpoint
+  was unset.
 - `tools/hooks_gt.py check`: clean on the base. The builder strictly reproduces all eight patch files, including
-  the hooks-gt copy and five manifests. `git apply --check` passes.
-- `closure_read_tool_names_test.py` and `one_gate_decide_contract_test.py` were not rerun for this bounded status
-  slice. Ruff was not available (`No module named ruff`).
+  the hooks-gt copy and five manifests. `git apply --check` passes and the patch filename matches its SHA-256.
+- Ruff was not available (`No module named ruff`).
 
 ## Apply
 
