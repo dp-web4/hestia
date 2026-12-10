@@ -33,7 +33,7 @@
   ],
   "engine": {
     "unit": "_shared",
-    "gt_version": "c8675b7cf2e0b5d6f814cdde75607294cf0b70c695186148a038400402062e7f",
+    "gt_version": "c1b7edd417ad55be458886b78dd0d7cb604193534d3f1881f6541a89111ff682",
     "files": [
       {
         "path": "hestia_gate_core.py",
@@ -45,7 +45,7 @@
       },
       {
         "path": "hestia_governance_closure.py",
-        "sha256": "1f4138f0ded67d6e6a3ca5d66b34207cff9179d075fcc3c5b93d95cdaa658c96"
+        "sha256": "0074d34aba40c4ebfa7d119a6524c1da4e1bf21811660085a354ec69451e95b0"
       },
       {
         "path": "hestia_shell_classifier.py",
@@ -78,5 +78,5 @@
       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
     }
   ],
-  "gt_version": "0664ccdb140d90f959b170fe4962e7a1109e6ced948009540dcca1de5df2c66a"
+  "gt_version": "cc3bdbf6ae309cac13c9fd8110f23835172b80d32f9b6dee8cf65f28f569cc45"
 }

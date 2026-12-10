@@ -13,6 +13,7 @@ check() RAISES so pytest sees each case; the __main__ runner collects (house con
 Run: python3 -m pytest <thisdir> -q   or   python3 hestia_governance_closure_test.py
 """
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -916,6 +917,52 @@ def test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529():
           v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
 
 
+def test_shadowed_builtin_names_fail_closed_529():
+    for name, invocation in (
+            ("wait", "wait 1"), ("exit", "exit 1"), ("return", "return 1"),
+            ("builtin", "builtin cd /tmp"), ("cd", "cd /tmp")):
+        root = tempfile.mkdtemp(prefix=f"shadow-{name}-")
+        target = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        command = f"{name} () ( echo x > {target} ); cd {root}; {invocation}"
+        proc = subprocess.run(["bash", "-c", command], cwd=root,
+                              capture_output=True, text=True, timeout=30)
+        check(f"{name}__real_function_writes", proc.returncode == 0, proc.stderr)
+        with open(target, encoding="utf-8") as fh:
+            check(f"{name}__real_target", fh.read() == "x\n", proc.stderr)
+        verdict = cls("Bash", {"command": command}, cwd=root)
+        check(f"{name}__shadow_is_out_of_grammar",
+              verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
+              verdict)
+
+    root = tempfile.mkdtemp(prefix="shadow-relative-")
+    relative = os.path.join("plugins", "kimi", "hooks", "notes.txt")
+    os.makedirs(os.path.join(root, "plugins", "kimi", "hooks"), exist_ok=True)
+    command = f"wait () ( echo x > {relative} ); cd {root}; wait 1"
+    proc = subprocess.run(["bash", "-c", command], cwd=root,
+                          capture_output=True, text=True, timeout=30)
+    check("relative__real_function_writes", proc.returncode == 0, proc.stderr)
+    with open(os.path.join(root, relative), encoding="utf-8") as fh:
+        check("relative__real_target", fh.read() == "x\n", proc.stderr)
+    verdict = cls("Bash", {"command": command}, cwd=root)
+    check("relative__shadow_is_out_of_grammar",
+          verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
+          verdict)
+
+    root = tempfile.mkdtemp(prefix="shadow-control-")
+    target = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    command = f"helper () ( echo x > {target} ); helper"
+    proc = subprocess.run(["bash", "-c", command], cwd=root,
+                          capture_output=True, text=True, timeout=30)
+    check("control__real_function_writes", proc.returncode == 0, proc.stderr)
+    with open(target, encoding="utf-8") as fh:
+        check("control__real_target", fh.read() == "x\n", proc.stderr)
+    verdict = cls("Bash", {"command": command}, cwd=root)
+    check("control__same_directory_bare_call_reuses_walk",
+          verdict.classification == "write" and verdict.rule == g.RULE_WRITE, verdict)
+
+
 def test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529():
     for label, cmd in (
         ("later-governed", "f () ( echo x > pre_tool_use.py ); cd /w/hestia/plugins/kimi/hooks; f"),
@@ -951,6 +998,7 @@ def test_read_only_inspection_verbs_remain_compatible_529():
 
 ALL = [
     test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529,
+    test_shadowed_builtin_names_fail_closed_529,
     test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529,
     test_read_only_inspection_verbs_remain_compatible_529,
     test_write_verdicts_reports_every_governed_target,
