@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 4148dafa02ccd0d4cce9bae42c16f2ebe5a966bef38feb4c01e9a6c00224793d  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: c3bdf6a07989888ccec43bd41ef1abf9d747d273fc7031ff9a154cc4bec4b0de  (published ground truth; manifest: hooks-gt)
 """hestia-mesh — member-mesh CLI for a local hestia member (Kimi's send/receive surface).
 
 Usage:
@@ -610,10 +610,11 @@ def main():
                       f"--operation-id {op_id!r}; the daemon will recover the first result.")
         else:
             advice = ("  The request may have been COMMITTED. This send has no operation id, "
-                      "so retrying may duplicate it. Check unanswered for a bound response, "
-                      "not for proof of non-delivery: its default age window is six hours, "
-                      "it counts only review_request/reply, omits forwarded notices, and drops "
-                      "answered notices. A new operation id cannot deduplicate the original; "
+                      "so retrying may duplicate it. Check unanswered 0 for a bound response, "
+                      "not for proof of non-delivery: the plain command's six-hour default "
+                      "would hide a new send, and even a zero-age result counts only "
+                      "review_request/reply, omits forwarded notices, and drops answered "
+                      "notices. A new operation id cannot deduplicate the original; "
                       "do not blind-retry.")
         print(f"hestia-mesh: UNDETERMINED — {EP} did not answer in time: {u}\n{advice}",
               file=sys.stderr)

@@ -609,10 +609,11 @@ def main():
                       f"--operation-id {op_id!r}; the daemon will recover the first result.")
         else:
             advice = ("  The request may have been COMMITTED. This send has no operation id, "
-                      "so retrying may duplicate it. Check unanswered for a bound response, "
-                      "not for proof of non-delivery: its default age window is six hours, "
-                      "it counts only review_request/reply, omits forwarded notices, and drops "
-                      "answered notices. A new operation id cannot deduplicate the original; "
+                      "so retrying may duplicate it. Check unanswered 0 for a bound response, "
+                      "not for proof of non-delivery: the plain command's six-hour default "
+                      "would hide a new send, and even a zero-age result counts only "
+                      "review_request/reply, omits forwarded notices, and drops answered "
+                      "notices. A new operation id cannot deduplicate the original; "
                       "do not blind-retry.")
         print(f"hestia-mesh: UNDETERMINED — {EP} did not answer in time: {u}\n{advice}",
               file=sys.stderr)

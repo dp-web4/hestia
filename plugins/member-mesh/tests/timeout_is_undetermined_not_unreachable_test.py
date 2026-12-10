@@ -101,9 +101,10 @@ class TimeoutIsUndetermined(unittest.TestCase):
         # must say the write may have landed, or the caller duplicates it.
         self.assertIn("UNDETERMINED", slow.stderr)
         self.assertIn("may have been COMMITTED", slow.stderr)
-        self.assertIn("Check unanswered for a bound response", slow.stderr)
+        self.assertIn("Check unanswered 0 for a bound response", slow.stderr)
         self.assertIn("not for proof of non-delivery", slow.stderr)
-        self.assertIn("default age window is six hours", slow.stderr)
+        self.assertIn("six-hour default would hide a new send", slow.stderr)
+        self.assertIn("even a zero-age result", slow.stderr)
         self.assertIn("counts only review_request/reply", slow.stderr)
         self.assertIn("omits forwarded notices", slow.stderr)
         self.assertIn("drops answered notices", slow.stderr)
