@@ -1133,12 +1133,14 @@ warn_current_build_env() {
   [ "$OS" = Linux ] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0
   local expected="$HESTIA_HOME/current-build.json" actual authority assignment unit_home
+  local -a assignments
   authority="$expected"
   unit_home=""
   actual="$(systemctl --user show "$UNIT" -p Environment --value 2>/dev/null || true)"
   # Match the daemon: an explicit authority wins; otherwise use the unit's home, falling
   # back to this deploy's home. Only a readable absolute non-symlink regular file verifies.
-  for assignment in $actual; do
+  read -r -a assignments <<< "$actual"
+  for assignment in "${assignments[@]}"; do
     case "$assignment" in
       HESTIA_CURRENT_BUILD_FILE=*) authority="${assignment#*=}" ;;
       HESTIA_HOME=*) unit_home="${assignment#*=}" ;;

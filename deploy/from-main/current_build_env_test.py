@@ -87,6 +87,8 @@ check("a longer missing authority path warns",
 check("an unavailable default authority warns", "deployment: unknown" in run(manifest=False), True)
 check("a relative authority cannot be verified by the deploy",
       "deployment: unknown" in run(environment="HESTIA_CURRENT_BUILD_FILE=current-build.json"), True)
+check("a wildcard authority is not glob-expanded",
+      "resolves *" in run(environment="HESTIA_CURRENT_BUILD_FILE=*"), True)
 check("a symlink authority warns", "deployment: unknown" in run(symlink=True), True)
 check("check mode does not warn", run(mode="--check"), "")
 check("non-Linux is not probed", run(os_name="Darwin"), "")
