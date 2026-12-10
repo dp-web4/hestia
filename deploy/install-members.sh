@@ -223,8 +223,22 @@ done
 # One address for the whole set: the build directory's name IS the digests of its contents.
 build_digest="$(printf '%s' "$set_fingerprint" | sha256sum | cut -c1-16)"
 builds_dir="$HESTIA_HOME/shared.builds"
+# SYSTEM MODE (#1763 slice 2): with HESTIA_HOOKS_ROOT set, the engine and every gate entry file
+# under that root are installed by the root step (deploy/system/hestia-system-install.py), and
+# this account cannot write there. This run then VERIFIES them and writes nothing under the root.
+HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-}"
+# THE GATES' HOME IS NOT THE OPERATOR'S (Nova's review of #1788). On a system host the gates read
+# their engine, projections and telemetry from the client tree (HESTIA_CLIENT_HOME, /opt/hestia),
+# while this run's own state (the authority record, logs) stays in the operator's HESTIA_HOME.
+# The engine is verified at the client tree's link, and the registrar renders the client tree onto
+# every gate line. Unset, both are HESTIA_HOME, exactly as before.
+CLIENT_HOME="${HESTIA_CLIENT_HOME:-$HESTIA_HOME}"
 build_dir="$builds_dir/$build_digest"
-shared_link="$HESTIA_HOME/shared"
+if [ -n "$HOOKS_ROOT" ]; then
+  shared_link="$CLIENT_HOME/shared"
+else
+  shared_link="$HESTIA_HOME/shared"
+fi
 
 # Every declared file present in $1, each hashing to its declared digest. Applied to the
 # STAGED set before it may become active, and to an existing build before it may be reused.
@@ -254,6 +268,17 @@ shared_engine_json="$shared_engine_json]"
 engine_active=0
 activate_shared_engine() {
   [ "$engine_active" = 1 ] && return 0
+  if [ -n "$HOOKS_ROOT" ]; then
+    local active
+    active="$(readlink -f "$shared_link" 2>/dev/null || true)"
+    if [ -n "$active" ] && engine_build_ok "$active"; then
+      log "  ok    shared -> $(readlink "$shared_link") (installed by the root step, verified)"
+    else
+      die "system mode: the active engine at $shared_link is not this checkout's build $build_digest; run the root install step (hestia-system-install) for this release first"
+    fi
+    engine_active=1
+    return 0
+  fi
   # Bash variables are global unless declared. The caller is mid-loop over member files
   # with $base bound to the hook it is about to install and RECORD; this body's own loop
   # over engine names reused the name and the first probe run ledgered hook.py as
@@ -353,7 +378,7 @@ if [ "${HESTIA_SKIP_REGISTER:-0}" != "1" ]; then
   # HESTIA_HOME is passed explicitly: the registrar renders it onto every gate and witness line
   # (@HESTIA_HOME@, resolved to an absolute path) and refuses when it is unset, and this script's
   # env-first-else-standard resolution above does not export a defaulted value.
-  plan_out="$(HESTIA_HOME="$HESTIA_HOME" python3 "$REPO_ROOT/deploy/register-members.py" --plan 2>&1)" || plan_rc=$?
+  plan_out="$(HESTIA_HOME="$CLIENT_HOME" python3 "$REPO_ROOT/deploy/register-members.py" --plan 2>&1)" || plan_rc=$?
   if [ "$plan_rc" != "0" ]; then
     log "  WARN register-members.py --plan failed (rc=$plan_rc): ${plan_out:0:200}"
     any_skipped=1
@@ -373,84 +398,165 @@ has_plan() {   # has_plan <member> — any planned hook for this member?
   return 1
 }
 
+[ -f "$REPO_ROOT/tools/registration_resolver.py" ] || die "canonical registration resolver is missing at $REPO_ROOT/tools/registration_resolver.py"
+
+# Each member declares WHAT it installs and HOW its harness records a registration;
+# the canonical resolver derives WHERE from that registration, never from a guessed layout.
+# Resolve registrations and check their completeness and hydrate roots for EVERY member
+# before the shared engine or any member file changes.
+# Command substitution, NOT `mapfile < <(...)`: a process substitution's exit status is
+# not the producer's, so the resolver's SKIP codes below would all read as success.
+declare -A preflight_members=()
+declare -A resolved_registrations=()
 for expects in "$REPO_ROOT"/plugins/*/expects.json; do
   [ -e "$expects" ] || continue
   member="$(basename "$(dirname "$expects")")"
-
-  # --- decomposition: the member declares WHAT it installs, and HOW ITS HARNESS ------
-  # --- records a registration. The core derives WHERE from that registration. -------
-  # This is the fractal split dp asked for: the invariant (derive, never assume) stays
-  # up here once; the per-harness detail (which file, which syntax) decomposes into the
-  # member's own expects.json and needs no new script.
-  #
-  # The reader emits one `basename<TAB>absolute-path` line per registered hook. It never
-  # spells an install path itself — a source file in this repo that spells one
-  # contiguously is a file this repo's own gate refuses to let a governed member Write
-  # (the FP8 constraint), which is also why `registration.path` is a list of SEGMENTS.
-  # Command substitution, NOT `mapfile < <(...)`: a process substitution's exit status is
-  # not the producer's, so the reader's SKIP codes below would all read as success.
   reg_rc=0
-  reg_out="$(python3 - "$expects" <<'PY'
-import json, os, re, sys
-
-spec = (json.load(open(sys.argv[1], encoding="utf-8")).get("install") or {})
-reg = spec.get("registration") or {}
-segs, reader = reg.get("path") or [], reg.get("reader", "")
-if not segs or not reader:
-    sys.exit(2)                     # member declares no registration: caller SKIPs loudly
-path = os.path.join(os.path.expanduser("~"), *segs)
-if not os.path.exists(path):
-    sys.exit(3)                     # harness not registered on this host: not our member
-
-tokens = []
-if reader == "json-hook-commands":
-    def walk(o):
-        if isinstance(o, dict):
-            for k, v in o.items():
-                tokens.extend(v.split()) if k == "command" and isinstance(v, str) else walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                walk(v)
-    try:
-        walk(json.load(open(path, encoding="utf-8")))
-    except ValueError:
-        sys.exit(4)                 # registration present but unparseable: never guess
-elif reader == "toml-hook-commands":
-    # Deliberately a line scan, not a TOML parse: tomllib is 3.11+ and this script must
-    # run on whatever python3 the operator's box has. Only `command = "..."` is read.
-    for line in open(path, encoding="utf-8", errors="replace"):
-        m = re.match(r"""\s*command\s*=\s*(['"])(.*)\1\s*$""", line)
-        if m:
-            tokens.extend(m.group(2).split())
-else:
-    sys.exit(5)                     # unknown reader: a typo must not read as "no hooks"
-
-seen = set()
-for tok in tokens:
-    # A hook command is `ENV=v python3 /abs/path/hook.py`; the target is the token that is
-    # an absolute path, and its DIRECTORY is where the harness actually invokes from.
-    if tok.startswith("/") and os.path.basename(tok) not in seen:
-        seen.add(os.path.basename(tok))
-        print(f"{os.path.basename(tok)}\t{tok}")
-PY
-)" || reg_rc=$?
+  reg_out="$(python3 "$REPO_ROOT/tools/registration_resolver.py" "$expects")" || reg_rc=$?
   case "$reg_rc" in
-    2) log "SKIP  $member — declares no install.registration (nothing to derive a target from)"; any_skipped=1; continue ;;
+    2) if python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("state") == "not_declared" else 1)' <<<"$reg_out"; then
+         log "SKIP  $member — declares no install.registration (nothing to derive a target from)"
+         any_skipped=1
+         continue
+       else
+         die "$member canonical registration resolver failed (rc=2); refusing to guess a target"
+       fi ;;
     3) if has_plan "$member"; then
-         # The harness is here (its config DIR exists; the registrar checked) but has no
-         # registration file yet: install the planned hooks, then the registrar writes it.
          log "  $member: no registration file yet — installing its planned hooks, then registering"
          reg_out=""
        else
          log "SKIP  $member — its harness registration file is absent (member not on this host)"; any_skipped=1; continue
        fi ;;
-    4) log "SKIP  $member — registration file present but unparseable; refusing to guess a target"; any_skipped=1; continue ;;
-    5) die  "$member declares an unknown install.registration.reader" ;;
+    4) die "$member registration file is present but unparseable; refusing to guess a target" ;;
+    5) die "$member declares an unknown install.registration.reader" ;;
+    6) die "$member registration file is unreadable; refusing to guess a target" ;;
+    *) if [ "$reg_rc" != 0 ]; then
+         die "$member canonical registration resolver failed (rc=$reg_rc); refusing to guess a target"
+       fi ;;
   esac
 
+  if [ "$reg_rc" = 0 ]; then
+    reg_complete_rc=0
+    reg_targets="$(python3 -c '
+import json,sys
+result=json.load(sys.stdin)
+if not result.get("complete"):
+    sys.exit(7)
+for target in result["targets"]:
+    print(f"{target['"'"'basename'"'"']}\t{target['"'"'path'"'"']}")' <<<"$reg_out")" || reg_complete_rc=$?
+    if [ "$reg_complete_rc" != 0 ]; then
+      die "$member registration has unclassified commands; refusing to guess a complete target set"
+    fi
+    reg_out="$reg_targets"
+  fi
+
+  preflight_members["$member"]=1
   declare -A registered=()
   while IFS=$'\t' read -r reg_base reg_path; do
-    [ -n "$reg_base" ] && registered["$reg_base"]="$reg_path"
+    [ -n "$reg_base" ] || continue
+    registered["$reg_base"]="${registered[$reg_base]:-}${reg_path}"$'\n'
+  done <<< "$reg_out"
+  if [ -f "$REPO_ROOT/plugins/$member/instance/identity.seed.json" ] && [ -n "${registered[hydrate.sh]:-}" ]; then
+    declare -A hydrate_seed_roots=()
+    mapfile -t hydrate_targets < <(printf '%s' "${registered[hydrate.sh]}")
+    for hydrate_target in "${hydrate_targets[@]}"; do
+      hydrate_seed_root="$(dirname "$(dirname "$hydrate_target")")"
+      hydrate_seed_roots["$hydrate_seed_root"]=1
+    done
+    if [ "${#hydrate_seed_roots[@]}" -gt 1 ]; then
+      die "$member has hydrate.sh targets with distinct identity-seed roots: ${!hydrate_seed_roots[*]}; refusing to choose one consumer"
+    fi
+  fi
+  validated_reg_out=""
+  for reg_base in "${!registered[@]}"; do
+    mapfile -t same_base_targets < <(printf '%s' "${registered[$reg_base]}" | sort -u)
+    if [ "${#same_base_targets[@]}" -eq 1 ]; then
+      validated_reg_out+="$reg_base"$'\t'"${same_base_targets[0]}"$'\n'
+      continue
+    fi
+    ownership_out="$(python3 - "$AUTHORITY" "$expects" "$member" "$reg_base" "${same_base_targets[@]}" <<'PY'
+import filecmp
+import json
+import os
+import sys
+
+authority, expects, member, base, *targets = sys.argv[1:]
+install = (json.load(open(expects, encoding="utf-8")).get("install") or {})
+sources = [os.path.join(os.path.dirname(expects), rel)
+           for rel in install.get("files", []) if os.path.basename(rel) == base]
+if not sources:
+    for target in targets:
+        print(f"owned\t{target}")
+    raise SystemExit(0)
+try:
+    with open(authority, encoding="utf-8") as fh:
+        ledger = json.load(fh)
+except (OSError, ValueError):
+    ledger = {}
+owned = {
+    row.get("path")
+    for entry in ledger.get("members", [])
+    if entry.get("member") == member
+    for row in entry.get("files", [])
+    if row.get("file") == base
+}
+declared = os.path.expanduser(install.get("dest") or "")
+declared_target = os.path.normpath(os.path.join(declared, base)) if declared else None
+
+def matches_source(target):
+    for source in sources:
+        try:
+            if filecmp.cmp(source, target, shallow=False):
+                return True
+        except OSError:
+            pass
+    return False
+
+owned_rows = []
+foreign = []
+for target in targets:
+    is_owned = (target in owned
+                or os.path.normpath(target) == declared_target
+                or matches_source(target)
+                or (base == "hydrate.sh" and not os.path.lexists(target)))
+    (owned_rows if is_owned else foreign).append(target)
+if not owned_rows:
+    print(f"{member}/{base}: no registered target is proven hestia-owned: {', '.join(foreign)}. "
+          "Refusing the ambiguous same-basename registration before any write. "
+          "Register hestia's hook at its declared destination, establish a current-build.json "
+          "row, or leave an installed target whose bytes match this checkout.")
+    raise SystemExit(1)
+for target in owned_rows:
+    print(f"owned\t{target}")
+for target in foreign:
+    print(f"foreign\t{target}")
+PY
+)" || die "$ownership_out"
+    while IFS=$'\t' read -r ownership target; do
+      [ -n "${target:-}" ] || continue
+      case "$ownership" in
+        owned) validated_reg_out+="$reg_base"$'\t'"$target"$'\n' ;;
+        foreign)
+          log "  skip  FOREIGN $member/$base -> $target (left untouched)"
+          any_skipped=1
+          ;;
+        *) die "$member/$base returned an unknown ownership classification: $ownership" ;;
+      esac
+    done <<< "$ownership_out"
+  done
+  resolved_registrations["$member"]="$validated_reg_out"
+done
+
+for expects in "$REPO_ROOT"/plugins/*/expects.json; do
+  [ -e "$expects" ] || continue
+  member="$(basename "$(dirname "$expects")")"
+
+  [ "${preflight_members[$member]:-0}" = 1 ] || continue
+  reg_out="${resolved_registrations[$member]}"
+  declare -A registered=()
+  while IFS=$'\t' read -r reg_base reg_path; do
+    [ -n "$reg_base" ] || continue
+    registered["$reg_base"]="${registered[$reg_base]:-}${reg_path}"$'\n'
   done <<< "$reg_out"
 
   mapfile -t files < <(python3 -c '
@@ -489,21 +595,13 @@ print(os.path.expanduser(p) if p else "")' "$expects")"
     [ -f "$src" ] || die "$member declares '$rel' but $src does not exist"
     base="$(basename "$rel")"
 
-    target="${registered[$base]:-}"
+    mapfile -t targets < <(printf '%s' "${registered[$base]:-}")
     is_planned=""
-    if [ -z "$target" ] && [ -n "${planned[$member/$base]:-}" ]; then
-      target="${planned[$member/$base]}"
+    if [ "${#targets[@]}" -eq 0 ] && [ -n "${planned[$member/$base]:-}" ]; then
+      targets=("${planned[$member/$base]}")
       is_planned=1
-      if [ ! -d "$(dirname "$target")" ]; then
-        if [ "$DRY_RUN" = "1" ]; then
-          log "  would create $(dirname "$target")"
-        else
-          mkdir -p -m 0755 "$(dirname "$target")"
-          log "  made  $(dirname "$target")"
-        fi
-      fi
     fi
-    if [ -z "$target" ]; then
+    if [ "${#targets[@]}" -eq 0 ]; then
       # NOT an error and NOT a silent success: a host that does not register this hook has
       # nothing to deploy, which is a different outcome from "deployed". Same reason the
       # deploy gauge must not read amber as green.
@@ -511,42 +609,60 @@ print(os.path.expanduser(p) if p else "")' "$expects")"
       any_skipped=1
       continue
     fi
-    target_dir="$(dirname "$target")"
-    if [ ! -d "$target_dir" ]; then
-      if [ -n "$is_planned" ] && [ "$DRY_RUN" = "1" ]; then
-        :   # a dry run creates nothing; the planned directory is named above
-      else
-        die "$member/$base is registered at $target but $target_dir does not exist"
-      fi
-    fi
-    if [ -n "$declared" ] && [ "$target_dir" != "$declared" ]; then
-      warn "$member/$base: expects.json declares '$declared' but the harness invokes it from '$target_dir' — installing to the REGISTERED path. The declared value is a per-seat CLAIM this run just checked, not a fleet-wide target: layouts differ by seat, so this divergence may be structural rather than a stale string to correct"
-    fi
-
-    # A registered consumer exists on this host: the engine it imports must be active (and
-    # re-verified) before its bytes are touched or confirmed current. Once per run, lazily.
-    activate_shared_engine
     src_hash="$(sha256sum "$src" | cut -d' ' -f1)"
-    if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
-      log "  ok    $base (already current) -> $target_dir"
-    elif [ "$DRY_RUN" = "1" ]; then
-      log "  would $base -> $target_dir"
-    else
-      # INVARIANT 2: preserve what is currently enforcing before replacing it.
-      [ -f "$target" ] && cp -p "$target" "$target.pre-install.bak"
-      install -m 0755 "$src" "$target"
-      # INVARIANT 3: prove the bytes landed. cp exiting 0 is not evidence.
-      got="$(sha256sum "$target" | cut -d' ' -f1)"
-      [ "$got" = "$src_hash" ] || die "$member/$base verify FAILED (src $src_hash != installed $got)"
-      log "  wrote $base -> $target_dir"
-    fi
-    # The recorded path is the DERIVED one, so the authority file says where the bytes
-    # actually went — not where a manifest said they would. An audit that reads this can
-    # now be checked against the live registration instead of against the same claim.
-    member_files_json="$member_files_json{\"file\":\"$base\",\"path\":\"$target\",\"sha256\":\"$src_hash\"},"
-    # Where the hooks actually run from anchors the identity seed below. hydrate.sh's fallback is
-    # $(dirname "$0")/.., so its own directory wins when it is one of the files.
-    if [ -z "$seed_anchor" ] || [ "$base" = "hydrate.sh" ]; then seed_anchor="$target_dir"; fi
+    for target in "${targets[@]}"; do
+      target_dir="$(dirname "$target")"
+      target_is_rooted=""
+      if [ -n "$HOOKS_ROOT" ] && [ "${target#"$HOOKS_ROOT"/}" != "$target" ]; then
+        target_is_rooted=1
+      fi
+      if [ ! -d "$target_dir" ] && [ -z "$target_is_rooted" ]; then
+        if [ -n "$is_planned" ]; then
+          if [ "$DRY_RUN" = "1" ]; then
+            log "  would create $target_dir"
+          else
+            mkdir -p -m 0755 "$target_dir"
+            log "  made  $target_dir"
+          fi
+        else
+          die "$member/$base is registered at $target but $target_dir does not exist"
+        fi
+      fi
+      if [ -n "$declared" ] && [ "$target_dir" != "$declared" ]; then
+        warn "$member/$base: expects.json declares '$declared' but the harness invokes it from '$target_dir' — installing to the REGISTERED path. The declared value is a per-seat CLAIM this run just checked, not a fleet-wide target: layouts differ by seat, so this divergence may be structural rather than a stale string to correct"
+      fi
+
+      # A registered consumer exists on this host: the engine it imports must be active (and
+      # re-verified) before its bytes are touched or confirmed current. Once per run, lazily.
+      activate_shared_engine
+      if [ -n "$target_is_rooted" ]; then
+        # Under the root: the root step installed it. Verify; never write.
+        if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
+          log "  ok    $base (installed by the root step) -> $target_dir"
+        else
+          die "system mode: $target is not this checkout's $member/$base; run the root install step (hestia-system-install) for this release first"
+        fi
+      elif [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$src_hash" ]; then
+        log "  ok    $base (already current) -> $target_dir"
+      elif [ "$DRY_RUN" = "1" ]; then
+        log "  would $base -> $target_dir"
+      else
+        # INVARIANT 2: preserve what is currently enforcing before replacing it.
+        [ -f "$target" ] && cp -p "$target" "$target.pre-install.bak"
+        install -m 0755 "$src" "$target"
+        # INVARIANT 3: prove the bytes landed. cp exiting 0 is not evidence.
+        got="$(sha256sum "$target" | cut -d' ' -f1)"
+        [ "$got" = "$src_hash" ] || die "$member/$base verify FAILED (src $src_hash != installed $got)"
+        log "  wrote $base -> $target_dir"
+      fi
+      # The recorded path is the DERIVED one, so the authority file says where the bytes
+      # actually went — not where a manifest said they would. An audit that reads this can
+      # now be checked against the live registration instead of against the same claim.
+      member_files_json="$member_files_json{\"file\":\"$base\",\"path\":\"$target\",\"sha256\":\"$src_hash\"},"
+      # Where the hooks actually run from anchors the identity seed below. hydrate.sh's fallback is
+      # $(dirname "$0")/.., so its own directory wins when it is one of the files.
+      if [ -z "$seed_anchor" ] || [ "$base" = "hydrate.sh" ]; then seed_anchor="$target_dir"; fi
+    done
   done
 
   # --- THE MEMBER MESH RUNTIME (#1373) ------------------------------------------------------------
@@ -576,9 +692,22 @@ import json,sys
 print((json.load(open(sys.argv[1])).get("install") or {}).get("mesh_member") or "")' "$expects")"
   if [ -n "$mesh_id" ]; then
     [ -f "$mesh_manifest" ] || die "$member declares mesh_member but $mesh_manifest is missing"
-    mesh_anchor="${registered[session-mesh-inbox.sh]:-${planned[$member/session-mesh-inbox.sh]:-}}"
-    mesh_dir=""; mesh_skip=""
-    if [ -z "$mesh_anchor" ]; then
+    mapfile -t mesh_anchors < <(printf '%s' "${registered[session-mesh-inbox.sh]:-}")
+    if [ "${#mesh_anchors[@]}" -eq 0 ] && [ -n "${planned[$member/session-mesh-inbox.sh]:-}" ]; then
+      mesh_anchors=("${planned[$member/session-mesh-inbox.sh]}")
+    fi
+    mesh_anchor=""; mesh_dir=""; mesh_skip=""
+    for mesh_candidate in "${mesh_anchors[@]}"; do
+      if [ -z "$mesh_anchor" ]; then
+        mesh_anchor="$mesh_candidate"
+      elif [ "$mesh_candidate" != "$mesh_anchor" ]; then
+        mesh_skip="multiple registered targets for session-mesh-inbox.sh: $mesh_anchor and $mesh_candidate"
+        break
+      fi
+    done
+    if [ -n "$mesh_skip" ]; then
+      :
+    elif [ -z "$mesh_anchor" ]; then
       mesh_skip="its mesh hooks are neither registered nor planned on this host"
     else
       mesh_dir="$(dirname "$mesh_anchor")"
@@ -589,10 +718,16 @@ print((json.load(open(sys.argv[1])).get("install") or {}).get("mesh_member") or 
     if [ -z "$mesh_skip" ]; then
       for name in "${mesh_names[@]}"; do
         src="$mesh_root/$name"   # name, source and directory validated before any write (preflight above)
-        t="${registered[$name]:-${planned[$member/$name]:-}}"
-        if [ -n "$t" ] && [ "$(dirname "$t")" != "$mesh_dir" ]; then
-          mesh_skip="its $name is registered at $t, apart from session-mesh-inbox.sh in $mesh_dir"; break
+        mapfile -t name_targets < <(printf '%s' "${registered[$name]:-}")
+        if [ "${#name_targets[@]}" -eq 0 ] && [ -n "${planned[$member/$name]:-}" ]; then
+          name_targets=("${planned[$member/$name]}")
         fi
+        for t in "${name_targets[@]}"; do
+          if [ "$t" != "$mesh_dir/$name" ]; then
+            mesh_skip="its $name is registered at $t, apart from session-mesh-inbox.sh in $mesh_dir"; break
+          fi
+        done
+        [ -z "$mesh_skip" ] || break
         t="$mesh_dir/$name"
         if [ -L "$t" ]; then mesh_skip="$t is a symlink"; break; fi
         if [ "$name" = "session-mesh-inbox.sh" ] && [ -f "$t" ] && ! cmp -s "$src" "$t"; then
@@ -661,7 +796,11 @@ print((json.load(open(sys.argv[1])).get("install") or {}).get("mesh_member") or 
   # manifest's `identity_seeds` as installed or present, and never digested as a governed byte: a
   # seed is continuity, not law.
   seed_src="$REPO_ROOT/plugins/$member/instance/identity.seed.json"
-  if [ -f "$seed_src" ] && [ -n "$seed_anchor" ]; then
+  if [ -n "$HOOKS_ROOT" ] && [ -n "$seed_anchor" ] && [ "${seed_anchor#"$HOOKS_ROOT"/}" != "$seed_anchor" ]; then
+    # The seed lands in <hook dir>/../instance, which under the root is shared by every member and
+    # is root's. Not placed in system mode yet (#1763 slice 2 open item); said, not skipped silently.
+    [ -f "$seed_src" ] && log "  skip  identity seed for $member: system mode does not place it yet"
+  elif [ -f "$seed_src" ] && [ -n "$seed_anchor" ]; then
     seed_dir="$(dirname "$seed_anchor")/instance"
     seed_dst="$seed_dir/identity.seed.json"
     seed_hash="$(sha256sum "$seed_src" | cut -d' ' -f1)"
@@ -725,7 +864,7 @@ log ""
 if [ "${HESTIA_SKIP_REGISTER:-0}" != "1" ]; then
   log "REGISTER (deploy/register-members.py)"
   reg_rc=0
-  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$HESTIA_HOME" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
+  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$CLIENT_HOME" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
   printf '%s\n' "$reg_log" | sed 's/^/  /'
   case "$reg_rc" in
     0) ;;
@@ -851,9 +990,10 @@ PY
 mv "$tmp" "$AUTHORITY"
 log "authority written: $AUTHORITY (build_id=$build_id)"
 log ""
-log "The daemon reads this via HESTIA_CURRENT_BUILD_FILE. If the dashboard still says"
-log "'deployment authority is not configured', the INSTALLED unit is missing that"
-log "Environment= line — deploy/templates/hestia.service carries it, so the unit is stale."
+log "The daemon defaults to current-build.json under its server home;"
+log "HESTIA_CURRENT_BUILD_FILE overrides that default. If the dashboard reports"
+log "unknown deployment authority, compare the daemon's server home with the"
+log "HESTIA_HOME used by this installer ($HESTIA_HOME)."
 
 # --------------------------------------------------------------------------------
 # CERTIFY THE INSTALLED GATES AGAINST THE VAULT — or say plainly that we did not.

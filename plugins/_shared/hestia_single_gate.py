@@ -9,7 +9,8 @@ sequence governance. Everything law-bearing is here, in ONE sequence, in this or
 
    0. launch     the seat's launch role against the roles its vault projection permits (#1084);
    1. closure    the governance closure: a read is witnessed; a write needs a human approval
-                 claimed with this call's invocation key, else `gate.self_access` (innate);
+                 claimed with this call's invocation key, else `gate.self_access` (innate; an unreadable patch writer gets its
+                 `gate.self_access.opaque_writer` sub-rule);
    2. egress     innate `egress.secret` over the egress surfaces the core's paths/command do
                  not cover (web-tool urls/prompts/queries, the MCP transport context);
    3. snapshot   the policy snapshot; with none, every act is DENIED (gate.degraded), reads
@@ -166,6 +167,10 @@ class GateEvent:
     #: nothing is judged exactly as before. Harness tools are still found by name in
     #: `egress_surfaces`; this field is for acts no harness tool name describes.
     egress: list = field(default_factory=list)
+    #: A translation fact: this event needs a cwd, but the harness supplied no unambiguous
+    #: directory. The adapter reports the fact; the common gate owns its refusal and record.
+    #: Default false preserves other harnesses' existing event interpretation (#1756).
+    cwd_unresolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -780,6 +785,9 @@ def _client_name(profile: GateProfile) -> str:
 # ── the record: ONE call, every final verdict ────────────────────────────────────────────────
 
 def _record(inv: _Invocation, d: GateDecision, attempted: Optional[str] = None):
+    command = inv.event.tool_input.get("command")
+    attempted_exact = (attempted is None and isinstance(command, str)
+                       and " ".join(command.split()) == command)
     return mechanism.record_decision(
         None,
         plugin_id=inv.profile.member_id,
@@ -793,6 +801,7 @@ def _record(inv: _Invocation, d: GateDecision, attempted: Optional[str] = None):
         action_id=d.action_id,
         correlation_key=inv.key,
         deadline=inv.deadline,
+        attempted_exact=attempted_exact,
     )
 
 
@@ -1086,7 +1095,9 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
                      "gate_self_read", marker, ev.tool, cv.rule, plugin_id=prof.member_id,
                      role=_role(inv), gate_path=prof.gate_path or "",
                      client_name=_client_name(prof), host_session_id=ev.session_id,
-                     deadline=inv.phase_deadline)
+                     deadline=inv.phase_deadline,
+                     target_path=cv.landing,
+                     target_as_named=cv.resource)
         except Exception:  # noqa: BLE001
             pass
         return None
@@ -1097,60 +1108,73 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
         # in-band, so the daemon prices it like a declared entry even when it is not the target
         # the closure reported first (`cv`'s marker covers only that one).
         write_set = (write_set[0] + [REGISTERED_ENTRY_MARKER], write_set[1])
+    deny_hash = None
     try:
-        claimed = _bounded(
-            inv.phase_deadline, mechanism.claim_self_write,
-            marker, ev.tool, inv.attempted, plugin_id=prof.member_id, role=_role(inv),
+        receipt = _bounded(
+            inv.phase_deadline, mechanism.witness_gate_self,
+            "gate_self_access", marker, ev.tool, cv.rule, plugin_id=prof.member_id,
+            role=_role(inv), gate_path=prof.gate_path or "",
             client_name=_client_name(prof), host_session_id=ev.session_id,
-            invocation_key=inv.key,
-            # THIS module stops a superseded invocation in every rollout mode (step 5), so it
-            # may make the declaration that lets the daemon reclaim a lost answer (#1169).
-            supersession=mechanism.SUPERSESSION_HARD_STOP,
-            deadline=inv.phase_deadline,
-            # THE ACT'S RESOLVED TARGETS (#810; recut of #812, kimi-code): EVERY write-position
-            # path the closure resolved, not only the one `cv` reports — each with its other
-            # spellings and the LOCATION it lands at (#1247). The daemon prices the bar over the marker, the act and all of
-            # them, highest wins — `inv.attempted` is a bounded, self-censoring summary that can
-            # cut a filename out (or withhold the whole command); these are carried
-            # independently of it. An unenumerable write set is said as such, and priced highest.
-            resolved_targets=write_set[0], resolved_targets_complete=write_set[1])
-        if claimed is _LATE:
-            # Unknown, not "nothing happened": the daemon may have opened or matched an
-            # escalation after the bound (#1166). Re-issuing the identical act is safe.
-            claimed = ("unknown", "OUTCOME UNKNOWN — the claim did not answer inside the gate's "
-                       "deadline; re-issuing this identical act is safe", None, None)
-        verdict, detail, esc_id, how = claimed
-    except Exception:  # noqa: BLE001 — every failure is a refusal
-        verdict, detail, esc_id, how = "unreachable", "no answer from the daemon — refused", None, None
+            deadline=inv.phase_deadline)
+        if isinstance(receipt, str) and receipt:
+            deny_hash = receipt
+    except Exception:  # noqa: BLE001
+        pass
+    if deny_hash is None:
+        verdict, detail, esc_id, how = (
+            "unwitnessed",
+            "refusal_unwitnessed: no deny receipt; escalation was not opened; the daemon may "
+            "be cold or down (hestia status); re-issuing this identical act is safe",
+            None, None)
+    else:
+        try:
+            claimed = _bounded(
+                inv.phase_deadline, mechanism.claim_self_write,
+                marker, ev.tool, inv.attempted_full or inv.attempted, plugin_id=prof.member_id, role=_role(inv),
+                client_name=_client_name(prof), host_session_id=ev.session_id,
+                invocation_key=inv.key,
+                # THIS module stops a superseded invocation in every rollout mode (step 5), so it
+                # may make the declaration that lets the daemon reclaim a lost answer (#1169).
+                supersession=mechanism.SUPERSESSION_HARD_STOP,
+                deadline=inv.phase_deadline,
+                # THE ACT'S RESOLVED TARGETS (#810; recut of #812, kimi-code): EVERY write-position
+                # path the closure resolved, not only the one `cv` reports — each with its other
+                # spellings and the LOCATION it lands at (#1247). The daemon prices the bar over the marker, the act and all of
+                # them, highest wins — `inv.attempted` is a bounded, self-censoring summary that can
+                # cut a filename out (or withhold the whole command); these are carried
+                # independently of it. An unenumerable write set is said as such, and priced highest.
+                resolved_targets=write_set[0], resolved_targets_complete=write_set[1],
+                answers_deny=deny_hash, refusal_rule=cv.rule)
+            if claimed is _LATE:
+                # Unknown, not "nothing happened": the daemon may have opened or matched an
+                # escalation after the bound (#1166). Re-issuing the identical act is safe.
+                claimed = ("unknown", "OUTCOME UNKNOWN — the claim did not answer inside the gate's "
+                           "deadline; re-issuing this identical act is safe", None, None)
+            verdict, detail, esc_id, how = claimed
+        except Exception:  # noqa: BLE001 — every failure is a refusal
+            verdict, detail, esc_id, how = "unreachable", "no answer from the daemon — refused", None, None
     if verdict == "approved":
         # Approval lifts the closure bar for THIS call only; ordinary law still runs below.
         inv.notices.append(f"hestia: gate write APPROVED — {detail}")
         return None
-    try:
-        _bounded(inv.phase_deadline, mechanism.witness_gate_self,
-                 "gate_self_access", marker, ev.tool, cv.rule, plugin_id=prof.member_id,
-                 role=_role(inv), gate_path=prof.gate_path or "",
-                 client_name=_client_name(prof), host_session_id=ev.session_id,
-                 deadline=inv.phase_deadline)
-    except Exception:  # noqa: BLE001
-        pass
     esc = (f" Escalation {esc_id} is open — a human decides out of band ({how}); re-issue the "
            f"write afterwards to claim the approval." if esc_id else "")
     if cv.rule == closure.RULE_OPAQUE_WRITER:
-        v = core.Verdict(
-            "deny",
-            "gate.self_access",
-            f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}",
-            "Create or expose the patch in its own call first, then run the write separately "
-            "so its targets can be reviewed.",
-            True,
-            cv.resource or marker,
+        denial = f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}"
+        if deny_hash:
+            denial += f" DENY {deny_hash} — appeal with this chain hash."
+        v = core._deny(
+            "gate.self_access.opaque_writer",
+            denial,
+            innate=True,
+            target=cv.resource or marker,
         )
     else:
-        v = core._deny("gate.self_access",
-                       f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
-                       f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}",
-                       innate=True)
+        denial = (f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
+                  f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}")
+        if deny_hash:
+            denial += f" DENY {deny_hash} — appeal with this chain hash."
+        v = core._deny("gate.self_access", denial, innate=True)
     return _verdict_deny(v, escalation_id=esc_id)
 
 
@@ -1326,9 +1350,14 @@ def _scope_escalation(inv: _Invocation, nev: core.NormalizedEvent,
             inv.notices.append(f"hestia: scope {verdict} for {t} — {detail}")
         return None
 
-    notes, first_id = [], None
+    notes, first_id, refusals = [], None, []
     for t, verdict, detail, rid in answers:
         if verdict in ("approved", "in_force"):
+            continue
+        if verdict == "not_asked":
+            # dp, 2026-11-05: the gate asks nobody on the member's behalf. Say so, and name the
+            # deliberate door; the refusal id is not an escalation id (nothing is pending).
+            refusals.append((t, rid))
             continue
         if rid and first_id is None:
             first_id = rid
@@ -1351,6 +1380,14 @@ def _scope_escalation(inv: _Invocation, nev: core.NormalizedEvent,
         else:
             notes.append(f"No scope request could be opened for '{t}' ({detail}); ask with "
                          f"hestia_request_scope (one path, with a reason).")
+    if refusals:
+        member = prof.member_id
+        door = "; ".join(f"'{t}': hestia scope escalate {rid} --as {member} --reason '...'"
+                         for t, rid in refusals)
+        notes.append("Nothing was sent to the operator or to any peer. If the work does not need "
+                     "this, nothing more is owed. If it does, escalate it as a deliberate act, "
+                     "saying what you are doing and why it needs the path: " + door
+                     + " (or hestia_scope_escalate with that refusal_id).")
     reason = v.reason + " " + " ".join(notes)
     return GateDecision("deny", v.rule, reason, v.remedy, innate=bool(v.innate),
                         escalation_id=first_id)
@@ -1411,6 +1448,15 @@ def _sequence(inv: _Invocation, permitted_roles: str) -> GateDecision:
 
     d = _launch_role(inv, permitted_roles)
     if d is not None:
+        return _finalize(inv, d, consequential=False)
+
+    if inv.event.cwd_unresolved:
+        # This is a decided input refusal, not an unavailable gate. Keep the ordinary renderer,
+        # recorder and deadline; no scope/society work or action begins for an unresolved act.
+        d = GateDecision(
+            "deny", "gate.event_context_unresolved",
+            "the event needs a working directory, but the harness did not identify one unambiguously",
+            _remedy("gate.event_context_unresolved"), innate=True)
         return _finalize(inv, d, consequential=False)
 
     d = _governance_closure(inv)

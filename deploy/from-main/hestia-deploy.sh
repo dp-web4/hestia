@@ -66,8 +66,8 @@
 #   lock     flock(1)                         |  atomic mkdir lock with pid reaping
 #   mtime    stat -c %Y                       |  stat -f %m
 #   exe      /proc/<MainPID>/exe              |  `launchctl print` -> program =
-# Overrides: HESTIA_RESTART_CMD (wins outright), HESTIA_UNIT, HESTIA_LAUNCHD_LABEL, HESTIA_BIN,
-# HESTIA_BASH. The invariant that matters: a MISSING primitive fails loudly instead of looking
+# Overrides: HESTIA_RESTART_CMD (wins outright), HESTIA_UNIT, HESTIA_SYSTEMD_SCOPE, HESTIA_LAUNCHD_LABEL,
+# HESTIA_BIN, HESTIA_BASH. The invariant that matters: a MISSING primitive fails loudly instead of looking
 # like a healthy SKIP. HESTIA_BIN is not cosmetic: mcnugget's daemon agent executes
 # /opt/homebrew/bin/hestia, and deploying to the ~/.local/bin default would have installed a
 # current binary that nothing on that box runs — a deploy that reads green and changes nothing.
@@ -88,6 +88,16 @@ KEEP_BACKUPS="${HESTIA_DEPLOY_KEEP_BACKUPS:-5}"
 READY_SECS="${HESTIA_DEPLOY_READY_SECS:-120}"
 PROBE_TIMEOUT_S=12   # one preflight gate probe's bound; gate-preflight.py's PROBE_TIMEOUT_S
 MODE="${1:-full}"
+# SYSTEM MODE (#1763 slice 2): hestia runs as a system service. This account builds, stages and
+# verifies; the root step (hestia-system-install) installs. Gate entry files live under the
+# root-owned hooks root, so registrations point there.
+SYSTEM_MODE=0
+if [ "${HESTIA_DEPLOY_TARGET:-user}" = "system" ]; then
+  SYSTEM_MODE=1
+  export HESTIA_HOOKS_ROOT="${HESTIA_HOOKS_ROOT:-/opt/hestia/hooks}"
+  # The gates' home is the client tree; this script's own logs and locks stay in HESTIA_HOME.
+  export HESTIA_CLIENT_HOME="${HESTIA_CLIENT_HOME:-/opt/hestia}"
+fi
 case "$MODE" in
   full|--check|--build-only|--hooks-only|--preflight) ;;
   *) echo "usage: hestia-deploy [--check|--build-only|--hooks-only|--preflight]" >&2; exit 2 ;;
@@ -96,10 +106,31 @@ esac
 # The restart is the only thing a cycle does that anyone else on the box can see, and it is
 # the one line that is not portable. Resolved ONCE, here, so the rollback arm below restarts
 # the same way the deploy did — a rollback that cannot restart is not a rollback.
+#
+# Which systemd manager runs the daemon: `user` (the default, `systemctl --user`) or `system` (a
+# system unit with User= set -- hestia #1784: an unprivileged user manager can only build the
+# mount sandbox inside a user namespace, where every other uid on the unix socket reads as 65534).
+# ONE value for both places the manager is named: the restart below and the MainPID lookup in
+# daemon_exe. Before this, a seat that moved the daemon to a system unit could repoint the restart
+# with HESTIA_RESTART_CMD, but daemon_exe still asked the user manager, got no MainPID, and the
+# BIN guard silently had nothing to compare (codex on Thor's move, 2026-12-03). A value outside the
+# two is refused here, before anything runs, never read as the default.
+SYSTEMD_SCOPE="${HESTIA_SYSTEMD_SCOPE:-user}"
+case "$SYSTEMD_SCOPE" in
+  user|system) ;;
+  *) echo "hestia-deploy: HESTIA_SYSTEMD_SCOPE must be 'user' or 'system', not '$SYSTEMD_SCOPE'" >&2; exit 2 ;;
+esac
 OS="$(uname -s)"
 case "$OS" in
   Darwin) DEFAULT_RESTART="launchctl kickstart -k gui/$(id -u)/$LAUNCHD_LABEL" ;;
-  *)      DEFAULT_RESTART="systemctl --user restart $UNIT" ;;
+  *)
+    # A system unit is restarted by root. The deploy runs as the daemon's user, so the seat grants
+    # exactly this one command through sudoers (NOPASSWD); -n makes a missing grant fail the restart
+    # (and so roll back) instead of waiting on a password prompt nobody will answer.
+    case "$SYSTEMD_SCOPE" in
+      system) DEFAULT_RESTART="sudo -n systemctl restart $UNIT" ;;
+      *)      DEFAULT_RESTART="systemctl --user restart $UNIT" ;;
+    esac ;;
 esac
 RESTART_CMD="${HESTIA_RESTART_CMD:-$DEFAULT_RESTART}"
 
@@ -121,6 +152,10 @@ UPDATE_STATUS="$HESTIA_HOME/deploy-status.tsv"
 UPDATE_REQUEST_ID=""
 UPDATE_TARGET=""
 LOCKD_OWNED=0
+DEPLOY_COMPLETED=0
+# A system-mode cycle that only STAGED a release (#1763): the dashboard request is `staged`, never
+# `succeeded`, because nothing is installed until the operator runs the root step (Nova, #1788).
+STAGED_ONLY=0
 
 write_update_status() {
   [ -n "$UPDATE_REQUEST_ID" ] || return 0
@@ -134,7 +169,8 @@ write_update_status() {
 finish_update_status() {
   local rc="${1:-$?}"
   if [ -n "$UPDATE_REQUEST_ID" ]; then
-    if [ "$rc" -eq 0 ]; then write_update_status succeeded
+    if [ "$rc" -eq 0 ] && [ "${STAGED_ONLY:-0}" = 1 ]; then write_update_status staged
+    elif [ "$rc" -eq 0 ]; then write_update_status succeeded
     else write_update_status failed
     fi
   fi
@@ -183,7 +219,23 @@ cleanup_deploy() {
   if [ "$MODE" = "--check" ] && [ "$CHECK_WRITTEN" = 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
     write_check_result failed || true
   fi
-  finish_update_status "$rc"
+  local finalized=0
+  if finish_update_status "$rc"; then
+    finalized=1
+  else
+    log "WARN could not finalize the dashboard request status; leaving any follow-up to the timer"
+  fi
+  # Only a successful, fully finalized cycle re-enters for a request that arrived mid-run.
+  # Early exits (lock, hold, failure) leave the request to the timer instead of starting work.
+  if [ "$MODE" = full ] && [ "$rc" -eq 0 ] && [ "$DEPLOY_COMPLETED" = 1 ] && \
+     [ "$finalized" = 1 ] && [ "${HESTIA_DEPLOY_FOLLOWUP:-0}" != "1" ]; then
+    local claimed="$UPDATE_REQUEST_ID"
+    if read_update_request_id && [ "$UPDATE_REQUEST_ID" != "$claimed" ]; then
+      # The new request file stays queued: an exec failure or interruption cannot lose it.
+      trap - EXIT
+      HESTIA_DEPLOY_FOLLOWUP=1 exec "$SELF_INSTALL" full
+    fi
+  fi
 }
 
 # The parenthesised `git describe` string from a version line, e.g.
@@ -344,9 +396,15 @@ daemon_exe() {
       esac ;;
     *)
       command -v systemctl >/dev/null 2>&1 || return 0
-      pid="$(systemctl --user show "$UNIT" -p MainPID --value 2>/dev/null || true)"
+      local lexe
+      pid="$(systemctl "--$SYSTEMD_SCOPE" show "$UNIT" -p MainPID --value 2>/dev/null || true)"
       [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 0
-      readlink "/proc/$pid/exe" 2>/dev/null | sed 's/ (deleted)$//' || true ;;
+      lexe="$(readlink "/proc/$pid/exe" 2>/dev/null | sed 's/ (deleted)$//' || true)"
+      # A RUNNING daemon whose image this user cannot read (it runs as another uid: /proc/<pid>/exe
+      # needs the same uid or CAP_SYS_PTRACE) is not "unknown": answering nothing there would let the
+      # guard pass having compared nothing, the gap HESTIA_SYSTEMD_SCOPE closes (mcnugget on #1801;
+      # #1778's User=hestia layout). The guard refuses this answer by name.
+      if [ -n "$lexe" ]; then printf '%s\n' "$lexe"; else printf 'unreadable:%s\n' "$pid"; fi ;;
   esac
 }
 
@@ -868,6 +926,11 @@ sync_atlas() {
 # the checkout moves on; `cmp` against the checkout is the only thing that says it did not.
 inventory=""
 install_inventory() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    inventory="skipped(system mode: the inventory still installs as a user unit; #1763)"
+    log "inventory: $inventory"
+    return 0
+  fi
   inventory="skipped"
   [ "${HESTIA_DEPLOY_INVENTORY:-1}" = "1" ] || { inventory="skipped(HESTIA_DEPLOY_INVENTORY=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -935,6 +998,11 @@ install_inventory() {
 # weeks, and no line anywhere said so; `mesh=` on every DEPLOYED/CURRENT line is that line.
 mesh=""
 install_mesh() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    mesh="skipped(system mode: mesh watchers are user units ordered after a user daemon; #1763)"
+    log "mesh: $mesh"
+    return 0
+  fi
   mesh="skipped"
   [ "${HESTIA_DEPLOY_MESH:-1}" = "1" ] || { mesh="skipped(HESTIA_DEPLOY_MESH=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -996,6 +1064,11 @@ _post_deploy_operator_only() {
 }
 
 run_post_deploy() {
+  if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+    post_deploy="skipped(system mode)"
+    log "post-deploy: $post_deploy"
+    return 0
+  fi
   post_deploy="none"
   [ "${HESTIA_DEPLOY_POST:-1}" = "1" ] || { post_deploy="skipped(HESTIA_DEPLOY_POST=0)"; return 0; }
   if [ -n "${CLAUDECODE:-}" ] || [ -n "${HESTIA_ROLE:-}" ]; then
@@ -1280,6 +1353,10 @@ install_check_units() {
 # that names both paths.
 [ -f "$BIN" ] || die "no daemon binary at $BIN; set HESTIA_BIN to the file the daemon execs"
 exe="$(daemon_exe)"
+case "$exe" in
+  unreadable:*)
+    die "the daemon ($UNIT, pid ${exe#unreadable:}) is running but $(id -un) cannot read its executable (it runs as another user); this deploy cannot verify BIN=$BIN. Run the deploy as the daemon's user, or use the root release step (#1788)" ;;
+esac
 if [ -n "$exe" ] && [ "$(canon "$exe")" != "$(canon "$BIN")" ]; then
   die "BIN=$BIN but the daemon ($UNIT / $LAUNCHD_LABEL) is executing $exe; set HESTIA_BIN to that path"
 fi
@@ -1322,7 +1399,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
     warn_current_build_env
     log "CURRENT $target manifest-repair hooks=$hooks inventory=$inventory mesh=$mesh seats=$seats post_deploy=$post_deploy"
     case "$hooks" in
-      ok) exit 0 ;;
+      ok) DEPLOY_COMPLETED=1; exit 0 ;;
       *)  log "HALF-DEPLOYED $target: binary current, manifest still '${manifest:-none}' (hooks=$hooks); $(hooks_repair_hint)"; exit 1 ;;
     esac
   fi
@@ -1332,6 +1409,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
   secret_hygiene
   warn_current_build_env
   log "CURRENT $target${inventory:+ inventory=$inventory}${mesh:+ mesh=$mesh}${post_deploy:+ post_deploy=$post_deploy}"
+  DEPLOY_COMPLETED=1
   exit 0
 fi
 if [ "$MODE" = "--check" ]; then
@@ -1350,6 +1428,32 @@ newv="$("$new" --version | describe_of)"
 same_build "$newv" "$target" || die "built binary describes itself as '$newv', checkout is '$target'"
 log "built $newv in $(( $(date +%s) - T0 ))s"
 [ "$MODE" = "--build-only" ] && { log "BUILD-ONLY done"; exit 0; }
+
+# ---- system mode: stage for the root install step, install nothing (#1763 slice 2) -------------
+# On a host where hestia runs as a system service, this account cannot install the binary, the
+# engine or the gate entry files, and must not restart a unit it does not own. The cycle stops at a
+# verified bundle and names the one reviewed root step that installs it. The root helper
+# (deploy/system/hestia-system-install.py) is installed once by the operator, root-owned; no bundle
+# can change it.
+if [ "${SYSTEM_MODE:-0}" = 1 ]; then
+  stage_out="$HESTIA_HOME/system-release"
+  if [ -d "$stage_out/$newv" ]; then
+    log "system: $newv already staged at $stage_out/$newv"
+  else
+    stage_log="$(python3 "$DEPLOY_ROOT/hestia/deploy/system/hestia-system-stage.py" \
+      --repo "$DEPLOY_ROOT/hestia" --binary "$new" --out "$stage_out" --build "$newv" 2>&1)" \
+      || die "system stage: $stage_log"
+    printf '%s\n' "$stage_log" >> "$LOG"
+  fi
+  digest="$(sha256sum "$stage_out/$newv/MANIFEST.json" | cut -d' ' -f1)"
+  log "STAGED $newv for the root step (manifest sha256 $digest). Nothing was installed or restarted."
+  log "  review, then: sudo hestia-system-install $stage_out/$newv --expect $digest --apply"
+  log "  then, as this account: HESTIA_DEPLOY_TARGET=system hestia-deploy --hooks-only (verifies the installed gates and registers members under $HESTIA_HOOKS_ROOT)"
+  # Staged, not deployed: no completion latch, so no follow-up cycle re-enters, and the dashboard
+  # request reads `staged` until the root step installs it.
+  STAGED_ONLY=1
+  exit 0
+fi
 
 # ---- install + restart, with rollback ---------------------------------------------------------
 prev="$HESTIA_HOME/hestia.prev-$(date +%Y%m%d-%H%M%S)"
@@ -1413,7 +1517,7 @@ write_check_result up-to-date "$target"
 # (HESTIA_DEPLOY_HOOKS=0 -> hooks=skipped); an absent installer or an absent bash>=4 is a
 # missing primitive, and a missing primitive does not read as a pass.
 case "$hooks" in
-  ok|skipped) exit 0 ;;
+  ok|skipped) DEPLOY_COMPLETED=1; exit 0 ;;
   *) log "HALF-DEPLOYED $newv: binary current, manifest not written (hooks=$hooks); $(hooks_repair_hint)"
      exit 1 ;;
 esac
