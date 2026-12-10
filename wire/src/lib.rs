@@ -53,6 +53,24 @@
 /// History: 1 = the first handshake (hestia 0.3.0).
 pub const OPERATOR_API_COMPAT: u32 = 1;
 
+/// Version of the **screen-description vocabulary** the daemon serves at `GET /api/screens`
+/// (block kinds, field types, the action shape; see `docs/SCREEN_DESCRIPTIONS.md`).
+///
+/// The daemon stamps it on every description. A client that draws descriptions compiles the
+/// same constant and compares: a daemon with a HIGHER number may use blocks the client cannot
+/// draw, and the client must say so instead of showing a partial screen as if it were whole.
+///
+/// Bump it when a block kind, field type or action property is added or changes meaning.
+/// Adding a screen, a table column or a row action does not bump it: those are data.
+///
+/// History: 1 = the first vocabulary (hestia 0.4.0). 2 = a filter can be `shared` across
+/// screens; a `map` field type; select options whose value is an object, with `key` to pick a
+/// member; `as`/`prefix` and `or` on a placeholder; `prefill` on an action. 3 = questions on
+/// an action: `ask` (before sending, under a condition, with `{field:..}` / `{was:..}` in the
+/// text), `follow_up` (after a named refusal, with `{answer:..}`, then a resend) and `each`
+/// (one request per item); `nested` on a placeholder.
+pub const SCREEN_VOCABULARY: u32 = 3;
+
 /// Domain separator for the operator-session transcript.
 ///
 /// Changing this string, the field order, or a field's spelling is a **v2 wire change** and
