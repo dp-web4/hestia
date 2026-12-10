@@ -236,10 +236,11 @@ def test_the_verdict_carries_the_resolved_location():
                        cwd=_NEUTRAL_CWD, closure=c)
         check(f"{member}-lookalike-resolves-outside",
               v.landing is None or not v.landing.startswith(dest + os.sep), v)
-    # Reads and non-closure acts carry no resolved location.
-    v = g.classify("Read", {"file_path": os.path.join(FAKE_HOME, ".gemini", "settings.json")},
-                   cwd=_NEUTRAL_CWD, closure=c)
-    check("a-read-carries-no-resolved", v.landing is None, v)
+    # A read names the location it reaches (#487); it carries no write rule.
+    want = os.path.join(FAKE_HOME, ".gemini", "settings.json")
+    v = g.classify("Read", {"file_path": want}, cwd=_NEUTRAL_CWD, closure=c)
+    check("a-read-names-its-landing",
+          v.classification == "read" and v.rule is None and v.landing == want, v)
 
 
 ALL = [

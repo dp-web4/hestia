@@ -172,10 +172,11 @@ class ClosureVerdict:
     `resolved` are the other spellings of `resource` the match consulted — cwd-joined and
     realpath'd, only where they differ — so an alias that matched by its destination carries
     that destination to the escalation's price, not only the alias (Codex review of #1239).
-    `landing` is the one LOCATION the write reaches (#1247), what the daemon prices a member's
-    gate entry by: home-expanded, cwd-joined, realpath'd (`resolve_location`). It is a
-    separate field, not `resolved`, because the two answer different questions: `resolved`
-    lists every spelling the match consulted; `landing` names where the bytes go.
+    `landing` is the one LOCATION the access reaches (#1247): home-expanded, joined onto the
+    effective cwd, and realpath'd (`resolve_location`). Writes use it for daemon pricing; reads
+    use it for target evidence (#487). It is separate from `resolved`, because the two answer
+    different questions: `resolved` lists every spelling the match consulted; `landing` names
+    where the access lands.
     """
     classification: str            # "none" | "read" | "write"
     rule: Optional[str] = None     # rule id on "write" (and diagnostics on read-internal)
@@ -186,8 +187,8 @@ class ClosureVerdict:
     # The LOCATION the write reaches, as this classifier resolved it: home-expanded, joined
     # onto the caller's cwd when relative, realpath'd (symlinks and `..` resolved). `resource`
     # is the argument as written (it can be relative, or a name inside a `cd`); this is where it
-    # lands. Set on a resolved write only. It is what the daemon prices a member's gate entry
-    # from, by location, so the price never depends on how the act was spelled or summarised.
+    # lands. Set on a resolved read or write. For writes it is what the daemon prices a member's
+    # gate entry from, by location, so the price never depends on how the act was spelled or summarised.
     # (#1247 named this `resolved`; re-stacked on #1239, whose cleared `resolved` is the tuple
     # above, it is `landing`.)
     landing: Optional[str] = None
@@ -1953,6 +1954,124 @@ def _read_position_mentions(tool_name: str, tool_input: Any) -> list:
     return out
 
 
+def _read_position_mentions_with_cwd(tool_name: str, tool_input: Any, cwd: Optional[str]) -> list:
+    """`(mention, effective_cwd)` pairs, with invocation-cwd evidence always retained.
+
+    A shell-builtin `cd` changes the effective cwd only where its success governs the read, or
+    where its target exists and is executable at classification. Only `|| exit` proves the
+    preceding chain; `return` at top level and other ORs do not. Conditional `&&` chains otherwise
+    end at `;` or a newline. Later statements may change cwd again, but a `cd` on the right of a
+    non-exit `||` stays unproven. That reset favors provable evidence over the likely successful
+    location. Extra operands and `command -v`/`-V` do not move the shell. External wrapper commands,
+    redirect operands and `cd -`/computed dirs leave invocation cwd in force. A target removed or
+    renamed by an earlier command remains a classification-time residual.
+    """
+    fallback = lambda: [(t, cwd) for t in _read_position_mentions(tool_name, tool_input)]
+    if not isinstance(tool_input, dict) or tool_name not in (_BASH_TOOLS | _COMPOSED_READ_TOOLS):
+        return fallback()
+    cmd = tool_input.get("command")
+    if not isinstance(cmd, str) or not cmd.strip() or "<<" in cmd:
+        return fallback()
+    try:
+        toks = _tokenize(cmd)
+    except Exception:
+        return fallback()
+
+    def or_exit(index):
+        j = index + 1
+        if j >= len(toks):
+            return False
+        if toks[j] != "exit":
+            return False
+        j += 1
+        if j < len(toks) and toks[j].isdigit():
+            j += 1
+        return j == len(toks) or toks[j] in (";", "\n")
+
+    out, simple = [], []
+    eff, prev_sep, conditional_cd, cd_allowed = cwd or "", None, False, True
+    or_proven = False
+
+    def flush(after):
+        nonlocal eff, conditional_cd, cd_allowed
+        if not simple:
+            return
+        out.extend((w, eff) for w in simple if not _is_punct(w))
+        clean, skip = [], False
+        for t in simple:
+            if skip:
+                skip = False
+                continue
+            if t in ("<", ">", "<<", "<<<", ">>", "<&", ">&", "<>", ">|", "&>", "&>>"):
+                if clean and clean[-1].isdigit():
+                    clean.pop()
+                skip = True
+                continue
+            if not _is_punct(t):
+                clean.append(t)
+        i = 0
+        while i < len(clean) and _ASSIGN_RE.match(clean[i]):
+            i += 1
+        while i < len(clean) and clean[i] in ("command", "time", "builtin"):
+            wrapper = clean[i]
+            i += 1
+            while i < len(clean) and clean[i].startswith("-") and clean[i] != "-":
+                if wrapper == "command" and any(c in "vV" for c in clean[i].lstrip("-")):
+                    return
+                i += 1
+        if i >= len(clean) or clean[i] != "cd":
+            return
+        stripped = clean[i:]
+        rest = [a for a in stripped[1:] if not a.startswith("-")]
+        if len(rest) > 1:
+            return
+        if not rest or rest[0] == "-" or _has_subst(rest[0]):
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+            return
+        if not cd_allowed:
+            return
+        if prev_sep == "||" and not or_proven:
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+            return
+        if prev_sep == "&&" and after in (";", "\n"):
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+            return
+        d = rest[0]
+        nxt = d if (os.path.isabs(d) or d.startswith("~")) \
+            else os.path.normpath(os.path.join(eff or ".", d))
+        guarded = prev_sep == "&&" or after in ("&&", "||")
+        if not guarded:
+            try:
+                expanded = os.path.expanduser(nxt)
+                exists = os.path.isdir(expanded) and os.access(expanded, os.X_OK)
+            except Exception:
+                exists = False
+            if not exists:
+                return
+        eff = nxt
+        conditional_cd = conditional_cd or prev_sep == "&&" or after == "&&"
+
+    for index, t in enumerate(toks):
+        if t not in _SEPARATORS:
+            simple.append(t)
+            continue
+        flush(t)
+        simple = []
+        or_proven = t == "||" and or_exit(index)
+        if t in ("|", "|&", "&", "(", ")") or (t == "||" and not or_proven):
+            eff, conditional_cd, cd_allowed = cwd or "", False, False
+        elif t == "||":
+            conditional_cd = False
+        elif t in (";", "\n"):
+            if conditional_cd:
+                eff = cwd or ""
+            conditional_cd, cd_allowed = False, True
+        prev_sep = t
+    flush(None)
+    out.extend(fallback())
+    return list(dict.fromkeys(out))
+
+
 def _resolve_closure(closure: Optional[Closure]):
     try:
         if closure is None:
@@ -2038,10 +2157,11 @@ def classify(tool_name: str, tool_input: Any, *, cwd: Optional[str] = None,
     # Phase 2 — READ mentions. Internal errors here must NOT block (reads cannot mutate the
     # closure; failing closed here is the FP loop). Nothing write-shaped can reach this phase.
     try:
-        for t in _read_position_mentions(tool_name, tool_input):
-            marker = closure.match(t, cwd=cwd, position="read")
+        for t, at_cwd in _read_position_mentions_with_cwd(tool_name, tool_input, cwd):
+            marker = closure.match(t, cwd=at_cwd, position="read")
             if marker:
-                return ClosureVerdict("read", None, marker, t, src)
+                return ClosureVerdict("read", None, marker, t, src,
+                                      landing=resolve_location(t, at_cwd))
     except Exception:  # noqa: BLE001 — deliberate: read-side failure stays "read", never "write"
         return ClosureVerdict("read", RULE_READ_INTERNAL, None, None, src)
 
