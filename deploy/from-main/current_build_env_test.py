@@ -32,17 +32,25 @@ def extract_function(fname: str) -> str:
     raise AssertionError(f"{fname}() never closes")
 
 
-def run(*, mode="full", os_name="Linux", environment="", manifest=True, systemctl=True) -> str:
+def run(*, mode="full", os_name="Linux", environment="", manifest=True, systemctl=True,
+        alternate=False, symlink=False) -> str:
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         home = root / ".hestia"
         home.mkdir()
         if manifest:
-            (home / "current-build.json").write_text('{"build_id":"v0.0.4-test"}\n')
+            if symlink:
+                (home / "actual.json").write_text('{"build_id":"v0.0.4-test"}\n')
+                (home / "current-build.json").symlink_to(home / "actual.json")
+            else:
+                (home / "current-build.json").write_text('{"build_id":"v0.0.4-test"}\n')
+        if alternate:
+            (root / "elsewhere").mkdir()
+            (root / "elsewhere/current-build.json").write_text('{"build_id":"v0.0.4-test"}\n')
         mock = root / "mockbin"
         mock.mkdir()
         if systemctl:
-            rendered = environment.replace("<HOME>", str(home))
+            rendered = environment.replace("<HOME>", str(home)).replace("<ROOT>", str(root))
             (mock / "systemctl").write_text(f"#!/bin/sh\nprintf '%s\\n' '{rendered}'\n")
             (mock / "systemctl").chmod(0o755)
         body = (
@@ -61,17 +69,25 @@ def run(*, mode="full", os_name="Linux", environment="", manifest=True, systemct
 
 
 OLD = run(environment="HESTIA_HOME=/tmp/home")
-check("an old unit warns and names the manifest", "HESTIA_CURRENT_BUILD_FILE=" in OLD and "deployment: unknown" in OLD, True)
-check("the warning names the unit", "hestia.service does not export" in OLD, True)
-check("the exact path stays quiet", run(environment="HESTIA_CURRENT_BUILD_FILE=<HOME>/current-build.json"), "")
-check("a different manifest path warns", "HESTIA_CURRENT_BUILD_FILE=" in run(environment="HESTIA_CURRENT_BUILD_FILE=/elsewhere/current-build.json"), True)
-check("the exact path among other variables stays quiet",
-      run(environment="HESTIA_HOME=<HOME> HESTIA_CURRENT_BUILD_FILE=<HOME>/current-build.json PATH=/usr/bin"), "")
-check("the path under another variable name warns",
-      "HESTIA_CURRENT_BUILD_FILE=" in run(environment="OTHER_FILE=<HOME>/current-build.json"), True)
-check("a longer path that starts with the expected one warns",
-      "HESTIA_CURRENT_BUILD_FILE=" in run(environment="HESTIA_CURRENT_BUILD_FILE=<HOME>/current-build.json.bak"), True)
-check("no manifest means no authority warning", run(manifest=False), "")
+check("an unavailable unit-home authority warns", "deployment: unknown" in OLD, True)
+check("the warning names the unit", "hestia.service" in OLD, True)
+check("an absent variable with a valid default manifest stays quiet", run(environment=""), "")
+check("the exact explicit path stays quiet", run(environment="HESTIA_CURRENT_BUILD_FILE=<HOME>/current-build.json"), "")
+check("a missing alternate authority warns",
+      "deployment: unknown" in run(environment="HESTIA_CURRENT_BUILD_FILE=/elsewhere/current-build.json"), True)
+check("a valid alternate authority stays quiet",
+      run(environment="HESTIA_CURRENT_BUILD_FILE=<ROOT>/elsewhere/current-build.json", alternate=True), "")
+check("a valid alternate without the default also stays quiet",
+      run(environment="HESTIA_CURRENT_BUILD_FILE=<ROOT>/elsewhere/current-build.json",
+          manifest=False, alternate=True), "")
+check("an unrelated variable does not displace the valid default",
+      run(environment="OTHER_FILE=<HOME>/current-build.json"), "")
+check("a longer missing authority path warns",
+      "deployment: unknown" in run(environment="HESTIA_CURRENT_BUILD_FILE=<HOME>/current-build.json.bak"), True)
+check("an unavailable default authority warns", "deployment: unknown" in run(manifest=False), True)
+check("a relative authority cannot be verified by the deploy",
+      "deployment: unknown" in run(environment="HESTIA_CURRENT_BUILD_FILE=current-build.json"), True)
+check("a symlink authority warns", "deployment: unknown" in run(symlink=True), True)
 check("check mode does not warn", run(mode="--check"), "")
 check("non-Linux is not probed", run(os_name="Darwin"), "")
 check("no systemctl is not an error", run(systemctl=False), "")
@@ -80,4 +96,4 @@ check("all three success boundaries call the warning", TEXT.count("warn_current_
 if FAILS:
     print("FAIL\n  " + "\n  ".join(FAILS))
     raise SystemExit(1)
-print("ok: old units warn at deploy success; exact paths and unsupported arms stay quiet")
+print("ok: deployment authority resolution matches the daemon; unavailable authorities warn")
