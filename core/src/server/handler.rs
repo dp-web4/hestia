@@ -25786,8 +25786,8 @@ fn deliver_invitations(
 /// (`self_withdrawn`); the approve leg carries a placeholder because NOT-SAME forbids naming
 /// the asker there. The operator rules through the dashboard (`operator_session`) and does
 /// not need this line.
-fn how_to_decide(id: &str, asker: &str, bar: Bar) -> String {
-    let peer = if bar == Bar::SovereignPlusPeer {
+fn how_to_decide(id: &str, asker: &str, bar: crate::server::gate_escalation::Bar) -> String {
+    let peer = if bar == crate::server::gate_escalation::Bar::SovereignPlusPeer {
         format!(
             "a peer corroborates: hestia gate corroborate {id} --as <peer-seat> \
              --stance concur --argument '...' (evidence only; the operator decides)"
@@ -25806,7 +25806,8 @@ fn how_to_decide(id: &str, asker: &str, bar: Bar) -> String {
 
 #[cfg(test)]
 mod how_to_decide_tests {
-    use super::{how_to_decide, Bar};
+    use super::how_to_decide;
+    use crate::server::gate_escalation::Bar;
 
     /// Every `hestia gate` command in the recipe carries `--as`. The CLI's default identity
     /// is refused by the arbiter, so a recipe without it is a dead instruction — the state
