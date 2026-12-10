@@ -1,0 +1,784 @@
+diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hestia_governance_closure.py
+--- a/plugins/_shared/hestia_governance_closure.py
++++ b/plugins/_shared/hestia_governance_closure.py
+@@ -133,6 +133,7 @@
+     "default_closure",
+     "attest_shims",
+     "resolve_location",
++    "effective_cwd",
+     "declared_dest",
+     "registered_closure",
+ ]
+@@ -1681,13 +1682,93 @@
+     return "\n".join(out)
+
+
+-def _bash_write_targets(command: str) -> list:
++class _WriteTargets(list):
++    """A target list that also remembers the effective cwd at each append."""
++
++    def __init__(self):
++        super().__init__()
++        self.eff = ""
++        self.locations = []
++
++    def append(self, target):
++        self.locations.append((target, self.eff))
++        super().append(target)
++
++    def extend(self, targets):
++        for target in targets:
++            self.append(target)
++
++
++def _cwd_model_supported(command: str, cwd: Optional[str] = None) -> bool:
++    """Only literal same-shell walks whose cwd can be stated without guessing.
++
++    Every `cd` must be the HEAD of its simple command (`builtin cd`, `command cd`, `X=1 cd`
++    and any other wrapper are not modelled), take exactly ONE literal operand (a bare `cd`
++    goes to $HOME; two operands are a Bash error and the shell stays put), use no option but
++    `-L`, and land in a directory that EXISTS at that step. The last rule is per `cd`, not
++    per write: `cd a; cd nope; cd ..` fails at `nope` in Bash and continues from `a`, which
++    a check of the final directory alone would report as resolved and wrong. `cd -P` is
++    refused because a later `..` is then physical while this model's is logical. Anything
++    that changes how `cd` itself resolves (`set`, `shopt`, `alias`, a CDPATH assignment) is
++    unknown too. An inherited CDPATH cannot be seen from here; that limit is the README's."""
++    try:
++        toks = _tokenize(_strip_heredoc_bodies(command))
++    except Exception:
++        return False
++    here = os.path.expanduser(cwd) if isinstance(cwd, str) and cwd else None
++    words = []
++    for tok in toks + [";"]:
++        if tok in _SEPARATORS and tok not in (";", "&&", "\n"):
++            return False
++        if tok in _SHELL_BLOCK_KEYWORDS or tok in ("pushd", "popd", "builtin", "command") \
++                or _has_subst(tok) or tok.startswith("CDPATH="):
++            return False
++        if tok not in (";", "&&", "\n"):
++            words.append(tok)
++            continue
++        simple, words = words, []
++        if simple and simple[0] in ("set", "shopt", "alias"):
++            return False
++        if "cd" not in simple:
++            continue
++        if simple[0] != "cd":
++            return False
++        operands = []
++        for word in simple[1:]:
++            if _is_punct(word):
++                # A redirect on the `cd` itself: what follows is not an operand, and a
++                # number right before it is the redirect's descriptor (`2>/dev/null`).
++                if operands and operands[-1].isdigit():
++                    operands.pop()
++                break
++            if word.startswith("-") and word != "-L":
++                return False  # `cd -`, `cd -P`, `cd -e`, `cd --`: not modelled
++            if not word.startswith("-"):
++                operands.append(word)
++        if len(operands) != 1:
++            return False
++        step = operands[0]
++        if step.startswith("~"):
++            # `cd ~` and `cd ~user` go where the SHELL's HOME says, exactly like a bare
++            # `cd`. The gate process's HOME is not evidence of that, so both are unknown.
++            return False
++        if not os.path.isabs(step):
++            if here is None:
++                return False
++            step = os.path.join(here, step)
++        if not os.path.isdir(step):
++            return False
++        here = os.path.normpath(step)
++    return True
++
++
++def _bash_write_targets(command: str, *, with_cwd: bool = False) -> list:
+     """All write-position arguments across a compound command: redirect targets plus each
+     simple command's write positions, each resolved against the cd-tracked effective cwd.
+     Raises on tokenizer failure (caller -> unparseable posture) and raises _OutOfGrammar on
+     any out-of-grammar construct (caller -> out-of-grammar posture)."""
+     toks = _tokenize(_strip_heredoc_bodies(command))
+-    targets, cur = [], []
++    targets, cur = _WriteTargets(), []
+     # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
+     # so a later opaque writer (an unreadable `git apply` / `patch`, which refuses
+     # unconditionally) still decides. Raising at the first one let `tar -x ... && git apply
+@@ -1714,6 +1795,7 @@
+             if cur:
+                 try:
+                     eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
++                    targets.eff = eff
+                 except _OutOfGrammar:
+                     deferred_oog = True
+                 cur = []
+@@ -1748,11 +1830,40 @@
+     if cur:
+         try:
+             eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
++            targets.eff = eff
+         except _OutOfGrammar:
+             deferred_oog = True
+     if deferred_oog:
+         raise _OutOfGrammar()
+-    return targets
++    return (targets, targets.locations) if with_cwd else targets
++
++
++def effective_cwd(tool_name: str, tool_input: Any, cwd: Optional[str] = None) -> dict:
++    """Per-write cwd evidence, or an explicit unknown rather than a guessed location."""
++    if tool_name not in ("Bash", "Shell", "run_shell_command", "shell", "exec_command", "bash") \
++            or not isinstance(tool_input, dict):
++        return {"cwd": cwd, "basis": "fallback", "writes": []}
++    command = tool_input.get("command")
++    if not isinstance(command, str) or not command.strip():
++        return {"cwd": cwd, "basis": "fallback", "writes": []}
++    if not _cwd_model_supported(command, cwd):
++        return {"cwd": cwd, "basis": "unknown", "writes": []}
++    try:
++        _, writes = _bash_write_targets(command, with_cwd=True)
++    except Exception:  # noqa: BLE001 — unmodelled evidence is unknown, never the harness's guess
++        return {"cwd": cwd, "basis": "unknown", "writes": []}
++    resolved = []
++    for target, effective in writes:
++        if target == "/dev/null":
++            continue  # a discard, not a place the act changes
++        write_cwd = resolve_location(effective, cwd) if effective else cwd
++        if not write_cwd or not os.path.isdir(write_cwd):
++            return {"cwd": cwd, "basis": "unknown", "writes": []}
++        # One spelling per directory: a write with no `cd` before it would otherwise carry
++        # the event cwd as given (`/tmp`) while one after `cd /tmp` carries the realpath
++        # (`/private/tmp` on macOS).
++        resolved.append((target, os.path.realpath(write_cwd)))
++    return {"cwd": cwd, "basis": "resolved", "writes": resolved}
+
+
+ # ── Classification ──────────────────────────────────────────────────────────────────────────
+diff --git a/plugins/_shared/hestia_gate_mechanism.py b/plugins/_shared/hestia_gate_mechanism.py
+--- a/plugins/_shared/hestia_gate_mechanism.py
++++ b/plugins/_shared/hestia_gate_mechanism.py
+@@ -1661,7 +1661,7 @@
+ def claim_self_write(marker, tool_name, attempted, *,
+                      plugin_id, role, client_name, host_session_id=None, invocation_key=None,
+                      supersession=None, deadline=None, resolved_targets=None,
+-                     resolved_targets_complete=True, refusal_rule=None):
++                     resolved_targets_complete=True, refusal_rule=None, event_cwd=None):
+     """Ask ONCE whether a human has already approved this exact (member, marker) write.
+     Returns (verdict, detail, escalation_id, how_to_decide); only 'approved' permits.
+
+@@ -1684,7 +1684,32 @@
+     `resolved_targets_for_claim`). `resolved_targets_complete=False` says the gate could not
+     enumerate the write set; the daemon then prices the highest bar. Not part of the request
+     key: they are derived from the same act. Old daemons ignore the key; callers that omit
+-    it price exactly as before."""
++    it price exactly as before. `event_cwd` rides the existing free-text detail, with per-write
++    resolved locations or an explicit unknown basis (#656).
++    """
++    location = ""
++    if isinstance(event_cwd, dict):
++        basis = event_cwd.get("basis", "unknown")
++        harness = event_cwd.get("cwd")
++        if isinstance(harness, str) and harness.strip():
++            harness = os.path.realpath(os.path.expanduser(harness))
++        else:
++            harness = "unknown"
++        writes = event_cwd.get("writes") or []
++        if basis == "resolved" and writes:
++            rendered = [
++                f"{target} (cwd={os.path.realpath(write_cwd)}; basis=resolved)"
++                for target, write_cwd in writes[:4]
++            ]
++            if len(writes) > 4:
++                rendered.append(f"+{len(writes) - 4} more")
++            location = " Event writes: " + "; ".join(rendered) + "."
++        elif basis == "unknown":
++            location = f" Event cwd: UNKNOWN (basis=unknown; harness={harness})."
++        else:
++            location = f" Event cwd: {harness} (basis={basis})."
++    elif isinstance(event_cwd, str) and event_cwd.strip():
++        location = f" Event cwd: {os.path.realpath(os.path.expanduser(event_cwd))} (basis=fallback)."
+     claim_args = {
+         "plugin_id": plugin_id,
+         "role": role,
+@@ -1696,7 +1721,8 @@
+         "reason": attempted or f"{tool_name} -> {marker}",
+         "detail": ("The gate's record of a refused act"
+                    + (f" ({refusal_rule})" if refusal_rule else "")
+-                   + ". Nothing is asked unless the member escalates it as a deliberate act."),
++                   + ". Nothing is asked unless the member escalates it as a deliberate act."
++                   + location),
+     }
+     # The claimed-row join key (reply-2005/reply-2006, 2026-08-12): of the three session-id
+     # namespaces in a claim window, only the per-wake host session appears on the outcome rows
+diff --git a/plugins/_shared/hestia_single_gate.py b/plugins/_shared/hestia_single_gate.py
+--- a/plugins/_shared/hestia_single_gate.py
++++ b/plugins/_shared/hestia_single_gate.py
+@@ -1122,7 +1122,8 @@
+             # cut a filename out (or withhold the whole command); these are carried
+             # independently of it. An unenumerable write set is said as such, and priced highest.
+             resolved_targets=write_set[0], resolved_targets_complete=write_set[1],
+-            refusal_rule=cv.rule)
++            refusal_rule=cv.rule,
++            event_cwd=closure.effective_cwd(ev.tool, ev.tool_input, ev.cwd or os.getcwd()))
+         if claimed is _LATE:
+             # Unknown, not "nothing happened": the daemon may have opened or matched an
+             # escalation after the bound (#1166). Re-issuing the identical act is safe.
+diff --git a/hooks-gt/_shared/hestia_gate_mechanism.py b/hooks-gt/_shared/hestia_gate_mechanism.py
+--- a/hooks-gt/_shared/hestia_gate_mechanism.py
++++ b/hooks-gt/_shared/hestia_gate_mechanism.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-# hestia-gt-sha256: d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: c0ddcb16d4122796aece3414a62b0f9850fa29ec3f6d025aa4d53b59f9db7d72  (published ground truth; manifest: hooks-gt)
+ """Shared in-process daemon-query mechanism — the society-safety verdict path.
+
+ PRD gate-consolidation §6.E (the shared TRANSPORT / mechanism module). Extracted from the
+@@ -1662,7 +1662,7 @@
+ def claim_self_write(marker, tool_name, attempted, *,
+                      plugin_id, role, client_name, host_session_id=None, invocation_key=None,
+                      supersession=None, deadline=None, resolved_targets=None,
+-                     resolved_targets_complete=True, refusal_rule=None):
++                     resolved_targets_complete=True, refusal_rule=None, event_cwd=None):
+     """Ask ONCE whether a human has already approved this exact (member, marker) write.
+     Returns (verdict, detail, escalation_id, how_to_decide); only 'approved' permits.
+
+@@ -1685,7 +1685,32 @@
+     `resolved_targets_for_claim`). `resolved_targets_complete=False` says the gate could not
+     enumerate the write set; the daemon then prices the highest bar. Not part of the request
+     key: they are derived from the same act. Old daemons ignore the key; callers that omit
+-    it price exactly as before."""
++    it price exactly as before. `event_cwd` rides the existing free-text detail, with per-write
++    resolved locations or an explicit unknown basis (#656).
++    """
++    location = ""
++    if isinstance(event_cwd, dict):
++        basis = event_cwd.get("basis", "unknown")
++        harness = event_cwd.get("cwd")
++        if isinstance(harness, str) and harness.strip():
++            harness = os.path.realpath(os.path.expanduser(harness))
++        else:
++            harness = "unknown"
++        writes = event_cwd.get("writes") or []
++        if basis == "resolved" and writes:
++            rendered = [
++                f"{target} (cwd={os.path.realpath(write_cwd)}; basis=resolved)"
++                for target, write_cwd in writes[:4]
++            ]
++            if len(writes) > 4:
++                rendered.append(f"+{len(writes) - 4} more")
++            location = " Event writes: " + "; ".join(rendered) + "."
++        elif basis == "unknown":
++            location = f" Event cwd: UNKNOWN (basis=unknown; harness={harness})."
++        else:
++            location = f" Event cwd: {harness} (basis={basis})."
++    elif isinstance(event_cwd, str) and event_cwd.strip():
++        location = f" Event cwd: {os.path.realpath(os.path.expanduser(event_cwd))} (basis=fallback)."
+     claim_args = {
+         "plugin_id": plugin_id,
+         "role": role,
+@@ -1697,7 +1722,8 @@
+         "reason": attempted or f"{tool_name} -> {marker}",
+         "detail": ("The gate's record of a refused act"
+                    + (f" ({refusal_rule})" if refusal_rule else "")
+-                   + ". Nothing is asked unless the member escalates it as a deliberate act."),
++                   + ". Nothing is asked unless the member escalates it as a deliberate act."
++                   + location),
+     }
+     # The claimed-row join key (reply-2005/reply-2006, 2026-08-12): of the three session-id
+     # namespaces in a claim window, only the per-wake host session appears on the outcome rows
+diff --git a/hooks-gt/_shared/hestia_governance_closure.py b/hooks-gt/_shared/hestia_governance_closure.py
+--- a/hooks-gt/_shared/hestia_governance_closure.py
++++ b/hooks-gt/_shared/hestia_governance_closure.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-# hestia-gt-sha256: ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 289b01557091c8c419015619179e8c68e62f75b57ed4cd252cc583a25cc4c025  (published ground truth; manifest: hooks-gt)
+ """hestia_governance_closure — ONE governance-access classifier for every harness shim.
+
+ PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
+@@ -134,6 +134,7 @@
+     "default_closure",
+     "attest_shims",
+     "resolve_location",
++    "effective_cwd",
+     "declared_dest",
+     "registered_closure",
+ ]
+@@ -1682,13 +1683,93 @@
+     return "\n".join(out)
+
+
+-def _bash_write_targets(command: str) -> list:
++class _WriteTargets(list):
++    """A target list that also remembers the effective cwd at each append."""
++
++    def __init__(self):
++        super().__init__()
++        self.eff = ""
++        self.locations = []
++
++    def append(self, target):
++        self.locations.append((target, self.eff))
++        super().append(target)
++
++    def extend(self, targets):
++        for target in targets:
++            self.append(target)
++
++
++def _cwd_model_supported(command: str, cwd: Optional[str] = None) -> bool:
++    """Only literal same-shell walks whose cwd can be stated without guessing.
++
++    Every `cd` must be the HEAD of its simple command (`builtin cd`, `command cd`, `X=1 cd`
++    and any other wrapper are not modelled), take exactly ONE literal operand (a bare `cd`
++    goes to $HOME; two operands are a Bash error and the shell stays put), use no option but
++    `-L`, and land in a directory that EXISTS at that step. The last rule is per `cd`, not
++    per write: `cd a; cd nope; cd ..` fails at `nope` in Bash and continues from `a`, which
++    a check of the final directory alone would report as resolved and wrong. `cd -P` is
++    refused because a later `..` is then physical while this model's is logical. Anything
++    that changes how `cd` itself resolves (`set`, `shopt`, `alias`, a CDPATH assignment) is
++    unknown too. An inherited CDPATH cannot be seen from here; that limit is the README's."""
++    try:
++        toks = _tokenize(_strip_heredoc_bodies(command))
++    except Exception:
++        return False
++    here = os.path.expanduser(cwd) if isinstance(cwd, str) and cwd else None
++    words = []
++    for tok in toks + [";"]:
++        if tok in _SEPARATORS and tok not in (";", "&&", "\n"):
++            return False
++        if tok in _SHELL_BLOCK_KEYWORDS or tok in ("pushd", "popd", "builtin", "command") \
++                or _has_subst(tok) or tok.startswith("CDPATH="):
++            return False
++        if tok not in (";", "&&", "\n"):
++            words.append(tok)
++            continue
++        simple, words = words, []
++        if simple and simple[0] in ("set", "shopt", "alias"):
++            return False
++        if "cd" not in simple:
++            continue
++        if simple[0] != "cd":
++            return False
++        operands = []
++        for word in simple[1:]:
++            if _is_punct(word):
++                # A redirect on the `cd` itself: what follows is not an operand, and a
++                # number right before it is the redirect's descriptor (`2>/dev/null`).
++                if operands and operands[-1].isdigit():
++                    operands.pop()
++                break
++            if word.startswith("-") and word != "-L":
++                return False  # `cd -`, `cd -P`, `cd -e`, `cd --`: not modelled
++            if not word.startswith("-"):
++                operands.append(word)
++        if len(operands) != 1:
++            return False
++        step = operands[0]
++        if step.startswith("~"):
++            # `cd ~` and `cd ~user` go where the SHELL's HOME says, exactly like a bare
++            # `cd`. The gate process's HOME is not evidence of that, so both are unknown.
++            return False
++        if not os.path.isabs(step):
++            if here is None:
++                return False
++            step = os.path.join(here, step)
++        if not os.path.isdir(step):
++            return False
++        here = os.path.normpath(step)
++    return True
++
++
++def _bash_write_targets(command: str, *, with_cwd: bool = False) -> list:
+     """All write-position arguments across a compound command: redirect targets plus each
+     simple command's write positions, each resolved against the cd-tracked effective cwd.
+     Raises on tokenizer failure (caller -> unparseable posture) and raises _OutOfGrammar on
+     any out-of-grammar construct (caller -> out-of-grammar posture)."""
+     toks = _tokenize(_strip_heredoc_bodies(command))
+-    targets, cur = [], []
++    targets, cur = _WriteTargets(), []
+     # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
+     # so a later opaque writer (an unreadable `git apply` / `patch`, which refuses
+     # unconditionally) still decides. Raising at the first one let `tar -x ... && git apply
+@@ -1715,6 +1796,7 @@
+             if cur:
+                 try:
+                     eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
++                    targets.eff = eff
+                 except _OutOfGrammar:
+                     deferred_oog = True
+                 cur = []
+@@ -1749,11 +1831,40 @@
+     if cur:
+         try:
+             eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
++            targets.eff = eff
+         except _OutOfGrammar:
+             deferred_oog = True
+     if deferred_oog:
+         raise _OutOfGrammar()
+-    return targets
++    return (targets, targets.locations) if with_cwd else targets
++
++
++def effective_cwd(tool_name: str, tool_input: Any, cwd: Optional[str] = None) -> dict:
++    """Per-write cwd evidence, or an explicit unknown rather than a guessed location."""
++    if tool_name not in ("Bash", "Shell", "run_shell_command", "shell", "exec_command", "bash") \
++            or not isinstance(tool_input, dict):
++        return {"cwd": cwd, "basis": "fallback", "writes": []}
++    command = tool_input.get("command")
++    if not isinstance(command, str) or not command.strip():
++        return {"cwd": cwd, "basis": "fallback", "writes": []}
++    if not _cwd_model_supported(command, cwd):
++        return {"cwd": cwd, "basis": "unknown", "writes": []}
++    try:
++        _, writes = _bash_write_targets(command, with_cwd=True)
++    except Exception:  # noqa: BLE001 — unmodelled evidence is unknown, never the harness's guess
++        return {"cwd": cwd, "basis": "unknown", "writes": []}
++    resolved = []
++    for target, effective in writes:
++        if target == "/dev/null":
++            continue  # a discard, not a place the act changes
++        write_cwd = resolve_location(effective, cwd) if effective else cwd
++        if not write_cwd or not os.path.isdir(write_cwd):
++            return {"cwd": cwd, "basis": "unknown", "writes": []}
++        # One spelling per directory: a write with no `cd` before it would otherwise carry
++        # the event cwd as given (`/tmp`) while one after `cd /tmp` carries the realpath
++        # (`/private/tmp` on macOS).
++        resolved.append((target, os.path.realpath(write_cwd)))
++    return {"cwd": cwd, "basis": "resolved", "writes": resolved}
+
+
+ # ── Classification ──────────────────────────────────────────────────────────────────────────
+diff --git a/hooks-gt/_shared/hestia_single_gate.py b/hooks-gt/_shared/hestia_single_gate.py
+--- a/hooks-gt/_shared/hestia_single_gate.py
++++ b/hooks-gt/_shared/hestia_single_gate.py
+@@ -1,4 +1,4 @@
+-# hestia-gt-sha256: fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: 6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102  (published ground truth; manifest: hooks-gt)
+ """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
+
+ One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
+@@ -1123,7 +1123,8 @@
+             # cut a filename out (or withhold the whole command); these are carried
+             # independently of it. An unenumerable write set is said as such, and priced highest.
+             resolved_targets=write_set[0], resolved_targets_complete=write_set[1],
+-            refusal_rule=cv.rule)
++            refusal_rule=cv.rule,
++            event_cwd=closure.effective_cwd(ev.tool, ev.tool_input, ev.cwd or os.getcwd()))
+         if claimed is _LATE:
+             # Unknown, not "nothing happened": the daemon may have opened or matched an
+             # escalation after the bound (#1166). Re-issuing the identical act is safe.
+diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
+--- a/hooks-gt/_shared/manifest.json
++++ b/hooks-gt/_shared/manifest.json
+@@ -12,12 +12,12 @@
+     },
+     {
+       "path": "hestia_gate_mechanism.py",
+-      "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402",
++      "sha256": "c0ddcb16d4122796aece3414a62b0f9850fa29ec3f6d025aa4d53b59f9db7d72",
+       "source": "plugins/_shared/hestia_gate_mechanism.py"
+     },
+     {
+       "path": "hestia_governance_closure.py",
+-      "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4",
++      "sha256": "289b01557091c8c419015619179e8c68e62f75b57ed4cd252cc583a25cc4c025",
+       "source": "plugins/_shared/hestia_governance_closure.py"
+     },
+     {
+@@ -27,7 +27,7 @@
+     },
+     {
+       "path": "hestia_single_gate.py",
+-      "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118",
++      "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102",
+       "source": "plugins/_shared/hestia_single_gate.py"
+     },
+     {
+@@ -38,5 +38,5 @@
+   ],
+   "engine": null,
+   "requires": [],
+-  "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58"
++  "gt_version": "f931fea8e4808bd27c216d04da827b610c1d750b24c0bbb304c95710bd353807"
+ }
+diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
+--- a/hooks-gt/antigravity/manifest.json
++++ b/hooks-gt/antigravity/manifest.json
+@@ -23,7 +23,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "f931fea8e4808bd27c216d04da827b610c1d750b24c0bbb304c95710bd353807",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -31,11 +31,11 @@
+       },
+       {
+         "path": "hestia_gate_mechanism.py",
+-        "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402"
++        "sha256": "c0ddcb16d4122796aece3414a62b0f9850fa29ec3f6d025aa4d53b59f9db7d72"
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "289b01557091c8c419015619179e8c68e62f75b57ed4cd252cc583a25cc4c025"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -43,7 +43,7 @@
+       },
+       {
+         "path": "hestia_single_gate.py",
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
+       },
+       {
+         "path": "hestia_witness_core.py",
+@@ -52,5 +52,5 @@
+     ]
+   },
+   "requires": [],
+-  "gt_version": "38932572b7d50903f33d70173d2caefee2bee0f0413b7846cd0d89492aee6395"
++  "gt_version": "11923a77d1dcac3ca3e1eab0be24ad2428742993cbcddc48203ca55538afaf6e"
+ }
+diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
+--- a/hooks-gt/claude-code/manifest.json
++++ b/hooks-gt/claude-code/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "f931fea8e4808bd27c216d04da827b610c1d750b24c0bbb304c95710bd353807",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -41,11 +41,11 @@
+       },
+       {
+         "path": "hestia_gate_mechanism.py",
+-        "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402"
++        "sha256": "c0ddcb16d4122796aece3414a62b0f9850fa29ec3f6d025aa4d53b59f9db7d72"
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "289b01557091c8c419015619179e8c68e62f75b57ed4cd252cc583a25cc4c025"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -53,7 +53,7 @@
+       },
+       {
+         "path": "hestia_single_gate.py",
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
+       },
+       {
+         "path": "hestia_witness_core.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "9283af73dea9e4cf914fd4f93b3ca37ca043534e97b4ae1c91f8487a97cc53df"
++  "gt_version": "135614fb949b22b4e3714169099da4922f0dcd6af942a531a13b3545adef76e1"
+ }
+diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
+--- a/hooks-gt/codex/manifest.json
++++ b/hooks-gt/codex/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "f931fea8e4808bd27c216d04da827b610c1d750b24c0bbb304c95710bd353807",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -41,11 +41,11 @@
+       },
+       {
+         "path": "hestia_gate_mechanism.py",
+-        "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402"
++        "sha256": "c0ddcb16d4122796aece3414a62b0f9850fa29ec3f6d025aa4d53b59f9db7d72"
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "289b01557091c8c419015619179e8c68e62f75b57ed4cd252cc583a25cc4c025"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -53,7 +53,7 @@
+       },
+       {
+         "path": "hestia_single_gate.py",
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
+       },
+       {
+         "path": "hestia_witness_core.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "c24c30c98cda4dc040a7c14a1a1a0472527b8fbac277883d71b6bd0b17ed4a01"
++  "gt_version": "119c67482dadb92225a0ab6e5e082baddcc2281f3d67d70558a622b814a7aa24"
+ }
+diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
+--- a/hooks-gt/gemini/manifest.json
++++ b/hooks-gt/gemini/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "f931fea8e4808bd27c216d04da827b610c1d750b24c0bbb304c95710bd353807",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -41,11 +41,11 @@
+       },
+       {
+         "path": "hestia_gate_mechanism.py",
+-        "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402"
++        "sha256": "c0ddcb16d4122796aece3414a62b0f9850fa29ec3f6d025aa4d53b59f9db7d72"
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "289b01557091c8c419015619179e8c68e62f75b57ed4cd252cc583a25cc4c025"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -53,7 +53,7 @@
+       },
+       {
+         "path": "hestia_single_gate.py",
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
+       },
+       {
+         "path": "hestia_witness_core.py",
+@@ -62,5 +62,5 @@
+     ]
+   },
+   "requires": [],
+-  "gt_version": "52d040b4051e9985c60e0f7c31cf35dc4f8fe60674c0eab3d92596142e63161c"
++  "gt_version": "833ab33ece5780999a851dab04b38700222e350b1ea1a71200507a2c9034e66e"
+ }
+diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
+--- a/hooks-gt/kimi/manifest.json
++++ b/hooks-gt/kimi/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "f931fea8e4808bd27c216d04da827b610c1d750b24c0bbb304c95710bd353807",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -41,11 +41,11 @@
+       },
+       {
+         "path": "hestia_gate_mechanism.py",
+-        "sha256": "d4e2da41a2c4f14f653013a0500f8cbd2418b5c6ea5824becfaaf5efd6bd3402"
++        "sha256": "c0ddcb16d4122796aece3414a62b0f9850fa29ec3f6d025aa4d53b59f9db7d72"
+       },
+       {
+         "path": "hestia_governance_closure.py",
+-        "sha256": "ad9518427ee526723eb747c59cbc4d96f979379f2c24aad4bc794abc076c2fa4"
++        "sha256": "289b01557091c8c419015619179e8c68e62f75b57ed4cd252cc583a25cc4c025"
+       },
+       {
+         "path": "hestia_shell_classifier.py",
+@@ -53,7 +53,7 @@
+       },
+       {
+         "path": "hestia_single_gate.py",
+-        "sha256": "fdf337750652e22f7b48945e55cd139f63edcfcf037221ce06fa038deb65b118"
++        "sha256": "6b0da05304477084c186fa4cfb4d35d0148b23449f9a0a39bbba52acc1e47102"
+       },
+       {
+         "path": "hestia_witness_core.py",
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "6aa99e7e04ec7baba83ace203510d4e27f5f7f69b5c3b75152528221c4932799"
++  "gt_version": "6f167226f6376d3185015c3d91fac94d98bdd08b053ae5be3e4d4210b083e9d5"
+ }
+diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_gate_boundary_test.py
+--- a/plugins/_shared/seat_gate_boundary_test.py
++++ b/plugins/_shared/seat_gate_boundary_test.py
+@@ -341,7 +341,9 @@
+         stub = Stub()
+         try:
+             home = fx.home(seat, stub.url)
+-            v, text, _ = run(seat, home, native(seat, "Write", {"file_path": gate_file(fx, seat), "content": "x"}))
++            ev = native(seat, "Write", {"file_path": gate_file(fx, seat), "content": "x"})
++            ev["cwd"] = fx.repo
++            v, text, _ = run(seat, home, ev)
+             check(f"{seat}-denied", v == "deny", text)
+             check(f"{seat}-rule", "gate.self_access" in text, text)
+             check(f"{seat}-escalation-surfaced", "esc-stub-1" in text, text)
+@@ -352,6 +354,9 @@
+             check(f"{seat}-claim-declares-hard-stop", claims and claims[0].get("supersession") == "hard_stop", claims)
+             # #810 (recut of #812): the claim carries the closure's resolved targets — the
+             # write-position paths, which name the file even when the marker is a directory.
++            check(f"{seat}-claim-carries-event-cwd",
++                  claims and claims[0].get("detail", "").endswith(
++                      f"Event cwd: {fx.repo} (basis=fallback)."), claims)
+             check(f"{seat}-claim-carries-resolved-target",
+                   claims and claims[0].get("resolved_targets") == [gate_file(fx, seat)], claims)
+             check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
+@@ -554,8 +559,18 @@
+             forms = [
+                 ("relative-write", "Write", {"file_path": base, "content": "x"}, dest),
+                 ("cd-then-touch", "Bash", {"command": f"cd {dest} && touch {base}"}, None),
++                ("trailing-cd", "Bash", {"command": f"cd {dest} && touch {base} && cd /tmp"}, None),
++                ("pushd-write", "Bash", {"command": f"pushd {dest} >/dev/null; touch {target}"}, None),
++                # Bash fails the second `cd` and writes from the first directory: no location
++                # may be claimed. (The write is absolute so the act is refused either way.)
++                ("cd-into-missing-then-back", "Bash",
++                 {"command": f"cd {dest}; cd no-such-dir; cd ..; touch {target}"}, None),
++                ("builtin-cd", "Bash", {"command": f"builtin cd {dest}; touch {target}"}, None),
++                # `cd ~` depends on the shell's HOME exactly as a bare `cd` does.
++                ("cd-tilde", "Bash", {"command": f"cd ~; touch {target}"}, None),
+                 ("dotdot", "Bash", {"command": f"touch {dest}/sub/../{base}"}, None),
+             ]
++            seen_labels = []
+             for n, (label, tool, ti, cwd) in enumerate(forms, start=40):
+                 mark = len(stub.calls)
+                 ev = native(seat, tool, ti, n=n, cwd=(cwd or fx.repo) if seat == "antigravity" else cwd)
+@@ -565,6 +580,24 @@
+                 check(f"{seat}-{label}-claim-carries-resolved-location",
+                       claims and want in (claims[0].get("resolved_targets") or []),
+                       (want, claims and claims[0].get("resolved_targets")))
++                detail = claims[0].get("detail", "") if claims else ""
++                seen_labels.append(label)
++                if label == "relative-write":
++                    check(f"{seat}-{label}-claim-carries-fallback-cwd",
++                          detail.endswith(f"Event cwd: {os.path.realpath(dest)} (basis=fallback)."), detail)
++                elif label in ("pushd-write", "cd-into-missing-then-back", "builtin-cd", "cd-tilde"):
++                    check(f"{seat}-{label}-cwd-is-explicitly-unknown",
++                          "Event cwd: UNKNOWN (basis=unknown;" in detail
++                          and "Event writes:" not in detail, detail)
++                else:
++                    expected_cwd = os.path.realpath(dest if label in ("cd-then-touch", "trailing-cd") else fx.repo)
++                    check(f"{seat}-{label}-claim-carries-effective-cwd",
++                          f"(cwd={expected_cwd}; basis=resolved)" in detail, detail)
++                if label == "trailing-cd":
++                    check(f"{seat}-{label}-does-not-use-the-final-directory",
++                          "cwd=/tmp; basis=resolved" not in detail, detail)
++            # The detail checks are per form: prove the loop reached every one of them.
++            check(f"{seat}-every-form-was-checked", seen_labels == [f[0] for f in forms], seen_labels)
+         finally:
+             stub.close()
+     _each_seat(arm)
