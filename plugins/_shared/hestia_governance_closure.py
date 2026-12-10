@@ -659,7 +659,7 @@ _OPERATORS = tuple(sorted(
 # finite thing to maintain (#496).
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "\n"})
 _WRAPPERS = frozenset({"sudo", "doas", "env", "command", "exec", "nohup", "nice", "time",
-                       "stdbuf"})
+                       "stdbuf", "builtin"})
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Shell-block / control-flow keywords: a simple command headed by one of these means the line
 # is a compound construct the write-position parser does not model — out of grammar.
@@ -1412,7 +1412,7 @@ def _output_verb_write_targets(name: str, args: list, path_pinned: bool = False)
 
 
 _FALLBACK_READ_ONLY_VERBS = _PASSIVE_VERBS | {
-    "date", "export", "false", ":", "pwd", "read", "set", "sleep", "unset"}
+    "date", "export", "false", ":", "pwd", "read", "set", "sleep", "unset", "exit", "return", "wait"}
 
 
 # One literal word: plain path characters only (#1583). A lone cp/install/rsync/ln positional made of
@@ -1844,10 +1844,11 @@ def _bash_write_targets(command: str) -> list:
     def flush(words, effective, found, stdin):
         # Same-directory bare calls reuse the walked definition; a later cd makes that
         # definition-time target analysis undecidable rather than executable evidence.
-        if len(words) == 1 and words[0] in defined_functions:
-            if effective != defined_functions[words[0]]:
-                raise _OutOfGrammar()
-            return effective
+        used = next((name for name in words if name in defined_functions), None)
+        if used is not None:
+            if len(words) == 1 and words[0] == used and effective == defined_functions[used]:
+                return effective
+            raise _OutOfGrammar()
         return _flush_simple_command(words, effective, found, stdin, path_pinned)
 
     i = 0
