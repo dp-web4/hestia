@@ -41,6 +41,8 @@ DAEMON_TARGETS = (
 APP_ASSETS = (
     "x86_64-linux.AppImage",
     "x86_64-linux.deb",
+    "aarch64-linux.AppImage",
+    "aarch64-linux.deb",
     "aarch64-macos.dmg",
     "aarch64-macos.app.tar.gz",
     "android-universal.apk",
@@ -48,7 +50,7 @@ APP_ASSETS = (
 
 
 def manifest(label: str) -> list[str]:
-    """Every name a complete release carries: 8 assets, a .sha256 each, and SHA256SUMS."""
+    """Every name a complete release carries: 10 assets, a .sha256 each, and SHA256SUMS."""
     assets = [f"hestia-{label}-{t}.tar.gz" for t in DAEMON_TARGETS]
     assets += [f"hestia-app-{label}-{a}" for a in APP_ASSETS]
     return sorted(assets + [a + ".sha256" for a in assets] + ["SHA256SUMS"])

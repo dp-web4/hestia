@@ -5,6 +5,7 @@ name: release
 #
 #   daemon   hestia-vX.Y.Z-<target>.tar.gz          x86_64/aarch64 linux, aarch64 macOS
 #   desktop  hestia-app-vX.Y.Z-x86_64-linux.{AppImage,deb}
+#            hestia-app-vX.Y.Z-aarch64-linux.{AppImage,deb}
 #            hestia-app-vX.Y.Z-aarch64-macos.{dmg,app.tar.gz}
 #   android  hestia-app-vX.Y.Z-android-universal.apk
 #   each with a `.sha256`, plus one SHA256SUMS over all of them.
@@ -269,6 +270,13 @@ jobs:
           - platform: x86_64-linux
             os: ubuntu-22.04
             bundles: appimage,deb
+            deb_arch: amd64
+          # Sprout (a Jetson: arm64 Linux, JetPack 6 = Ubuntu 22.04) runs the app but is too small
+          # to build it. Same recipe as app-linux.yml's arm64 leg, which builds it per PR.
+          - platform: aarch64-linux
+            os: ubuntu-22.04-arm
+            bundles: appimage,deb
+            deb_arch: arm64
           - platform: aarch64-macos
             os: macos-15
             bundles: app,dmg
@@ -327,6 +335,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libxdo-dev \
+            libfuse2 \
             patchelf \
             file
 
@@ -353,6 +362,7 @@ jobs:
         env:
           LABEL: ${{ needs.version.outputs.label }}
           PLATFORM: ${{ matrix.platform }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           set -euo pipefail
           B=hestia/app/src-tauri/target/release/bundle
@@ -377,6 +387,7 @@ jobs:
             # Linux only (identifier and window title unchanged; linux/hestia-app.desktop keeps
             # the menu entry "Hestia").
             test "$(dpkg-deb -f "dist/${base}.deb" Package)" = hestia-app
+            test "$(dpkg-deb -f "dist/${base}.deb" Architecture)" = "$DEB_ARCH"
             dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/bin/hestia-app$'   # no -q: an early exit would SIGPIPE dpkg-deb under pipefail
           else
             app="$(one "$B/macos/*.app")"
@@ -494,7 +505,7 @@ jobs:
           if [ -n "$assets" ]; then sha256sum $assets > SHA256SUMS; else : > SHA256SUMS; fi
           cat SHA256SUMS
           { echo "### Assets ($LABEL)"; echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          # Exactly the 17 names (8 assets, 8 .sha256, SHA256SUMS): missing AND extra both fail.
+          # Exactly the 21 names (10 assets, 10 .sha256, SHA256SUMS): missing AND extra both fail.
           ok=0
           python3 ../hestia/tools/release_publish.py check-dir . "$LABEL" || ok=1
           test "$bad" -eq 0 && test "$ok" -eq 0
@@ -590,6 +601,7 @@ jobs:
           | daemon, Linux aarch64 (Jetson) | \`hestia-$TAG-aarch64-unknown-linux-gnu.tar.gz\` |
           | daemon, macOS Apple Silicon | \`hestia-$TAG-aarch64-apple-darwin.tar.gz\` |
           | desktop app, Linux x86_64 | \`hestia-app-$TAG-x86_64-linux.AppImage\` or \`.deb\` |
+          | desktop app, Linux aarch64 (Jetson) | \`hestia-app-$TAG-aarch64-linux.AppImage\` or \`.deb\` |
           | desktop app, macOS Apple Silicon | \`hestia-app-$TAG-aarch64-macos.dmg\` or \`.app.tar.gz\` |
           | Android app | \`hestia-app-$TAG-android-universal.apk\` |
 

@@ -192,7 +192,7 @@ def main() -> int:
         check("3 attached set is exactly the manifest", names(rel) == RP.manifest(V), names(rel))
         check("3 plain tag is not a prerelease", rel.get("prerelease") is False)
         check("3 plain tag is marked latest", rel.get("make_latest") == "true")
-        check("3 manifest has 17 names (8 assets, 8 .sha256, SHA256SUMS)", len(RP.manifest(V)) == 17)
+        check("3 manifest has 21 names (10 assets, 10 .sha256, SHA256SUMS)", len(RP.manifest(V)) == 21)
 
         # 4. full manifest, rc tag -> pre-release, never latest.
         rc, rel, calls, out = run_case(tmp, RC)
@@ -260,7 +260,7 @@ def main() -> int:
         rc, rel, calls, out = run_case(tmp, V, remote=RP.manifest(V))
         check("11 re-run replaces and publishes", rc == 0 and rel["draft"] is False, out)
         check("11 re-run deleted each old asset first",
-              sum(1 for c in calls if "DELETE" in c) == 17, calls)
+              sum(1 for c in calls if "DELETE" in c) == 21, calls)
         check("11 attached set is exactly the manifest", names(rel) == RP.manifest(V), names(rel))
 
         # 12. check-dir.

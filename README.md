@@ -319,11 +319,11 @@ SDKs release in lockstep (dp, 2026-10-11; web4#904). The number lives in the roo
   of route errors. Bump `hestia_wire::OPERATOR_API_COMPAT` in the same commit as any breaking
   change to an operator route the app calls.
 - **One tag, one release.** Pushing `vX.Y.Z` runs `.github/workflows/release.yml`, which builds
-  the daemon (Linux x86_64/aarch64, macOS arm64), the desktop app (Linux x86_64 AppImage + deb,
-  macOS arm64 dmg + `.app.tar.gz`) and the Android APK from that tag, with web4 at `web4.pin`,
+  the daemon (Linux x86_64/aarch64, macOS arm64), the desktop app (Linux x86_64 and aarch64
+  AppImage + deb, macOS arm64 dmg + `.app.tar.gz`) and the Android APK from that tag, with web4 at `web4.pin`,
   and publishes them under one GitHub Release with a `.sha256` per asset and a `SHA256SUMS`. The
   release is created as a draft. `tools/release_publish.py` publishes it only when every asset
-  job succeeded and the draft holds exactly the expected 17 files; otherwise it stays a draft.
+  job succeeded and the draft holds exactly the expected 21 files; otherwise it stays a draft.
   Dispatching
   `release.yml` with no tag is a dry run: every build runs and uploads artifacts, and no release
   is created. No Windows build yet: the app follows the daemon (#342).
@@ -374,7 +374,8 @@ Check a download against its `.sha256` (or `SHA256SUMS`), or verify its attestat
 The desktop bundles carry provenance but no OS code signature yet, so the OS warns the first time.
 
 - **Linux, AppImage:** a download is not executable. Run
-  `chmod +x hestia-app-vX.Y.Z-x86_64-linux.AppImage`, then run the file. AppImages need FUSE 2
+  `chmod +x hestia-app-vX.Y.Z-x86_64-linux.AppImage` (`aarch64-linux` on arm64, such as a
+  Jetson), then run the file. AppImages need FUSE 2
   (`libfuse2`, `libfuse2t64` on Ubuntu 24.04+). Without it, run the file with
   `--appimage-extract-and-run`.
 - **Linux, deb:** `sudo apt install ./hestia-app-vX.Y.Z-x86_64-linux.deb`. The package and its
