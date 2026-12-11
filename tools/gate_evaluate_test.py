@@ -207,6 +207,13 @@ def main() -> int:
     check("closure_write_opened_no_escalation", set(asked) <= reads, asked)
     check("closure_write_no_refused_side_effect", out["refused_side_effects"] == [], out)
 
+    missing_patch = os.path.join(ws, "missing-opaque.patch")
+    out, asked = run("Bash", {"command": f"git -C {ws} apply {missing_patch}"}, ws)
+    check("opaque_writer_uses_registered_subrule",
+          out["rule"] == "gate.self_access.opaque_writer", out)
+    check("opaque_writer_route_is_escalation",
+          [r["route"] for r in out["routes"]] == ["escalation"], out["routes"])
+
     out, asked = run("Read", {"file_path": gate_file}, ws)
     # The closure reports the read and lets it pass; ordinary law below it then judges the
     # path (the gate file is outside this fake workspace, so here that is a scope refusal).

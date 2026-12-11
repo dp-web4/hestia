@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 5245d1bd0c244c987f648f13377ca54322d9a8793498686e754e55aa8e6acfbf  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 12484cf7d2c9b147e893d6de8d2c7418a2f9089c33cb335f88c9294aa0134326  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -740,12 +740,13 @@ class _OpaqueWriter(Exception):
         self.source = source
 
 
-def _patch_write_targets(src_path: str) -> list:
-    """Extract write targets from a readable diff/mbox: `+++ `/`--- ` headers (a/ b/
-    prefixes stripped, /dev/null skipped) plus git `rename to`/`copy to`. Raises
-    _OpaqueWriter when the file cannot be read — the caller fails closed."""
+def _patch_write_targets(src_path: str, cwd=None) -> list:
+    """Extract write targets from unified/context headers, normal/ed `Index:` names,
+    header-only `diff --git` paths, and git `rename to`/`copy to`. `cwd` resolves only the
+    patch source; the paths inside the diff stay as written. Raises _OpaqueWriter when the
+    file cannot be read or a git header cannot be parsed — the caller fails closed."""
     try:
-        with open(os.path.expanduser(src_path), "r", encoding="utf-8",
+        with open(os.path.expanduser(_join_eff(cwd or "", src_path)), "r", encoding="utf-8",
                   errors="replace") as fh:
             text = fh.read(1_048_576)
     except OSError:
@@ -761,7 +762,23 @@ def _patch_write_targets(src_path: str) -> list:
             out.append(p)
         elif ln.startswith(("rename to ", "copy to ")):
             out.append(ln.split(" to ", 1)[1].strip())
+        elif ln.startswith("Index: "):
+            out.append(ln[7:].split("\t")[0].strip())  # patch takes a normal/ed diff's target here
+        elif ln.startswith("diff --git "):
+            # Header-only git hunks (empty new/deleted file, mode change) have no ---/+++ line.
+            rest = ln[11:].strip()
+            m = re.match(r'(?:a/)?(.+?) (?:b/)?(\1)$', rest) or re.match(r'a/(\S+) b/(\S+)$', rest)
+            if not m:
+                raise _OpaqueWriter("unparsed diff --git header")
+            out.extend([m.group(1), m.group(2)])
+        elif ln.startswith("*** ") and not _CTX_RANGE.match(ln):
+            p = ln[4:].split("\t")[0].strip()  # context diff old name
+            if p and p != "/dev/null":
+                out.append(p[2:] if p.startswith(("a/", "b/")) else p)
     return out
+
+
+_CTX_RANGE = re.compile(r"^\*\*\* \d+(?:,\d+)? \*\*\*\*\s*$")
 
 
 class _OutOfGrammar(Exception):
@@ -968,6 +985,8 @@ def _opt_value(args: list, *names: str) -> Optional[str]:
         for n in names:
             if n.startswith("--") and a.startswith(n + "="):
                 return a[len(n) + 1:]
+            if not n.startswith("--") and a.startswith(n) and not a.startswith("--") and len(a) > len(n):
+                return a[len(n):]
     return None
 
 
@@ -1158,6 +1177,32 @@ _SED = (_table("nErsuz", rd="el", ex="f", ord="i"),
         _ltable("quiet silent posix debug sandbox regexp-extended separate unbuffered "
                 "null-data follow-symlinks " + _COMMON_LONG,
                 ord="in-place", rd="expression line-length", ex="file"))
+_PATCH = (_table("bceEflnNstTuvZmR", rd="pFgiDdBYzVx", wr="or"),
+          _ltable("backup context ed remove-empty-files force ignore-whitespace normal forward "
+                  "quiet silent batch set-time unified version reverse merge binary set-utc "
+                  "backup-if-mismatch no-backup-if-mismatch dry-run posix verbose "
+                  "follow-symlinks " + _COMMON_LONG,
+                  rd="prefix strip fuzz get input ifdef directory basename-prefix "
+                     "suffix version-control debug quoting-style reject-format read-only",
+                  wr="output reject-file", ord="merge"))
+
+
+def _patch_opts(args: list) -> tuple:
+    """Patch's real getopt contract: input/directory plus any output/reject destinations."""
+    extra, pos, seen, values = _parse_opts(args, *_PATCH)
+    if pos:
+        raise _OpaqueWriter("positional patch operands are not modelled")
+    if seen & {"-B", "--prefix", "--backup-prefix", "-Y", "--basename-prefix"}:
+        raise _OpaqueWriter("backup prefix")  # backup names outside the diff cannot be enumerated conservatively
+
+    dirs = values.get("-d", []) + values.get("--directory", [])
+    ins = values.get("-i", []) + values.get("--input", [])
+    if len(dirs) > 1 or len(ins) > 1:
+        raise _OpaqueWriter("repeated input/directory")  # repeated destination options have no single reviewable meaning
+
+    return ins[0] if ins else None, dirs[0] if dirs else None, extra
+
+
 _AWK = (_table("bcPrSOMntVhC", rd="Fve", ex="fEil", owr="dpo", ord="DL"),
         _ltable("characters-as-bytes traditional posix re-interval sandbox optimize "
                 "no-optimize use-lc-numeric bignum non-decimal-data copyright gen-pot csv "
@@ -1428,7 +1473,8 @@ def _last_positional_dest(pos: list) -> list:
     return [pos[-1]] if len(pos) >= 2 else []
 
 
-def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = False) -> list:
+def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = False,
+                           cwd=None) -> list:
     """Write-position arguments of ONE simple command. Unknown commands contribute NONE —
     their file args are read positions by default (the anti-FP stance; the daemon's
     destructive preset stays behind anything exotic)."""
@@ -1477,13 +1523,22 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     if name == "dd":
         return [a[3:] for a in args if a.startswith("of=")]
     if name == "patch":
-        # The write set lives inside the patch CONTENT. Resolve it: read the named input
-        # (-i/--input or the `<` stdin source threaded by the caller) and extract its
-        # targets. No readable input -> _OpaqueWriter -> unconditional fail-close.
-        pin = _opt_value(args, "-i", "--input") or stdin_src
+        # -d changes where patch reads -i and where its targets land. The shell has already
+        # opened a `<` source, so stdin stays with the shell's cwd instead.
+        try:
+            pin, directory, extra = _patch_opts(args)
+        except _OutOfGrammar:
+            raise _OpaqueWriter("patch options outside the modelled grammar")
+        patch_cwd = _join_eff(cwd or "", directory) if directory else cwd
+        source_cwd = patch_cwd if pin is not None else cwd
+        pin = pin or stdin_src
         if not pin:
             raise _OpaqueWriter()
-        return _patch_write_targets(pin)
+        targets = _patch_write_targets(pin, cwd=source_cwd) + [w for w in extra if w != "-"]
+        if directory:
+            targets = [os.path.abspath(os.path.expanduser(_join_eff(patch_cwd, t)))
+                       for t in targets]
+        return targets
     if name == "sed":
         # #1348: parsed against sed's option table (any spelling of -e/-f/-i), and a script
         # with a `w`/`W` command or `s///w` is out of grammar: it names a file to write.
@@ -1527,11 +1582,18 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     if verb_out is not None:
         return verb_out
     if name == "git":
-        # Skip global options to find the subcommand.
+        # Skip global options to find the subcommand. Each -C changes where a patch source is
+        # read AND where its targets land; successive relative -C values compose.
         i = 0
+        git_cwd = None
         while i < len(args):
             a = args[i]
-            if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            if a == "-C":
+                if i + 1 < len(args):
+                    git_cwd = _join_eff(git_cwd or cwd or "", args[i + 1])
+                i += 2
+                continue
+            if a in ("-c", "--git-dir", "--work-tree", "--namespace"):
                 i += 2
                 continue
             if a.startswith("-"):
@@ -1558,14 +1620,23 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
             # The write set lives inside the named patch/mbox files (or stdin). Resolve by
             # reading them; unreadable/unknowable -> _OpaqueWriter -> unconditional fail-close.
             pfiles = [a for a in rest if not a.startswith("-")]
+            from_stdin = False
             if not pfiles and stdin_src:
                 pfiles = [stdin_src]
+                from_stdin = True
             if not pfiles:
                 raise _OpaqueWriter()
             out, resolved = [], False
             for pf in pfiles:
                 try:
-                    out.extend(_patch_write_targets(pf))
+                    # The shell opens `< patch` before git starts, so stdin belongs to the
+                    # shell's cwd, not -C. A positional patch is git's own operand and does.
+                    source_cwd = cwd if from_stdin else git_cwd or cwd
+                    targets = _patch_write_targets(pf, cwd=source_cwd)
+                    if git_cwd:
+                        targets = [os.path.abspath(os.path.expanduser(_join_eff(git_cwd, t)))
+                                   for t in targets]
+                    out.extend(targets)
                 except _OpaqueWriter:
                     # A BARE DIGIT THAT CANNOT BE OPENED IS A FILE DESCRIPTOR, not a patch
                     # file. `_tokenize` runs shlex with `punctuation_chars`, which splits
@@ -1647,7 +1718,7 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
 
 
 def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
-                          path_pinned: bool = False) -> str:
+                          path_pinned: bool = False, cwd=None) -> str:
     """Resolve ONE simple command: detect out-of-grammar heads (shell block, `bash -c`,
     `eval`, `git apply`/`patch` — the last two via _command_write_targets), track `cd` into
     the effective cwd, else append this command's cd-resolved write targets. Returns the
@@ -1695,7 +1766,13 @@ def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
             eff = d if (os.path.isabs(d) or d.startswith("~")) \
                 else os.path.normpath(os.path.join(eff or ".", d))
         return eff
-    for tg in _command_write_targets(words, stdin_src, path_pinned):  # may raise (git apply/am, patch)
+    # Content-borne writers (patch -d, git apply) read their input relative to the
+    # EFFECTIVE directory: the event cwd composed with any cd so far. Targets keep their
+    # relative spelling (joined with eff only), so a relative target still carries its
+    # cwd-joined form downstream (claim_self_write, write_verdicts).
+    run_dir = eff if (os.path.isabs(eff) or eff.startswith("~")) else \
+        (os.path.normpath(os.path.join(cwd, eff)) if cwd and eff else (eff or cwd))
+    for tg in _command_write_targets(words, stdin_src, path_pinned, cwd=run_dir):  # may raise
         if _has_subst(tg):
             raise _OutOfGrammar()  # substitution in a write position
         targets.append(_join_eff(eff, tg))
@@ -1799,7 +1876,7 @@ def _has_ansi_c_quote(command: str) -> bool:
     return False
 
 
-def _bash_write_targets(command: str) -> list:
+def _bash_write_targets(command: str, cwd=None) -> list:
     """All write-position arguments across a compound command: redirect targets plus each
     simple command's write positions, each resolved against the cd-tracked effective cwd.
     Raises on tokenizer failure (caller -> unparseable posture) and raises _OutOfGrammar on
@@ -1814,7 +1891,7 @@ def _bash_write_targets(command: str) -> list:
     # <unreadable>` resolve to the weaker, vocabulary-conditional posture (#1348 replay).
     deferred_oog = False
     stdin_src = None  # `< file` source for the current simple command (patch input)
-    eff = ""  # relative cwd accumulator; cd within this command line adjusts it
+    eff = ""  # relative cwd accumulator; _flush_simple_command composes it with the event cwd
     # A bare name run by find -exec / xargs is found through PATH; trust it only when no word of
     # this line (heredoc bodies included, to err toward refusing) names PATH (Nova, #1356).
     path_pinned = not _PATH_WORD.search(command)
@@ -1833,7 +1910,7 @@ def _bash_write_targets(command: str) -> list:
         if t in _SEPARATORS:
             if cur:
                 try:
-                    eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
+                    eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned, cwd=cwd)
                 except _OutOfGrammar:
                     deferred_oog = True
                 cur = []
@@ -1867,7 +1944,7 @@ def _bash_write_targets(command: str) -> list:
         i += 1
     if cur:
         try:
-            eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned)
+            eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned, cwd=cwd)
         except _OutOfGrammar:
             deferred_oog = True
     if deferred_oog:
@@ -1897,7 +1974,7 @@ _READ_PATH_TOOLS = frozenset({"Read", "Glob", "Grep", "LS", "NotebookRead", "Tod
 _COMPOSED_READ_TOOLS = frozenset({"search", "git_read"})
 
 
-def _write_position_targets(tool_name: str, tool_input: Any) -> tuple:
+def _write_position_targets(tool_name: str, tool_input: Any, cwd=None) -> tuple:
     """(targets, note). note is None or "unparseable" (Bash tokenizer failure: write
     positions undecidable, every raw token becomes a conservative candidate)."""
     if not isinstance(tool_input, dict):
@@ -1907,7 +1984,8 @@ def _write_position_targets(tool_name: str, tool_input: Any) -> tuple:
     if tool_name in _COMPOSED_READ_TOOLS:
         targets, note = [], None
         if isinstance(tool_input.get("command"), str) and tool_input["command"].strip():
-            targets, note = _write_position_targets("Bash", {"command": tool_input["command"]})
+            targets, note = _write_position_targets("Bash", {"command": tool_input["command"]},
+                                                     cwd=cwd)
         rest = [v for k in _PATH_KEYS
                 if k != "path" and isinstance((v := tool_input.get(k)), str) and v]
         return list(targets) + rest, note
@@ -1916,7 +1994,7 @@ def _write_position_targets(tool_name: str, tool_input: Any) -> tuple:
         if not isinstance(cmd, str) or not cmd.strip():
             return [], None
         try:
-            return _bash_write_targets(cmd), None
+            return _bash_write_targets(cmd, cwd=cwd), None
         except _OpaqueWriter as ow:
             # Patch content unreadable: the write set is unknowable and NO vocabulary
             # condition applies — classify() refuses unconditionally.
@@ -2088,7 +2166,7 @@ def _phase1_writes(tool_name: str, tool_input: Any, cwd: Optional[str], closure:
     internal error yields its single fail-closed verdict and stops. `classify` takes the
     first; `write_verdicts` takes them all. Internal errors fail CLOSED."""
     try:
-        targets, note = _write_position_targets(tool_name, tool_input)
+        targets, note = _write_position_targets(tool_name, tool_input, cwd=cwd)
         # OUT OF GRAMMAR (REPAIR 2): `targets` is the command's full vocabulary token list,
         # not resolved write positions; match with the BROADER read-position semantics (a
         # bare closure basename anywhere counts as vocabulary) and fail closed as a write if
