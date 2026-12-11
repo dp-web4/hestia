@@ -254,9 +254,11 @@ primitive that is not there must never be indistinguishable from a lock that is 
   and does not take the lock — the default is refusal, not deployment.
 - A half deploy heals on the **next timer cycle**: a full cycle that finds the binary
   `CURRENT` but `current-build.json` behind it (or absent), or a registrar dry-run that reports
-  owned registration drift, re-runs the members' install from the same synced checkout and logs
-  `CURRENT <v> manifest-repair hooks=ok`. Build-id equality alone no longer hides a hook moved
-  out of its worktree (#1097A); foreign registration lines are never rewritten. Until
+  owned template or manifest-to-registration drift, re-runs the members' install from the same
+  synced checkout and logs `CURRENT <v> manifest-repair hooks=ok`. Build-id equality alone no
+  longer hides a hook moved out of its worktree (#1097A), and a manifest path absent from the
+  actual registration is drift too. Foreign-only gaps are unmeasured, not a repairable install;
+  foreign registration lines are never rewritten. Until
   2026-08-27 that cycle logged `CURRENT` and exited before the installer, so a half deploy
   stayed half until someone ran `--hooks-only` by hand — and mcnugget measured that the
   someone, when it is an agent session, cannot (below). The timer is the one caller that

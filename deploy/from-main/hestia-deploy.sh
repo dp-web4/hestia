@@ -1134,32 +1134,124 @@ manifest_build_id() {
 }
 
 # #1097A: build_id equality says nothing about where the harness actually points. The registrar's
-# dry run compares its owned lines with the rendered templates and writes nothing. Return 0 for
-# drift, 1 for current, and 2 when the comparison itself failed; FOREIGN lines stay out of scope.
+# dry run compares owned lines with the rendered templates, then the manifest's declared hook
+# paths with the actual registrations. Return 0 for repairable drift, 1 for current, and 2 when
+# comparison failed or only foreign gaps remain; an install is not a repair for those gaps.
 registration_drift() {
-  local out rc=0
+  local out comparison rc=0 comparison_rc=0
   registration_drift_status="unmeasured"
   out="$(DRY_RUN=1 HESTIA_HOME="$HESTIA_HOME" python3 "$DEPLOY_ROOT/hestia/deploy/register-members.py" --home "$HOME" 2>&1)" || rc=$?
+  if grep -Eq 'would [^:]+: would (add|rewrite|remove|ensure) ' <<<"$out"; then
+    registration_drift_status="drift"
+    printf '%s
+' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
+    return 0
+  fi
   if [ "$rc" != 0 ]; then
     case "$rc" in
-      8|9|10)
+      9)
         registration_drift_status="drift(rc=$rc)"
-        printf '%s\n' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
+        printf '%s
+' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
         return 0 ;;
+      8|10)
+        registration_drift_status="unmeasured(foreign rc=$rc)"
+        printf '%s
+' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
+        return 2 ;;
       *)
         registration_drift_status="unmeasured(rc=$rc)"
-        printf '%s\n' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
-        printf '%s\n' "  registration-drift: $registration_drift_status" >>"$LOG"
+        printf '%s
+' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
+        printf '%s
+' "  registration-drift: $registration_drift_status" >>"$LOG"
         return 2 ;;
     esac
   fi
-  if grep -Eq 'would [^:]+: would (add|rewrite|remove|ensure) ' <<<"$out"; then
-    registration_drift_status="drift"
-    printf '%s\n' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
-    return 0
+  comparison="$(python3 - "$DEPLOY_ROOT/hestia" "$HOME" "$HESTIA_HOME/current-build.json" "$HESTIA_HOME" <<'PY'
+import importlib.util
+import json
+import os
+import sys
+
+repo, home, manifest_path, authority_home = sys.argv[1:5]
+
+def answer(status):
+    print(status)
+    raise SystemExit(0)
+
+try:
+    spec = importlib.util.spec_from_file_location(
+        "registration_manifest_compare", os.path.join(repo, "deploy", "register-members.py"))
+    registrar = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(registrar)
+    with open(manifest_path, encoding="utf-8") as fh:
+        members = json.load(fh).get("members")
+    if not isinstance(members, list):
+        answer("unmeasured(manifest members missing)")
+except Exception:
+    answer("unmeasured(manifest or registrar unreadable)")
+
+for row in members:
+    if not isinstance(row, dict) or not isinstance(row.get("member"), str):
+        answer("unmeasured(manifest member invalid)")
+    member = row["member"]
+    try:
+        with open(os.path.join(repo, "plugins", member, "expects.json"), encoding="utf-8") as fh:
+            install = json.load(fh).get("install") or {}
+        with open(os.path.join(repo, "plugins", member, "hooks", "hooks.json"), encoding="utf-8") as fh:
+            template = json.load(fh)
+        loaded = registrar._load(member, install, template, home,
+                                 env=dict(os.environ, HESTIA_HOME=authority_home),
+                                 source=os.path.join(repo, "plugins", member))
+    except Exception:
+        answer(f"unmeasured({member} registration unreadable)")
+    if not isinstance(loaded, registrar.Loaded):
+        answer(f"unmeasured({member} registration unavailable)")
+    regs = registrar.index_hooks(loaded.hooks, loaded.layout == "flat")
+    files = row.get("files")
+    if not isinstance(files, list):
+        answer(f"unmeasured({member} manifest files invalid)")
+    by_base = {f.get("file"): f for f in files if isinstance(f, dict)}
+    for desired in loaded.desired:
+        if not desired.base or not desired.target:
+            continue
+        recorded = by_base.get(desired.base)
+        if recorded is None:
+            answer(f"drift({member}/{desired.base} absent from manifest)")
+        path = recorded.get("path")
+        if not path:
+            answer(f"unmeasured({member}/{desired.base} manifest path missing)")
+        target = os.path.normpath(path)
+        if not any(r.event == desired.event and r.base == desired.base
+                   and os.path.normpath(r.target) == target for r in regs):
+            answer(f"drift({member}/{desired.event}/{desired.base}: {target} is not registered)")
+print("current")
+PY
+)" || comparison_rc=$?
+  if [ "$comparison_rc" != 0 ]; then
+    registration_drift_status="unmeasured(comparison rc=$comparison_rc)"
+    printf '%s
+' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
+    return 2
   fi
-  registration_drift_status="current"
-  return 1
+  case "$comparison" in
+    drift*)
+      registration_drift_status="drift(manifest registration)"
+      printf '%s
+' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
+      return 0 ;;
+    current)
+      registration_drift_status="current"
+      return 1 ;;
+    *)
+      registration_drift_status="${comparison:-unmeasured(manifest comparison)}"
+      printf '%s
+' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
+      printf '%s
+' "  registration-drift: $registration_drift_status" >>"$LOG"
+      return 2 ;;
+  esac
 }
 
 # What a hooks value means for the exit code, and how the tail is worded. ONE table for the
@@ -1196,6 +1288,8 @@ hooks_repair_hint() {
       printf '%s' "the gate PREFLIGHT refused on rule 0 — an enforcing gate is registered inside a git worktree; the REFUSED line above names the registration. NO timer cycle and NO --hooks-only run repairs this: the preflight guards every path into the members' install and will refuse identically until the REGISTRATION moves out of the checkout. Check the harness settings for BOTH spellings — the hooks[].command entry and env.HESTIA_LEGACY_FALLBACK, which is a live decider whenever the daemon returns no verdict, not documentation. Moving it is an operator act by design: a governed session has no in-band route to it. HESTIA_DEPLOY_RULE0=warn keeps the seat cycling while the fix is queued" ;;
     "refused(FAILED("*)
       printf '%s' "the gate PREFLIGHT refused; the REFUSED line above names which check. NO timer cycle repairs a preflight verdict — it re-runs on every path into the members' install and refuses identically. Fix the cause it names, then hestia-deploy --hooks-only" ;;
+    "unmeasured(registration drift)")
+      printf '%s' "registration agreement could not be measured; the registrar lines above name the foreign or unreadable evidence. Reconcile that evidence first; an install is not a proven repair" ;;
     "FAILED(installer rc=0"*) printf '%s' "the installer exited 0 without writing the manifest; its own lines above say why (no member registered on this host, or DRY_RUN=1). Register a member, then hestia-deploy --hooks-only from an operator shell, or let the next timer cycle repair it" ;;
     *)        printf '%s' "fix the cause, then hestia-deploy --hooks-only (from an operator shell, or let the next timer cycle repair it)" ;;
   esac
@@ -1417,6 +1511,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
     elif registration_drift; then
       repair_reason="registration drift (registered hooks differ from the rendered templates)"
     elif [ "$registration_drift_status" != "current" ]; then
+      hooks="unmeasured(registration drift)"
       log "HALF-DEPLOYED $target: binary and manifest current, registration drift $registration_drift_status; $(hooks_repair_hint)"
       exit 1
     fi

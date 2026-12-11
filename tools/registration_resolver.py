@@ -4,9 +4,9 @@
 Registration is execution truth. Consumers must not rediscover it from convention
 paths or grow harness-specific parsers beside one another.
 
-This first increment extracts the read side only. It does not install, compare,
-monitor, or mutate anything. `deploy/install-members.sh`, `fleet_manifest.py`, and
-the daemon monitor can consume this contract in later increments.
+The resolver only reports facts; it does not install, compare, monitor, or mutate
+anything. `deploy/install-members.sh` and `fleet_manifest.py` consume this contract;
+the daemon monitor and law/deploy bootstrap remain later consumers.
 
 Machine result states are deliberately not collapsed:
 
@@ -25,6 +25,7 @@ as exhaustive.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -44,6 +45,39 @@ _STATE_RC = {
 
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.S)
 _TOML_COMMAND = re.compile(r"^\s*command\s*=\s*(['\"])(.*)\1\s*(?:#.*)?$")
+
+
+def _output_only_printf(tokens: list[str]) -> bool:
+    if not tokens or tokens[0] != "printf":
+        return False
+    return all(
+        not (token and all(char in ";&|" for char in token))
+        and "<" not in token and ">" not in token
+        for token in tokens[1:]
+    )
+
+
+def _command_tokens(command: str) -> list[str]:
+    """Decode one hook invocation, allowing only an output-only printf fallback after it."""
+    if "\n" in command or "\r" in command:
+        raise ValueError("registered command must be one line")
+    if any(marker in command for marker in ("$(", "`", "<(", ">(")):
+        raise ValueError("command or process substitution is not a classifiable single hook invocation")
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = list(lexer)
+    tokens = []
+    for index, token in enumerate(words):
+        if token and all(char in ";&|" for char in token):
+            remainder = words[index + 1:]
+            if token in {";", "&"} and not remainder:
+                break
+            if token in {";", "&&", "||"} and _output_only_printf(remainder):
+                break
+            raise ValueError("registered command must be one hook invocation with only a printf fallback")
+        tokens.append(token)
+    return tokens
 _INTERPRETERS = {
     "python", "python2", "python3", "python.exe", "python3.exe",
     "node", "node.exe", "bash", "sh", "zsh", "ruby", "perl",
@@ -58,11 +92,19 @@ def _result(state: str, **extra: Any) -> dict[str, Any]:
     return {"state": state, **extra}
 
 
+def _command_with_args(command: str, args: Any) -> str:
+    if args is None:
+        return command
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        raise ValueError("command args must be a list of strings")
+    return " ".join([command, *(shlex.quote(arg) for arg in args)])
+
+
 def _commands_from_json(obj: Any, out: list[tuple[str | None, str]], event: str | None = None) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
             if k == "command" and isinstance(v, str):
-                out.append((event, v))
+                out.append((event, _command_with_args(v, obj.get("args"))))
             else:
                 next_event = k if event is None and k != "hooks" else event
                 _commands_from_json(v, out, next_event)
@@ -71,19 +113,90 @@ def _commands_from_json(obj: Any, out: list[tuple[str | None, str]], event: str 
             _commands_from_json(v, out, event)
 
 
+def _toml_array_end(text: str) -> int | None:
+    depth = 0
+    quote = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote == '"':
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _toml_args(lines: list[str], index: int) -> tuple[list[str], int]:
+    fragments = [lines[index]]
+    while True:
+        candidate = "\n".join(fragments).split("=", 1)[1].strip()
+        end = _toml_array_end(candidate)
+        if end is not None:
+            trailing = candidate[end + 1:].strip()
+            if trailing and not trailing.startswith("#"):
+                raise ValueError("unexpected text after command args")
+            try:
+                parsed = ast.literal_eval(candidate[:end + 1])
+            except (SyntaxError, ValueError) as exc:
+                raise ValueError("unparseable command args") from exc
+            if not isinstance(parsed, list) or not all(isinstance(arg, str) for arg in parsed):
+                raise ValueError("command args must be a list of strings")
+            return parsed, index + 1
+        index += 1
+        if index >= len(lines):
+            raise ValueError("unterminated command args")
+        fragments.append(lines[index])
+
+
 def _commands_from_toml_text(text: str) -> list[tuple[str | None, str]]:
-    """Read event and command assignments used by Codex/Kimi registrations.
+    """Read event, command and argument assignments used by Codex/Kimi registrations.
 
     This deliberately remains dependency-free rather than requiring Python 3.11's
     tomllib on operator hosts. A line that purports to declare `command = ...` but
     cannot be read by the supported quoted-string grammar is UNPARSEABLE, never
     silently ignored.
+
+    `command` and `args` are keys of ONE table, in either order (TOML key order is
+    not significant). They are collected per table and flushed at the next table
+    header or EOF, so `args` can never attach to a command from another table.
     """
     out: list[tuple[str | None, str]] = []
     event = None
-    for raw in text.splitlines():
-        table = re.match(r"^\s*\[\[([^\]]+)\]\]\s*$", raw)
+    # The current table's own command/args; None means "not assigned here".
+    command: str | None = None
+    args: list[str] | None = None
+
+    def flush() -> None:
+        nonlocal command, args
+        if args is not None and command is None:
+            raise ValueError("command args have no command in their table")
+        if command is not None:
+            out.append((event, _command_with_args(command, args)))
+        command = None
+        args = None
+
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        index += 1
+        if re.match(r"^\s*\[[^\[\]]+\]\s*(?:#.*)?$", raw):
+            # A standard `[table]` header also ends the previous table.
+            flush()
+            continue
+        table = re.match(r"^\s*\[\[([^\]]+)\]\]\s*(?:#.*)?$", raw)
         if table:
+            flush()
             name = table.group(1)
             if name == "hooks":
                 event = "unparsed"
@@ -100,12 +213,20 @@ def _commands_from_toml_text(text: str) -> list[tuple[str | None, str]]:
         if assigned_event:
             event = assigned_event.group(2)
             continue
+        if re.match(r"^\s*args\s*=", raw):
+            if args is not None:
+                raise ValueError("duplicate command args in one table")
+            args, index = _toml_args(lines, index - 1)
+            continue
         if not re.match(r"^\s*command\s*=", raw):
             continue
         m = _TOML_COMMAND.match(raw)
         if not m:
             raise ValueError(f"unparseable command assignment: {raw!r}")
-        out.append((event, m.group(2)))
+        if command is not None:
+            raise ValueError("duplicate command in one table")
+        command = m.group(2)
+    flush()
     return out
 
 
@@ -203,10 +324,31 @@ def _interpreter_script(tokens: list[str]) -> str | None:
     return None
 
 
+def _expand_hook_operand(value: str, command: str) -> str:
+    """Expand only unambiguous HOME/tilde forms; never literalize shell glob or brace expansion."""
+    variable = re.compile(r"\$(?:HOME|\{HOME\})")
+    remainder = variable.sub("", value)
+    if "$" in remainder:
+        raise ValueError("only HOME-based shell expansion is a classifiable hook operand")
+    if "$" in value and not os.environ.get("HOME"):
+        raise ValueError("HOME-based expansion requires HOME to be set")
+    if any(char in remainder for char in "*?[]{}"):
+        raise ValueError("shell glob or brace expansion is not a classifiable hook operand")
+    expanding = "$" in value or value.startswith("~")
+    if expanding and "'" in command:
+        raise ValueError("single-quoted or mixed-quote expansion is not a classifiable hook operand")
+    expanded = os.path.expandvars(os.path.expanduser(value))
+    if expanding and any(char.isspace() for char in expanded):
+        raise ValueError("an expansion that changes shell word splitting is not a classifiable hook operand")
+    if any(char in expanded for char in "*?[]{}"):
+        raise ValueError("an expansion containing glob or brace syntax is not a classifiable hook operand")
+    return expanded
+
+
 def _command_target(command: str) -> tuple[str | None, str | None]:
     """Return `(target, reason_if_unclassified)` for one registered command."""
     try:
-        tokens = shlex.split(command, posix=True)
+        tokens = _command_tokens(command)
     except ValueError as e:
         raise ValueError(f"cannot tokenize registered command {command!r}: {e}") from e
 
@@ -228,18 +370,22 @@ def _command_target(command: str) -> tuple[str | None, str | None]:
             return None, "env has no command"
 
     head = tokens[0]
-    expanded_head = os.path.expandvars(os.path.expanduser(head))
-    if os.path.isabs(expanded_head):
-        return _expand_path(expanded_head), None
-
-    if os.path.basename(head).lower() in _INTERPRETERS:
+    expanded_head = _expand_hook_operand(head, command)
+    if os.path.basename(expanded_head).lower() in _INTERPRETERS:
         script = _interpreter_script(tokens)
         if script is None:
             return None, "interpreter invocation has no safely classifiable script operand"
-        expanded = os.path.expandvars(os.path.expanduser(script))
+        expanded = _expand_hook_operand(script, command)
+        if expanded.endswith(";"):
+            return None, "literal semicolon in an interpreter script operand is not a classifiable hook artifact"
         if os.path.isabs(expanded):
             return _expand_path(expanded), None
         return None, "interpreter script operand is not absolute"
+
+    if os.path.isabs(expanded_head):
+        if expanded_head.endswith(";"):
+            return None, "literal semicolon in a command artifact is not a classifiable hook artifact"
+        return _expand_path(expanded_head), None
 
     # Do not scan arbitrary arguments for absolute paths. That was the CBP
     # `--workspace /abs/dir` phantom. A command whose executable is not itself an

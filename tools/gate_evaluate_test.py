@@ -117,6 +117,8 @@ class _Stub(http.server.BaseHTTPRequestHandler):
                       "generation": 1, "snapshot_expires_at": int(time.time()) + 3600,
                       "caller_bound": (bool(who and who[0] == arguments.get("plugin_id"))
                                        and _Stub.fault != "unbound_scope")}
+            elif name == "hestia_request_witness":
+                sc = {"ok": True, "witnessEntryHash": "c" * 64}
             else:
                 sc = {"sessionId": "minted-by-a-real-connect", "ok": True} \
                     if name == "hestia_connect" else {"ok": True, "recorded": name}
@@ -204,6 +206,13 @@ def main() -> int:
           [r["route"] for r in out["routes"]] == ["escalation"], out["routes"])
     check("closure_write_opened_no_escalation", set(asked) <= reads, asked)
     check("closure_write_no_refused_side_effect", out["refused_side_effects"] == [], out)
+
+    missing_patch = os.path.join(ws, "missing-opaque.patch")
+    out, asked = run("Bash", {"command": f"git -C {ws} apply {missing_patch}"}, ws)
+    check("opaque_writer_uses_registered_subrule",
+          out["rule"] == "gate.self_access.opaque_writer", out)
+    check("opaque_writer_route_is_escalation",
+          [r["route"] for r in out["routes"]] == ["escalation"], out["routes"])
 
     out, asked = run("Read", {"file_path": gate_file}, ws)
     # The closure reports the read and lets it pass; ordinary law below it then judges the
