@@ -17,7 +17,7 @@
     },
     {
       "path": "hestia_governance_closure.py",
-      "sha256": "4507403aa91de1614160708b7fc57821b5232cac9c428983927937c41837132c",
+      "sha256": "f02055ae0de87c0d2e2e3f2872f594bcd56a4bb8923d9b1d61063c019b589657",
       "source": "plugins/_shared/hestia_governance_closure.py"
     },
     {
@@ -38,5 +38,5 @@
   ],
   "engine": null,
   "requires": [],
-  "gt_version": "4e031c1df3ab5003163365bf182bd314e28741ed4c6b05139c51b6b4f098d458"
+  "gt_version": "11bab0769f5e7e2451dfdfe59a1139db2f648216a2638d35493098507f4dc67a"
 }
