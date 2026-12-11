@@ -6,10 +6,14 @@ member may publish. What this pins, on the wire rather than against a fake:
 
   1. with no caller map, the manager's session is `peercred:daemon-uid`: not attributed, so the law is
      UNAVAILABLE (never a deny);
-  2. with the map binding this uid to `git-manager`, the session is `peercred`, the daemon answers
+  2. with the map binding this uid to `git-manager` but not naming it in `law_askers`, the question about
+     another member is refused (`gate_evaluate_member_not_declared`, unavailable); once named, the session is
+     `peercred`, the daemon answers
      `hestia_gate_evaluate_member`, and with no rule naming `git_publish` the manager reads it as a deny
      (`law_default`): allow needs a rule;
-  3. a session over TCP cannot ask about another member at all.
+  3. a session over TCP cannot ask about another member at all;
+  4. after the daemon restarts (every MCP transport session forgotten, answered HTTP 404), the same manager
+     re-initializes once and is answered again, without restarting itself.
 
 Usage: python3 tools/git_manager_law_smoke.py path/to/hestia
 """
@@ -34,16 +38,20 @@ sys.modules["git_manager"] = gm
 spec.loader.exec_module(gm)
 
 
-def start(binary: str, home: Path, sock: Path) -> tuple:
+def init(binary: str, home: Path) -> dict:
     env = dict(os.environ, HESTIA_HOME=str(home), HESTIA_PASSPHRASE=secrets.token_hex(16))
-    init = subprocess.run([binary, "init", "--ai"], env=env, capture_output=True, text=True, timeout=90)
-    if init.returncode:
-        raise RuntimeError(f"init failed: {init.stdout}\n{init.stderr}")
+    done = subprocess.run([binary, "init", "--ai"], env=env, capture_output=True, text=True, timeout=90)
+    if done.returncode:
+        raise RuntimeError(f"init failed: {done.stdout}\n{done.stderr}")
     os.chmod(home, 0o700)
+    return env
+
+
+def start(binary: str, home: Path, sock: Path, env: dict) -> tuple:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    log = (home / "daemon.log").open("w")
+    log = (home / "daemon.log").open("a")
     daemon = subprocess.Popen([binary, "serve", "--bind", f"127.0.0.1:{port}", "--unix", str(sock)],
                               env=env, stdout=log, stderr=subprocess.STDOUT)
     for _ in range(300):
@@ -74,7 +82,8 @@ def main(binary: str) -> int:
     with tempfile.TemporaryDirectory(prefix="gm-law-") as tmp:
         home, sock = Path(tmp) / "home", Path(tmp) / "hestia.sock"
         home.mkdir()
-        daemon, port = start(binary, home, sock)
+        env = init(binary, home)
+        daemon, port = start(binary, home, sock, env)
         try:
             # 1. no map: the daemon's own uid is proven but unnarrowed, so it may not ask about others
             why = expect_unavailable(gm.HestiaLaw(str(sock)), "peercred:daemon-uid")
@@ -84,6 +93,10 @@ def main(binary: str) -> int:
             m = home / "caller-uids.json"
             m.write_text(json.dumps({"uids": {str(os.getuid()): "git-manager"}}))
             os.chmod(m, 0o600)
+            # ...but has not named it a law asker: attributed, still not answered about another member
+            why = expect_unavailable(gm.HestiaLaw(str(sock)), "gate_evaluate_member_not_declared")
+            print(f"PASS mapped but undeclared -> law.unavailable: {why[:110]}")
+            m.write_text(json.dumps({"uids": {str(os.getuid()): "git-manager"}, "law_askers": ["git-manager"]}))
             law = gm.HestiaLaw(str(sock), roles={"legion-being": "role:constellation:member"})
             assert law.ready() is True
             ok, basis, ev = law.decide("legion-being", "push", "github:dp-web4/SAGE:branch:legion-being/x")
@@ -119,6 +132,20 @@ def main(binary: str) -> int:
             if code != "hestia.gate_evaluate_member_unproven":
                 raise RuntimeError(f"a TCP session asked about another member and got {out}")
             print(f"PASS tcp session -> {code}")
+
+            # 4. the daemon restarts: its transport sessions are gone, and the SAME manager object recovers
+            #    with one fresh handshake instead of staying unavailable until the manager restarts (NOVA, #1837)
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            if sock.exists():
+                sock.unlink()
+            stale = law._mcp
+            daemon, port = start(binary, home, sock, env)
+            ok, basis, ev = law.decide("legion-being", "push", "github:dp-web4/SAGE:branch:legion-being/x")
+            if ok or basis != "law_default" or law._mcp in (None, stale):
+                raise RuntimeError(f"after a restart the manager did not recover: {ok} {basis} {law._mcp!r}")
+            print(f"PASS daemon restart -> the manager re-initialized ({stale[:8]}… -> {law._mcp[:8]}…) "
+                  f"and the law answered again (verdict={ev['verdict']}, {basis})")
         finally:
             daemon.terminate()
             daemon.wait(timeout=10)

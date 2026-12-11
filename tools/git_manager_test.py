@@ -603,14 +603,18 @@ def test_a_law_deny_names_its_rule_and_an_allow_is_recorded():
 # ── M2: the law is hestia's, asked over its unix socket ─────────────────────────────────────────────────────
 class _FakeHestia:
     """hestia's MCP-over-HTTP on a unix socket, answering the wire shapes the real daemon does. `answer(args)`
-    returns the evaluate tool's payload; `connect` the hestia_connect payload."""
+    returns the evaluate tool's payload; `connect` the hestia_connect payload.
+
+    Transport sessions are stateful like the daemon's (rmcp LocalSessionManager): `initialize` mints an
+    mcp-session-id, any other request must carry a live one or is answered HTTP 404, and `expire()` forgets
+    them all, as a daemon restart does. `inits` records the session header each initialize arrived with."""
 
     def __init__(self, answer, connect=None):
         import http.server
         import socketserver
         self.td = tempfile.TemporaryDirectory()
         self.path = str(Path(self.td.name) / "h.sock")
-        self.asked, self.connects = [], 0
+        self.asked, self.connects, self.inits, self.live, self.rejected = [], 0, [], set(), 0
         fake = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -622,6 +626,17 @@ class _FakeHestia:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                sid = self.headers.get("mcp-session-id")
+                if body.get("method") == "initialize":
+                    fake.inits.append(sid)
+                    sid = f"m{len(fake.inits)}"
+                    fake.live.add(sid)
+                elif sid not in fake.live:
+                    fake.rejected += 1
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if body.get("method") == "notifications/initialized":
                     self.send_response(202)
                     self.end_headers()
@@ -642,7 +657,7 @@ class _FakeHestia:
                 data = f"event: message\ndata: {json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': result})}\n\n"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
-                self.send_header("mcp-session-id", "m1")
+                self.send_header("mcp-session-id", sid)
                 self.end_headers()
                 self.wfile.write(data.encode())
 
@@ -651,6 +666,9 @@ class _FakeHestia:
 
         self.srv = S(self.path, H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def expire(self):
+        self.live.clear()
 
     def close(self):
         self.srv.shutdown()
@@ -731,6 +749,39 @@ def test_a_daemon_that_forgot_the_session_is_asked_again_once():
         assert ok and basis == "rule-1" and h.connects == 2, (h.connects, basis)
     finally:
         h.close()
+
+
+def test_a_daemon_that_forgot_the_transport_session_is_initialized_afresh_once():
+    """NOVA, #1837 @59cbc390: after a daemon restart the cached MCP session id is answered HTTP 404 before any
+    tool runs. The manager must drop BOTH cached ids, initialize without a session header, and recover without
+    restarting itself; a daemon that keeps refusing stays unavailable, never a deny."""
+    h = _FakeHestia(lambda a: _evaluation("allow", "rule-1"))
+    try:
+        law = gm.HestiaLaw(h.path)
+        assert law.decide("tester", "push", "t")[0] and h.inits == [None], h.inits
+        h.expire()                                    # the daemon restarted: m1 and s1 are gone
+        ok, basis, _ = law.decide("tester", "push", "t")
+        assert ok and basis == "rule-1", basis
+        assert h.rejected == 1 and h.inits == [None, None], (h.rejected, h.inits)  # sessionless re-initialize
+        assert h.connects == 2 and h.asked[-1]["session_id"] == "s2", h.asked[-1]
+        assert law.ready() is True and h.inits == [None, None], "recovered for good: no further handshakes"
+    finally:
+        h.close()
+
+    class _Amnesiac(_FakeHestia):        # forgets every transport session as soon as it is minted
+        def __init__(self):
+            super().__init__(lambda a: _evaluation("allow", "rule-1"))
+            self.live = type("Never", (set,), {"__contains__": lambda s, x: False})()
+
+    a = _Amnesiac()
+    try:
+        try:
+            gm.HestiaLaw(a.path).decide("tester", "push", "t")
+            raise AssertionError("a daemon that never keeps a session answered")
+        except gm.LawUnavailable as e:
+            assert "404" in str(e) and len(a.inits) == 2, (e, a.inits)  # one recovery attempt, then unavailable
+    finally:
+        a.close()
 
 
 def test_a_push_asks_hestia_about_the_requester_by_the_sources_name():
@@ -825,6 +876,7 @@ TESTS = [
     test_hestia_allows_only_with_a_rule_and_the_default_is_a_deny,
     test_hestia_that_cannot_answer_is_unavailable_never_a_deny,
     test_a_daemon_that_forgot_the_session_is_asked_again_once,
+    test_a_daemon_that_forgot_the_transport_session_is_initialized_afresh_once,
     test_a_push_asks_hestia_about_the_requester_by_the_sources_name,
     test_every_answer_is_journaled_refusals_included_and_status_shows_them,
     test_an_unreachable_manager_says_so_and_nothing_else_happens,

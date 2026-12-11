@@ -825,7 +825,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t_args(
             "hestia_gate_evaluate_member",
-            "The same side-effect-free SOCIETY-LAW evaluation as hestia_gate_evaluate, asked about ANOTHER member (subject, in subject_role). Only for an asker whose session was minted over hestia's unix socket by a uid the operator's caller-uids.json maps to it; any other session is refused hestia.gate_evaluate_member_unproven. Built for the git manager (a service asking whether the law lets a requester publish). The subject's role is your input and is echoed, with whether it was normalized. Never begins an action, writes the chain, charges trust or grants anything",
+            "The same side-effect-free SOCIETY-LAW evaluation as hestia_gate_evaluate, asked about ANOTHER member (subject, in subject_role). Only for an asker whose session was minted over hestia's unix socket by a uid the operator's caller-uids.json maps to it; any other session is refused hestia.gate_evaluate_member_unproven. Asking about a member other than yourself also needs the operator to have named your member in caller-uids.json's \"law_askers\"; otherwise hestia.gate_evaluate_member_not_declared. Built for the git manager (a service asking whether the law lets a requester publish). The subject's role is your input and is echoed, with whether it was normalized. Never begins an action, writes the chain, charges trust or grants anything",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -2483,6 +2483,25 @@ async fn tool_gate_evaluate_member(state: &SharedState, args: &Value) -> ToolRes
             Some(json!({"basis": acquired.basis()})),
         ));
     };
+    // Attribution says WHO asks; it is not permission to read how the law treats someone else.
+    // The operator names the members that may (mcnugget-claude, #1837). Asking about yourself
+    // needs no listing: hestia_gate_evaluate already answers that.
+    if subject != asker.plugin_id {
+        let home = state.lock().await.home.clone();
+        let declared = match crate::server::peer_cred::load_law_askers(&home) {
+            Ok(askers) => askers.contains(&asker.plugin_id),
+            Err(_) => false,
+        };
+        if !declared {
+            return Ok(hestia_error_envelope(
+                "hestia.gate_evaluate_member_not_declared",
+                "your session is attributed, but the operator has not named your member as one that \
+                 may ask how the law treats ANOTHER member: it is added to \"law_askers\" in \
+                 caller-uids.json. You may still ask about yourself.",
+                Some(json!({"asker": asker.plugin_id})),
+            ));
+        }
+    }
     let mut out = society_law_evaluation(
         &published,
         &subject,
@@ -44676,6 +44695,14 @@ mod session_acquisition_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    fn declare_law_askers(home: &std::path::Path, uid: u32, member: &str, askers: &[&str]) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = home.join(CALLER_UID_MAP_FILE);
+        let body = json!({"uids": {uid.to_string(): member}, "law_askers": askers});
+        std::fs::write(&path, body.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     async fn connect_as(
         state: &SharedState,
         plugin_id: &str,
@@ -44748,6 +44775,22 @@ mod session_acquisition_tests {
         .await
         .unwrap();
         assert_eq!(code(&extra), "hestia.gate_evaluate_unknown_arg", "{extra}");
+
+        // Attributed is not enough to read ANOTHER member's verdicts: the operator names the askers
+        // (mcnugget-claude, #1837). Asking about itself needs no listing.
+        let undeclared = tool_gate_evaluate_member(&state, &ask(mapped.clone(), target)).await.unwrap();
+        assert_eq!(code(&undeclared), "hestia.gate_evaluate_member_not_declared", "{undeclared}");
+        assert!(undeclared["context"].is_null(), "an undeclared asker learned nothing: {undeclared}");
+        let itself = tool_gate_evaluate_member(&state, &json!({
+            "subject": "git-manager", "tool_name": "git_publish", "target": target, "session_id": mapped,
+        }))
+        .await
+        .unwrap();
+        assert!(itself["context"]["verdict"].is_string(), "about itself, it is answered: {itself}");
+        declare_law_askers(dir.path(), foreign(), "git-manager", &["someone-else"]);
+        let other = tool_gate_evaluate_member(&state, &ask(mapped.clone(), target)).await.unwrap();
+        assert_eq!(code(&other), "hestia.gate_evaluate_member_not_declared", "a list naming another: {other}");
+        declare_law_askers(dir.path(), foreign(), "git-manager", &["git-manager"]);
 
         // No rule names git_publish yet: whatever the default says, no rule decided it.
         let unruled = tool_gate_evaluate_member(&state, &ask(mapped.clone(), target)).await.unwrap();

@@ -274,6 +274,10 @@ class LawUnavailable(Exception):
     pass
 
 
+class _TransportExpired(LawUnavailable):
+    """The daemon answered 404 to the cached MCP session id: one fresh initialize may recover."""
+
+
 class NoLaw:
     """M1: no law is consulted yet. M2 puts hestia behind this interface: `ready()` answers only when a policy
     query does (a socket connect is not readiness), and `decide()` returns (allowed, rule_id) or raises
@@ -338,10 +342,15 @@ class HestiaLaw:
         try:
             c.request("POST", "/mcp", body=json.dumps(body).encode(), headers=headers)
             r = c.getresponse()
-            self._mcp = self._mcp or r.getheader("mcp-session-id")
             text = r.read().decode("utf-8", "replace").strip()
+            if r.status == 404 and self._mcp:
+                # the daemon no longer knows the transport session (it restarted, or the session expired):
+                # both cached ids are dead. Forget them so the caller can initialize afresh.
+                self._mcp, self._session = None, None
+                raise _TransportExpired("hestia forgot the manager's MCP session (HTTP 404)")
             if r.status >= 400:
                 raise LawUnavailable(f"hestia answered HTTP {r.status}")
+            self._mcp = self._mcp or r.getheader("mcp-session-id")
         except (OSError, http.client.HTTPException) as e:
             raise LawUnavailable(f"hestia's socket {self.socket_path}: {e}") from None
         finally:
@@ -394,9 +403,16 @@ class HestiaLaw:
     def _evaluate(self, subject: str, target: str, tool: str) -> dict:
         args = {"subject": subject, "subject_role": self.roles.get(subject, ""), "tool_name": tool,
                 "target": target}
-        for attempt in (0, 1):  # one reconnect: a restarted daemon forgets the session
-            session = self._session or self._connect()
-            out = self._call(self.TOOL, {**args, "session_id": session})
+        # One reconnect, for either way a daemon forgets the manager: the MCP transport session (HTTP 404, after a
+        # restart or expiry) or the hestia session (gate_evaluate_unattributed). A second failure is unavailable.
+        for attempt in (0, 1):
+            try:
+                session = self._session or self._connect()
+                out = self._call(self.TOOL, {**args, "session_id": session})
+            except _TransportExpired:
+                if attempt == 0:
+                    continue
+                raise
             code = (out.get("_hestia_error") or {}).get("code")
             if code == "hestia.gate_evaluate_unattributed" and attempt == 0:
                 self._session = None
@@ -412,7 +428,9 @@ class HestiaLaw:
     # -- the interface Manager uses --------------------------------------------------------------------------------
     def ready(self) -> bool:
         with self._guard:
-            self._evaluate(self.member, "readiness:probe", "git_manager_ready")
+            # about ANOTHER subject, not itself: asking about others is what the operator must have granted
+            # (law_askers), and ready means the question a push needs would be answered
+            self._evaluate(f"{self.member}:readiness-probe", "readiness:probe", "git_manager_ready")
             return True
 
     def decide(self, member: str, verb: str, target: str):
