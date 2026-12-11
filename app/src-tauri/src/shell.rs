@@ -248,6 +248,11 @@ pub async fn session_for_page(state: &AppState, page: &Url) -> Result<String, St
     // takes from a 401.
     let replacing = !state.has_unclaimed_session(&ep);
     if replacing {
+        // A replacement is signed from the vault: with the vault locked there is nothing to
+        // sign with, so refuse before asking the daemon anything.
+        if state.operator_vault().is_none() {
+            return Err(NOT_SIGNED_IN.into());
+        }
         state.forget_handshake();
     }
     ensure_compatible(state, &ep).await?;
