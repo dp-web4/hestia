@@ -3,7 +3,8 @@
 
 `ci_selfexec_test.py` covers inert functions and undelivered accumulators. This adds the two
 remaining shapes: an incomplete TESTS/ALL registry, and a file whose pytest collection is empty
-without an explicit script-only decision in tools/ci_script_only_tests.txt.
+without an explicit script-only decision in tools/ci_script_only_tests.txt. Only sources with
+static pytest test definitions are imported for collection; script-only modules are not executed.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 REPO = pathlib.Path(
     subprocess.run(["git", "rev-parse", "--show-toplevel"],
@@ -86,8 +88,27 @@ def _collection_verdict(rel: str, rc: int, count: int, declared: set[str]) -> st
     return None
 
 
+def _pytest_shape(src: str) -> bool:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return True
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+        or isinstance(node, ast.ClassDef) and (
+            node.name.startswith("Test")
+            or any(isinstance(base, ast.Name) and base.id == "TestCase"
+                   or isinstance(base, ast.Attribute) and base.attr == "TestCase"
+                   for base in node.bases)
+        )
+        for node in tree.body
+    )
+
+
 def collect_one(path: pathlib.Path) -> tuple[str, int, int, str]:
     rel = path.relative_to(REPO).as_posix()
+    if not _pytest_shape(path.read_text(encoding="utf-8", errors="replace")):
+        return rel, 0, 0, "static script-only source; pytest not invoked"
     in_hooks = rel.startswith(D.HOOKS_DIR + "/")
     cwd = REPO / D.HOOKS_DIR if in_hooks else REPO
     argument = path.name if in_hooks else rel
@@ -135,6 +156,27 @@ def test_collection_parity():
               (verdict or "") + (f"\n{output}" if verdict and rc else ""))
 
 
+def test_script_only_modules_are_not_imported():
+    with tempfile.TemporaryDirectory(prefix="ci-parity-", dir=REPO) as raw:
+        directory = pathlib.Path(raw)
+        path = directory / "script_test.py"
+        marker = directory / "imported"
+        path.write_text(
+            "import pathlib\n"
+            f"pathlib.Path({str(marker)!r}).write_text('imported')\n"
+            "raise RuntimeError('script-only module imported')\n",
+            encoding="utf-8",
+        )
+        rel, rc, count, output = collect_one(path)
+        check("static script-only source bypasses pytest", (rc, count) == (0, 0),
+              f"rc={rc}, count={count}\n{output}")
+        check("script-only module is not imported", not marker.exists(), output)
+    check("pytest functions require collection", _pytest_shape("def test_a(): pass\n"))
+    check("pytest classes require collection", _pytest_shape("class TestA: pass\n"))
+    check("unittest classes require collection",
+          _pytest_shape("class Example(unittest.TestCase): pass\n"))
+
+
 def test_sabotage_red():
     missing = """\
 def test_a(): pass
@@ -178,6 +220,7 @@ if __name__ == "__main__":
     test_glob_is_not_empty()
     test_registry_completeness()
     test_sabotage_red()
+    test_script_only_modules_are_not_imported()
     test_collection_parity()
     for failure in FAILS:
         print("FAIL", failure)
