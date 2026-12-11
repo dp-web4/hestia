@@ -17,15 +17,19 @@
 #   1. $HESTIA_HOME            -> mode 700                     (install.sh:113)
 #   2. the vault passphrase    -> $HESTIA_HOME/.passphrase, 600, moved from the plist's
 #                                 EnvironmentVariables.HESTIA_PASSPHRASE file-to-file; NEVER printed
-#   3. ProgramArguments        -> /bin/sh -c 'HESTIA_PASSPHRASE="$(cat …/.passphrase)" exec <the SAME argv>'
-#                                 -- the installer's form around the agent's own argv, every word quoted;
-#                                 the binary stays where it is (hestia-deploy's HESTIA_BIN points there)
+#   3. ProgramArguments        -> the agent's own argv as a DIRECT array, no shell wrapper: the daemon
+#                                 reads $HESTIA_HOME/.passphrase itself (hestia #581). The binary stays
+#                                 where it is (hestia-deploy's HESTIA_BIN points there). REFUSED if that
+#                                 binary predates the in-process reader: it would crash-loop at start.
 #   4. EnvironmentVariables    -> HESTIA_PASSPHRASE removed; everything else kept
 #   5. KeepAlive               -> {SuccessfulExit: false}: restart on a crash, not after a clean exit
 #   6. restart, wait for the daemon to answer, and ROLL BACK to the saved agent if it does not
 #
 # The saved agent (it still holds the passphrase) is left at $HESTIA_HOME/launchd-before-canonical-*.plist,
 # mode 600 inside a 700 directory, for rollback. Delete it once you are satisfied.
+#
+# CANON_ASSUME_READER=1 skips the binary check in step 3, for a build whose `--version` does not say
+# where it came from. Use it only if you know the binary reads $HESTIA_HOME/.passphrase itself.
 #
 # Test hooks (not for operators): CANON_AGENT_DIR, CANON_NO_RESTART=1, CANON_LAUNCHCTL, CANON_HEALTH_TRIES.
 set -euo pipefail
@@ -82,16 +86,16 @@ fi
 if [ -f "$PP" ] && [ "$(stat -f %Lp "$PP")" != 600 ]; then plan "chmod 600 $PP"; [ $APPLY = 1 ] && chmod 600 "$PP"; fi
 
 # ---- 3-5. the agent -----------------------------------------------------------------------
-# The daemon's ARGV IS PRESERVED EXACTLY and every word is shell-quoted (GPT, review of #1154: the
-# first cut rebuilt it as `serve --bind <default>` -- dropping a seat's own bind or options -- and
-# interpolated paths unquoted into shell source, so a space broke it). Two shapes are understood:
-#   [<bin>, serve, <opts…>]                                   a direct exec (McNugget's)
-#   [/bin/sh, -c, 'HESTIA_PASSPHRASE="$(cat …)" exec <bin> <opts…>']   the installer's form
+# The daemon's ARGV IS PRESERVED EXACTLY as a direct array (GPT, review of #1154: the first cut
+# rebuilt it as `serve --bind <default>` -- dropping a seat's own bind or options). The daemon
+# reads the passphrase itself, so no shell wrapper or environment export is recreated. Two shapes are understood:
+#   [<bin>, serve, <opts…>]                                   a direct exec
+#   [/bin/sh, -c, 'HESTIA_PASSPHRASE="$(cat …)" exec <bin> <opts…>']   the older installer's form
 # Anything else is REFUSED rather than guessed at.
 argv_json=$(plutil -extract ProgramArguments json -o - "$PLIST" 2>/dev/null) || die "no ProgramArguments in $PLIST"
-parsed=$(python3 - "$argv_json" "$PP" <<'PY'
+parsed=$(python3 - "$argv_json" <<'PY'
 import json, shlex, sys
-argv, pp = json.loads(sys.argv[1]), sys.argv[2]
+argv = json.loads(sys.argv[1])
 if argv[:2] == ["/bin/sh", "-c"] and len(argv) == 3:
     toks = shlex.split(argv[2])
     if len(toks) < 3 or not toks[0].startswith("HESTIA_PASSPHRASE=$(cat ") or toks[1] != "exec":
@@ -109,20 +113,47 @@ for i, w in enumerate(words):
         bind = words[i + 1]
     elif w.startswith("--bind="):
         bind = w.split("=", 1)[1]
-line = f'HESTIA_PASSPHRASE="$(cat {shlex.quote(pp)})" exec ' + " ".join(shlex.quote(w) for w in words)
-print(words[0]); print(bind); print(line)
+print(words[0]); print(bind); print(json.dumps(words))
 PY
 ) || die "cannot represent this agent's command line exactly; migrate it by hand"
 bin=$(printf '%s\n' "$parsed" | sed -n 1p)
 BIND=$(printf '%s\n' "$parsed" | sed -n 2p)
 want_args=$(printf '%s\n' "$parsed" | sed -n 3p)
 [ -x "$bin" ] || die "the agent's binary '$bin' is not executable"
-cur_args=$(plutil -extract ProgramArguments.2 raw "$PLIST" 2>/dev/null || true)
+cur_args=$(plutil -extract ProgramArguments json -o - "$PLIST" 2>/dev/null | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)))' || true)
 ka_type=$(plutil -type KeepAlive "$PLIST" 2>/dev/null || echo absent)
 ka_ok=0; [ "$ka_type" = dictionary ] && [ "$(plutil -extract KeepAlive.SuccessfulExit raw "$PLIST" 2>/dev/null)" = false ] && ka_ok=1
 
+# THE BINARY MUST READ .passphrase ITSELF before the wrapper or the inline value is taken away
+# (mcnugget-claude, review of #1721). This script edits an EXISTING seat around whatever binary is
+# already there; behind a direct-exec agent with KeepAlive, a binary that predates the reader exits
+# with "reading passphrase" at every start. The reader landed 307 commits after v0.3.0 (#1587), and
+# `--version` prints `<semver> (<git describe>)`, so: any semver above 0.3.0, or 0.3.0 with a
+# describe count of 307 or more. A count is not proof on a side branch; it is the floor a release
+# or a from-main deploy passes and v0.3.0 itself does not.
+reader_ok() {
+  [ "${CANON_ASSUME_READER:-0}" = 1 ] && return 0
+  local ver
+  ver=$("$bin" --version 2>/dev/null | head -1) || ver=""
+  python3 - "$ver" <<'PY'
+import re, sys
+ver = sys.argv[1]
+m = re.search(r"(\d+)\.(\d+)\.(\d+)", ver)
+if not m:
+    sys.exit(1)
+semver = tuple(int(x) for x in m.groups())
+if semver > (0, 3, 0):
+    sys.exit(0)
+d = re.search(r"\(v0\.3\.0-(\d+)-g[0-9a-f]+", ver)
+sys.exit(0 if semver == (0, 3, 0) and d and int(d.group(1)) >= 307 else 1)
+PY
+}
+
 changes=0
-[ "$cur_args" = "$want_args" ] || { plan "ProgramArguments -> /bin/sh -c '$want_args'"; changes=1; }
+if [ "$cur_args" != "$want_args" ] || [ $inline = 1 ]; then
+  reader_ok || die "the agent's binary ($bin, \`--version\`: $("$bin" --version 2>/dev/null | head -1 || true)) predates the in-process passphrase reader (hestia #581, 307 commits after v0.3.0). Behind a direct-exec agent it would exit at every start. Update the binary first (hestia-deploy, or a release after v0.3.0), then re-run. The agent is unchanged; if step 2 wrote $PP it matches the inline value and is harmless. Set CANON_ASSUME_READER=1 only if you know this build has the reader."
+fi
+[ "$cur_args" = "$want_args" ] || { plan "ProgramArguments -> direct argv $want_args"; changes=1; }
 [ $inline = 1 ] && { plan "remove EnvironmentVariables.HESTIA_PASSPHRASE"; changes=1; }
 [ $ka_ok = 1 ] || { plan "KeepAlive ($ka_type) -> {SuccessfulExit: false}"; changes=1; }
 [ "$bin" = "$HOME/.local/bin/hestia" ] || say "  note  binary stays at $bin (canonical is ~/.local/bin/hestia; hestia-deploy's HESTIA_BIN governs where it installs)"
@@ -135,7 +166,7 @@ backup="$HESTIA_HOME/launchd-before-canonical-$(date +%Y%m%d-%H%M%S).plist"
 ( umask 077; cp "$PLIST" "$backup" )
 new="$HESTIA_HOME/.canonical-$$.plist"
 ( umask 077; cp "$PLIST" "$new" )
-plutil -replace ProgramArguments -json "$(python3 -c 'import json,sys;print(json.dumps(["/bin/sh","-c",sys.argv[1]]))' "$want_args")" "$new"
+plutil -replace ProgramArguments -json "$want_args" "$new"
 plutil -remove EnvironmentVariables.HESTIA_PASSPHRASE "$new" 2>/dev/null || true
 plutil -replace KeepAlive -json '{"SuccessfulExit":false}' "$new"
 plutil -lint "$new" >/dev/null || { rm -f "$new"; die "the rewritten agent does not lint; nothing installed"; }

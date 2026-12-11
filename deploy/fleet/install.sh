@@ -224,7 +224,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=/bin/sh -c 'HESTIA_PASSPHRASE="\$(cat ${HESTIA_HOME}/.passphrase)" exec %h/.local/bin/hestia serve --bind ${HESTIA_BIND}'
+ExecStart=%h/.local/bin/hestia serve --bind ${HESTIA_BIND}
 Environment=HESTIA_HOME=${HESTIA_HOME}
 Environment=RUST_LOG=warn
 # THE GAUGE'S ONLY INPUT. \`deployment_health\` reads this env var and has NO fallback:
@@ -555,9 +555,10 @@ step_service_macos() {
   <key>Label</key><string>${label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>HESTIA_PASSPHRASE="\$(cat ${HESTIA_HOME}/.passphrase)" exec \$HOME/.local/bin/hestia serve --bind ${HESTIA_BIND}</string>
+    <string>${HOME}/.local/bin/hestia</string>
+    <string>serve</string>
+    <string>--bind</string>
+    <string>${HESTIA_BIND}</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -574,6 +575,13 @@ step_service_macos() {
 </dict>
 </plist>
 PLIST
+  # The values above go into XML as written. A home or workspace path containing `&` or `<`
+  # makes the file invalid, and launchd refuses an invalid agent without saying why. Say why.
+  if ! plutil -lint "$plist" >/dev/null 2>&1; then
+    c_err "the generated agent $plist is not a valid plist (a path with & or < in it?). Nothing was started."
+    plutil -lint "$plist" >&2 || true
+    exit 1
+  fi
   # A seat installed under the OLD label would otherwise keep a second hestia contending for
   # the same port -- the collision probe 2 below warns about. Retire it: it is ours by name.
   if [ -f "$legacy" ]; then
