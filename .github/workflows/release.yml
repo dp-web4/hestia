@@ -3,19 +3,28 @@ name: release
 # ONE TAG, ONE RELEASE (web4#904 phase 1; dp, 2026-10-11). Pushing the tag `vX.Y.Z` builds every
 # hestia artifact from that tag and publishes them together under ONE GitHub Release:
 #
-#   daemon   hestia-vX.Y.Z-<target>.tar.gz          x86_64/aarch64 linux, aarch64 macOS
+#   daemon   hestia-vX.Y.Z-<target>.tar.gz          x86_64/aarch64 linux, x86_64/aarch64 macOS,
+#                                                   x86_64 windows (hestia.exe)
 #   desktop  hestia-app-vX.Y.Z-x86_64-linux.{AppImage,deb}
 #            hestia-app-vX.Y.Z-aarch64-linux.{AppImage,deb}
 #            hestia-app-vX.Y.Z-aarch64-macos.{dmg,app.tar.gz}
+#            hestia-app-vX.Y.Z-x86_64-macos.{dmg,app.tar.gz}
+#            hestia-app-vX.Y.Z-x86_64-windows-setup.exe        (NSIS installer)
 #   android  hestia-app-vX.Y.Z-android-universal.apk
-#   each with a `.sha256`, plus one SHA256SUMS over all of them.
+#   each with a `.sha256`, plus one SHA256SUMS over all of them (31 names).
+#
+#   iOS is BUILT but never released: app-ios.yml compiles a simulator build (and, only once the
+#   Apple signing values exist, a signed .ipa) and uploads it as a workflow artifact named
+#   `ios-*`, which `assemble` does not collect. An unsigned iOS build cannot be installed on a
+#   device, so it must not sit on a release page next to things that can (DV-014).
 #
 # Jobs and their order:
 #
 #   version ──┬── build (daemon matrix) ──┐
 #             ├── desktop (tauri matrix) ─┼── assemble ──┐
 #             ├── android ────────────────┘              ├── publish
-#             └── draft ─────────────────────────────────┘
+#             ├── draft ─────────────────────────────────┘
+#             └── ios (artifact only, never attached)
 #
 #   version   tag is v$VERSION or v$VERSION-rc.N and every manifest agrees (tools/version_sync.py),
 #             before any build. Emits the asset label and the kind (release / prerelease).
@@ -47,11 +56,15 @@ name: release
 # Every build job here checks out web4 at the hestia source's `web4.pin`, the single source of
 # truth for the cross-repo source that produced the bytes. Bump it deliberately before tagging.
 #
-# NOT BUILT: Windows (daemon and desktop) — the daemon has no Windows target until #342 makes its
-# Unix file-mode calls portable, and the app follows the daemon. Signing: no signing secrets exist,
-# so the desktop bundles are UNSIGNED (macOS is ad-hoc signed so Apple Silicon will run it at all)
-# and the APK is debug-keystore signed. README "Installing the desktop app" covers what that means
-# for Gatekeeper and AppImage. No updater plugin: that is a separate decision.
+# WINDOWS is built since #342 (closed by #1742, 2026-11-28) made the daemon's file-mode calls
+# portable: the daemon for x86_64-pc-windows-msvc and the desktop app as an NSIS installer.
+#
+# SIGNING. No desktop signing keys exist, so the desktop bundles are UNSIGNED: Windows SmartScreen
+# warns, the Linux bundles carry no signature, and macOS is ad-hoc signed (so Apple Silicon runs it
+# at all) but not notarized. The APK is signed with the release key ONLY on a release run (a tag);
+# a dry run or a manual app-android.yml build is debug-keystore signed, so the release key never
+# signs unreleased code. README "Installing the desktop app" covers what that means per platform.
+# No updater plugin: that is a separate decision.
 
 on:
   push:
@@ -168,12 +181,18 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          # x86_64-pc-windows-msvc is OUT pending source portability: the daemon
-          # uses std::os::unix + Permissions::set_mode (Unix-only). SQLCipher now
-          # builds on windows (vendored OpenSSL), so the remaining work is cfg-gating
-          # the Unix file-mode calls — filed as #342. Linux + macOS cover the fleet.
           - target: aarch64-apple-darwin
             os: macos-15
+          # Intel Macs. macos-13 was retired in December 2025; macos-15-intel is GitHub's last
+          # x86_64 macOS image (supported until the macOS 15 image retires, fall 2027). After
+          # that this leg needs a cross build from an arm64 runner or goes away.
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          # #342 (closed by #1742) made the Unix file-mode calls portable; windows.yml gates the
+          # Windows build and its owner-only ACLs on every core change.
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            exe: .exe
     steps:
       # Two repos as SIBLING subdirs of the workspace — the pattern ci.yml proved
       # green. hestia/core has path deps into ../../web4/..., so the release must
@@ -211,9 +230,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Only the `hestia` binary ships. core/src/bin also holds research tools that ci.yml
+      # builds; they are not part of a release and are not all checked on Windows.
       - name: Build hestia
         working-directory: hestia/core
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin hestia
 
       # The build id is `git describe --tags --match 'v[0-9]*'` (core/build.rs). Checked out at the
       # tag, that is the full tag (v0.3.0 or v0.3.0-rc.1), so `--version` names the release it
@@ -225,7 +246,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          v="$(hestia/core/target/${{ matrix.target }}/release/hestia --version)"
+          v="$(hestia/core/target/${{ matrix.target }}/release/hestia${{ matrix.exe }} --version)"
           echo "$v"
           if [ -n "$TAG" ]; then want="($TAG)"; else want="(${SHA:0:7}"; fi
           case "$v" in *"$want"*) ;; *) echo "::error::--version '$v' does not carry '$want'"; exit 1 ;; esac
@@ -238,7 +259,9 @@ jobs:
           set -euo pipefail
           STAGE="hestia-${LABEL}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
-          cp "hestia/core/target/${{ matrix.target }}/release/hestia" "dist/${STAGE}/"
+          # .tar.gz on Windows too: one archive format keeps one manifest rule, and Windows 10+
+          # ships tar.exe (`tar -xzf <file>`), which Explorer on Windows 11 also opens.
+          cp "hestia/core/target/${{ matrix.target }}/release/hestia${{ matrix.exe }}" "dist/${STAGE}/"
           cp hestia/README.md hestia/LICENSE "dist/${STAGE}/" 2>/dev/null || true
           (cd dist && tar -czf "${STAGE}.tar.gz" "${STAGE}")
           (cd dist && { command -v sha256sum >/dev/null 2>&1 && sha256sum "${STAGE}.tar.gz" || shasum -a 256 "${STAGE}.tar.gz"; } > "${STAGE}.tar.gz.sha256")
@@ -255,8 +278,8 @@ jobs:
           retention-days: 7
 
   # ── desktop app (Tauri 2) ─────────────────────────────────────────────────────────────────────
-  # Windows is skipped with the daemon (#342): the app is the daemon's operator console, and a
-  # Windows bundle with no Windows daemon to pair with is not a release.
+  # One leg per desktop platform the daemon also ships for (the app is the daemon's operator
+  # console, so every bundle has a daemon from the same release to pair with).
   desktop:
     name: desktop ${{ matrix.platform }}
     needs: version
@@ -280,6 +303,19 @@ jobs:
           - platform: aarch64-macos
             os: macos-15
             bundles: app,dmg
+          # Intel Macs: the last x86_64 macOS image (see the daemon matrix).
+          - platform: x86_64-macos
+            os: macos-15-intel
+            bundles: app,dmg
+          # NSIS, not MSI: the NSIS installer installs per user with no administrator rights
+          # (the daemon runs as the user too), and it accepts any version string, while WiX/MSI
+          # requires a purely numeric version and an elevated per-machine install. MSI's
+          # advantage (Group Policy / Intune deployment) has no user here yet. WebView2 comes
+          # from Tauri's default bootstrapper (downloaded at install if missing; Windows 11 and
+          # current Windows 10 already have it).
+          - platform: x86_64-windows
+            os: windows-latest
+            bundles: nsis
     steps:
       # app/src-tauri path-depends on ../../../web4/web4-core: the same sibling layout and the
       # same web4.pin as the daemon build.
@@ -343,12 +379,13 @@ jobs:
         working-directory: hestia/app
         run: npm ci
 
-      # Unsigned: no signing secrets exist. On macOS the bundle is ad-hoc signed
+      # Unsigned: no signing keys exist. On macOS the bundle is ad-hoc signed
       # (signingIdentity "-"): Apple Silicon refuses to run arm64 code with no signature at all,
       # and an ad-hoc signature is what an unsigned local build gets anyway. It is NOT a Developer
-      # ID signature and is not notarized, so Gatekeeper still blocks the first launch.
-      - name: tauri build (linux)
-        if: runner.os == 'Linux'
+      # ID signature and is not notarized, so Gatekeeper still blocks the first launch. The
+      # Windows installer carries no Authenticode signature, so SmartScreen warns.
+      - name: tauri build (linux, windows)
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         working-directory: hestia/app
         run: npx tauri build --ci --bundles ${{ matrix.bundles }}
 
@@ -389,6 +426,8 @@ jobs:
             test "$(dpkg-deb -f "dist/${base}.deb" Package)" = hestia-app
             test "$(dpkg-deb -f "dist/${base}.deb" Architecture)" = "$DEB_ARCH"
             dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/bin/hestia-app$'   # no -q: an early exit would SIGPIPE dpkg-deb under pipefail
+          elif [ "$RUNNER_OS" = Windows ]; then
+            cp "$(one "$B/nsis/*-setup.exe")" "dist/${base}-setup.exe"
           else
             app="$(one "$B/macos/*.app")"
             codesign --verify --deep --strict --verbose=2 "$app"
@@ -414,7 +453,12 @@ jobs:
   # The recipe lives in app-android.yml (reusable; fixed in hestia#1280, branch run 38196486372
   # produced a working APK) so a manual APK build and the release build share it. It has no tag
   # trigger of its own any more: it builds only behind this file's `version` gate, and only
-  # `publish` below attaches the APK. Debug-keystore signed.
+  # `publish` below attaches the APK.
+  #
+  # The release key signs the APK on a RELEASE run only (`release_key` is true only when
+  # `version` resolved a tag to publish). A dry run gets a debug-keystore APK, so no unreleased
+  # build ever carries the key that devices trust for upgrades. Only the four keystore values are
+  # passed, not every repository value (`inherit` passed all of them).
   android:
     name: android
     needs: version
@@ -422,8 +466,32 @@ jobs:
     with:
       ref: ${{ needs.version.outputs.ref }}
       label: ${{ needs.version.outputs.label }}
-    # The four ANDROID_* keystore values (app-android.yml). Absent: debug-keystore signed.
-    secrets: inherit
+      release_key: ${{ needs.version.outputs.publish == 'true' }}
+    secrets:
+      ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+  # ── iOS (Tauri 2): built, never released ──────────────────────────────────────────────────────
+  # app-ios.yml compiles the app for the iOS simulator on every run, proving the iOS build. With
+  # no Apple Developer account (DV-014 open) nothing can be installed on a device, so its output
+  # is a workflow artifact named `ios-*`: `assemble` collects only `asset-*`, and nothing here
+  # attaches it to a release. Not a dependency of assemble or publish, so an iOS failure marks the
+  # run red without holding the release. The signing step inside skips cleanly until the Apple
+  # values exist (app-ios.yml lists them).
+  ios:
+    name: ios
+    needs: version
+    uses: ./.github/workflows/app-ios.yml
+    with:
+      ref: ${{ needs.version.outputs.ref }}
+      label: ${{ needs.version.outputs.label }}
+    secrets:
+      APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+      IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
+      IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+      IOS_MOBILE_PROVISION: ${{ secrets.IOS_MOBILE_PROVISION }}
 
   # ── one release ───────────────────────────────────────────────────────────────────────────────
   # Created as a DRAFT before any asset exists, so there is never a published release that is
@@ -505,7 +573,7 @@ jobs:
           if [ -n "$assets" ]; then sha256sum $assets > SHA256SUMS; else : > SHA256SUMS; fi
           cat SHA256SUMS
           { echo "### Assets ($LABEL)"; echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          # Exactly the 21 names (10 assets, 10 .sha256, SHA256SUMS): missing AND extra both fail.
+          # Exactly the 31 names (15 assets, 15 .sha256, SHA256SUMS): missing AND extra both fail.
           ok=0
           python3 ../hestia/tools/release_publish.py check-dir . "$LABEL" || ok=1
           test "$bad" -eq 0 && test "$ok" -eq 0
@@ -600,9 +668,13 @@ jobs:
           | daemon, Linux x86_64 | \`hestia-$TAG-x86_64-unknown-linux-gnu.tar.gz\` |
           | daemon, Linux aarch64 (Jetson) | \`hestia-$TAG-aarch64-unknown-linux-gnu.tar.gz\` |
           | daemon, macOS Apple Silicon | \`hestia-$TAG-aarch64-apple-darwin.tar.gz\` |
+          | daemon, macOS Intel | \`hestia-$TAG-x86_64-apple-darwin.tar.gz\` |
+          | daemon, Windows x86_64 | \`hestia-$TAG-x86_64-pc-windows-msvc.tar.gz\` (\`hestia.exe\`) |
           | desktop app, Linux x86_64 | \`hestia-app-$TAG-x86_64-linux.AppImage\` or \`.deb\` |
           | desktop app, Linux aarch64 (Jetson) | \`hestia-app-$TAG-aarch64-linux.AppImage\` or \`.deb\` |
           | desktop app, macOS Apple Silicon | \`hestia-app-$TAG-aarch64-macos.dmg\` or \`.app.tar.gz\` |
+          | desktop app, macOS Intel | \`hestia-app-$TAG-x86_64-macos.dmg\` or \`.app.tar.gz\` |
+          | desktop app, Windows x86_64 | \`hestia-app-$TAG-x86_64-windows-setup.exe\` |
           | Android app | \`hestia-app-$TAG-android-universal.apk\` |
 
           Every asset has a \`.sha256\`; \`SHA256SUMS\` covers them all.
@@ -618,9 +690,10 @@ jobs:
           release workflow. Check one with \`gh attestation verify <asset> --repo $GH_REPO\`.
 
           **Platform signing:** the Android APK is $APK_SIGNING. The macOS app is ad-hoc signed,
-          not notarized, and the Linux bundles are unsigned. See "Installing the desktop app" in
-          the README for the Gatekeeper and AppImage steps. No Windows build: the daemon has no
-          Windows target yet (#342).
+          not notarized; the Windows installer and the Linux bundles are unsigned. See "Installing
+          the desktop app" in the README for the Gatekeeper, SmartScreen and AppImage steps. No
+          iOS app on this page: without an Apple Developer account an iOS build cannot be
+          installed on a device (it is compiled per release, as a CI artifact only).
 
           Build provenance: hestia \`$TAG\`, Web4 \`$WEB4\` (web4.pin).
           EOF

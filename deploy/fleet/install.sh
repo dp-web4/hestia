@@ -81,9 +81,7 @@ detect_target() {
     Linux::aarch64)       echo "aarch64-unknown-linux-gnu" ;;
     Linux::arm64)         echo "aarch64-unknown-linux-gnu" ;;
     Darwin::arm64)        echo "aarch64-apple-darwin" ;;
-    Darwin::x86_64)
-      c_err "intel mac not in fleet build matrix — use 'cargo install hestia' instead"
-      exit 1 ;;
+    Darwin::x86_64)       echo "x86_64-apple-darwin" ;;
     *) c_err "unsupported platform: $os $arch"; exit 1 ;;
   esac
 }
