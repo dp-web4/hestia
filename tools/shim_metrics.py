@@ -7,14 +7,16 @@ function or a seat-only function, divided by that same certified count. Comments
 blank lines never move either metric.
 
 Repo mode measures the checked-out shims against plugins/_template/shim_template.py. --home
-requires the daemon's current VERIFIED integrity verdict first and measures the deployed shims;
-PENDING, MODIFIED, UNKNOWN and NO_STATUS never turn a developer-tree comparison into certification.
+requires the daemon's current VERIFIED integrity verdict and binds each measured shim to the
+requested home's current-build path and hash. PENDING, MODIFIED, UNKNOWN and NO_STATUS never turn
+a developer-tree comparison into certification.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 from collections import Counter
+import hashlib
 import importlib.util
 import io
 import json
@@ -154,8 +156,29 @@ def verified_home(home: Path) -> str | None:
     return f"{verdict['verdict']}: {verdict.get('reason') or 'the daemon has not verified these bytes'}"
 
 
-def seat_map(deployed: bool) -> dict[str, Path]:
-    return {seat: CERT.shim_path(seat, deployed) for seat in CERT.REPO_SHIMS}
+def seat_map(deployed: bool, home: Path | None = None) -> dict[str, Path]:
+    if not deployed:
+        return {seat: CERT.shim_path(seat, False) for seat in CERT.REPO_SHIMS}
+    if home is None:
+        return {seat: CERT.shim_path(seat, True) for seat in CERT.REPO_SHIMS}
+    try:
+        members = json.loads((home / "current-build.json").read_text()).get("members") or []
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"deployment inventory is unreadable: {exc}") from exc
+    selected = {}
+    for seat in CERT.REPO_SHIMS:
+        actual = CERT.shim_path(seat, True)
+        rows = [f for row in members if isinstance(row, dict) and row.get("member") == seat
+                for f in row.get("files") or []
+                if isinstance(f, dict) and f.get("file") == actual.name]
+        records = [f for f in rows if Path(f.get("path", "")) == actual]
+        if not records:
+            raise ValueError(f"{seat} path is outside the verified deployment inventory")
+        digest = hashlib.sha256(actual.read_bytes()).hexdigest()
+        if not any(f.get("sha256") == digest for f in records):
+            raise ValueError(f"{seat} bytes do not match the verified deployment inventory")
+        selected[seat] = actual
+    return selected
 
 
 def bounds(items: list[str]) -> dict[str, float]:
@@ -182,7 +205,8 @@ def main(argv=None) -> int:
             if failure:
                 print(f"certification unavailable: {failure}", file=sys.stderr)
                 return 1
-        report = measure(TEMPLATE, seat_map(bool(args.home)))
+        report = measure(TEMPLATE, seat_map(
+            bool(args.home), Path(os.path.expanduser(args.home)) if args.home else None))
         failures = bound_failures(report, args.min_fleet_m1,
                                   bounds(args.min_seat_m1), bounds(args.max_seat_m2))
     except (OSError, SyntaxError, ValueError) as exc:

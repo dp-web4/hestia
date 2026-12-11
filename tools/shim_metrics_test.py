@@ -2,6 +2,7 @@
 """Synthetic and live-tree pins for #1103's M1/M2 implementation."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -125,6 +126,53 @@ def test_home_requires_current_verified_bytes():
         check("MODIFIED home is refused", "MODIFIED" in M.verified_home(home))
 
 
+def test_home_binds_measured_shims_to_verified_inventory():
+    with tempfile.TemporaryDirectory() as raw:
+        home = Path(raw)
+        paths, members = {}, []
+        for seat in M.CERT.REPO_SHIMS:
+            path = home / f"{seat}.py"
+            path.write_text(SEAT_A)
+            paths[seat] = path
+            members.append({"member": seat, "files": [{
+                "file": path.name,
+                "path": str(path),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }]})
+        original = M.CERT.shim_path
+        M.CERT.shim_path = lambda seat, deployed: paths[seat]
+        try:
+            (home / "current-build.json").write_text(json.dumps({"members": members}))
+            check("verified inventory admits the same path and bytes",
+                  M.seat_map(True, home) == paths)
+            members[0]["files"][0]["path"] = str(home / "unrelated.py")
+            (home / "current-build.json").write_text(json.dumps({"members": members}))
+            try:
+                M.seat_map(True, home)
+            except ValueError:
+                check("an unrelated measured path is rejected", True)
+            else:
+                check("an unrelated measured path is rejected", False, "accepted")
+            members[0]["files"][0]["path"] = str(paths[next(iter(M.CERT.REPO_SHIMS))])
+            members[0]["files"][0]["sha256"] = "0" * 64
+            (home / "current-build.json").write_text(json.dumps({"members": members}))
+            try:
+                M.seat_map(True, home)
+            except ValueError:
+                check("bytes that differ from the verified inventory are rejected", True)
+            else:
+                check("bytes that differ from the verified inventory are rejected", False, "accepted")
+            (home / "current-build.json").unlink()
+            try:
+                M.seat_map(True, home)
+            except ValueError:
+                check("missing deployment inventory is rejected", True)
+            else:
+                check("missing deployment inventory is rejected", False, "accepted")
+        finally:
+            M.CERT.shim_path = original
+
+
 def test_real_tree_is_measurable():
     report = M.measure(M.TEMPLATE, M.seat_map(False))
     check("the template carries code", report["certified_sloc"] > 0, report["certified_sloc"])
@@ -146,6 +194,7 @@ if __name__ == "__main__":
     test_code_lines_strips_only_prose()
     test_metric_math_and_fleet_intersection()
     test_home_requires_current_verified_bytes()
+    test_home_binds_measured_shims_to_verified_inventory()
     test_real_tree_is_measurable()
     if FAILURES:
         print(f"FAILED: {len(FAILURES)} — {FAILURES}")
