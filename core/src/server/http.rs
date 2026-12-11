@@ -130,6 +130,9 @@ mod arena_tests {
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7711";
 
+/// Screen descriptions for native clients (`GET /api/screens`, #1833).
+mod screens;
+
 const DASHBOARD_HTML: &str = include_str!("dashboard/index.html");
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1973,6 +1976,10 @@ pub async fn serve_with_options(
         // The admin ledger — governance history with status facets. Operator-gated for the same
         // reason /api/chain is: it is the society's whole record of who ruled on what.
         .route("/api/governance/ledger", get(governance_ledger))
+        // Screen descriptions for native clients (#1833): each dashboard screen as data, built
+        // from the read handlers above. Read-only GETs behind this same gate; see http/screens.rs.
+        .route("/api/screens", get(screens::screens_manifest))
+        .route("/api/screens/:id", get(screens::screen_describe))
         // OID4VCI issuance MINTS a presentation SIGNED WITH THE OWNER'S IDENTITY KEY — a consequential
         // act that must be owner-authorized. Fail-closed stopgap (PRD §5.6/§7.1; Nomad's finding, dp's
         // §12 disposition): gate it behind the operator session like every other consequential surface,
