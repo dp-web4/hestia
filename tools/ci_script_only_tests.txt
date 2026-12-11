@@ -80,10 +80,12 @@ tools/dashboard_deployment_update_contract_test.py
 tools/dashboard_gates_pane_contract_test.py
 tools/dashboard_policy_posture_contract_test.py
 tools/dashboard_scope_decide_contract_test.py
+tools/closure_ansi_c_composition_test.py
 tools/dashboard_selection_survives_test.py
 tools/dead_wakes_classifier_test.py
 tools/discover_pane_contract_test.py
 tools/egress_prose_test.py
+tools/egress_prose2_test.py
 tools/endpoint_fallback_test.py
 tools/escalation_outcomes_test.py
 tools/escalation_request_key_test.py
