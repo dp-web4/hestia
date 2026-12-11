@@ -322,53 +322,23 @@ def test_a_control_flow_keyword_no_longer_refuses_a_plain_read():
           f"never what triggered FP12; got {literal}")
 
 
-def test_pin_a_variable_in_a_write_position_sweeps_in_a_quoted_body():
-    """OPEN DEFECT, pinned at the WRONG verdict. Second out-of-grammar class, distinct
-    from FP12 and also unfixed by #538.
-
-    A substitution in a WRITE POSITION raises _OutOfGrammar in _flush_simple_command;
-    classify() then matches the command's FULL token vocabulary under the broader rules.
-    A quoted heredoc body — inert while the command is in grammar — becomes write-position
-    vocabulary the moment the redirect target contains a $VAR.
-
-    The heredoc is NOT the trigger and neither is the variable: with a literal destination
-    the identical body is a read (arm A), and a variable in an ASSIGNMENT VALUE or a READ
-    position is also a read. It is specifically a variable in a write position, and the
-    body is only the payload that gets swept in.
-
-    Recorded because it has a price: this exact shape — a note ABOUT the gate, written to
-    a $VAR-built path — refused a documentation write and opened escalation
-    28b6bc2af908e148, which an operator then had to decide.
-
-    A RED here means someone repaired it. Invert the arm; do not weaken it.
-    """
+def test_variable_write_position_preserves_read_mentions():
+    """An unresolved destination must not turn quoted prose or argv reads into writes."""
     body_mark = "\nthe marker is " + MARK + "\nEOF"
     body_none = "\nnothing to see here\nEOF"
 
     got = verdict("cat > $V/a.md <<'EOF'" + body_mark)
-    check("OOG_var_dest_sweeps_quoted_body", got[0] == "write",
-          "THE WRITE-POSITION-VARIABLE OVER-REFUSAL APPEARS FIXED — a quoted body under a "
-          f"$VAR destination now classifies {got[0]!r}. Invert this pin to assert 'read'.")
-    check("OOG_reason_is_out_of_grammar", got[1] == g.RULE_OUT_OF_GRAMMAR,
-          f"the over-refusal should still be the grammar rule; got {got[1]}")
+    check("OOG_var_dest_preserves_quoted_body", got[0] == "read", got)
+    check("OOG_read_has_no_write_rule", got[1] is None, got)
 
     literal_dest = cls("cat > /tmp/a.md <<'EOF'" + body_mark)
-    check("OOG_literal_dest_is_a_read", literal_dest == "read",
-          f"the PAIRED CONTROL: identical body, literal destination, allowed; got {literal_dest}")
-
+    check("OOG_literal_dest_is_a_read", literal_dest == "read", literal_dest)
     no_vocab = cls("cat > $V/a.md <<'EOF'" + body_none)
-    check("OOG_benign_twin", no_vocab == "none",
-          f"out-of-grammar alone must not refuse; it needs closure vocabulary; got {no_vocab}")
-
+    check("OOG_benign_twin", no_vocab == "none", no_vocab)
     argv_mention = cls("echo " + MARK + " > $V/a.md")
-    check("OOG_not_heredoc_specific", argv_mention == "write",
-          "the same sweep happens with the marker in plain argv and no heredoc at all — "
-          f"the heredoc is the payload, not the trigger; got {argv_mention}")
-
+    check("OOG_argv_mention_stays_a_read", argv_mention == "read", argv_mention)
     read_position = cls("cp $V/" + MARK + " /tmp/a.py")
-    check("OOG_variable_in_read_position_is_a_read", read_position == "read",
-          f"a variable in a READ position does not throw the command out of grammar; got {read_position}")
-
+    check("OOG_variable_in_read_position_is_a_read", read_position == "read", read_position)
 
 def test_pin_a_brace_group_with_a_read_only_body_is_refused():
     """OPEN DEFECT, pinned at the WRONG verdict. Third out-of-grammar class — the residual
@@ -427,96 +397,29 @@ def test_pin_a_brace_group_with_a_read_only_body_is_refused():
           f"the group; got {grouped_write}")
 
 
-def test_pin_a_write_position_substitution_names_a_revspec_to_the_human():
-    """OPEN DEFECT, pinned at the WRONG verdict — and the SAME class as the $VAR arm two
-    above, not a new one. This arm exists for the one thing that arm does not check, and
-    for the wrong cause this seat published before checking.
-
-    WHAT IT IS. `git show <rev>:<core marker>` — a READ — with its output redirected into
-    an absolute /tmp path built from a loop variable. Refused as a write, rule
-    out-of-grammar; measured live on CBP 2026-09-18 while reading three seats' gate files.
-
-    WHAT IT IS NOT — and this half is the record that matters. It is not a fourth
-    out-of-grammar class, and the loop is not the trigger. The first cut of this pin
-    asserted both. Its "minimal pair" moved TWO tokens in one step: it compared
-    `for s in a b; do READ > /tmp/out/$s.py; done` against `READ > /tmp/out/x.py`, dropping
-    the loop AND the write-position substitution together, saw the verdict move, and
-    credited the loop. kimi-code measured the substitution instead, cross-vendor, while
-    corroborating escalation e75ad10d84fc996d (2026-09-18). The 2x2 that separates them was
-    run afterwards and is decisive:
-
-        loop    + $-destination   write   |   loop    + literal destination   read
-        no loop + $-destination   write   |   no loop + literal destination   read
-
-    The loop column is constant across both rows; the destination column carries the whole
-    effect. That is exactly
-    test_pin_a_variable_in_a_write_position_sweeps_in_a_quoted_body, whose own arms already
-    pin `echo <marker> > $V/a.md` as a write with no heredoc and no loop anywhere. The
-    prior art for this class was in this file, above this line, when the first cut was
-    written — and its docstring already said the payload is never the trigger.
-
-    WHAT IS NEW, and why the arm stays rather than being deleted as a duplicate: the
-    `resource` field. Out of grammar, classify() matches the command's full token
-    vocabulary, so the token handed to the human is whichever one matched — here the git
-    REVSPEC, with the shell variable holding the branch name still unexpanded on the live
-    instance. A human is asked to approve a write to a thing that is not a file, while the
-    command's only real destination is ungoverned and goes unnamed. The class above checks
-    classification and rule; nobody was checking what the escalation SHOWS.
-
-    And the cost profile, unchanged from the first cut because it survives the correction:
-    this class charges a refusal only when the marker sits where a write cannot happen —
-    i.e. exactly when the command is read-only. Anti-correlated with danger, the same shape
-    as the delete-verb pattern on #533.
-
-    A RED on the first check means someone repaired the class. Invert this arm and the $VAR
-    arm above together — they are one defect — and keep the 2x2 rows exactly as they are.
-    They are here so the loop hypothesis is not re-derived a third time.
-    """
+def test_write_position_substitution_preserves_read_only_revspec():
+    """Loop and bare forms agree: an unresolved output path does not rewrite a Git read."""
     read = "git show HEAD:" + MARK
     subst_dest = "/tmp/out/$s.py"
 
-    got = verdict("for s in a b; do " + read + " > " + subst_dest + "; done")
-    check("OOGR_write_position_substitution_is_refused", got[0] == "write",
-          "THE WRITE-POSITION-SUBSTITUTION OVER-REFUSAL APPEARS FIXED — a command that only "
-          f"reads the closure and writes elsewhere now classifies {got[0]!r}. Invert this "
-          "pin and the $VAR arm above it together.")
-    check("OOGR_reason_is_out_of_grammar", got[1] == g.RULE_OUT_OF_GRAMMAR,
-          f"the over-refusal should still be the grammar rule; got {got[1]}")
-    check("OOGR_resource_named_is_not_a_writable_path", got[2] == "HEAD:" + MARK,
-          "THE POINT OF THIS ARM: the record's whole value is that a human can read what "
-          f"would be written, and here it names a revspec. Got {got[2]!r}. If this row goes "
-          "red because the resource changed, check whether it became the REAL destination "
-          "(a fix) or merely a different token that cannot be written to (not one).")
+    for label, command in (
+            ("loop", "for s in a b; do " + read + " > " + subst_dest + "; done"),
+            ("bare", read + " > " + subst_dest)):
+        got = verdict(command)
+        check(f"OOGR_{label}_substitution_preserves_read", got[0] == "read", got)
+        check(f"OOGR_{label}_read_has_no_write_rule", got[1] is None, got)
+        check(f"OOGR_{label}_witness_names_the_revspec", got[2] == "HEAD:" + MARK, got)
 
     loop_literal = cls("for s in a b; do " + read + " > /tmp/out/x.py; done")
-    check("OOGR_2x2_loop_with_a_literal_destination_is_a_read", loop_literal == "read",
-          "THE CONTROL THE FIRST CUT OMITTED: same loop, same revspec read, literal "
-          f"destination — and it is a read, so the loop is not the trigger; got {loop_literal}")
-
-    bare_subst = cls(read + " > " + subst_dest)
-    check("OOGR_2x2_no_loop_with_a_substitution_is_a_write", bare_subst == "write",
-          "the other cell: strip the loop, keep the $-destination, and the refusal survives "
-          f"— so the substitution is the trigger on its own; got {bare_subst}")
-
+    check("OOGR_2x2_loop_with_a_literal_destination_is_a_read", loop_literal == "read", loop_literal)
     bare_literal = cls(read + " > /tmp/out/x.py")
-    check("OOGR_2x2_no_loop_with_a_literal_destination_is_a_read", bare_literal == "read",
-          f"the fourth cell, and the in-grammar baseline; got {bare_literal}")
-
+    check("OOGR_2x2_no_loop_with_a_literal_destination_is_a_read", bare_literal == "read", bare_literal)
     piped = cls("for s in a b; do " + read + " | head -1; done")
-    check("OOGR_a_pipe_is_not_a_write_position", piped == "read",
-          "same loop, same revspec read, pipe instead of a redirect: a pipe opens no write "
-          f"position, so there is nothing for a substitution to sit in; got {piped}")
-
+    check("OOGR_a_pipe_is_not_a_write_position", piped == "read", piped)
     benign = cls("for s in a b; do git show HEAD:README.md > " + subst_dest + "; done")
-    check("OOGR_benign_twin", benign == "none",
-          "out of grammar alone must not refuse; it needs closure vocabulary somewhere in "
-          f"the command; got {benign}")
-
+    check("OOGR_benign_twin", benign == "none", benign)
     real_write = cls("for s in a b; do echo x > " + MARK + "; done")
-    check("OOGR_a_write_at_the_marker_stays_a_write", real_write == "write",
-          "the hole direction: any repair that resolves write-position substitutions must "
-          f"still see a redirect whose DESTINATION is the marker; got {real_write}")
-
+    check("OOGR_a_write_at_the_marker_stays_a_write", real_write == "write", real_write)
 
 def test_git_rm_options_end_at_double_dash():
     check("dash_n_is_a_path_after_terminator",
@@ -583,9 +486,9 @@ ALL = [
     test_fd_redirect_at_the_marker_is_a_write,
     test_patch_writer_verdicts_are_decided_by_the_patch_not_the_fd,
     test_a_control_flow_keyword_no_longer_refuses_a_plain_read,
-    test_pin_a_variable_in_a_write_position_sweeps_in_a_quoted_body,
+    test_variable_write_position_preserves_read_mentions,
     test_pin_a_brace_group_with_a_read_only_body_is_refused,
-    test_pin_a_write_position_substitution_names_a_revspec_to_the_human,
+    test_write_position_substitution_preserves_read_only_revspec,
     test_git_rm_options_end_at_double_dash,
     test_git_mv_moves_both_closure_operands_into_write_position,
     test_every_case_in_this_file_is_in_ALL,
