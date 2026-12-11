@@ -145,6 +145,22 @@ def main():
                       row["exception_sloc"] == 1 and row["exception_functions"] == ["<module>"], row)
 
 
+def test_module_reordering_cannot_bypass_m2():
+    source = M.TEMPLATE.read_text(encoding="utf-8")
+    entry = 'if __name__ == "__main__":\n    raise SystemExit(main())\n'
+    main = "def main() -> int:\n"
+    assert source.count(entry) == 1 and source.count(main) == 1
+    reordered = source.replace(entry, "").replace(main, entry + "\n" + main, 1)
+    with tempfile.TemporaryDirectory() as raw:
+        seat = Path(raw) / "seat.py"
+        seat.write_text(reordered)
+        row = M.measure(M.TEMPLATE, {"seat": seat})["seats"]["seat"]
+    check("module reordering preserves the multiset M1", row["m1"] == 1.0, row)
+    check("module reordering raises M2", row["m2"] > 0, row)
+    check("module reordering names the module exception",
+          row["exception_functions"] == ["<module>"], row)
+
+
 def test_home_requires_current_verified_bytes():
     with tempfile.TemporaryDirectory() as raw:
         home = Path(raw)
@@ -226,6 +242,7 @@ if __name__ == "__main__":
     test_code_lines_strips_only_prose()
     test_metric_math_and_fleet_intersection()
     test_non_function_code_cannot_bypass_m2()
+    test_module_reordering_cannot_bypass_m2()
     test_home_requires_current_verified_bytes()
     test_home_binds_measured_shims_to_verified_inventory()
     test_real_tree_is_measurable()

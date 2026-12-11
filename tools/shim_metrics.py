@@ -3,8 +3,8 @@
 
 M1 is the multiset of normalized certified-template lines a seat carries, divided by the
 certified line count. Fleet M1 intersects all seats. M2 covers divergent permitted functions and
-classes, seat-only functions and classes, and module lines beyond the certified multiset, divided
-by that same certified count. Comments, docstrings and blank lines never move either metric.
+classes, seat-only functions and classes, and module lines outside ordered matching blocks,
+divided by that same certified count. Comments, docstrings and blank lines never move either metric.
 
 Repo mode measures the checked-out shims against plugins/_template/shim_template.py. --home
 requires the daemon's current VERIFIED integrity verdict and binds each measured shim to the
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import Counter
+from difflib import SequenceMatcher
 import hashlib
 import importlib.util
 import io
@@ -95,14 +96,41 @@ def function_lines(path: Path) -> tuple[dict[str, list[str]], int]:
     return functions, sum(map(len, functions.values()))
 
 
+def _ordered_module_lines(path: Path) -> list[str]:
+    """Module code with function/class anchors to expose movement across definitions."""
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(path))
+    code = code_lines(src)
+    entries = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = min([node.lineno] + [decorator.lineno for decorator in node.decorator_list])
+            kind = "class" if isinstance(node, ast.ClassDef) else "function"
+            entries.append((start, f"\0{kind}:{node.name}\0"))
+        else:
+            entries.extend((number, code[number])
+                           for number in range(node.lineno, node.end_lineno + 1) if number in code)
+    return [text for _number, text in sorted(entries)]
+
+
+def _ordered_module_exceptions(wanted: list[str], got: list[str]) -> int:
+    matched = set()
+    for block in SequenceMatcher(None, wanted, got).get_matching_blocks():
+        matched.update(range(block.b, block.b + block.size))
+    return len(got) - len(matched)
+
+
 def measure(template: Path, seats: dict[str, Path]) -> dict:
     certified, total = function_lines(template)
     if not total:
         raise ValueError(f"certified template {template} contains no measurable code lines")
+    certified_order = _ordered_module_lines(template)
     rows = {}
     fleet_counters = {}
     for seat, path in seats.items():
         actual, _ = function_lines(path)
+        actual_order = _ordered_module_lines(path)
+        order_changed = certified_order != actual_order
         common = 0
         exceptions = 0
         exception_functions = []
@@ -110,9 +138,9 @@ def measure(template: Path, seats: dict[str, Path]) -> dict:
             got = actual.get(name, [])
             common += sum((Counter(wanted) & Counter(got)).values())
             fleet_counters.setdefault(name, []).append(Counter(got))
-            if got != wanted:
+            if got != wanted or (name == "<module>" and order_changed):
                 if name == "<module>":
-                    exceptions += sum((Counter(got) - Counter(wanted)).values())
+                    exceptions += _ordered_module_exceptions(certified_order, actual_order)
                 else:
                     exceptions += len(got)
                 exception_functions.append(name)
@@ -127,7 +155,8 @@ def measure(template: Path, seats: dict[str, Path]) -> dict:
             "exception_sloc": exceptions,
             "exception_functions": sorted(exception_functions),
             "divergent": sorted(name for name in certified if name in actual
-                                and actual[name] != certified[name]),
+                                and (actual[name] != certified[name]
+                                     or (name == "<module>" and order_changed))),
             "missing": sorted(set(certified) - set(actual)),
         }
     fleet_common = 0
