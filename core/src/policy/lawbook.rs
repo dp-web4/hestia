@@ -155,6 +155,7 @@ impl LocalLawbook {
                 default_policy: self.default_policy,
                 enforce: self.enforce,
                 rules: self.rules.iter().map(LocalRule::policy_rule).collect(),
+                resources: Vec::new(),
             },
         })
     }
