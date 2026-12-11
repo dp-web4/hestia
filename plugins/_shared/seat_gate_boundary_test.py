@@ -993,7 +993,20 @@ def test_stated_detail_names_the_actual_refusal_rule_608():
             command = f"bash -c 'cat {target}'"
             v2, text2, _ = run(seat, home, native(seat, "Bash", {"command": command}, n=2,
                                               cwd=fx.repo if seat == "antigravity" else None))
-            check(f"{seat}-read-loop-denied", v2 == "deny", text2)
+            check(f"{seat}-read-evidence-allowed", v2 == "allow", text2)
+            followup = [a for n, a in stub.calls[mark:] if n == "hestia_gate_escalation_claim"]
+            check(f"{seat}-read-evidence-no-claim", followup == [], followup)
+            reads = [a for n, a in stub.calls[mark:] if n == "hestia_request_witness"
+                     and a.get("event_type") == "gate_self_read"]
+            check(f"{seat}-read-evidence-witnessed", len(reads) == 1, reads)
+            check(f"{seat}-read-evidence-target",
+                  reads[0]["event_data"].get("target_as_named") == f"cat {target}", reads)
+
+            mark = len(stub.calls)
+            command = f"bash -c 'unknown-read {target}'"
+            v3, text3, _ = run(seat, home, native(seat, "Bash", {"command": command}, n=3,
+                                              cwd=fx.repo if seat == "antigravity" else None))
+            check(f"{seat}-read-fp-denied", v3 == "deny", text3)
             followup = [a for n, a in stub.calls[mark:] if n == "hestia_gate_escalation_claim"]
             detail2 = followup and followup[0].get("detail", "")
             check(f"{seat}-read-fp-rule", "governance-closure-out-of-grammar" in detail2, detail2)
@@ -1001,6 +1014,15 @@ def test_stated_detail_names_the_actual_refusal_rule_608():
             check(f"{seat}-read-fp-not-auto-opened", "Auto-opened" not in detail2, detail2)
             check(f"{seat}-read-fp-deliberate-escalation",
                   "Nothing is asked unless the member escalates" in detail2, detail2)
+
+            mark = len(stub.calls)
+            command = f"sh -c 'sh -c \"echo x > {target}\"'"
+            v4, text4, _ = run(seat, home, native(seat, "Bash", {"command": command}, n=4,
+                                              cwd=fx.repo if seat == "antigravity" else None))
+            check(f"{seat}-nested-shell-write-denied", v4 == "deny" and "gate.self_access" in text4, text4)
+            access = [a for n, a in stub.calls[mark:] if n == "hestia_request_witness"
+                      and a.get("event_type") == "gate_self_access"]
+            check(f"{seat}-nested-shell-write-witnessed", len(access) == 1, stub.calls[mark:])
         finally:
             stub.close()
     _each_seat(arm)

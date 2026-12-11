@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 8d18e3c124c284adcf79a7677eccd484010ece1d829abf44d9648894feb23f20  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 8151a52f5ebe7c85ed09c6ca519ee47886dc40973d5e03062b80e46d11d30e51  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -593,24 +593,26 @@ def default_closure() -> Closure:
 # ── Bash write-position parsing ─────────────────────────────────────────────────────────────
 #
 # SUPPORTED GRAMMAR (REPAIR 2 — GPT fleet-review blocker 1). The classifier resolves write
-# positions for exactly ONE shape: SIMPLE COMMANDS with recognized verbs and LITERAL
-# (non-substitution) arguments, joined by the sequencing operators `;` `&&` `||` `|` `&`. A
-# leading `cd <literal dir>` adjusts the effective cwd for relative write targets that FOLLOW
-# it on the same command line (so `cd plugins/<m>/hooks && echo x > GATE` resolves into the
-# closure). Everything else is OUT OF GRAMMAR and its write set is undecidable:
-#   * a substitution/variable in a WRITE position (`> $VAR`, `> $(cmd)`, `cp x $DEST`);
-#   * a shell block / conditional governing the command (`if`/`while`/`for`/`case`/`{ }`/
-#     subshell) — control flow can hide or gate a write;
+# positions for SIMPLE COMMANDS with recognized verbs and LITERAL arguments, joined by `;`
+# `&&` `||` `|` `&`. Literal assignment positions contribute a UNION of possible values,
+# regardless of branch, pipeline, prefix or subshell execution order; references resolve
+# transitively and unquoted whitespace can split a value into multiple words. This deliberately
+# over-approximates later and skipped assignments rather than guessing which one ran. Any IFS
+# token or a glob-bearing value makes the affected expansion AMBIGUOUS instead:
+# if it reaches a write position, the whole act refuses unconditionally. Quote boundaries have
+# already been erased here, so double-quoted forms take that conservative path too; read-only
+# uses are unaffected. A leading `cd <literal dir>` adjusts the effective cwd for relative write
+# targets that FOLLOW it. Everything else is OUT OF GRAMMAR and its write set is undecidable:
+#   * an unresolved substitution/variable in a WRITE position (`> $VAR`, `> $(cmd)`);
+#   * an unmodelled shell block / conditional (`{ }`, function, select, arithmetic);
 #   * `bash -c` / `sh -c` / `eval` — the write happens inside an opaque string;
-#   * `git apply` / `git am` / `patch` — the write set lives inside patch CONTENT the
-#     classifier never sees.
+#   * an unreadable `git apply` / `git am` / `patch` input — the write set lives in CONTENT.
 # An out-of-grammar command is classified "write" (rule RULE_OUT_OF_GRAMMAR) IFF closure
-# vocabulary appears ANYWHERE in it (including inside a `-c`/`eval` string, which is
-# re-tokenized for the scan); otherwise it stays "none". This is the deliberate fail-closed
-# stance for indirection: we cannot see the write, so any closure mention denies — but a
-# benign out-of-grammar command that names nothing closure-ish is NOT refused (no new FP).
-# Reads are unaffected: a `>` inside a QUOTED argument or a heredoc body is never a write
-# position, so it never creates a write target (it may still classify "read", which is allowed).
+# vocabulary appears in a write-capable position (including inside a `-c`/`eval` string, which
+# is re-tokenized for the scan); otherwise it stays "none". Read-only heads and sources do not
+# make an unrelated destination governed; unknown commands and bare unresolved destinations
+# retain the deliberate fail-closed stance for indirection. Reads are unaffected: a `>` inside
+# a QUOTED argument or heredoc body never creates a write target.
 _PUNCT = "();<>|&"
 # The alphabet `_tokenize` actually hands shlex — "\n" is in it (#463). `_is_punct` keys on
 # THIS, not on `_PUNCT`: a token shlex assembled out of this alphabet must never read back as
@@ -659,7 +661,7 @@ _OPERATORS = tuple(sorted(
 # match. Without that guarantee this set would need every fused spelling, which is not a
 # finite thing to maintain (#496).
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "\n"})
-_WRAPPERS = frozenset({"sudo", "doas", "env", "command", "exec", "nohup", "nice", "time",
+_WRAPPERS = frozenset({"sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "time",
                        "stdbuf"})
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Shell-block / control-flow keywords: a simple command headed by one of these means the line
@@ -735,7 +737,7 @@ _SUBSHELL_CMDS = frozenset({"bash", "sh", "dash", "zsh", "ksh", "mksh", "busybox
 
 
 class _OpaqueWriter(Exception):
-    """A write whose destructive target set cannot be enumerated (patch content or hard reset)."""
+    """A command whose write set is unknowable and must refuse unconditionally."""
     def __init__(self, source: str = "stdin"):
         self.source = source
 
@@ -782,9 +784,10 @@ _CTX_RANGE = re.compile(r"^\*\*\* \d+(?:,\d+)? \*\*\*\*\s*$")
 
 
 class _OutOfGrammar(Exception):
-    """Internal signal: this Bash command is outside the supported grammar, so its write set
-    cannot be resolved. The caller (_write_position_targets) turns it into the
-    RULE_OUT_OF_GRAMMAR posture — a write iff closure vocabulary appears anywhere."""
+    """Internal signal with any concrete targets found before undecidable variants."""
+    def __init__(self, targets=()):
+        super().__init__()
+        self.targets = list(targets)
 
 
 def _is_punct(tok: str) -> bool:
@@ -834,28 +837,340 @@ def _join_eff(eff: str, target: str) -> str:
     return os.path.normpath(os.path.join(eff, target))
 
 
-def _vocab_tokens(command: str) -> list:
-    """Every token to scan for closure vocabulary on the out-of-grammar path — the outer
-    tokens PLUS the re-tokenized contents of any `-c`/`eval` string operand, so a bare
-    closure filename named inside an opaque string is still visible to the scan."""
+_OOG_GIT_READS = frozenset({
+    "show", "diff", "log", "rev-list", "grep", "ls-files", "cat-file", "rev-parse",
+    "status", "describe", "branch", "remote", "config",
+})
+_OOG_READ_HEADS = frozenset({
+    "grep", "cat", "diff", "head", "tail", "ls", "echo", "printf", "pwd", "test",
+    "true", "false", "cd",
+})
+_OOG_WRITE_HEADS = frozenset({
+    "cp", "mv", "install", "rsync", "ln", "tee", "dd", "truncate", "chmod", "chown",
+    "chgrp", "touch", "rm", "unlink", "rmdir", "shred", "sed", "git",
+})
+
+
+def _oog_redirects(words: list) -> list:
+    out = []
+    for i, t in enumerate(words[:-1]):
+        nxt = words[i + 1]
+        if ">" in t and "<" not in t and not _is_punct(nxt) and not nxt.isdigit():
+            command_sub = ("$(" in nxt or "`" in nxt
+                           or (nxt == "$" and i + 2 < len(words) and words[i + 2] == "("))
+            if command_sub:
+                out.extend(t for t in words if not _is_punct(t))
+            else:
+                out.append(nxt)
+    return out
+
+
+def _oog_simple_targets(words: list) -> list:
+    stripped = _strip_wrappers(words)
+    if not stripped:
+        return []
+    head = os.path.basename(stripped[0])
+    if head in _SHELL_BLOCK_KEYWORDS:
+        remainder = _control_flow_remainder(stripped)
+        if remainder is None or (remainder and remainder[0] in _SHELL_BLOCK_KEYWORDS):
+            raise _OutOfGrammar()
+        if head == "for" and not remainder:
+            return [t for t in stripped[1:] if not _is_punct(t)]
+        return _oog_simple_targets(remainder) if remainder else []
+    if head in _SUBSHELL_CMDS or head == "eval":
+        return []
+    if head in _OOG_READ_HEADS:
+        return []
+    if head == "sed":
+        # Read-only only when no in-place flag in ANY spelling (-i, -i.bak, -Ei, --in-place[=])
+        # and no script can write (`w`/`W` command, s///w flag, or an unread -f script file).
+        sargs = stripped[1:]
+        if any(a.startswith("--in-place") or (a[:1] == "-" and a[1:2] != "-" and "i" in a[1:])
+               for a in sargs):
+            try:
+                out = _command_write_targets(words)
+            except Exception:
+                out = []
+            return out or [t for t in words if not _is_punct(t)]
+        scripts, j = [], 0
+        while j < len(sargs):
+            a = sargs[j]
+            if a in ("-f", "--file") or a.startswith("--file=") or (a[:1] == "-" and a[1:2] != "-" and "f" in a[1:]):
+                return [t for t in words if not _is_punct(t)]
+            if a in ("-e", "--expression") or (a[:1] == "-" and a[1:2] != "-" and a.endswith("e")):
+                if j + 1 < len(sargs):
+                    scripts.append(sargs[j + 1])
+                j += 2
+                continue
+            if a.startswith("--expression="):
+                scripts.append(a.split("=", 1)[1])
+            elif a[:1] == "-" and a[1:2] != "-" and "e" in a[1:]:
+                scripts.append(a[a.index("e", 1) + 1:])
+            elif a in ("-l", "--line-length"):
+                j += 2
+                continue
+            elif a[:1] != "-" and not scripts:
+                scripts.append(a)
+            j += 1
+        if any(c in sc for sc in scripts for c in "wW"):
+            return [t for t in words if not _is_punct(t)]
+        return []
+    if head == "git":
+        i = 0
+        args = stripped[1:]
+        config_override = False   # -c / --config-env can name a program (diff.external, pager)
+        while i < len(args):
+            if args[i] in ("-c", "--config-env") or args[i].startswith(("--config-env=", "-c")):
+                config_override = True
+            if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+                i += 2
+                continue
+            if args[i].startswith("-"):
+                i += 1
+                continue
+            break
+        if i < len(args) and args[i] in _OOG_GIT_READS:
+            rest = args[i + 1:]
+            writes = config_override or any(
+                a.startswith(("--output", "-O", "--open-files-in-pager")) for a in rest)
+            if args[i] == "config" and any(
+                    a in ("-f", "--file") or a.startswith(("--file=", "-f")) for a in rest):
+                writes = True
+            if not writes:
+                return []
+            return [t for t in words if not _is_punct(t)]
     try:
-        toks = _tokenize(command)
+        out = _command_write_targets(words)
+    except _OutOfGrammar:
+        raise
+    except Exception:   # _OpaqueWriter et al.: every token stays visible to the vocab scan
+        return [t for t in words if not _is_punct(t)]
+    if any(isinstance(t, str) and t.startswith("$") and "/" not in t for t in out):
+        return [t for t in words if not _is_punct(t)] + out
+    if out or head in _OOG_WRITE_HEADS:
+        return out
+    return [t for t in words if not _is_punct(t)]
+
+
+def _oog_tokens(toks: list) -> list:
+    out, cur = [], []
+    for t in toks:
+        if t in _SEPARATORS:
+            out.extend(_oog_redirects(cur))
+            out.extend(_oog_simple_targets(cur))
+            cur = []
+        else:
+            cur.append(t)
+    out.extend(_oog_redirects(cur))
+    out.extend(_oog_simple_targets(cur))
+    return out
+
+
+def _strip_inert_heredoc_bodies(command: str) -> str:
+    """Drop only heredoc bodies proven to be data for a read-only consumer."""
+    lines = command.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        matches = list(_HEREDOC_OP.finditer(line))
+        out.append(line)
+        i += 1
+        plain_line = not any(mark in line for mark in ("|", "<(", ">(", "$(", "`"))
+        for match in matches:
+            body_start = i
+            delim = match.group(2)
+            while i < len(lines) and lines[i].strip() != delim:
+                i += 1
+            body = lines[body_start:i]
+            if i < len(lines):
+                i += 1
+            inert = False
+            if plain_line and (match.group(1) or
+                               not any("$(" in text or "`" in text for text in body)):
+                try:
+                    before = _tokenize(line[:match.start()])
+                    start = 0
+                    for j, token in enumerate(before):
+                        if token in _SEPARATORS:
+                            start = j + 1
+                    stripped = _strip_wrappers(before[start:])
+                    inert = bool(stripped) and os.path.basename(stripped[0]) in _OOG_READ_HEADS
+                except Exception:
+                    inert = False
+            if not inert:
+                out.extend(body)
+    return "\n".join(out)
+
+
+def _vocab_tokens(command: str, _depth: int = 0) -> list:
+    """Write-capable tokens for the out-of-grammar path, not every read-only mention."""
+    if _depth > 4:
+        return command.split()
+    if _has_ansi_c_quote(command):
+        return command.split()
+    try:
+        stripped = _strip_inert_heredoc_bodies(command)
+        retained_body = stripped != _strip_heredoc_bodies(command)
+        toks = _tokenize(stripped)
     except Exception:
         return command.split()
-    out = [t for t in toks if not _is_punct(t)]
+    if "$(" in command or "`" in command:
+        return ([t for t in toks if not _is_punct(t)]
+                + (command.split() if retained_body else []))
+    try:
+        out = _oog_tokens(toks)
+    except _OutOfGrammar:
+        out = [t for t in toks if not _is_punct(t)]
+    # An assignment-only segment has no command word, so _oog_tokens drops it -- but its value
+    # is what an unresolved $NAME (word-split, unresolvable, ...) expands to. Keep it visible.
+    out.extend(t for t in toks if isinstance(t, str) and _ASSIGN_RE.match(t))
     for i, t in enumerate(toks):
         base = os.path.basename(t) if isinstance(t, str) else ""
         if base in _SUBSHELL_CMDS or base == "eval":
-            for s in toks[i + 1:]:
+            for k in range(i + 1, len(toks)):
+                s = toks[k]
                 if isinstance(s, str) and s.startswith("-"):
                     continue
                 if isinstance(s, str) and s:
                     try:
-                        out.extend(_tokenize(s))
+                        out.extend(_vocab_tokens(s, _depth + 1))
                     except Exception:
                         out.append(s)
+                    for a in toks[k + 1:]:
+                        if isinstance(a, str) and a in _SEPARATORS:
+                            break
+                        if isinstance(a, str) and not _is_punct(a):
+                            out.append(a)
                 break
+    if retained_body:
+        out.extend(command.split())
     return out
+
+
+_LITERAL_VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+_IFS_WORD = re.compile(r"(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])")
+_DYNAMIC_VARS = frozenset({
+    "PWD", "OLDPWD", "RANDOM", "SRANDOM", "SECONDS", "LINENO", "BASHPID", "REPLY",
+    "EPOCHSECONDS", "EPOCHREALTIME", "PPID", "UID", "EUID", "GROUPS", "HISTCMD", "OPTIND",
+    "OPTARG", "IFS", "PIPESTATUS", "FUNCNAME", "HOSTNAME",
+})
+_LITERAL_VARIANT_LIMIT = 256
+# Shell argv cannot contain NUL, so this marker cannot collide with a literal command word.
+_AMBIGUOUS_LITERAL = "\x00hestia-ambiguous-literal\x00"
+
+
+def _literal_assignment_values(toks: list) -> dict:
+    """Collect possible values from literal assignments and literal here-string reads."""
+    values = {}
+
+    def record(tok):
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", tok)
+        if not m:
+            return
+        name, value = m.groups()
+        if name not in _DYNAMIC_VARS and not name.startswith(("BASH", "COMP_")):
+            values.setdefault(name, []).append(value)
+
+    def flush(segment):
+        if not segment:
+            return
+        words = segment
+        if words[0] in _SHELL_BLOCK_KEYWORDS:
+            words = _control_flow_remainder(words)
+            if not words:
+                return
+        if words[0] in {"export", "readonly", "declare", "typeset", "local"}:
+            for tok in words[1:]:
+                record(tok)
+            return
+        for tok in words:
+            if not _ASSIGN_RE.match(tok):
+                break
+            record(tok)
+        if words[0] == "read" and "<<<" in words:
+            k = words.index("<<<")
+            names = [t for t in words[1:k] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t)]
+            if names and k + 1 < len(words):
+                if len(names) > 1 or "-a" in words[1:k]:
+                    for name in names:
+                        values.setdefault(name, []).append(_AMBIGUOUS_LITERAL)
+                else:
+                    values.setdefault(names[-1], []).append(words[k + 1])
+        elif words[0] == "read":
+            names = [t for t in words[1:] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t)]
+            for name in names:
+                if name in values:
+                    values[name].append(None)
+
+    cur = []
+    for tok in toks:
+        if tok in _SEPARATORS:
+            flush(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    flush(cur)
+    return values
+
+
+def _expand_literal_text(text: str, values: dict, stack=()) -> list:
+    pieces = [""]
+    end = 0
+    for match in _LITERAL_VAR.finditer(text):
+        name = match.group(1) or match.group(2)
+        replacements = None
+        if name in values and name not in _DYNAMIC_VARS:
+            if name in stack:
+                replacements = ["${" + name + "}"]
+            else:
+                replacements = []
+                for raw in values[name]:
+                    if raw is None:
+                        replacements.append("${" + name + "}")
+                        continue
+                    residue = _LITERAL_VAR.sub("", raw)
+                    if any(c in residue for c in "*?["):
+                        replacements.append(_AMBIGUOUS_LITERAL + raw + _AMBIGUOUS_LITERAL)
+                        continue
+                    if any(c in residue for c in "$`{~"):
+                        replacements.append("${" + name + "}")
+                        continue
+                    replacements.extend(_expand_literal_text(raw, values, stack + (name,)))
+                replacements = list(dict.fromkeys(replacements))
+        if replacements is None:
+            replacements = [match.group(0)]
+        literal = text[end:match.start()]
+        pieces = [prefix + literal + replacement
+                  for prefix in pieces for replacement in replacements]
+        if len(pieces) > _LITERAL_VARIANT_LIMIT:
+            raise _OpaqueWriter("literal-expansion")
+        end = match.end()
+    suffix = text[end:]
+    return [piece + suffix for piece in pieces]
+
+
+def _literal_token_variants(toks: list, values: dict, ifs_touched: bool) -> list:
+    """Expand literals, marking IFS/glob ambiguity for the write-position checks."""
+    variants = [[]]
+    for tok in toks:
+        if _ASSIGN_RE.match(tok) or _is_punct(tok):
+            expansions = [[tok]]
+        else:
+            expansions = []
+            for text in _expand_literal_text(tok, values):
+                if text == tok:
+                    expansions.append([tok])
+                    continue
+                words = text.split() or [""]
+                if ifs_touched or _AMBIGUOUS_LITERAL in text:
+                    words = [_AMBIGUOUS_LITERAL + word + _AMBIGUOUS_LITERAL for word in words]
+                expansions.append(words)
+        variants = [variant + expansion for variant in variants for expansion in expansions]
+        if len(variants) > _LITERAL_VARIANT_LIMIT:
+            raise _OpaqueWriter("literal-expansion")
+    return variants
 
 
 def _tokenize(cmd: str) -> list:
@@ -1471,6 +1786,8 @@ def _last_positional_dest(pos: list) -> list:
     vocabulary appears in the line (#1583). The test is inverted (allow plain, refuse the rest) so
     no expansion form, in bash or zsh, needs listing. A same-line comment becomes positionals too;
     then only the union is safe, because the comment's last word must not hide a governed source."""
+    if any(isinstance(p, str) and _AMBIGUOUS_LITERAL in p for p in pos):
+        raise _OpaqueWriter("literal-expansion")
     if any(isinstance(p, str) and p.startswith("#") for p in pos):
         return pos
     if len(pos) == 1 and not _PLAIN_WORD.fullmatch(pos[0]):
@@ -1489,9 +1806,29 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
     name = os.path.basename(words[0])
     args = words[1:]
 
+    if name == "enable":
+        # Loading or disabling builtins changes what later names execute.
+        raise _OutOfGrammar()
+
+    if name == "shopt":
+        if any(_has_subst(arg) for arg in args):
+            raise _OutOfGrammar()
+        if "allexport" in args:
+            set_opt = any(a == "-s" or (a.startswith("-") and not a.startswith("--")
+                                      and "s" in a[1:]) for a in args)
+            unset = any(a == "-u" or (a.startswith("-") and not a.startswith("--")
+                                     and "u" in a[1:]) for a in args)
+            query = any(a in ("-q", "-p") or (a.startswith("-") and not a.startswith("--")
+                                             and ("q" in a[1:] or "p" in a[1:])) for a in args)
+            if set_opt or (not unset and not query):
+                raise _OutOfGrammar()
+        return []
+
     if name == "set":
         # allexport makes every later bare assignment a child-environment mutation.
         for i, arg in enumerate(args):
+            if _has_subst(arg):
+                raise _OutOfGrammar()
             if arg == "--":
                 break
             if arg == "-o" and i + 1 < len(args) and args[i + 1] == "allexport":
@@ -1870,6 +2207,8 @@ def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
     run_dir = eff if (os.path.isabs(eff) or eff.startswith("~")) else \
         (os.path.normpath(os.path.join(cwd, eff)) if cwd and eff else (eff or cwd))
     for tg in _command_write_targets(words, stdin_src, path_pinned, cwd=run_dir):  # may raise
+        if _AMBIGUOUS_LITERAL in tg or _AMBIGUOUS_LITERAL in eff:
+            raise _OpaqueWriter("literal-expansion")
         if _has_subst(tg):
             raise _OutOfGrammar()  # substitution in a write position
         targets.extend(_future_link_forms(eff, cwd, tg, future_ln or []))
@@ -2009,13 +2348,30 @@ def _has_ansi_c_quote(command: str) -> bool:
 
 
 def _bash_write_targets(command: str, cwd=None) -> list:
-    """All write-position arguments across a compound command: redirect targets plus each
-    simple command's write positions, each resolved against the cd-tracked effective cwd.
-    Raises on tokenizer failure (caller -> unparseable posture) and raises _OutOfGrammar on
-    any out-of-grammar construct (caller -> out-of-grammar posture)."""
+    """Union the write targets of every bounded literal-assignment variant."""
     if _has_ansi_c_quote(command):
         raise _OutOfGrammar()
     toks = _tokenize(_strip_heredoc_bodies(command))
+    path_pinned = not _PATH_WORD.search(command)
+    if "'" in command:
+        return _bash_write_targets_resolved(toks, path_pinned, cwd=cwd)
+    values = _literal_assignment_values(toks)
+    ifs_touched = any(_IFS_WORD.search(tok) for tok in toks)
+    targets = []
+    deferred_oog = False
+    for variant in _literal_token_variants(toks, values, ifs_touched):
+        try:
+            targets.extend(_bash_write_targets_resolved(variant, path_pinned, cwd=cwd))
+        except _OutOfGrammar as exc:
+            targets.extend(exc.targets)
+            deferred_oog = True
+    if deferred_oog:
+        raise _OutOfGrammar(targets)
+    return list(dict.fromkeys(targets))
+
+
+def _bash_write_targets_resolved(toks: list, path_pinned: bool, cwd=None) -> list:
+    """Resolve one literal variant against redirects and the cd-tracked effective cwd."""
     targets, cur = [], []
     # An out-of-grammar SIMPLE command is remembered, not raised on the spot: the walk goes on,
     # so a later opaque writer (an unreadable `git apply` / `patch`, which refuses
@@ -2025,9 +2381,8 @@ def _bash_write_targets(command: str, cwd=None) -> list:
     future_ln = []
     stdin_src = None  # `< file` source for the current simple command (patch input)
     eff = ""  # relative cwd accumulator; _flush_simple_command composes it with the event cwd
-    # A bare name run by find -exec / xargs is found through PATH; trust it only when no word of
-    # this line (heredoc bodies included, to err toward refusing) names PATH (Nova, #1356).
-    path_pinned = not _PATH_WORD.search(command)
+    # A bare name run by find -exec / xargs is found through PATH; the wrapper pins it only
+    # when no word of this line (heredoc bodies included) names PATH (Nova, #1356).
     i = 0
     while i < len(toks):
         t = toks[i]
@@ -2059,8 +2414,10 @@ def _bash_write_targets(command: str, cwd=None) -> list:
                     i += 2  # fd dup (2>&1) — not a file
                     continue
                 if nxt is not None and nxt not in _SEPARATORS and not _is_punct(nxt):
+                    if _AMBIGUOUS_LITERAL in nxt or _AMBIGUOUS_LITERAL in eff:
+                        raise _OpaqueWriter("literal-expansion")
                     if _has_subst(nxt):
-                        raise _OutOfGrammar()  # substitution in a redirect (write) position
+                        raise _OutOfGrammar(targets)  # unresolved redirect (write) position
                     targets.extend(_future_link_forms(eff, cwd, nxt, future_ln))
                     i += 2
                     continue
@@ -2081,7 +2438,7 @@ def _bash_write_targets(command: str, cwd=None) -> list:
         except _OutOfGrammar:
             deferred_oog = True
     if deferred_oog:
-        raise _OutOfGrammar()
+        raise _OutOfGrammar(targets)
     return targets
 
 
@@ -2129,13 +2486,13 @@ def _write_position_targets(tool_name: str, tool_input: Any, cwd=None) -> tuple:
         try:
             return _bash_write_targets(cmd, cwd=cwd), None
         except _OpaqueWriter as ow:
-            # Patch content unreadable: the write set is unknowable and NO vocabulary
-            # condition applies — classify() refuses unconditionally.
+            # Unreadable patch content, expansion overflow, or ambiguous IFS/glob expansion:
+            # the write set is unknowable and NO vocabulary condition applies.
             return [ow.source], "opaque-writer"
-        except _OutOfGrammar:
-            # Undecidable write set: hand the FULL vocabulary token list up, so classify()
-            # can fail closed iff closure vocabulary appears anywhere in the command.
-            return _vocab_tokens(cmd), "out-of-grammar"
+        except _OutOfGrammar as exc:
+            # Preserve concrete targets found in other literal variants, then add the
+            # write-capable vocabulary for the variant that stayed undecidable.
+            return list(exc.targets) + _vocab_tokens(cmd), "out-of-grammar"
         except Exception:
             return cmd.split(), "unparseable"
     # Write / Edit / NotebookEdit / unknown tools: the stated destination keys, and ONLY
