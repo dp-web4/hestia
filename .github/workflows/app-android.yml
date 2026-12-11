@@ -10,12 +10,18 @@ name: app-android
 # job is the only thing that attaches the APK. The recipe lives here, once, so a manual APK build
 # (workflow_dispatch) and the release build cannot drift apart.
 #
-# SIGNING (dp, 2026-10-14, web4#904 option b). When the repository holds the release keystore
-# (ANDROID_KEYSTORE_B64 + ANDROID_KEYSTORE_PASSWORD + ANDROID_KEY_ALIAS + ANDROID_KEY_PASSWORD),
-# the APK is signed with it; gen/android/app/build.gradle.kts reads keystore.properties. Without
-# them (a fork, a dispatch before the key exists) it falls back to the Gradle debug keystore and
-# says so in the step summary. The APK must never switch keys after the release key ships: a
-# device cannot upgrade across keys.
+# SIGNING (dp, 2026-10-14, web4#904 option b). On a RELEASE run (release.yml passes
+# `release_key: true` only when it publishes a tag) and when the repository holds the release
+# keystore (ANDROID_KEYSTORE_B64 + ANDROID_KEYSTORE_PASSWORD + ANDROID_KEY_ALIAS +
+# ANDROID_KEY_PASSWORD), the APK is signed with it; gen/android/app/build.gradle.kts reads
+# keystore.properties. Every other build (a release.yml dry run, a manual dispatch here, a fork)
+# uses the Gradle debug keystore and says so in the step summary: the release key signs only what
+# is released, never a branch build. The released APK must never switch keys: a device cannot
+# upgrade across keys.
+#
+# WHICH SOURCE. A release builds the ref release.yml passes, so once a change to app/ is on main
+# (the #1834 dashboard shell, for one) the next release's APK carries it with no change here. A
+# manual dispatch can build another branch's app source with this file's recipe: `-f ref=<branch>`.
 
 on:
   workflow_call:
@@ -28,6 +34,11 @@ on:
         description: 'asset label, e.g. v0.3.0 (release.yml has already checked it against VERSION)'
         required: true
         type: string
+      release_key:
+        description: 'sign with the release key (release.yml: true only on a release run)'
+        required: false
+        default: false
+        type: boolean
     outputs:
       signing:
         description: "'release' or 'debug': the key the APK was signed with"
@@ -41,8 +52,14 @@ on:
         required: false
       ANDROID_KEY_PASSWORD:
         required: false
-  # Manual APK build from any branch: artifact only.
+  # Manual APK build: artifact only, always debug-keystore signed.
   workflow_dispatch:
+    inputs:
+      ref:
+        description: 'hestia ref whose app source to build (empty: the dispatched ref)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -135,15 +152,17 @@ jobs:
         run: npm ci
 
       # Never echoes a value. The keystore and properties file live in the gitignored gen/android
-      # dir of this runner's checkout and die with the runner.
-      - name: Release key (when configured)
+      # dir of this runner's checkout and die with the runner. Off a release run the key values
+      # are not even placed in the environment (`inputs.release_key` is false or, on a manual
+      # dispatch, undefined).
+      - name: Release key (release runs only)
         id: key
         shell: bash
         env:
-          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KS_B64: ${{ inputs.release_key == true && secrets.ANDROID_KEYSTORE_B64 || '' }}
+          KS_PASS: ${{ inputs.release_key == true && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          KEY_ALIAS: ${{ inputs.release_key == true && secrets.ANDROID_KEY_ALIAS || '' }}
+          KEY_PASS: ${{ inputs.release_key == true && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
           G=hestia/app/src-tauri/gen/android
@@ -160,7 +179,7 @@ jobs:
             echo "APK signing: **release key**" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "signing=debug" >> "$GITHUB_OUTPUT"
-            echo "APK signing: debug keystore (release key not configured)" >> "$GITHUB_STEP_SUMMARY"
+            echo "APK signing: debug keystore (not a release run, or release key not configured)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Build Android APK (release profile)
