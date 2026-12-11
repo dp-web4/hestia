@@ -9807,6 +9807,9 @@ struct ChainQuery {
     /// a count-first window makes filtered views shrink as other signers
     /// churn (the filtered-window illusion).
     range: Option<String>,
+    /// Exact entry hash: return the raw chain row and its complete event data.
+    #[serde(rename = "filter.hash")]
+    hash: Option<String>,
     /// Exclusive chain cursor returned by the previous page.
     before_position: Option<u64>,
 }
@@ -9819,6 +9822,31 @@ async fn chain_query(
         let s = state.lock().await;
         std::sync::Arc::clone(&s.chain_store)
     };
+    if let Some(hash) = q.hash.as_deref() {
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "filter.hash must be 64 hexadecimal characters"})),
+            )
+                .into_response();
+        }
+        return match chain.read_by_hash(hash) {
+            Ok(Some(entry)) => (StatusCode::OK, Json(entry)).into_response(),
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "chain entry not found", "hash": hash})),
+            )
+                .into_response(),
+            Err(e) => {
+                tracing::error!("chain hash read failed: {e}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        };
+    }
     let now = chrono::Utc::now();
     let (cutoff, default_cap) = match q.range.as_deref() {
         Some("hour") => (Some(now - chrono::Duration::hours(1)), crate::storage::chain::ROUTINE_CHAIN_PAGE),
@@ -16091,6 +16119,50 @@ mod tests {
         assert_eq!(third["entries"].as_array().map(Vec::len), Some(expected - 1_000));
         assert_eq!(third["before_position"], serde_json::Value::Null);
         assert!(third["read_error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn chain_query_returns_full_factor_by_hash() {
+        let (_dir, state) = make_shared_state();
+        let argument = "dissent evidence ".repeat(250);
+        let hash = {
+            let s = state.lock().await;
+            s.append_chain("gate_escalation_corroborated", serde_json::json!({
+                "escalation_id": "abc", "by": "codex", "stance": "dissent",
+                "independence": "cross_vendor", "argument": argument,
+            }))
+            .unwrap()
+            .hash
+        };
+        let resp = chain_query(
+            State(state.clone()),
+            Query(ChainQuery { hash: Some(hash.clone()), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(row["hash"], hash);
+        assert_eq!(row["event_type"], "gate_escalation_corroborated");
+        assert_eq!(row["event_data"]["by"], "codex");
+        assert_eq!(row["event_data"]["argument"].as_str().map(str::len), Some(4_500));
+
+        let resp = chain_query(
+            State(state.clone()),
+            Query(ChainQuery { hash: Some("not-a-hash".into()), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = chain_query(
+            State(state),
+            Query(ChainQuery { hash: Some("0".repeat(64)), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
