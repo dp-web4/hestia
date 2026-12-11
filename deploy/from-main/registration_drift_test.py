@@ -182,8 +182,36 @@ def main() -> int:
         check("partial would-lines cannot make a failed registrar repairable",
               (rc, status), (2, "unmeasured(rc=7)"))
 
-    current = text.split('if same_build "$running" "$target" && same_build "$ondisk" "$target"; then', 1)[1]
+    current = text.split('\nif same_build "$running" "$target" && same_build "$ondisk" "$target"; then', 1)[1]
     current = current.split('if [ "$MODE" = "--check" ]', 1)[0]
+    probe_program = (
+        "set -euo pipefail\n"
+        "MODE=full\nHESTIA_DEPLOY_HOOKS=1\ntarget=test\n"
+        "inventory=\nmesh=\npost_deploy=\n"
+        "same_build() { return 0; }\n"
+        "manifest_build_id() { printf '%s\\n' test; }\n"
+        "registration_drift() { registration_drift_status='unmeasured(foreign rc=8)'; return 2; }\n"
+        "install_hooks() { printf '%s\\n' install_hooks; }\n"
+        "install_inventory() { printf '%s\\n' install_inventory; }\n"
+        "install_mesh() { printf '%s\\n' install_mesh; }\n"
+        "run_post_deploy() { printf '%s\\n' run_post_deploy; }\n"
+        "secret_hygiene() { printf '%s\\n' secret_hygiene; }\n"
+        "hooks_repair_hint() { printf '%s\\n' reconcile-foreign; }\n"
+        "log() { printf '%s\\n' \"$*\"; }\n"
+        "trap 'printf \"COMPLETED=%s\\n\" \"${DEPLOY_COMPLETED:-0}\"' EXIT\n"
+        + current
+    )
+    probe = subprocess.run(["bash", "-c", probe_program], capture_output=True, text=True, timeout=30)
+    lines = probe.stdout.splitlines()
+    upkeep = {"install_inventory", "install_mesh", "run_post_deploy", "secret_hygiene"}
+    check("CURRENT unmeasured exits failure", probe.returncode, 1)
+    check("CURRENT unmeasured preserves ordinary upkeep",
+          [line for line in lines if line in upkeep],
+          ["install_inventory", "install_mesh", "run_post_deploy", "secret_hygiene"])
+    check("CURRENT unmeasured does not run the repair installer", "install_hooks" in lines, False)
+    check("CURRENT unmeasured does not set the completion latch", "COMPLETED=0" in lines, True)
+    check("CURRENT unmeasured reports HALF-DEPLOYED",
+          any(line.startswith("HALF-DEPLOYED") for line in lines), True)
     check("CURRENT branch probes registration drift", "registration_drift" in current, True)
     check("drift triggers the members install",
           "registration drift" in current and "re-running the members' install" in current, True)

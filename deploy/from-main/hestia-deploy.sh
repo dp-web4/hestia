@@ -1514,8 +1514,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
       repair_reason="registration drift (registered hooks differ from the rendered templates)"
     elif [ "$registration_drift_status" != "current" ]; then
       hooks="unmeasured(registration drift)"
-      log "HALF-DEPLOYED $target: binary and manifest current, registration drift $registration_drift_status; $(hooks_repair_hint)"
-      exit 1
+      registration_unmeasured=1
     fi
   fi
   if [ -n "$repair_reason" ]; then
@@ -1534,6 +1533,10 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
   # one, and the inventory's source moves without the daemon's binary moving with it.
   if [ "$MODE" = "full" ]; then install_inventory; install_mesh; run_post_deploy "$target"; fi
   secret_hygiene
+  if [ "${registration_unmeasured:-0}" = 1 ]; then
+    log "HALF-DEPLOYED $target: binary and manifest current, registration drift $registration_drift_status; $(hooks_repair_hint)"
+    exit 1
+  fi
   log "CURRENT $target${inventory:+ inventory=$inventory}${mesh:+ mesh=$mesh}${post_deploy:+ post_deploy=$post_deploy}"
   DEPLOY_COMPLETED=1
   exit 0
