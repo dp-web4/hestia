@@ -53,6 +53,14 @@ def run_drift(function: str, root: Path, home: Path, hestia_home: Path) -> tuple
             log.read_text() if log.exists() else "")
 
 
+def write_manifest(home: Path, member: str, hook: Path) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "current-build.json").write_text(json.dumps({"members": [{
+        "member": member,
+        "files": [{"file": hook.name, "path": str(hook), "sha256": "test"}],
+    }]}))
+
+
 def make_case(root: Path) -> tuple[Path, Path, Path, Path, str]:
     deploy_root = root / "deploy-root"
     member = deploy_root / "hestia" / "plugins" / "alpha"
@@ -84,6 +92,7 @@ def make_case(root: Path) -> tuple[Path, Path, Path, Path, str]:
         {"type": "command", "command": f"python3 {installed}", "timeout": 10},
         {"type": "command", "command": foreign_command, "timeout": 10},
     ]}]}}))
+    write_manifest(hestia_home, "alpha", installed)
     return deploy_root, home, hestia_home, config, foreign_command
 
 
@@ -109,10 +118,32 @@ def main() -> int:
         check("repaired registration is current", (rc, status), (1, "current"))
         check("foreign registration is untouched", foreign_command in config.read_text(), True)
 
+        write_manifest(hestia_home, "alpha", root / "old-worktree" / "pre_tool_use.py")
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("manifest path absent from registration is drift",
+              (rc, status), (0, "drift(manifest registration)"))
+        write_manifest(hestia_home, "alpha", config.parent / "hooks" / "pre_tool_use.py")
+        (hestia_home / "current-build.json").unlink()
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("an unreadable manifest is unmeasured",
+              (rc, status), (2, "unmeasured(manifest or registrar unreadable)"))
+        write_manifest(hestia_home, "alpha", config.parent / "hooks" / "pre_tool_use.py")
+
         registrar = deploy_root / "hestia" / "deploy" / "register-members.py"
         registrar.write_text("#!/usr/bin/env python3\nprint('  NARROW alpha: measured gap')\nraise SystemExit(8)\n")
         rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
-        check("measured registration gap is drift", (rc, status), (0, "drift(rc=8)"))
+        check("foreign-only registration gap is unmeasured",
+              (rc, status), (2, "unmeasured(foreign rc=8)"))
+        registrar.write_text("#!/usr/bin/env python3\nraise SystemExit(10)\n")
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("foreign short timeout is unmeasured",
+              (rc, status), (2, "unmeasured(foreign rc=10)"))
+        registrar.write_text("#!/usr/bin/env python3\nprint('  would alpha: would rewrite PreToolUse/pre_tool_use.py')\nraise SystemExit(8)\n")
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("owned drift remains repairable beside a foreign gap", (rc, status), (0, "drift"))
+        registrar.write_text("#!/usr/bin/env python3\nraise SystemExit(9)\n")
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("pending registration is repairable drift", (rc, status), (0, "drift(rc=9)"))
         registrar.write_text("#!/usr/bin/env python3\nraise SystemExit(7)\n")
         rc, status, log = run_drift(function, deploy_root, home, hestia_home)
         check("registrar failure is unmeasured", (rc, status), (2, "unmeasured(rc=7)"))
@@ -123,6 +154,8 @@ def main() -> int:
     check("CURRENT branch probes registration drift", "registration_drift" in current, True)
     check("drift triggers the members install",
           "registration drift" in current and "re-running the members' install" in current, True)
+    check("CURRENT unmeasured initializes hooks",
+          'hooks="unmeasured(registration drift)"' in current, True)
     install_hooks = extract_function(text, "install_hooks")
     check("install proves registrations after writing the manifest",
           "same_build \"$after\"" in install_hooks and
@@ -131,7 +164,7 @@ def main() -> int:
     if FAILS:
         print("FAIL\n  " + "\n  ".join(FAILS))
         return 1
-    print("ok: CURRENT detects and repairs owned registration drift; foreign lines and dry-run bytes stay untouched")
+    print("ok: template and manifest drift are measured; foreign gaps and unmeasured states stay distinct")
     return 0
 
 
