@@ -68,12 +68,46 @@ pub fn mark_tcp(app: axum::Router) -> axum::Router {
 
 /// Operator-written map, `<home>/caller-uids.json`: `{"uids": {"1001": "legion-being"}}`.
 /// Each value is the member id (`plugin_id`) that uid may connect as. A uid maps to ONE member.
+///
+/// Optional `"law_askers": ["git-manager"]`: the members the operator lets ask how the law treats
+/// ANOTHER member (`hestia_gate_evaluate_member`). Attribution alone is not that permission: a
+/// mapped member may evaluate itself, but reading another member's verdicts (its role and
+/// instance overlays included) is a cross-member disclosure the operator grants by name.
 pub const CALLER_UID_MAP_FILE: &str = "caller-uids.json";
 
 #[derive(Debug, Default, Deserialize)]
 struct UidMapFile {
     #[serde(default)]
     uids: BTreeMap<String, String>,
+    #[serde(default)]
+    law_askers: std::collections::BTreeSet<String>,
+}
+
+/// Read and parse the map under the same strict-ownership rule as [`load_uid_map`]; `None` when
+/// it is absent.
+fn read_uid_map_file(home: &Path) -> Result<Option<(std::path::PathBuf, UidMapFile)>> {
+    use std::io::Read;
+    let path = home.join(CALLER_UID_MAP_FILE);
+    // `symlink_metadata`, not `exists`: a dangling symlink at the path is present, and refused.
+    if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let mut file = open_uid_map_strict(home, &path)?;
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).with_context(|| format!("reading {}", path.display()))?;
+    let parsed: UidMapFile =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some((path, parsed)))
+}
+
+/// The members the operator lets ask the law about another member (`law_askers`). Read fresh on
+/// every question, like the uid map on every connect. An absent map or key names nobody; a map
+/// that cannot be read safely is an error, which the caller treats as "not declared" (closed).
+pub fn load_law_askers(home: &Path) -> Result<std::collections::BTreeSet<String>> {
+    Ok(read_uid_map_file(home)?.map(|(_, f)| f.law_askers).unwrap_or_default())
 }
 
 /// The map exists but someone other than the daemon's uid could have written or replaced it, so
@@ -159,20 +193,9 @@ fn open_uid_map_strict(home: &Path, path: &Path) -> Result<std::fs::File> {
 /// fails CLOSED: every socket caller other than the daemon's own uid is refused, with the reason
 /// named.
 pub fn load_uid_map(home: &Path) -> Result<BTreeMap<u32, String>> {
-    use std::io::Read;
-    let path = home.join(CALLER_UID_MAP_FILE);
-    // `symlink_metadata`, not `exists`: a dangling symlink at the path is present, and refused.
-    if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+    let Some((path, file)) = read_uid_map_file(home)? else {
         return Ok(BTreeMap::new());
-    }
-    #[cfg(unix)]
-    let mut file = open_uid_map_strict(home, &path)?;
-    #[cfg(not(unix))]
-    let mut file = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-    let mut raw = String::new();
-    file.read_to_string(&mut raw).with_context(|| format!("reading {}", path.display()))?;
-    let file: UidMapFile =
-        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    };
     let mut out = BTreeMap::new();
     for (k, v) in file.uids {
         let uid: u32 = k
