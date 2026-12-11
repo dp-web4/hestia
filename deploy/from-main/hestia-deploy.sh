@@ -1141,30 +1141,28 @@ registration_drift() {
   local out comparison rc=0 comparison_rc=0
   registration_drift_status="unmeasured"
   out="$(DRY_RUN=1 HESTIA_HOME="$HESTIA_HOME" python3 "$DEPLOY_ROOT/hestia/deploy/register-members.py" --home "$HOME" 2>&1)" || rc=$?
-  if grep -Eq 'would [^:]+: would (add|rewrite|remove|ensure) ' <<<"$out"; then
-    registration_drift_status="drift"
-    printf '%s
-' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
-    return 0
-  fi
+  case "$rc" in
+    0|8|9|10)
+      if grep -Eq 'would [^:]+: would (add|rewrite|remove|ensure) ' <<<"$out"; then
+        registration_drift_status="drift"
+        printf '%s\n' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
+        return 0
+      fi ;;
+    *)
+      registration_drift_status="unmeasured(rc=$rc)"
+      printf '%s\n' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
+      printf '%s\n' "  registration-drift: $registration_drift_status" >>"$LOG"
+      return 2 ;;
+  esac
   if [ "$rc" != 0 ]; then
     case "$rc" in
       9)
         registration_drift_status="drift(rc=$rc)"
-        printf '%s
-' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
+        printf '%s\n' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
         return 0 ;;
       8|10)
         registration_drift_status="unmeasured(foreign rc=$rc)"
-        printf '%s
-' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
-        return 2 ;;
-      *)
-        registration_drift_status="unmeasured(rc=$rc)"
-        printf '%s
-' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
-        printf '%s
-' "  registration-drift: $registration_drift_status" >>"$LOG"
+        printf '%s\n' "$out" | sed 's/^/  registration-drift: /' >>"$LOG"
         return 2 ;;
     esac
   fi
@@ -1212,44 +1210,48 @@ for row in members:
     files = row.get("files")
     if not isinstance(files, list):
         answer(f"unmeasured({member} manifest files invalid)")
-    by_base = {f.get("file"): f for f in files if isinstance(f, dict)}
+    declared_bases = {os.path.basename(rel) for rel in install.get("files", [])
+                      if isinstance(rel, str)}
+    by_base = {}
+    for row in files:
+        if isinstance(row, dict) and row.get("file"):
+            by_base.setdefault(row["file"], []).append(row)
     for desired in loaded.desired:
         if not desired.base or not desired.target:
             continue
-        recorded = by_base.get(desired.base)
-        if recorded is None:
-            answer(f"drift({member}/{desired.base} absent from manifest)")
-        path = recorded.get("path")
-        if not path:
-            answer(f"unmeasured({member}/{desired.base} manifest path missing)")
-        target = os.path.normpath(path)
-        if not any(r.event == desired.event and r.base == desired.base
-                   and os.path.normpath(r.target) == target for r in regs):
-            answer(f"drift({member}/{desired.event}/{desired.base}: {target} is not registered)")
+        recorded = by_base.get(desired.base, [])
+        if not recorded:
+            if desired.base in declared_bases:
+                answer(f"drift({member}/{desired.base} absent from manifest)")
+            continue
+        for row in recorded:
+            path = row.get("path")
+            if not path:
+                answer(f"unmeasured({member}/{desired.base} manifest path missing)")
+            target = os.path.normpath(path)
+            if not any(r.event == desired.event and r.base == desired.base
+                       and os.path.normpath(r.target) == target for r in regs):
+                answer(f"drift({member}/{desired.event}/{desired.base}: {target} is not registered)")
 print("current")
 PY
 )" || comparison_rc=$?
   if [ "$comparison_rc" != 0 ]; then
     registration_drift_status="unmeasured(comparison rc=$comparison_rc)"
-    printf '%s
-' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
+    printf '%s\n' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
     return 2
   fi
   case "$comparison" in
     drift*)
       registration_drift_status="drift(manifest registration)"
-      printf '%s
-' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
+      printf '%s\n' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
       return 0 ;;
     current)
       registration_drift_status="current"
       return 1 ;;
     *)
       registration_drift_status="${comparison:-unmeasured(manifest comparison)}"
-      printf '%s
-' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
-      printf '%s
-' "  registration-drift: $registration_drift_status" >>"$LOG"
+      printf '%s\n' "$comparison" | sed 's/^/  registration-drift: /' >>"$LOG"
+      printf '%s\n' "  registration-drift: $registration_drift_status" >>"$LOG"
       return 2 ;;
   esac
 }

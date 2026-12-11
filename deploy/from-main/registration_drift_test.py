@@ -71,27 +71,41 @@ def make_case(root: Path) -> tuple[Path, Path, Path, Path, str]:
     hestia_home = home / ".hestia"
     installed = home / ".alpha" / "hooks" / "pre_tool_use.py"
     foreign = root / "foreign" / "pre_tool_use.py"
+    outside = root / "hand-installed" / "session-mesh-inbox.sh"
     spec = {"install": {
         "dest": str(installed.parent),
+        "files": ["hooks/pre_tool_use.py"],
         "default_role": "role:test",
         "registration": {"path": [".alpha", "settings.json"], "reader": "json-hook-commands"},
     }}
-    template = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{
-        "type": "command",
-        "command": "HESTIA_HOME=@HESTIA_HOME@ python3 @HESTIA_PLUGIN_ROOT@/alpha/hooks/pre_tool_use.py",
-        "timeout": 10,
-    }]}]}}
+    template = {"hooks": {
+        "PreToolUse": [{"matcher": "*", "hooks": [{
+            "type": "command",
+            "command": "HESTIA_HOME=@HESTIA_HOME@ python3 @HESTIA_PLUGIN_ROOT@/alpha/hooks/pre_tool_use.py",
+            "timeout": 10,
+        }]}],
+        "SessionStart": [{"hooks": [{
+            "type": "command", "command": f"python3 {outside}", "timeout": 10,
+        }]}],
+    }}
     (member / "expects.json").write_text(json.dumps(spec))
     (member / "hooks" / "hooks.json").write_text(json.dumps(template))
     config = home / ".alpha" / "settings.json"
     config.parent.mkdir(parents=True)
     installed.parent.mkdir(parents=True, exist_ok=True)
     installed.write_text("# test hook\n")
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("# hand-installed mesh hook\n")
     foreign_command = f"python3 {foreign}"
-    config.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
-        {"type": "command", "command": f"python3 {installed}", "timeout": 10},
-        {"type": "command", "command": foreign_command, "timeout": 10},
-    ]}]}}))
+    config.write_text(json.dumps({"hooks": {
+        "PreToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": f"python3 {installed}", "timeout": 10},
+            {"type": "command", "command": foreign_command, "timeout": 10},
+        ]}],
+        "SessionStart": [{"hooks": [
+            {"type": "command", "command": f"python3 {outside}", "timeout": 10},
+        ]}],
+    }}))
     write_manifest(hestia_home, "alpha", installed)
     return deploy_root, home, hestia_home, config, foreign_command
 
@@ -117,6 +131,21 @@ def main() -> int:
         rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
         check("repaired registration is current", (rc, status), (1, "current"))
         check("foreign registration is untouched", foreign_command in config.read_text(), True)
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("outside-dest hook without a manifest row is not owned drift",
+              (rc, status), (1, "current"))
+
+        manifest_path = hestia_home / "current-build.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["members"][0]["files"].insert(0, {
+            "file": "pre_tool_use.py",
+            "path": str(root / "stale-first" / "pre_tool_use.py"),
+            "sha256": "stale",
+        })
+        manifest_path.write_text(json.dumps(manifest))
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("a stale first manifest row is checked beside a current row",
+              (rc, status), (0, "drift(manifest registration)"))
 
         write_manifest(hestia_home, "alpha", root / "old-worktree" / "pre_tool_use.py")
         rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
@@ -148,6 +177,10 @@ def main() -> int:
         rc, status, log = run_drift(function, deploy_root, home, hestia_home)
         check("registrar failure is unmeasured", (rc, status), (2, "unmeasured(rc=7)"))
         check("registrar failure is logged", "rc=7" in log, True)
+        registrar.write_text("#!/usr/bin/env python3\nprint('  would alpha: would rewrite PreToolUse/pre_tool_use.py')\nraise SystemExit(7)\n")
+        rc, status, _ = run_drift(function, deploy_root, home, hestia_home)
+        check("partial would-lines cannot make a failed registrar repairable",
+              (rc, status), (2, "unmeasured(rc=7)"))
 
     current = text.split('if same_build "$running" "$target" && same_build "$ondisk" "$target"; then', 1)[1]
     current = current.split('if [ "$MODE" = "--check" ]', 1)[0]
