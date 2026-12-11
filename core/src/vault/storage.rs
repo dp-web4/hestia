@@ -36,12 +36,25 @@ const HEADER_LEN: usize = 4 + 1 + 16 + 12; // = 33
 #[cfg(test)]
 thread_local! {
     static FAIL_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_LOAD_AFTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Fail one vault save on this test thread immediately before publication.
 #[cfg(test)]
 pub(crate) fn fail_next_save_before_rename() {
     FAIL_BEFORE_RENAME.with(|flag| flag.set(true));
+}
+
+/// Simulate an acknowledgement whose publication outcome is uncertain.
+#[cfg(test)]
+pub(crate) fn fail_next_save_after_rename() {
+    FAIL_AFTER_RENAME.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_load_after(skip: usize) {
+    FAIL_LOAD_AFTER.with(|flag| flag.set(skip + 1));
 }
 
 /// The cleartext contents of the vault — serialized to JSON, then encrypted on disk.
@@ -209,6 +222,18 @@ pub fn default_hestia_home() -> Result<PathBuf> {
 
 /// Read the vault file from disk, decrypt with the passphrase, return the data.
 pub fn load(path: &Path, passphrase: &str) -> Result<VaultData> {
+    #[cfg(test)]
+    if FAIL_LOAD_AFTER.with(|flag| {
+        let remaining = flag.get();
+        if remaining == 0 {
+            false
+        } else {
+            flag.set(remaining - 1);
+            remaining == 1
+        }
+    }) {
+        return Err(CoreError::io(path, std::io::Error::other("synthetic load failure")));
+    }
     if !path.exists() {
         return Err(CoreError::VaultNotFound(path.to_path_buf()));
     }
@@ -310,7 +335,18 @@ pub fn save(path: &Path, passphrase: &str, data: &VaultData) -> Result<()> {
     }
 
     tmp.persist(path)
-        .map_err(|e| CoreError::io(path, e.error))?;
+        .map_err(|e| CoreError::VaultPublicationUnknown {
+            path: path.to_path_buf(),
+            cause: e.error,
+        })?;
+
+    #[cfg(test)]
+    if FAIL_AFTER_RENAME.with(|flag| flag.replace(false)) {
+        return Err(CoreError::VaultPublicationUnknown {
+            path: path.to_path_buf(),
+            cause: std::io::Error::other("synthetic post-rename failure"),
+        });
+    }
 
     Ok(())
 }

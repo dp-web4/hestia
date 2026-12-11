@@ -63,6 +63,12 @@ pub enum CoreError {
     #[error("HOME directory not set")]
     NoHomeDirectory,
 
+    #[error("vault publication outcome UNKNOWN at {path}: {cause}")]
+    VaultPublicationUnknown {
+        path: PathBuf,
+        cause: std::io::Error,
+    },
+
     /// A vault save was refused because the witness chain could not first be made durable
     /// (group commit): the vault may never get ahead of the chain rows that justify it.
     #[error("vault save refused: {0}")]
@@ -77,5 +83,22 @@ impl CoreError {
             path: path.into(),
             source,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_unknown_display_keeps_the_os_error_once() {
+        let error = CoreError::VaultPublicationUnknown {
+            path: PathBuf::from("/tmp/vault.enc"),
+            cause: std::io::Error::other("synthetic io"),
+        };
+        let rendered = error.to_string();
+        assert!(rendered.contains("synthetic io"), "{rendered}");
+        let chained = format!("{:#}", anyhow::anyhow!(error));
+        assert_eq!(chained.matches("synthetic io").count(), 1, "{chained}");
     }
 }

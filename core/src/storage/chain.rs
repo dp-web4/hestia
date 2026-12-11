@@ -850,6 +850,17 @@ fn refuse_snapshot_alias(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+const MEMBER_LIFECYCLE_FROM_SQL: &str =
+    "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
+     FROM chain_entries INDEXED BY idx_chain_event_type
+     WHERE chain_position >= ?1
+       AND event_type IN (
+         'member_retire_intent', 'member_reinstate_intent',
+         'member_retired', 'member_reinstated', 'member_lifecycle_outcome_unknown'
+       )
+     ORDER BY chain_position ASC
+     LIMIT ?2";
+
 const LATEST_POLICY_DECISION_FOR_MEMBER_SQL: &str =
     "SELECT chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp
      FROM chain_entries
@@ -1710,6 +1721,18 @@ impl SqliteChainStore {
         let mut out = Vec::new();
         for r in rows {
             out.push(r??);
+        }
+        Ok(out)
+    }
+
+    /// Lifecycle events only, using the event-type index instead of parsing the whole chain.
+    pub fn read_member_lifecycle_from(&self, from_position: u64, limit: u64) -> Result<Vec<ChainEntry>> {
+        let conn = self.observed(&self.conn)?;
+        let mut stmt = conn.prepare(MEMBER_LIFECYCLE_FROM_SQL)?;
+        let rows = stmt.query_map(params![from_position as i64, limit as i64], row_to_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
         }
         Ok(out)
     }
@@ -4653,6 +4676,39 @@ mod tests {
         let past = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
         assert!(store.read_recent_by_types(Some(&future), &["policy_edit"], 100).unwrap().is_empty());
         assert_eq!(store.read_recent_by_types(Some(&past), &["policy_edit"], 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn member_lifecycle_read_uses_event_type_index_not_full_chain_scan() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteChainStore::open(&dir.path().join("w.db"), TEST_KEY).unwrap();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for position in 0..50_000u64 {
+                let event_type = if position % 1_000 == 0 { "member_retire_intent" } else { "outcome" };
+                tx.execute(
+                    "INSERT INTO chain_entries
+                     (chain_position, hash, prev_hash, event_type, event_data, signer_lct, timestamp)
+                     VALUES (?1, ?2, 'prev', ?3, '{}', 'signer', '2026-01-01T00:00:00Z')",
+                    params![position as i64, format!("hash-{position}"), event_type],
+                ).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let started = std::time::Instant::now();
+        let rows = store.read_member_lifecycle_from(0, 5_000).unwrap();
+        let elapsed = started.elapsed();
+        println!("member lifecycle indexed read over 50,000 rows: {elapsed:?}");
+        assert_eq!(rows.len(), 50);
+        assert!(rows.iter().all(|entry| entry.event_type == "member_retire_intent"));
+
+        let explain = format!("EXPLAIN QUERY PLAN {MEMBER_LIFECYCLE_FROM_SQL}");
+        let conn = store.observed(&store.read_conn).unwrap();
+        let plan: Vec<String> = conn.prepare(&explain).unwrap()
+            .query_map(params![0, 5_000], |row| row.get::<_, String>(3)).unwrap()
+            .map(|row| row.unwrap()).collect();
+        assert!(plan.join(" | ").contains("idx_chain_event_type"), "query must use the event-type index: {plan:?}");
     }
 
     #[test]

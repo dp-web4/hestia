@@ -441,6 +441,30 @@ pub struct RetirementCommit {
     /// Delegated-authority ids marked revoked -- the third channel a retired id must not keep.
     #[serde(default)]
     pub delegations: Vec<String>,
+    /// The exact record committed in the lifecycle journal, ready for idempotent witnessing.
+    #[serde(skip)]
+    pub terminal_record: serde_json::Value,
+}
+
+#[derive(Debug)]
+pub struct RetirementCommitError {
+    /// The retirement state observed after reloading durable authority, or None when unreadable.
+    pub observed_retired: Option<bool>,
+    pub error: String,
+}
+
+impl std::fmt::Display for RetirementCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl std::error::Error for RetirementCommitError {}
+
+impl From<anyhow::Error> for RetirementCommitError {
+    fn from(error: anyhow::Error) -> Self {
+        Self { observed_retired: None, error: format!("{error:#}") }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1360,6 +1384,12 @@ impl ServerState {
     /// `passphrase` is the vault passphrase — used to derive the storage key
     /// that seals the witness chain + trust files.
     pub fn open(mut vault: Vault, home: &Path, passphrase: &str) -> Result<Self> {
+        use anyhow::Context as _;
+        // Validate retirement authority before startup can mint identities or open mutation paths.
+        let retired_members = crate::server::retirement::load(&vault)
+            .context("loading retirement authority at startup; inspect and repair the vault record with the daemon stopped, then restart")?;
+        let mut member_registry = crate::member_registry::load_members_checked(&vault)
+            .context("loading member identity authority at startup; inspect and repair the named member record with the daemon stopped, then restart")?;
         // One stable storage key (Argon2 once) seals both the witness chain
         // (SQLCipher) and the trust files.
         let store_key = crate::storage::storage_key(home, passphrase)
@@ -1471,9 +1501,6 @@ impl ServerState {
             &sovereign_lct,
             &sovereign.lct_id(),
         );
-        // Custodial member LCTs, loaded from the vault (minted lazily on connect).
-        let mut member_registry = crate::member_registry::load_members(&vault);
-        let retired_members = crate::server::retirement::load(&vault);
         // Resolve the active policy from the vault. Falls back to the
         // safety preset if the vault's named preset isn't built-in.
         let policy_config = vault
@@ -1726,6 +1753,10 @@ impl ServerState {
         // Log the zero too. "restored 0" and "did not look" are different facts, and only one of
         // them used to be visible.
         eprintln!("[hestia] restored {restored} live escalation(s) from the chain");
+        let lifecycle_recovered = st.reconcile_member_lifecycle_witnesses()?;
+        if lifecycle_recovered > 0 {
+            eprintln!("[hestia] reconciled {lifecycle_recovered} member lifecycle outcome record(s)");
+        }
         // Restore whatever the trust cache lost: replay from where it is current.
         match st.replay_trust_projection(trust_projection_from) {
             Ok(n) if n > 0 => eprintln!("[hestia] trust projection: replayed {n} row(s) from {trust_projection_from}"),
@@ -2370,95 +2401,223 @@ impl ServerState {
     }
 
     /// Retire or reinstate an id and revoke EVERY grant it holds -- standing and live -- as one
-    /// step, with memory never looser than the vault.
-    ///
-    /// ORDER, and why (cbp, PR #1100 review, finding 3). The first cut saved the scope document,
-    /// then the retirement, and only then swapped BOTH into memory. A retirement save that
-    /// failed left the vault with the grants revoked and memory still enforcing them; the next
-    /// `commit_standing_scope` would have cloned memory and written the grants straight back.
-    /// And the 500 said "no grant was revoked", which was false on disk. So each store is swapped
-    /// into memory the moment ITS save succeeds -- the `apply_standing_revoke` rule: memory may
-    /// only ever be the tighter side -- and a failure names which half landed.
+    /// step. Standing, delegation and retirement candidates are serialized first, then committed
+    /// in one whole-vault replacement, so no prefix of those documents can commit by itself.
+    /// Their in-memory stores publish only after that save succeeds. Definitive pre-publication
+    /// failures leave memory untouched. A publication-ambiguous error reloads durable authority
+    /// without loosening dirty state; if reload fails, retirement holds the tighter candidate and
+    /// requires restart.
     ///
     /// Live grants (cbp, finding 2) are the session-scoped `ScopeRequest`s. They are memory-only
     /// and lapse on their own, but "no window in which a retired id still reaches a path" is the
     /// claim, so they are marked revoked in the same act, last, after everything that can fail.
-    pub fn commit_retirement<F>(&mut self, reason: &str, mutate: F) -> Result<RetirementCommit>
+    /// The terminal witness append is a separate recovery boundary (#1468).
+    pub fn commit_retirement<F>(
+        &mut self,
+        member: &str,
+        reason: &str,
+        intent_hash: &str,
+        mut terminal_record: serde_json::Value,
+        mutate: F,
+    ) -> std::result::Result<RetirementCommit, RetirementCommitError>
     where
         F: FnOnce(&mut crate::server::retirement::RetirementStore) -> Option<String>,
     {
         use anyhow::Context;
         let mut retired = self.retired_members.clone();
         let revoke_for = mutate(&mut retired);
+        let mut scope = self.standing_scope.clone();
         let mut standing: Vec<String> = Vec::new();
+        let mut delegations: Vec<String> = Vec::new();
+        let mut documents: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut legacy_files = Vec::new();
         if let Some(member) = revoke_for.as_deref() {
-            let mut scope = self.standing_scope.clone();
             for path in scope.grants.iter().filter(|g| g.member == member)
                 .map(|g| g.path.clone()).collect::<Vec<_>>()
             {
                 if scope.revoke(member, &path) { standing.push(path); }
             }
             if !standing.is_empty() {
-                crate::vault::save_doc(&mut self.vault, "scope", "standing", "standing-scope.json", &scope)
-                    .context("NOTHING changed: the standing-scope document did not persist")?;
-                *self.standing_scope = scope;
-                self.standing_scope_dirty = false;
+                let bytes = serde_json::to_vec_pretty(&scope)
+                    .context("serializing standing scope for retirement")?;
+                documents.push(("scope".into(), "standing".into(), bytes));
+                legacy_files.push("standing-scope.json");
             }
-        }
-        // DELEGATIONS BEFORE THE RETIREMENT IS RECORDED. Authority first, bookkeeping last:
-        // every channel this id holds is revoked before it is marked retired, so no failure can
-        // leave the state "retired, and possibly still empowered" -- the one shape an operator
-        // would read as finished. The earlier order recorded the retirement first, and this
-        // function's own test caught it. Keyed by the member's registry LCT; none, none.
-        let mut delegations: Vec<String> = Vec::new();
-        if let Some(member) = revoke_for.as_deref() {
             if let Some(lct) = self.member_registry.get(member).map(|l| l.lct_id()) {
                 let key = crate::delegation::agent_key_for_lct(&lct);
-                // `?`, NOT `if let Ok(..)`. `load_doc` answers Ok(default) for a MISSING
-                // document, so an Err here means the store exists and cannot be read -- and
-                // swallowing it produced `200 OK, revoked_delegations: []`, which is exactly
-                // what "this member had none" looks like, over a delegation still in force
-                // (cbp, PR #1106 review, probed). The same fail-open class as #1100's
-                // `unwrap_or(0)`: a channel that cannot be read has not been revoked.
+                // An unreadable store is not evidence that this member has no delegations.
+                // Read it before any candidate is offered to the single vault commit.
                 let mut store = crate::delegation::DelegationStore::load(&self.vault)
-                    .context("NOT RETIRED: the standing grants are revoked, but the delegation \
-                              store could not be READ, so this id's delegations are in an unknown \
-                              state -- nothing was marked retired; retry")?;
+                    .context("NOT RETIRED: the delegation store could not be READ before the atomic \
+                              retirement commit, so this id's delegations are in an unknown state; \
+                              no vault mutation was attempted")?;
                 for d in store.delegations.iter_mut().filter(|d| d.agent_lct_id == key && d.is_active()) {
                     d.revoke();
                     delegations.push(d.id.to_string());
                 }
                 if !delegations.is_empty() {
-                    store.save(&mut self.vault).context(
-                        "NOT RETIRED: the standing grants are revoked, but the delegation store \
-                         did not persist, so this id's delegations are still in force -- nothing \
-                         was marked retired; retry")?;
+                    let bytes = serde_json::to_vec_pretty(&store)
+                        .context("serializing delegations for retirement")?;
+                    documents.push(("presence".into(), "delegations".into(), bytes));
+                    legacy_files.push("delegations.json");
                 }
             }
         }
-        crate::server::retirement::save(&mut self.vault, &retired).with_context(|| {
-            if standing.is_empty() && delegations.is_empty() {
-                "NOTHING changed: the retirement did not persist".to_string()
-            } else {
-                // Names ONLY what landed. The live grants are revoked further down and have not
-                // been reached from here (cbp, #1106, finding 3).
-                format!("HALF landed: {} standing grant(s) and {} delegation(s) are revoked, and \
-                         nothing else -- the retirement did not persist, and this id's live grants \
-                         are untouched; retry", standing.len(), delegations.len())
-            }
-        })?;
-        self.retired_members = retired;
-        let mut live: Vec<String> = Vec::new();
-        if let Some(member) = revoke_for.as_deref() {
-            let now = crate::server::gate_escalation::now_secs();
-            for r in self.scope_requests.values_mut().filter(|r| r.plugin_id == member && r.is_live(now)) {
-                r.revoked = Some(ScopeRevocation {
-                    at: now, by: "operator".into(), reason: format!("retired: {reason}") });
-                live.push(r.path.clone());
+        let now = crate::server::gate_escalation::now_secs();
+        let mut live: Vec<String> = revoke_for.as_deref().map(|member| {
+            self.scope_requests.values()
+                .filter(|request| request.plugin_id == member && request.is_live(now))
+                .map(|request| request.path.clone()).collect()
+        }).unwrap_or_default();
+        standing.sort(); live.sort(); delegations.sort();
+        if revoke_for.is_some() {
+            if let Some(fields) = terminal_record.as_object_mut() {
+                fields.insert("revoked_standing_paths".into(), serde_json::json!(standing.clone()));
+                fields.insert("revoked_live_paths".into(), serde_json::json!(live.clone()));
+                fields.insert("revoked_delegations".into(), serde_json::json!(delegations.clone()));
             }
         }
-        standing.sort(); live.sort(); delegations.sort();
-        Ok(RetirementCommit { standing, live, delegations })
+        if let Some(fields) = terminal_record.as_object_mut() {
+            fields.insert("intent".into(), serde_json::json!(intent_hash));
+        }
+        let operation = if revoke_for.is_some() { "retire" } else { "reinstate" };
+        let journal = serde_json::json!({
+            "journal_version": 1, "committed": true, "intentEntryHash": intent_hash,
+            "operation": operation, "terminal_record": terminal_record.clone(),
+        });
+        documents.push(("members".into(), format!("lifecycle-{intent_hash}"),
+            serde_json::to_vec_pretty(&journal).context("serializing lifecycle journal")?));
+        documents.push(("members".into(), "retired".into(),
+            serde_json::to_vec_pretty(&retired).context("serializing retirement")?));
+        legacy_files.push("retired-members.json");
+        let document_refs: Vec<_> = documents.iter()
+            .map(|(namespace, name, bytes)| (namespace.as_str(), name.as_str(), bytes.as_slice()))
+            .collect();
+        if let Err(error) = self.vault.put_document_set(&document_refs) {
+            let error = anyhow::Error::new(error);
+            let operation = if revoke_for.is_some() { "retirement" } else { "reinstatement" };
+            if !matches!(
+                error.downcast_ref::<crate::error::CoreError>(),
+                Some(crate::error::CoreError::VaultPublicationUnknown { .. })
+            ) {
+                return Err(RetirementCommitError {
+                    observed_retired: Some(self.retired_members.is_retired(member)),
+                    error: format!("{error:#}; the save failed before publication, so no {operation} was committed and memory was not reloaded"),
+                });
+            }
+            let error = error.context(format!(
+                "{operation} storage outcome is UNKNOWN; inspect the standing, delegation and \
+                 retirement records before retrying"
+            ));
+            return Err(self.reconcile_retirement_error(
+                member, revoke_for.is_some(), scope, retired, reason, error,
+            ));
+        }
+        for filename in legacy_files {
+            crate::vault::remove_legacy_sidecar(&self.vault, filename);
+        }
+        if !standing.is_empty() {
+            *self.standing_scope = scope;
+            self.standing_scope_dirty = false;
+        }
+        self.retired_members = retired;
+        if let Some(member) = revoke_for.as_deref() {
+            let _ = self.revoke_live_for_retirement_at(member, reason, now);
+        }
+        Ok(RetirementCommit { standing, live, delegations, terminal_record })
+    }
+
+    fn reconcile_retirement_error(
+        &mut self,
+        member: &str,
+        retiring: bool,
+        mut scope: crate::server::standing_scope::StandingScopeStore,
+        retired: crate::server::retirement::RetirementStore,
+        reason: &str,
+        error: anyhow::Error,
+    ) -> RetirementCommitError {
+        let recovered = self.vault.reload_from_disk(|vault| {
+            let durable_retired = crate::server::retirement::load(vault)?;
+            let durable_scope: crate::server::standing_scope::StandingScopeStore =
+                crate::vault::load_doc_checked(vault, "scope", "standing", "standing-scope.json")?;
+            let _ = crate::delegation::DelegationStore::load(vault)?;
+            Ok((durable_retired, durable_scope))
+        });
+        match recovered {
+            Ok((durable_retired, durable_scope)) => {
+                let observed_retired = durable_retired.is_retired(member);
+                let was_scope_dirty = self.standing_scope_dirty;
+                if was_scope_dirty {
+                    let mut merged = durable_retired.clone();
+                    for record in &self.retired_members.retired {
+                        if merged.get(&record.plugin_id).is_none() {
+                            merged.retired.push(record.clone());
+                        }
+                    }
+                    merged.generation = merged.generation.max(self.retired_members.generation);
+                    merged.retired.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+                    if !retiring && !observed_retired {
+                        merged.reinstate(member);
+                    }
+                    self.retired_members = merged;
+                    if retiring && observed_retired {
+                        scope.grants.retain(|grant| durable_scope.grants.contains(grant));
+                        scope.generation = scope.generation.max(durable_scope.generation);
+                        *self.standing_scope = scope;
+                    }
+                    self.standing_scope_dirty = true;
+                } else {
+                    self.retired_members = durable_retired;
+                    *self.standing_scope = durable_scope;
+                    self.standing_scope_dirty = false;
+                }
+                if retiring && observed_retired {
+                    let _ = self.revoke_live_for_retirement(member, reason);
+                }
+                RetirementCommitError {
+                    observed_retired: Some(observed_retired),
+                    error: format!("{error:#}; reloaded durable authority"),
+                }
+            }
+            Err(recovery_error) => {
+                if retiring {
+                    *self.standing_scope = scope;
+                    self.standing_scope_dirty = true;
+                    self.retired_members = retired;
+                    let _ = self.revoke_live_for_retirement(member, reason);
+                }
+                let memory = if retiring {
+                    "memory holds the authority-reducing candidate; restart is required; \
+                     subsequent vault writes may be refused by generation CAS until then"
+                } else {
+                    "memory remains retired; restart is required; \
+                     subsequent vault writes may be refused by generation CAS until then"
+                };
+                RetirementCommitError {
+                    observed_retired: None,
+                    error: format!(
+                        "{error:#}; reloading durable authority failed ({recovery_error:#}); {memory}"
+                    ),
+                }
+            }
+        }
+    }
+
+    fn revoke_live_for_retirement(&mut self, member: &str, reason: &str) -> Vec<String> {
+        self.revoke_live_for_retirement_at(member, reason, crate::server::gate_escalation::now_secs())
+    }
+
+    fn revoke_live_for_retirement_at(&mut self, member: &str, reason: &str, now: u64) -> Vec<String> {
+        let mut live = Vec::new();
+        for request in self.scope_requests.values_mut()
+            .filter(|request| request.plugin_id == member && request.is_live(now))
+        {
+            request.revoked = Some(ScopeRevocation {
+                at: now, by: "operator".into(), reason: format!("retired: {reason}"),
+            });
+            live.push(request.path.clone());
+        }
+        live
     }
 
     /// `(caller_basis, caller_uid)` for a row written under `session`: how that session id was
@@ -2474,6 +2633,129 @@ impl ServerState {
             .map(|s| s.acquired.get())
             .unwrap_or(super::peer_cred::Acquisition::Asserted)
             .row_caller()
+    }
+
+    fn reconcile_member_lifecycle_witnesses(&mut self) -> Result<usize> {
+        let mut intents = Vec::new();
+        let mut completed = HashSet::new();
+        let mut unknown = HashSet::new();
+        let mut cursor = 0;
+        loop {
+            let batch = self.chain_store.read_member_lifecycle_from(cursor, 5_000)?;
+            if batch.is_empty() { break; }
+            cursor = batch.last().unwrap().chain_position + 1;
+            for entry in batch {
+                match entry.event_type.as_str() {
+                    "member_retire_intent" | "member_reinstate_intent" => intents.push(entry),
+                    "member_retired" | "member_reinstated" => {
+                        if let Some(intent) = entry.event_data["intent"].as_str() {
+                            completed.insert(intent.to_string());
+                        }
+                    }
+                    "member_lifecycle_outcome_unknown" => {
+                        if let Some(intent) = entry.event_data["intent"].as_str() {
+                            unknown.insert(intent.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut appended = 0;
+        for intent in intents {
+            let intent_hash = intent.hash.clone();
+            if completed.contains(&intent_hash) { continue; }
+            let (operation, terminal_type) = match intent.event_type.as_str() {
+                "member_retire_intent" => ("retire", "member_retired"),
+                "member_reinstate_intent" => ("reinstate", "member_reinstated"),
+                _ => continue,
+            };
+            let plugin_id = intent.event_data["plugin_id"].as_str().unwrap_or("").to_string();
+            match self.lifecycle_terminal_from_journal(&intent, operation) {
+                Ok(Some(mut terminal)) => {
+                    if let Some(fields) = terminal.as_object_mut() {
+                        fields.insert("recovered_at_startup".into(), true.into());
+                        fields.insert("intent_chain_position".into(), intent.chain_position.into());
+                    }
+                    self.append_chain_once(
+                        &format!("{terminal_type}:{intent_hash}"), terminal_type, terminal,
+                    )?;
+                    completed.insert(intent_hash.clone());
+                    appended += 1;
+                }
+                Ok(None) => {
+                    if !unknown.contains(&intent_hash) {
+                        self.append_chain_once(
+                            &format!("member_lifecycle_outcome_unknown:{intent_hash}"),
+                            "member_lifecycle_outcome_unknown",
+                            serde_json::json!({
+                                "intent": intent_hash, "plugin_id": plugin_id, "operation": operation,
+                                "observed_retired": self.retired_members.is_retired(&plugin_id),
+                                "reason": "no committed lifecycle journal exists for this intent",
+                            }),
+                        )?;
+                        appended += 1;
+                    }
+                }
+                Err(error) => {
+                    if !unknown.contains(&intent_hash) {
+                        self.append_chain_once(
+                            &format!("member_lifecycle_outcome_unknown:{intent_hash}"),
+                            "member_lifecycle_outcome_unknown",
+                            serde_json::json!({
+                                "intent": intent_hash, "plugin_id": plugin_id, "operation": operation,
+                                "observed_retired": self.retired_members.is_retired(&plugin_id),
+                                "reason": format!("lifecycle journal is invalid: {error:#}"),
+                            }),
+                        )?;
+                        appended += 1;
+                    }
+                }
+            }
+        }
+        let existing: HashSet<String> = self.vault.document_index().into_iter()
+            .filter(|item| item.namespace == "members" && item.name.starts_with("lifecycle-"))
+            .map(|item| item.name)
+            .collect();
+        let prune: Vec<String> = completed.into_iter()
+            .map(|intent| format!("lifecycle-{intent}"))
+            .filter(|name| existing.contains(name))
+            .collect();
+        if !prune.is_empty() {
+            if let Err(error) = self.vault.remove_documents("members", &prune) {
+                eprintln!("[hestia] WARNING: lifecycle journal cleanup failed ({error:#}); retained for the next restart");
+            }
+        }
+        Ok(appended)
+    }
+
+    fn lifecycle_terminal_from_journal(
+        &self,
+        intent: &ChainEntry,
+        operation: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let intent_hash = &intent.hash;
+        let name = format!("lifecycle-{intent_hash}");
+        let matches: Vec<_> = self.vault.document_index().into_iter()
+            .filter(|item| item.namespace == "members" && item.name == name)
+            .collect();
+        anyhow::ensure!(matches.len() <= 1, "duplicate lifecycle journals for {intent_hash}");
+        if matches.is_empty() { return Ok(None); }
+        let bytes = self.vault.get_document("members", &name)
+            .ok_or_else(|| anyhow::anyhow!("lifecycle journal for {intent_hash} is sealed or unreadable"))?;
+        let journal: serde_json::Value = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(journal["journal_version"] == 1, "unsupported lifecycle journal version");
+        anyhow::ensure!(journal["committed"] == true, "lifecycle journal is not committed");
+        anyhow::ensure!(journal["intentEntryHash"] == intent_hash.as_str(), "lifecycle journal intent mismatch");
+        anyhow::ensure!(journal["operation"] == operation, "lifecycle journal operation mismatch");
+        let terminal = journal["terminal_record"].clone();
+        anyhow::ensure!(terminal["intent"] == intent_hash.as_str(), "terminal record intent mismatch");
+        anyhow::ensure!(
+            terminal["plugin_id"] == intent.event_data["plugin_id"],
+            "terminal record member mismatch"
+        );
+        Ok(Some(terminal))
     }
 
     /// Append a chain entry under the sovereign LCT.
@@ -3183,6 +3465,27 @@ mod tests {
     }
 
     #[test]
+    fn retirement_unreadable_malformed_vault_document_refuses_startup() {
+        let dir = TempDir::new().unwrap();
+        let mut vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        vault.put_document("members", "retired", b"not json".to_vec()).unwrap();
+        assert!(ServerState::open(vault, dir.path(), "p").is_err(),
+                "unreadable retirement authority must not be treated as an empty list");
+        assert!(!dir.path().join("witness.db").exists(), "refuse before opening writable stores");
+    }
+
+    #[test]
+    fn retirement_unreadable_sealed_vault_document_refuses_startup() {
+        let dir = TempDir::new().unwrap();
+        let mut vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        vault.seal_document("members", "retired", b"{}", "other-key").unwrap();
+        std::fs::write(dir.path().join("retired-members.json"), br#"{"retired":[]}"#).unwrap();
+        assert!(ServerState::open(vault, dir.path(), "p").is_err(),
+                "a sealed authority record must not be treated as absent or fall back to legacy");
+        assert!(!dir.path().join("witness.db").exists(), "refuse before opening writable stores");
+    }
+
+    #[test]
     fn startup_warms_configured_member_lcts_before_any_connect() {
         let dir = TempDir::new().unwrap();
         let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
@@ -3255,6 +3558,50 @@ mod tests {
         let mut changed = audit(901);
         changed.divergence = vec!["standing grant differs".into()];
         assert_moves(changed);
+    }
+
+    #[test]
+    fn retirement_unreadable_malformed_legacy_document_refuses_startup() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        std::fs::write(dir.path().join("retired-members.json"), b"not json").unwrap();
+        assert!(ServerState::open(vault, dir.path(), "p").is_err(),
+                "an unreadable legacy retirement record must not become an empty list");
+        assert!(!dir.path().join("witness.db").exists(), "refuse before opening writable stores");
+    }
+
+    #[test]
+    fn member_registry_unreadable_refuses_startup_before_writable_stores() {
+        let dir = TempDir::new().unwrap();
+        let mut vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        vault.put_document("members", "registry", b"not json".to_vec()).unwrap();
+        let error = match ServerState::open(vault, dir.path(), "p") {
+            Err(error) => error,
+            Ok(_) => panic!("unreadable member authority must refuse startup"),
+        };
+        assert!(format!("{error:#}").contains("daemon stopped"), "the refusal needs a recovery step: {error:#}");
+        assert!(!dir.path().join("witness.db").exists());
+    }
+
+    #[test]
+    fn startup_authority_preserves_valid_member_and_retirement() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v.enc");
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        let mut registry = crate::member_registry::MemberRegistry::default();
+        crate::member_registry::ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let mut retired = crate::server::retirement::RetirementStore::default();
+        retired.retire(crate::server::retirement::RetiredMember {
+            plugin_id: "test-seat".into(), retired_at: 1, reason: "synthetic".into(),
+            evidence_ref: "test".into(), revoked_paths: vec![], was_active: false,
+            retired_by: "test".into(),
+        });
+        crate::server::retirement::save(&mut vault, &retired).unwrap();
+        drop(vault);
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        let state = ServerState::open(reopened, dir.path(), "p").unwrap();
+        assert!(state.retired_members.is_retired("test-seat"));
+        assert!(state.member_registry.get("test-seat").is_some());
     }
 
     /// B2 (#339): the daemon's chain rows are witnessed by the Society key, name the real

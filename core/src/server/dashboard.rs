@@ -135,6 +135,9 @@ pub struct DashboardSnapshot {
     /// which is the one case worth seeing. The view filters; the snapshot reports.
     #[serde(default)]
     pub retired: Vec<String>,
+    /// The retirement store's generation, so a conditional retire can bind the view it saw.
+    #[serde(default)]
+    pub retirement_generation: u64,
     /// EVERY MEMBER THE REGISTRY HOLDS, by id (fillers and synthetic test harnesses left out).
     /// The views used to infer membership from `trust`, which has a row only for a member that
     /// has ACTED -- so a member registered and never yet launched was shown nowhere. dp, 2026-09-28:
@@ -1816,6 +1819,7 @@ impl ServerState {
             stats_by_plugin,
             trust,
             retired: retired_ids,
+            retirement_generation: self.retired_members.generation,
             members: member_ids,
             // Shared with the worker's cache, so this copies the feed rather than re-reading it.
             recent: Arc::unwrap_or_clone(recent),

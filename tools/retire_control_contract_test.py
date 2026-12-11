@@ -173,17 +173,18 @@ def source_contract() -> None:
     check("retirement is witnessed intent-then-commit",
           '"member_retire_intent"' in RS and '"member_retired"' in RS)
     check("the per-seat scope is stated in the record itself", "this seat only" in RS)
-    # Live grants go with the standing ones (finding 2), and memory is swapped the moment each
-    # save succeeds so it is never looser than the vault (finding 3).
+    # Live grants go with the standing ones (finding 2). All authority documents and the
+    # lifecycle journal share one vault commit; memory publishes after it, and uncertain saves reload.
     ST = (ROOT / "core/src/server/state.rs").read_text()
     body = ST[ST.index("pub fn commit_retirement"):ST.index("/// Append a chain entry under the sovereign LCT.")]
-    check("live grants are revoked in the same act", "r.revoked = Some(ScopeRevocation {" in body)
+    check("live grants are revoked in the same act", "request.revoked = Some(ScopeRevocation {" in body)
     # .find, not .index: a sabotage that REMOVES the swap must be a named failure, not a
     # traceback that hides every other finding (this check first died on exactly that).
-    swap, save = body.find("self.standing_scope = scope;"), body.find("crate::server::retirement::save(")
+    swap, save = body.find("self.standing_scope = scope;"), body.find("self.vault.put_document_set")
     check("the standing store is swapped into memory at all", swap >= 0)
-    check("...and BEFORE the retirement is saved", swap >= 0 and save >= 0 and swap < save)
-    check("a half-landed commit is named as such", "HALF landed" in body)
+    check("...and AFTER the single authority-document commit", save >= 0 and swap > save)
+    check("uncertain storage outcomes reload durable authority", "reload_from_disk" in body and "observed_retired" in body)
+    check("the exact terminal record is committed in a lifecycle journal", 'format!("lifecycle-{intent_hash}")' in body)
     # A retired id that connects is witnessed (finding 5: documented before it existed).
     HANDLER = (ROOT / "core/src/server/handler.rs").read_text()
     check("a retired id connecting is witnessed", '"retired_member_connected"' in HANDLER)

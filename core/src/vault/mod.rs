@@ -82,6 +82,23 @@ impl Vault {
         Self::open(self.path.clone(), self.passphrase.clone())
     }
 
+    /// Reload the current file without replacing this Vault or its writer lease.
+    /// If a dependent authority read fails, the pre-reload in-memory data is restored.
+    pub(crate) fn reload_from_disk<T>(
+        &mut self,
+        read: impl FnOnce(&Vault) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let before = self.data.clone();
+        self.data = storage::load(&self.path, &self.passphrase)?;
+        match read(self) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.data = before;
+                Err(error)
+            }
+        }
+    }
+
     /// Open an existing vault file at `path` using `passphrase`.
     pub fn open(path: PathBuf, passphrase: String) -> Result<Self> {
         let data = storage::load(&path, &passphrase)?;
@@ -161,21 +178,29 @@ impl Vault {
             return Err(CoreError::CredentialAlreadyExists(entry.name));
         }
         self.data.entries.push(entry);
-        self.save()
+        if let Err(error) = self.save() {
+            self.data.entries.pop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Replace an entry (or add it if it doesn't exist).
     pub fn upsert(&mut self, entry: VaultEntry) -> Result<()> {
         if let Some(idx) = self.data.entries.iter().position(|e| e.name == entry.name) {
-            self.data.entries[idx] = entry;
+            let before = std::mem::replace(&mut self.data.entries[idx], entry);
+            if let Err(error) = self.save() {
+                self.data.entries[idx] = before;
+                return Err(error);
+            }
+            Ok(())
         } else {
-            self.data.entries.push(entry);
+            self.add(entry)
         }
-        self.save()
     }
 
-    /// Replace or add SEVERAL entries as ONE commit: all of them land, or none does.
-    /// On a failed save the in-memory entries roll back too, so memory and disk agree.
+    /// Replace or add SEVERAL entries in one vault-file replacement.
+    /// A failed save restores the in-memory entries; crash and ambiguous storage outcomes still require reconciliation.
     pub fn upsert_many(&mut self, entries: &[VaultEntry]) -> Result<()> {
         let snapshot = self.data.entries.clone();
         for entry in entries {
@@ -206,7 +231,10 @@ impl Vault {
             .position(|e| e.name == name)
             .ok_or_else(|| CoreError::CredentialNotFound(name.to_string()))?;
         let removed = self.data.entries.remove(idx);
-        self.save()?;
+        if let Err(error) = self.save() {
+            self.data.entries.insert(idx, removed);
+            return Err(error);
+        }
         Ok(removed)
     }
 
@@ -235,6 +263,18 @@ impl Vault {
         Ok(())
     }
 
+    /// Keep a rejected policy edit out of later saves. Crash and ambiguous
+    /// storage outcomes still require reconciliation.
+    fn edit_policy<T>(&mut self, edit: impl FnOnce(&mut VaultPolicyState) -> T) -> Result<T> {
+        let before = self.data.policy.clone();
+        let value = edit(&mut self.data.policy);
+        if let Err(error) = self.save() {
+            self.data.policy = before;
+            return Err(error);
+        }
+        Ok(value)
+    }
+
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -261,9 +301,13 @@ impl Vault {
     /// Replace the policy lists and persist. Operator-only surface: the caller is
     /// responsible for having established operator authority BEFORE reaching here.
     pub fn set_policy_lists(&mut self, lists: policy_lists::PolicyLists) -> Result<()> {
-        self.data.policy_lists = lists;
+        let before = std::mem::replace(&mut self.data.policy_lists, lists);
+        if let Err(error) = self.save() {
+            self.data.policy_lists = before;
+            return Err(error);
+        }
         self.policy_lists_gen = next_policy_lists_gen();
-        self.save()
+        Ok(())
     }
 
     /// Ratified gate hashes. Read freely; only the operator surface may write them.
@@ -275,14 +319,17 @@ impl Vault {
     /// operator authority before reaching here, because ratifying an already-tampered gate
     /// is precisely how an attacker would launder one.
     pub fn set_gate_expectations(&mut self, e: gate_integrity::GateExpectations) -> Result<()> {
-        self.data.gate_expectations = e;
-        self.save()
+        let before = std::mem::replace(&mut self.data.gate_expectations, e);
+        if let Err(error) = self.save() {
+            self.data.gate_expectations = before;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Replace the vault's policy state and persist.
     pub fn set_policy(&mut self, policy: VaultPolicyState) -> Result<()> {
-        self.data.policy = policy;
-        self.save()
+        self.edit_policy(|current| *current = policy)
     }
 
     /// Convenience: change just the active preset, keeping overrides + custom rules.
@@ -291,22 +338,19 @@ impl Vault {
         if !crate::policy::is_preset_name(preset_name) {
             return Err(CoreError::InvalidPreset(preset_name.to_string()));
         }
-        self.data.policy.active_preset = preset_name.to_string();
-        self.save()
+        self.edit_policy(|policy| policy.active_preset = preset_name.to_string())
     }
 
     /// Set (or replace) a per-rule override on a *preset* rule — change its
     /// decision and/or enable/disable it. This is the "edit specifically" path
     /// for the rules that ship with a preset. Sealed on success.
     pub fn set_policy_override(&mut self, rule_id: &str, ov: PolicyOverride) -> Result<()> {
-        self.data.policy.overrides.insert(rule_id.to_string(), ov);
-        self.save()
+        self.edit_policy(|policy| { policy.overrides.insert(rule_id.to_string(), ov); })
     }
 
     /// Remove a per-rule override (revert that preset rule to its default).
     pub fn clear_policy_override(&mut self, rule_id: &str) -> Result<()> {
-        self.data.policy.overrides.remove(rule_id);
-        self.save()
+        self.edit_policy(|policy| { policy.overrides.remove(rule_id); })
     }
 
     /// Set (replace) the per-`(instance, role)` policy overlay for one
@@ -320,65 +364,60 @@ impl Vault {
         role: &str,
         rules: Vec<crate::policy::PolicyRule>,
     ) -> Result<()> {
-        self.data
-            .policy
-            .set_instance_overlay(plugin_id, role, rules);
-        self.save()
+        self.edit_policy(|policy| { policy.set_instance_overlay(plugin_id, role, rules); })
     }
 
     /// Add or replace (by `id`) a custom rule layered on top of the preset.
     /// The "edit by category or specifically" path — the rule's `match` may be a
     /// category match or a tool/pattern match. Sealed on success.
     pub fn upsert_custom_rule(&mut self, rule: crate::policy::PolicyRule) -> Result<()> {
-        let rules = &mut self.data.policy.custom_rules;
-        match rules.iter_mut().find(|r| r.id == rule.id) {
-            Some(slot) => *slot = rule,
-            None => rules.push(rule),
-        }
-        self.save()
+        self.edit_policy(|policy| {
+            let rules = &mut policy.custom_rules;
+            match rules.iter_mut().find(|r| r.id == rule.id) {
+                Some(slot) => *slot = rule,
+                None => rules.push(rule),
+            }
+        })
     }
 
     /// Remove a custom rule by id. Returns whether one was removed.
     pub fn remove_custom_rule(&mut self, rule_id: &str) -> Result<bool> {
-        let before = self.data.policy.custom_rules.len();
-        self.data.policy.custom_rules.retain(|r| r.id != rule_id);
-        let removed = self.data.policy.custom_rules.len() != before;
-        self.save()?;
-        Ok(removed)
+        self.edit_policy(|policy| {
+            let before = policy.custom_rules.len();
+            policy.custom_rules.retain(|r| r.id != rule_id);
+            policy.custom_rules.len() != before
+        })
     }
 
     /// Add or replace (by `id`) a rule in a constellation-role overlay (#403
     /// role-scoped law). Overlay rules are folded into the base by strictest
     /// verdict at query time, so they can only tighten. Sealed on success.
     pub fn upsert_role_rule(&mut self, role: &str, rule: crate::policy::PolicyRule) -> Result<()> {
-        let rules = self
-            .data
-            .policy
-            .role_overlays
-            .entry(role.to_string())
-            .or_default();
-        match rules.iter_mut().find(|r| r.id == rule.id) {
-            Some(slot) => *slot = rule,
-            None => rules.push(rule),
-        }
-        self.save()
+        self.edit_policy(|policy| {
+            let rules = policy.role_overlays.entry(role.to_string()).or_default();
+            match rules.iter_mut().find(|r| r.id == rule.id) {
+                Some(slot) => *slot = rule,
+                None => rules.push(rule),
+            }
+        })
     }
 
     /// Remove a rule from a role overlay by id; drops the overlay entry when it
     /// empties (so `role_configs` builds no engine for it). Returns whether a
     /// rule was removed.
     pub fn remove_role_rule(&mut self, role: &str, rule_id: &str) -> Result<bool> {
-        let mut removed = false;
-        if let Some(rules) = self.data.policy.role_overlays.get_mut(role) {
-            let before = rules.len();
-            rules.retain(|r| r.id != rule_id);
-            removed = rules.len() != before;
-            if rules.is_empty() {
-                self.data.policy.role_overlays.remove(role);
+        self.edit_policy(|policy| {
+            let mut removed = false;
+            if let Some(rules) = policy.role_overlays.get_mut(role) {
+                let before = rules.len();
+                rules.retain(|r| r.id != rule_id);
+                removed = rules.len() != before;
+                if rules.is_empty() {
+                    policy.role_overlays.remove(role);
+                }
             }
-        }
-        self.save()?;
-        Ok(removed)
+            removed
+        })
     }
 
     // ---- Documents: config / metadata / state, enclosed in the vault ----
@@ -405,15 +444,13 @@ impl Vault {
     /// Store a master-tier document (config / metadata / state). Plaintext is
     /// held inside the outer-encrypted vault. Upserts by (namespace, name).
     pub fn put_document(&mut self, namespace: &str, name: &str, bytes: Vec<u8>) -> Result<()> {
-        let doc = Document::master(namespace, name, bytes);
-        match self.doc_pos(namespace, name) {
-            Some(i) => self.data.documents[i] = doc,
-            None => self.data.documents.push(doc),
-        }
-        self.save()
+        // Use the same in-memory rollback as the batch path. In particular,
+        // a rejected pre-save durability barrier must not leave this failed
+        // mutation staged for a later, otherwise unrelated save.
+        self.put_documents(namespace, &[(name.to_owned(), bytes)])
     }
 
-    /// Store SEVERAL master-tier documents as ONE commit: all of them land, or none does.
+    /// Store SEVERAL master-tier documents in one vault-file replacement.
     ///
     /// `put_document` saves per call, so a caller writing a set writes a sequence of commits,
     /// and a failure partway leaves the vault holding a prefix of what was intended. For an
@@ -421,14 +458,23 @@ impl Vault {
     /// namespace) a prefix is the worst outcome available — it is neither the old state nor
     /// the new one, and a ratchet that refuses non-empty namespaces can then never repair it.
     ///
-    /// The vault file is written whole, so staging every document and saving once IS the
-    /// atomic commit. On a failed save the in-memory index is rolled back to its snapshot, so
-    /// memory and disk still agree: without that, a caller that ignored the error would go on
-    /// serving documents the vault does not contain.
+    /// The vault file is written whole, so staging every document and saving once avoids a
+    /// partial document set. On an error the in-memory index is rolled back to its snapshot,
+    /// preventing a rejected mutation from riding on a later save. Crash and ambiguous
+    /// storage acknowledgements still require reconciliation.
     pub fn put_documents(&mut self, namespace: &str, entries: &[(String, Vec<u8>)]) -> Result<()> {
+        let entries: Vec<_> = entries.iter()
+            .map(|(name, bytes)| (namespace, name.as_str(), bytes.as_slice()))
+            .collect();
+        self.put_document_set(&entries)
+    }
+
+    /// Store a cross-namespace document set in one vault-file replacement.
+    /// A returned error restores every in-memory document to its pre-call value.
+    pub(crate) fn put_document_set(&mut self, entries: &[(&str, &str, &[u8])]) -> Result<()> {
         let snapshot = self.data.documents.clone();
-        for (name, bytes) in entries {
-            let doc = Document::master(namespace, name, bytes.clone());
+        for &(namespace, name, bytes) in entries {
+            let doc = Document::master(namespace, name, bytes.to_vec());
             match self.doc_pos(namespace, name) {
                 Some(i) => self.data.documents[i] = doc,
                 None => self.data.documents.push(doc),
@@ -442,8 +488,8 @@ impl Vault {
     }
 
     /// Remove SEVERAL documents as ONE commit — the inverse of [`put_documents`](Self::put_documents),
-    /// with the same all-or-none rule: on a failed save the in-memory index is rolled back, so
-    /// memory and disk agree. Absent names are no-ops. Used to undo a seed whose record failed.
+    /// with the same in-memory rollback on a failed save. Crash and ambiguous storage outcomes
+    /// still require reconciliation. Absent names are no-ops. Used to undo a seed whose record failed.
     pub fn remove_documents(&mut self, namespace: &str, names: &[String]) -> Result<()> {
         let snapshot = self.data.documents.clone();
         self.data
@@ -475,10 +521,22 @@ impl Vault {
     ) -> Result<()> {
         let doc = Document::sealed(namespace, name, bytes, credential)?;
         match self.doc_pos(namespace, name) {
-            Some(i) => self.data.documents[i] = doc,
-            None => self.data.documents.push(doc),
+            Some(i) => {
+                let before = std::mem::replace(&mut self.data.documents[i], doc);
+                if let Err(error) = self.save() {
+                    self.data.documents[i] = before;
+                    return Err(error);
+                }
+            }
+            None => {
+                self.data.documents.push(doc);
+                if let Err(error) = self.save() {
+                    self.data.documents.pop();
+                    return Err(error);
+                }
+            }
         }
-        self.save()
+        Ok(())
     }
 
     /// Open a document INTO MEMORY. For a sealed document, `credential` is its
@@ -499,8 +557,12 @@ impl Vault {
         let i = self
             .doc_pos(namespace, name)
             .ok_or_else(|| CoreError::CredentialNotFound(format!("{namespace}/{name}")))?;
-        self.data.documents.remove(i);
-        self.save()
+        let removed = self.data.documents.remove(i);
+        if let Err(error) = self.save() {
+            self.data.documents.insert(i, removed);
+            return Err(error);
+        }
+        Ok(())
     }
 
     // ---- Recursion: a sub-vault is a sealed document whose plaintext is itself
@@ -575,6 +637,37 @@ pub fn load_doc<T: serde::de::DeserializeOwned + Default>(
     Ok(T::default())
 }
 
+/// Authority-sensitive read: only a genuinely absent item defaults. A present
+/// sealed, duplicate or unreadable item is not evidence of an empty store.
+pub fn load_doc_checked<T: serde::de::DeserializeOwned + Default>(
+    vault: &Vault, namespace: &str, name: &str, legacy_filename: &str,
+) -> anyhow::Result<T> {
+    use anyhow::Context;
+    let matching = vault.document_index().into_iter()
+        .filter(|item| item.namespace == namespace && item.name == name).count();
+    anyhow::ensure!(matching <= 1, "duplicate authority documents {namespace}/{name}");
+    if matching == 1 {
+        let bytes = vault.get_document(namespace, name)
+            .ok_or_else(|| anyhow::anyhow!("authority document {namespace}/{name} is sealed or unreadable"))?;
+        return serde_json::from_slice(bytes).with_context(|| format!("parsing authority document {namespace}/{name}"));
+    }
+    if let Some(home) = vault.home_dir() {
+        let legacy = home.join(legacy_filename);
+        match std::fs::read(&legacy) {
+            Ok(bytes) => return serde_json::from_slice(&bytes).with_context(|| format!("parsing legacy authority {legacy_filename}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&legacy) {
+                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {},
+                    Ok(_) => return Err(e).with_context(|| format!("reading legacy authority {legacy_filename}")),
+                    Err(other) => return Err(other).with_context(|| format!("checking legacy authority {legacy_filename}")),
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading legacy authority {legacy_filename}")),
+        }
+    }
+    Ok(T::default())
+}
+
 /// Persist a serde value as an encrypted master-tier vault document, then remove
 /// any legacy plaintext sidecar (completing migration).
 pub fn save_doc<T: serde::Serialize>(
@@ -590,12 +683,16 @@ pub fn save_doc<T: serde::Serialize>(
     vault
         .put_document(namespace, name, bytes)
         .with_context(|| format!("writing vault document {namespace}/{name}"))?;
+    remove_legacy_sidecar(vault, legacy_filename);
+    Ok(())
+}
+
+pub(crate) fn remove_legacy_sidecar(vault: &Vault, legacy_filename: &str) {
     if let Some(legacy) = vault.home_dir().map(|h| h.join(legacy_filename)) {
         if legacy.exists() {
             let _ = std::fs::remove_file(&legacy);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -622,6 +719,110 @@ mod tests {
     }
 
     #[test]
+    fn failed_single_document_save_does_not_change_live_document() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path, "p".into()).unwrap();
+        vault.put_document("scope", "standing", b"old".to_vec()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+
+        assert!(vault.put_document("scope", "standing", b"failed".to_vec()).is_err());
+        assert_eq!(vault.get_document("scope", "standing").unwrap(), b"old");
+        assert!(vault.put_document("scope", "new", b"failed".to_vec()).is_err());
+        assert!(vault.get_document("scope", "new").is_none());
+    }
+
+    #[test]
+    fn failed_single_document_save_cannot_ride_on_later_unrelated_save() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        vault.put_document("scope", "standing", b"old".to_vec()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vault.put_document("scope", "standing", b"failed".to_vec()).is_err());
+        assert_eq!(Vault::open(path.clone(), "p".into()).unwrap()
+            .get_document("scope", "standing").unwrap(), b"old");
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(reopened.get_document("scope", "standing").unwrap(), b"old");
+        assert_eq!(reopened.get_document("unrelated", "record").unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_policy_save_cannot_ride_on_later_document_save() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        assert_eq!(vault.policy().active_preset, "safety");
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vault.set_active_preset("permissive").is_err());
+        assert_eq!(Vault::open(path.clone(), "p".into()).unwrap().policy().active_preset, "safety");
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(reopened.get_document("unrelated", "record").unwrap(), b"new");
+        assert_eq!(reopened.policy().active_preset, "safety");
+    }
+
+    #[test]
+    fn rejected_policy_insert_remove_and_overlay_leave_no_staged_changes() {
+        use crate::policy::{PolicyDecision, PolicyMatch, PolicyRule};
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        let rule = PolicyRule {
+            id: "synthetic-rule".into(), name: "synthetic".into(), priority: 5,
+            decision: PolicyDecision::Deny, reason: None, r#match: PolicyMatch::default(),
+        };
+        vault.upsert_custom_rule(rule.clone()).unwrap();
+        vault.set_policy_override("warn-network", PolicyOverride {
+            decision: Some(PolicyDecision::Deny), enabled: None,
+        }).unwrap();
+        let before = serde_json::to_value(vault.policy()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+
+        assert!(vault.clear_policy_override("warn-network").is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+        assert!(vault.remove_custom_rule("synthetic-rule").is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+        assert!(vault.set_instance_overlay("synthetic", "role", vec![rule.clone()]).is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+        assert!(vault.upsert_role_rule("role", rule).is_err());
+        assert_eq!(serde_json::to_value(vault.policy()).unwrap(), before);
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(serde_json::to_value(reopened.policy()).unwrap(), before);
+    }
+
+    #[test]
+    fn rejected_policy_lists_cannot_ride_on_later_document_save() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        let generation = vault.policy_lists_generation();
+        let mut lists = policy_lists::PolicyLists::new();
+        lists.insert("synthetic".into(), policy_lists::PolicyList {
+            name: "synthetic".into(), description: "test only".into(),
+            kind: policy_lists::ListKind::Allow, entries: vec!["synthetic".into()],
+            bound_to: vec!["synthetic".into()], grants: vec![], enabled: true,
+        });
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vault.set_policy_lists(lists.clone()).is_err());
+        assert!(Vault::open(path.clone(), "p".into()).unwrap().policy_lists().is_empty());
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert!(reopened.policy_lists().is_empty());
+        assert!(vault.policy_lists().is_empty());
+        assert_eq!(vault.policy_lists_generation(), generation);
+
+        vault.set_policy_lists(lists.clone()).unwrap();
+        assert_ne!(vault.policy_lists_generation(), generation);
+        assert_eq!(Vault::open(reopened.path().to_path_buf(), "p".into()).unwrap().policy_lists(), lists);
+    }
+
+    #[test]
     fn upsert_many_commits_as_one_or_rolls_back_every_entry() {
         let (_dir, path) = temp_path();
         let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
@@ -641,6 +842,120 @@ mod tests {
         let reopened = Vault::open(path, "p".into()).unwrap();
         assert_eq!(reopened.get("keep").map(|e| e.secret.as_str()), Some("new"));
         assert_eq!(reopened.get("two").map(|e| e.secret.as_str()), Some("2"));
+    }
+
+    #[test]
+    fn cross_namespace_document_set_commits_or_rolls_back_every_document() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        vault.put_document("scope", "standing", b"old-standing".to_vec()).unwrap();
+        vault.put_document("members", "retired", b"old-retired".to_vec()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("stop".into())));
+        let error = vault.put_document_set(&[
+            ("scope", "standing", b"new-standing".as_slice()),
+            ("members", "retired", b"new-retired".as_slice()),
+        ]).unwrap_err();
+        assert!(matches!(error, CoreError::SaveBarrier(_)), "{error:?}");
+        assert_eq!(vault.get_document("scope", "standing").unwrap(), b"old-standing");
+        assert_eq!(vault.get_document("members", "retired").unwrap(), b"old-retired");
+
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path.clone(), "p".into()).unwrap();
+        assert_eq!(reopened.get_document("scope", "standing").unwrap(), b"old-standing");
+        assert_eq!(reopened.get_document("members", "retired").unwrap(), b"old-retired");
+
+        vault.put_document_set(&[
+            ("scope", "standing", b"new-standing".as_slice()),
+            ("members", "retired", b"new-retired".as_slice()),
+        ]).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert_eq!(reopened.get_document("scope", "standing").unwrap(), b"new-standing");
+        assert_eq!(reopened.get_document("members", "retired").unwrap(), b"new-retired");
+    }
+
+    #[test]
+    fn rejected_entry_edits_cannot_ride_on_later_document_save() {
+        let mut leaked = Vec::new();
+        for op in ["add", "replace", "remove"] {
+            let (_dir, path) = temp_path();
+            let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+            vault.add(VaultEntry::new("existing", "original")).unwrap();
+            vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+            let failed = match op {
+                "add" => vault.add(VaultEntry::new("new", "rejected")).is_err(),
+                "replace" => vault.upsert(VaultEntry::new("existing", "rejected")).is_err(),
+                _ => vault.remove("existing").is_err(),
+            };
+            assert!(failed);
+            assert!(vault.get("new").is_none(), "{op}: rejected addition remained in memory");
+            assert_eq!(vault.get("existing").map(|e| e.secret.as_str()), Some("original"),
+                       "{op}: failed edit changed the in-memory entry");
+            let before = Vault::open(path.clone(), "p".into()).unwrap();
+            assert!(before.get("new").is_none());
+            assert_eq!(before.get("existing").unwrap().secret, "original");
+
+            vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+            vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+            let after = Vault::open(path, "p".into()).unwrap();
+            if after.get("new").is_some()
+                || after.get("existing").map(|e| e.secret.as_str()) != Some("original") {
+                leaked.push(op);
+            }
+        }
+        assert!(leaked.is_empty(), "rejected entry operations later persisted: {leaked:?}");
+    }
+
+    #[test]
+    fn rejected_sealed_and_removed_documents_cannot_ride_on_later_save() {
+        let mut leaked = Vec::new();
+        for op in ["seal", "seal_new", "remove"] {
+            let (_dir, path) = temp_path();
+            let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+            vault.put_document("fixture", "existing", b"old".to_vec()).unwrap();
+            vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+            let failed = match op {
+                "seal" => vault.seal_document("fixture", "existing", b"new", "p").is_err(),
+                "seal_new" => vault.seal_document("fixture", "new", b"new", "p").is_err(),
+                _ => vault.remove_document("fixture", "existing").is_err(),
+            };
+            assert!(failed);
+            let memory_old = vault.get_document("fixture", "existing") == Some(b"old".as_slice())
+                && !vault.document_index().iter().any(|item| item.namespace == "fixture" && item.name == "new");
+            let before = Vault::open(path.clone(), "p".into()).unwrap();
+            assert_eq!(before.get_document("fixture", "existing"), Some(b"old".as_slice()));
+            vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+            vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+            let after = Vault::open(path, "p".into()).unwrap();
+            if !memory_old || after.get_document("fixture", "existing") != Some(b"old".as_slice())
+                || after.document_index().iter().any(|item| item.namespace == "fixture" && item.name == "new") {
+                leaked.push(op);
+            }
+        }
+        assert!(leaked.is_empty(), "rejected document changes remained staged: {leaked:?}");
+    }
+
+    #[test]
+    fn rejected_expectations_cannot_ride_on_later_save() {
+        let (_dir, path) = temp_path();
+        let mut vault = Vault::init(path.clone(), "p".into()).unwrap();
+        let mut expectations = gate_integrity::GateExpectations::new();
+        expectations.insert("fixture".into(), gate_integrity::GateExpectation {
+            sha256: "fixture-digest".into(), plugin_id: "fixture".into(),
+            ratified_at: chrono::Utc::now(), note: "synthetic".into(),
+        });
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vault.set_gate_expectations(expectations.clone()).is_err());
+        let rejected_in_memory = !vault.gate_expectations().is_empty();
+        assert!(Vault::open(path.clone(), "p".into()).unwrap().gate_expectations().is_empty());
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("unrelated", "record", b"new".to_vec()).unwrap();
+        let reopened = Vault::open(path, "p".into()).unwrap();
+        assert!(!rejected_in_memory && reopened.gate_expectations().is_empty(),
+                "rejected expectations remained staged");
+        vault.set_gate_expectations(expectations.clone()).unwrap();
+        assert_eq!(vault.gate_expectations(), expectations);
+        assert_eq!(Vault::open(reopened.path().to_path_buf(), "p".into()).unwrap().gate_expectations(), expectations);
     }
 
     #[test]
@@ -703,6 +1018,8 @@ mod tests {
                 ..
             }
         ));
+        assert!(stale.get_document("seat-config", "codex").is_none(),
+                "a generation-conflicted write must not remain staged");
 
         let reopened = Vault::open(path, "p".into()).unwrap();
         assert_eq!(reopened.generation(), 1);

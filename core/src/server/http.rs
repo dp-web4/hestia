@@ -1966,6 +1966,7 @@ pub async fn serve_with_options(
         .route("/api/agents/:id/delegations", get(agent_delegations_list).post(agent_delegation_grant))
         .route("/api/agents/:id/delegations/:deleg/revoke", post(agent_delegation_revoke))
         .route("/api/agents/:id/retire", post(agent_retire))
+        .route("/api/agents/:id/retire-if-unretired", post(agent_retire_if_unretired))
         .route("/api/agents/:id/reinstate", post(agent_reinstate))
         .route("/api/agents/:id/bypass", post(agent_gate_bypass))
         .route("/api/agents/:id/restore", post(agent_gate_restore))
@@ -7689,27 +7690,59 @@ async fn policy_delete_rule(
 
 /// `POST /api/orchestrators/{id}/connect` — connect a running-but-not-engaged
 /// orchestrator by installing its hestia plugin.
+///
+/// surface: orchestrator_connect   act: write hestia's hooks into an agent's own config
+/// S: med/reversible [construct: `orchestrators::install` merges idempotently; ungovern removes]
+/// R: pass [construct: mounted behind `operator_gate` with the rest of /api/*]
+/// W: pass [construct: operator_gate — a proved operator session]
+/// O: pass [construct: `connect_ordered` — the intent record precedes `install`]
+/// A: pass [construct: intent -> install -> `orchestrator_connect` carrying the intent hash]
+/// V: n/a (adds enforcement; the reversal is `/api/agents/:id/ungovern`)
+/// verdict: PASS
 async fn orchestrator_connect(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match crate::orchestrators::install(&id) {
-        Ok(msg) => {
-            let s = state.lock().await;
-            let _ = s.append_chain(
-                "orchestrator_connect",
-                serde_json::json!({"id": id, "status": msg}),
-            );
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({"ok": true, "message": msg})),
-            )
-        }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        ),
+    let mut s = state.lock().await;
+    let out = connect_ordered(
+        &id,
+        |t, d| s.append_chain(t, d).map(|e| e.hash).map_err(|e| e.to_string()),
+        crate::orchestrators::install,
+    );
+    match out {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err((code, v)) => (code, Json(v)),
     }
+}
+
+/// INTENT -> ACT -> RECORD, the order `agent_retire` keeps. The first cut installed the hooks
+/// and then discarded the chain append's result (`let _ =`, #1131 class A), so a connect whose
+/// record failed changed an agent's config with nothing on the chain saying so. Now: no intent
+/// record, no install. A failed install leaves the intent unpaired and says so; a success record
+/// that fails is REPORTED (`witnessEntryHash: null`, `recorded: false`), not hidden — the config
+/// was written, and the intent already witnesses that it was attempted.
+fn connect_ordered(
+    id: &str,
+    mut append: impl FnMut(&str, serde_json::Value) -> Result<String, String>,
+    install: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> Result<serde_json::Value, (StatusCode, serde_json::Value)> {
+    let intent = append("orchestrator_connect_intent", serde_json::json!({"id": id}))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({
+            "error": format!("witnessing intent: {e}. Nothing was installed."),
+        })))?;
+    let msg = install(id).map_err(|e| (StatusCode::BAD_REQUEST, serde_json::json!({
+        "error": e.to_string(), "intentEntryHash": intent,
+    })))?;
+    let entry = append("orchestrator_connect", serde_json::json!({
+        "id": id, "status": msg, "intent": intent,
+    }));
+    Ok(serde_json::json!({
+        "ok": true, "message": msg,
+        "intentEntryHash": intent,
+        "recorded": entry.is_ok(),
+        "witnessEntryHash": entry.as_ref().ok(),
+        "recordError": entry.err(),
+    }))
 }
 
 // --- Agent read list (agent-atlas read half) ---
@@ -8394,6 +8427,30 @@ async fn agent_retire(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    agent_retire_inner(state, gate, id, body, false).await
+}
+
+/// Conditional route for views which showed an unretired member. A distinct
+/// route makes an older daemon refuse the request instead of ignoring a new
+/// field and silently performing an unconditional retirement. Optional
+/// expected_retirement_generation and expected_standing_generation bind that view:
+/// a generation mismatch is refused under the state lock before any intent is written.
+async fn agent_retire_if_unretired(
+    State(state): State<SharedState>,
+    gate: Option<axum::Extension<super::operator_auth::GateWitness>>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    agent_retire_inner(state, gate, id, body, true).await
+}
+
+async fn agent_retire_inner(
+    state: SharedState,
+    gate: Option<axum::Extension<super::operator_auth::GateWitness>>,
+    id: String,
+    body: serde_json::Value,
+    require_unretired: bool,
+) -> (StatusCode, Json<serde_json::Value>) {
     let plugin_id = id.trim().to_string();
     let field = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let (reason, evidence_ref) = (field("reason"), field("ref"));
@@ -8408,7 +8465,59 @@ async fn agent_retire(
         );
     }
     let confirm_active = body.get("confirm_active").and_then(|v| v.as_bool()).unwrap_or(false);
+    let expected_generation = |key: &str| -> std::result::Result<Option<u64>, String> {
+        let value = body.get(key);
+        if !require_unretired {
+            return Ok(value.and_then(|v| v.as_u64()));
+        }
+        match value {
+            None => Ok(None),
+            Some(value) => value.as_u64().map(Some)
+                .ok_or_else(|| format!("{key} must be an unsigned integer when supplied")),
+        }
+    };
+    let expected_retirement_generation = match expected_generation("expected_retirement_generation") {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": error, "code": "invalid_expected_generation",
+        }))),
+    };
+    let expected_standing_generation = match expected_generation("expected_standing_generation") {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": error, "code": "invalid_expected_generation",
+        }))),
+    };
     let mut s = state.lock().await;
+
+    // Bind the precondition and the retirement commit under the same lock.
+    // A conflict writes neither an intent nor a replacement tombstone.
+    if require_unretired {
+        if let Some(expected) = expected_retirement_generation {
+            if expected != s.retired_members.generation {
+                return (StatusCode::CONFLICT, Json(serde_json::json!({
+                    "error": "the retirement view changed since it was read; no retirement was written",
+                    "code": "stale_retirement_view",
+                    "current_retirement_generation": s.retired_members.generation,
+                })));
+            }
+        }
+        if let Some(expected) = expected_standing_generation {
+            if expected != s.standing_scope.generation {
+                return (StatusCode::CONFLICT, Json(serde_json::json!({
+                    "error": "the authority view changed since it was read; no retirement was written",
+                    "code": "stale_authority_view",
+                    "current_standing_generation": s.standing_scope.generation,
+                })));
+            }
+        }
+    }
+    if require_unretired && s.retired_members.is_retired(&plugin_id) {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({
+            "error": "the member was already retired; no retirement was written",
+            "code": "already_retired",
+        })));
+    }
 
     // THE GUARD. Retiring a phantom is the point; retiring the seat you are typing from is the
     // accident, and the three ids differ by one character. A member that has ACTED recently is
@@ -8437,6 +8546,8 @@ async fn agent_retire(
         "acts_measurable": measured.is_ok(),
         "window_hours": RETIRE_ACTIVE_WINDOW_HOURS,
         "confirmed_active": confirm_active,
+        "expected_retirement_generation": expected_retirement_generation,
+        "expected_standing_generation": expected_standing_generation,
         "retired_by": retired_by,
         "scope": "this seat only — a retirement is not published to the hub and does not reach \
                   another seat's registry",
@@ -8454,33 +8565,52 @@ async fn agent_retire(
         evidence_ref: evidence_ref.clone(), revoked_paths: held.clone(), was_active: recent > 0,
         retired_by: retired_by.clone(),
     };
-    let revoked = match s.commit_retirement(&reason, |st| { st.retire(rec); Some(plugin_id.clone()) }) {
+    let terminal_record = stamp_gate(record.clone(), &gate);
+    let revoked = match s.commit_retirement(
+        &plugin_id, &reason, &intent.hash, terminal_record,
+        |st| { st.retire(rec); Some(plugin_id.clone()) },
+    ) {
         Ok(v) => v,
-        // The error names which half landed; do not summarise it into a claim it may contradict.
+        // A storage error does not prove that no document committed; retain the intent for reconciliation.
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-            "error": format!("{e:#}"),
+            "error": e.to_string(),
+            "retired": e.observed_retired, "recorded": false, "terminal": "not_attempted",
             "intentEntryHash": intent.hash,
         }))),
     };
-    // The success record is the intent's, plus what actually happened -- so the pair reads as
-    // one act on the chain and a reader never has to join two shapes.
-    let mut done = record.clone();
-    if let Some(m) = done.as_object_mut() {
-        m.insert("revoked_standing_paths".into(), serde_json::json!(revoked.standing));
-        m.insert("revoked_live_paths".into(), serde_json::json!(revoked.live));
-        m.insert("revoked_delegations".into(), serde_json::json!(revoked.delegations));
-        m.insert("intent".into(), serde_json::json!(intent.hash));
-    }
-    let entry = s.append_chain("member_retired", stamp_gate(done, &gate)).ok();
+    // The vault journal carries this exact record and its observed effects for restart recovery.
+    let entry = match s.append_chain_once(
+        &format!("member_retired:{}", intent.hash), "member_retired", revoked.terminal_record.clone(),
+    ) {
+        Ok(entry) => entry,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+            "error": format!("retirement and revocations committed, but the terminal witness failed; \
+                              inspect the current record before retrying: {error}"),
+            "retired": true, "recorded": false, "terminal": "append_failed",
+            "revoked_standing_paths": revoked.standing,
+            "revoked_live_paths": revoked.live,
+            "revoked_delegations": revoked.delegations,
+            "generation": s.retired_members.generation,
+            "intentEntryHash": intent.hash,
+        }))),
+    };
+    let journal_pruned = match s.vault.remove_document("members", &format!("lifecycle-{}", intent.hash)) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[retirement] terminal witnessed, but lifecycle journal cleanup failed: {error:#}");
+            false
+        }
+    };
     let gen = s.retired_members.generation;
     (StatusCode::OK, Json(serde_json::json!({
         "ok": true, "plugin_id": plugin_id, "retired": true,
+        "lifecycle_journal_pruned": journal_pruned,
         "revoked_standing_paths": revoked.standing,
         "revoked_live_paths": revoked.live,
         "revoked_delegations": revoked.delegations,
         "generation": gen,
         "intentEntryHash": intent.hash,
-        "witnessEntryHash": entry.map(|e| e.hash),
+        "witnessEntryHash": entry.hash,
         "note": "not deleted: the chain keeps every act this id made, and `show retired` in the \
                  agents view still lists it. Reversible with /reinstate, which does NOT restore \
                  the revoked grants.",
@@ -8523,17 +8653,44 @@ async fn agent_reinstate(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("witnessing intent: {e}")}))),
     };
-    if let Err(e) = s.commit_retirement(&reason, |st| { st.reinstate(&plugin_id); None }) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
-            "error": format!("still retired: {e}"), "intentEntryHash": intent.hash })));
-    }
-    let entry = s.append_chain("member_reinstated", stamp_gate(record, &gate)).ok();
+    let terminal_record = stamp_gate(record.clone(), &gate);
+    let revoked = match s.commit_retirement(
+        &plugin_id, &reason, &intent.hash, terminal_record,
+        |st| { st.reinstate(&plugin_id); None },
+    ) {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+            "error": e.to_string(),
+            "retired": e.observed_retired, "recorded": false, "terminal": "not_attempted",
+            "intentEntryHash": intent.hash }))),
+    };
+    let entry = match s.append_chain_once(
+        &format!("member_reinstated:{}", intent.hash), "member_reinstated", revoked.terminal_record.clone(),
+    ) {
+        Ok(entry) => entry,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+            "error": format!("reinstatement committed, but the terminal witness failed; \
+                              inspect the current record before retrying: {error}"),
+            "retired": false, "recorded": false, "terminal": "append_failed",
+            "grants_not_restored": existing.revoked_paths,
+            "generation": s.retired_members.generation,
+            "intentEntryHash": intent.hash,
+        }))),
+    };
+    let journal_pruned = match s.vault.remove_document("members", &format!("lifecycle-{}", intent.hash)) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[reinstatement] terminal witnessed, but lifecycle journal cleanup failed: {error:#}");
+            false
+        }
+    };
     (StatusCode::OK, Json(serde_json::json!({
         "ok": true, "plugin_id": plugin_id, "retired": false,
+        "lifecycle_journal_pruned": journal_pruned,
         "generation": s.retired_members.generation,
         "grants_not_restored": existing.revoked_paths,
         "intentEntryHash": intent.hash,
-        "witnessEntryHash": entry.map(|e| e.hash),
+        "witnessEntryHash": entry.hash,
         "note": "the standing grants revoked at retirement were NOT restored — re-grant any that \
                  are still wanted, deliberately.",
     })))
@@ -10150,6 +10307,52 @@ mod disposition_tests {
 
         apply_ratification(&mut s, previous, next.clone(), |_| Ok(())).unwrap();
         assert_eq!(s.vault.gate_expectations(), next);
+    }
+
+    /// #1131 class A: connect installed first and discarded its record. No intent, no install.
+    #[test]
+    fn a_connect_that_cannot_record_its_intent_installs_nothing() {
+        let installed = std::cell::Cell::new(false);
+        let err = connect_ordered(
+            "claude-code",
+            |_, _| Err("chain store refused the append".into()),
+            |_| { installed.set(true); Ok("installed".into()) },
+        ).unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err.1["error"].as_str().unwrap().contains("Nothing was installed"), "{}", err.1);
+        assert!(!installed.get(), "the hooks were written with no record of the attempt");
+    }
+
+    #[test]
+    fn a_connect_is_witnessed_as_intent_then_record_carrying_the_intent() {
+        let mut log: Vec<(String, serde_json::Value)> = Vec::new();
+        let v = connect_ordered(
+            "codex",
+            |t, d| { log.push((t.to_string(), d)); Ok(format!("h{}", log.len())) },
+            |_| Ok("wired".into()),
+        ).unwrap();
+        let types: Vec<&str> = log.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(types, ["orchestrator_connect_intent", "orchestrator_connect"]);
+        assert_eq!(log[1].1["intent"], serde_json::json!("h1"));
+        assert_eq!((v["recorded"].clone(), v["witnessEntryHash"].clone()),
+                   (serde_json::json!(true), serde_json::json!("h2")));
+    }
+
+    #[test]
+    fn a_failed_install_and_a_failed_record_are_both_said() {
+        let mut n = 0;
+        let err = connect_ordered("cursor", |_, _| { n += 1; Ok("h1".into()) },
+                                  |_| Err(anyhow::anyhow!("sandbox denied ~/.cursor"))).unwrap_err();
+        assert_eq!((err.0, err.1["intentEntryHash"].clone()), (StatusCode::BAD_REQUEST, serde_json::json!("h1")));
+        assert_eq!(n, 1, "a failed install must not be recorded as a connect");
+
+        let mut calls = 0;
+        let v = connect_ordered("codex", |_, _| {
+            calls += 1;
+            if calls == 1 { Ok("h1".into()) } else { Err("disk full".into()) }
+        }, |_| Ok("wired".into())).unwrap();
+        assert_eq!(v["recorded"], serde_json::json!(false), "{v}");
+        assert_eq!(v["recordError"], serde_json::json!("disk full"));
     }
 
     /// Last edit wins, bound to what was shown: a grant that names the row it replaces is refused
@@ -12677,6 +12880,201 @@ mod disposition_tests {
         retire_gated(state, id, body, None).await
     }
 
+    async fn retire_if_unretired(state: &SharedState, id: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let resp = agent_retire_if_unretired(State(state.clone()), None, Path(id.to_string()), Json(body)).await.into_response();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_does_not_replace_a_tombstone_after_preflight() {
+        let (_dir, state) = test_state().await;
+        // The app's view/preflight sees no retirement, then another actor wins.
+        assert!(!state.lock().await.retired_members.is_retired("old-id"));
+        let (status, _) = retire(&state, "old-id", serde_json::json!({"reason":"first", "ref":"r1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (old_record, old_generation, old_chain) = {
+            let s = state.lock().await;
+            (s.retired_members.get("old-id").unwrap().clone(), s.retired_members.generation,
+             s.recent_chain(100).len())
+        };
+        let (status, body) = retire_if_unretired(&state, "old-id", serde_json::json!({"reason":"second", "ref":"r2"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "already_retired");
+        let s = state.lock().await;
+        assert_eq!(s.retired_members.get("old-id").unwrap(), &old_record);
+        assert_eq!(s.retired_members.generation, old_generation);
+        assert_eq!(s.recent_chain(100).len(), old_chain, "conflict writes no intent");
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_accepts_an_unchanged_view() {
+        let (_dir, state) = test_state().await;
+        let (retirement_generation, standing_generation) = {
+            let s = state.lock().await;
+            (s.retired_members.generation, s.standing_scope.generation)
+        };
+        let (status, _) = retire_if_unretired(&state, "old-id", serde_json::json!({
+            "reason":"current", "ref":"r1", "expected_retirement_generation": retirement_generation,
+            "expected_standing_generation": standing_generation
+        })).await;
+        assert_eq!(status, StatusCode::OK, "the repair must not refuse every current view");
+        assert!(state.lock().await.retired_members.is_retired("old-id"));
+        let s = state.lock().await;
+        let intent = s.recent_chain(10).into_iter()
+            .find(|e| e.event_type == "member_retire_intent")
+            .expect("the accepted view is witnessed");
+        assert_eq!(intent.event_data["expected_retirement_generation"], retirement_generation);
+        assert_eq!(intent.event_data["expected_standing_generation"], standing_generation);
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_rejects_malformed_expected_generations() {
+        let (_dir, state) = test_state().await;
+        let old_chain = state.lock().await.recent_chain(100).len();
+        for field in ["expected_retirement_generation", "expected_standing_generation"] {
+            for malformed in [
+                serde_json::json!("3"), serde_json::json!(-1),
+                serde_json::json!(1.5), serde_json::json!(null),
+            ] {
+                let mut request = serde_json::json!({"reason":"malformed", "ref":"r"});
+                request[field] = malformed;
+                let (status, body) = retire_if_unretired(&state, "old-id", request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field} must be validated");
+                assert_eq!(body["code"], "invalid_expected_generation");
+                let s = state.lock().await;
+                assert!(!s.retired_members.is_retired("old-id"));
+                assert_eq!(s.recent_chain(100).len(), old_chain, "invalid input writes no intent");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_rejects_stale_view_after_retire_reinstate_aba() {
+        let (_dir, state) = test_state().await;
+        let observed_generation = state.lock().await.retired_members.generation;
+        let (status, _) = retire(&state, "old-id", serde_json::json!({"reason":"first", "ref":"r1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = reinstate(&state, "old-id", serde_json::json!({"reason":"reverse"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let old_chain = {
+            let s = state.lock().await;
+            assert!(!s.retired_members.is_retired("old-id"));
+            assert_ne!(s.retired_members.generation, observed_generation);
+            s.recent_chain(100).len()
+        };
+        let (status, body) = retire_if_unretired(&state, "old-id", serde_json::json!({
+            "reason":"stale", "ref":"r2", "expected_retirement_generation": observed_generation
+        })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a stale view must not retire after ABA");
+        assert_eq!(body["code"], "stale_retirement_view");
+        assert!(!state.lock().await.retired_members.is_retired("old-id"));
+        assert_eq!(state.lock().await.recent_chain(100).len(), old_chain, "conflict writes no intent");
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_rejects_stale_view_after_grant_change() {
+        let (_dir, state) = test_state().await;
+        let observed_generation = state.lock().await.standing_scope.generation;
+        seed_grant(&state, "old-id", "/fixture/reach", false).await;
+        let old_chain = {
+            let s = state.lock().await;
+            assert_ne!(s.standing_scope.generation, observed_generation);
+            s.recent_chain(100).len()
+        };
+        let (status, body) = retire_if_unretired(&state, "old-id", serde_json::json!({
+            "reason":"stale", "ref":"r2", "expected_standing_generation": observed_generation
+        })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "new authority must invalidate the view");
+        assert_eq!(body["code"], "stale_authority_view");
+        let s = state.lock().await;
+        assert!(!s.retired_members.is_retired("old-id"));
+        assert!(s.standing_scope.grants.iter().any(|g| g.member == "old-id" && g.path == "/fixture/reach"));
+        assert_eq!(s.recent_chain(100).len(), old_chain, "conflict writes no intent");
+    }
+
+    #[tokio::test]
+    async fn conditional_retire_allows_new_member_and_legacy_route_can_restate() {
+        let (_dir, state) = test_state().await;
+        let (status, _) = retire_if_unretired(&state, "old-id", serde_json::json!({"reason":"first", "ref":"r1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = retire(&state, "old-id", serde_json::json!({"reason":"restated", "ref":"r2"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(state.lock().await.retired_members.get("old-id").unwrap().reason, "restated");
+    }
+
+    #[tokio::test]
+    async fn concurrent_conditional_retirements_have_exactly_one_winner() {
+        let (_dir, state) = test_state().await;
+        let a = retire_if_unretired(&state, "old-id", serde_json::json!({"reason":"one", "ref":"r1"}));
+        let b = retire_if_unretired(&state, "old-id", serde_json::json!({"reason":"two", "ref":"r2"}));
+        let (a, b) = tokio::join!(a, b);
+        assert!((a.0 == StatusCode::OK && b.0 == StatusCode::CONFLICT)
+             || (b.0 == StatusCode::OK && a.0 == StatusCode::CONFLICT));
+        let s = state.lock().await;
+        assert_eq!(s.retired_members.generation, 1);
+        let chain = s.recent_chain(100);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retire_intent").count(), 1);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn retirement_terminal_witness_failure_reports_the_commit() {
+        let (dir, state) = test_state().await;
+        let key = crate::storage::storage_key(dir.path(), "p").unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("witness.db")).unwrap();
+        conn.pragma_update(None, "key", hex::encode(key)).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_retire_terminal BEFORE INSERT ON chain_entries \
+             WHEN NEW.event_type = 'member_retired' \
+             BEGIN SELECT RAISE(FAIL, 'injected witness failure'); END;").unwrap();
+        let (status, body) = retire_if_unretired(&state, "old-id", serde_json::json!({"reason":"first", "ref":"r1"})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["retired"], true);
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "append_failed");
+        assert!(body["intentEntryHash"].is_string());
+        assert!(body["error"].as_str().unwrap().contains("committed"));
+        let s = state.lock().await;
+        assert!(s.retired_members.is_retired("old-id"));
+        let chain = s.recent_chain(100);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retire_intent").count(), 1);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+    }
+
+    // The mutation can commit before its terminal witness; report the actual
+    // state, never success, and retain the intent and revocation evidence.
+    #[tokio::test]
+    async fn reinstate_terminal_witness_failure_reports_the_commit() {
+        let (dir, state) = test_state().await;
+        let (status, _) = retire_if_unretired(&state, "old-id", serde_json::json!({"reason":"first", "ref":"r1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let key = crate::storage::storage_key(dir.path(), "p").unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("witness.db")).unwrap();
+        conn.pragma_update(None, "key", hex::encode(key)).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_reinstate_terminal BEFORE INSERT ON chain_entries \
+             WHEN NEW.event_type = 'member_reinstated' \
+             BEGIN SELECT RAISE(FAIL, 'injected witness failure'); END;").unwrap();
+        let (status, body) = reinstate(&state, "old-id", serde_json::json!({"reason":"restore"})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["retired"], false);
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "append_failed");
+        assert!(body["intentEntryHash"].is_string());
+        assert!(body["error"].as_str().unwrap().contains("committed"));
+        let s = state.lock().await;
+        assert!(!s.retired_members.is_retired("old-id"));
+        let chain = s.recent_chain(100);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_reinstate_intent").count(), 1);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_reinstated").count(), 0);
+        drop(s);
+        conn.execute_batch("DROP TRIGGER fail_reinstate_terminal").unwrap();
+        let s = state.lock().await;
+        s.append_chain("after_injected_failure", serde_json::json!({"ok": true})).unwrap();
+        assert_eq!(s.chain_store.verify_integrity().unwrap(), s.chain_store.len().unwrap(),
+                   "the failed append did not corrupt the subsequent chain");
+    }
+
     /// The same call carrying the gate witness the `operator_gate` middleware inserts —
     /// the shape the production route always runs with (tests calling a handler directly
     /// must opt in; `None` is the dev-override / direct-call shape).
@@ -13324,6 +13722,316 @@ mod disposition_tests {
         assert!(store.active().is_empty(), "no delegation of a retired id is in force");
     }
 
+    #[tokio::test]
+    async fn presave_retirement_refusal_preserves_a_dirty_standing_revoke() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "codex").await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "codex", "/codex/private", false).await;
+        {
+            let mut s = state.lock().await;
+            s.vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("stop".into())));
+            assert!(s.apply_standing_revoke("codex", "/codex/private").is_err());
+            assert!(s.standing_scope_dirty);
+            assert!(!s.standing_scope.grants.iter().any(|g| g.member == "codex"));
+        }
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        let s = state.lock().await;
+        assert!(!s.standing_scope.grants.iter().any(|g| g.member == "codex"),
+                "a pre-publication refusal must not reopen a dirty revocation");
+        assert!(s.standing_scope_dirty, "the dirty retry evidence must survive");
+        assert!(!s.retired_members.is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn post_rename_reload_preserves_a_dirty_standing_revoke() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "codex").await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "codex", "/codex/private", false).await;
+        {
+            let mut s = state.lock().await;
+            s.vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("stop".into())));
+            assert!(s.apply_standing_revoke("codex", "/codex/private").is_err());
+            assert!(s.standing_scope_dirty);
+            s.vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        }
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], true);
+        let s = state.lock().await;
+        assert!(!s.standing_scope.grants.iter().any(|g| g.member == "codex"),
+                "reload must not overwrite memory that is tighter than the vault");
+        assert!(s.standing_scope_dirty, "the dirty retry evidence must survive");
+        assert!(s.retired_members.is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn post_rename_reload_does_not_unretire_another_member() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "y-member").await;
+        {
+            let mut s = state.lock().await;
+            s.retired_members.retire(crate::server::retirement::RetiredMember {
+                plugin_id: "x-member".into(), retired_at: 1, reason: "earlier candidate".into(),
+                evidence_ref: "fixture".into(), revoked_paths: vec![], was_active: false,
+                retired_by: "fixture".into(),
+            });
+            s.standing_scope_dirty = true;
+        }
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = retire(&state, "y-member", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], true);
+        let s = state.lock().await;
+        assert!(s.retired_members.is_retired("x-member"), "reload must not un-retire another member");
+        assert!(s.retired_members.is_retired("y-member"));
+        assert!(s.standing_scope_dirty);
+    }
+
+    #[tokio::test]
+    async fn post_rename_reinstatement_removes_only_its_target() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "y-member").await;
+        let (st, _) = retire(&state, "y-member", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK);
+        {
+            let mut s = state.lock().await;
+            s.retired_members.retire(crate::server::retirement::RetiredMember {
+                plugin_id: "x-member".into(), retired_at: 1, reason: "earlier candidate".into(),
+                evidence_ref: "fixture".into(), revoked_paths: vec![], was_active: false,
+                retired_by: "fixture".into(),
+            });
+            s.standing_scope_dirty = true;
+        }
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = reinstate(&state, "y-member", serde_json::json!({"reason":"restore"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        let s = state.lock().await;
+        assert!(s.retired_members.is_retired("x-member"));
+        assert!(!s.retired_members.is_retired("y-member"));
+        assert!(s.standing_scope_dirty);
+    }
+
+    #[tokio::test]
+    async fn rejected_retirement_does_not_commit_a_prefix_of_authority_changes() {
+        let (dir, state) = test_state().await;
+        seed_operator_key(&state).await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        let (st, _) = deleg(&state, "kimi-code", Some(serde_json::json!({
+            "roles": ["witness"], "reason": "before retirement"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let legacy = ["standing-scope.json", "delegations.json", "retired-members.json"];
+        for filename in legacy {
+            std::fs::write(dir.path().join(filename), b"stale legacy fixture").unwrap();
+        }
+        let before = std::fs::read(dir.path().join("v.enc")).unwrap();
+        state.lock().await.vault.set_pre_save_barrier(
+            std::sync::Arc::new(|| Err("synthetic pre-save refusal".into())),
+        );
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body["retired"] == false && body["recorded"] == false, "{body}");
+        assert_eq!(body["terminal"], "not_attempted");
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("UNKNOWN"), "{error}");
+        assert!(error.contains("no retirement was committed"), "{error}");
+        assert_eq!(std::fs::read(dir.path().join("v.enc")).unwrap(), before,
+                   "no document prefix may reach disk");
+        {
+            let s = state.lock().await;
+            assert!(!s.retired_members.is_retired("kimi-code"));
+            assert!(s.standing_scope.grants.iter().any(|g| g.member == "kimi-code" && g.path == "/fixture/reach"));
+            assert_eq!(crate::delegation::DelegationStore::load(&s.vault).unwrap().active().len(), 1);
+        }
+        for filename in legacy {
+            assert!(dir.path().join(filename).exists(), "a failed commit must preserve {filename}");
+        }
+
+        state.lock().await.vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["revoked_standing_paths"], serde_json::json!(["/fixture/reach"]));
+        assert_eq!(body["revoked_delegations"].as_array().unwrap().len(), 1);
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+        assert!(crate::delegation::DelegationStore::load(&reopened).unwrap().active().is_empty());
+        let scope: crate::server::standing_scope::StandingScopeStore = crate::vault::load_doc(
+            &reopened, "scope", "standing", "standing-scope.json",
+        ).unwrap();
+        assert!(!scope.grants.iter().any(|g| g.member == "kimi-code" && g.path == "/fixture/reach"));
+        for filename in legacy {
+            assert!(!dir.path().join(filename).exists(), "a successful commit migrates {filename}");
+        }
+    }
+
+    #[tokio::test]
+    async fn presave_reinstatement_refusal_reports_the_definitive_operation() {
+        let (_dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        state.lock().await.vault.set_pre_save_barrier(
+            std::sync::Arc::new(|| Err("synthetic pre-save refusal".into())),
+        );
+        let (st, body) = reinstate(&state, "kimi-code", serde_json::json!({"reason":"restore"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body["retired"] == true && body["recorded"] == false, "{body}");
+        assert_eq!(body["terminal"], "not_attempted");
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("UNKNOWN"), "{error}");
+        assert!(error.contains("no reinstatement was committed"), "{error}");
+        assert!(state.lock().await.retired_members.is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn post_rename_retirement_error_reloads_committed_authority() {
+        let (dir, state) = test_state().await;
+        seed_operator_key(&state).await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        let (st, _) = deleg(&state, "kimi-code", Some(serde_json::json!({
+            "roles": ["witness"], "reason": "before retirement"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], true);
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "not_attempted");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("retirement storage outcome is UNKNOWN"), "{error}");
+        assert_eq!(error.matches("synthetic post-rename failure").count(), 1, "{error}");
+        {
+            let s = state.lock().await;
+            assert!(s.retired_members.is_retired("kimi-code"), "memory must publish the observed commit");
+            assert!(!s.standing_scope.grants.iter().any(|g| g.member == "kimi-code"));
+            assert!(crate::delegation::DelegationStore::load(&s.vault).unwrap().active().is_empty());
+            let chain = s.recent_chain(20);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retire_intent").count(), 1);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        }
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+        assert!(crate::delegation::DelegationStore::load(&reopened).unwrap().active().is_empty());
+        let scope: crate::server::standing_scope::StandingScopeStore = crate::vault::load_doc(
+            &reopened, "scope", "standing", "standing-scope.json",
+        ).unwrap();
+        assert!(!scope.grants.iter().any(|g| g.member == "kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn failed_reload_after_commit_fails_closed_without_claiming_outcome() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        crate::vault::storage::fail_next_save_after_rename();
+        crate::vault::storage::fail_load_after(1);
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body["retired"].is_null(), "an unreadable outcome must not be guessed: {body}");
+        assert!(body["error"].as_str().unwrap().contains("restart is required"));
+        {
+            let s = state.lock().await;
+            assert!(s.retired_members.is_retired("kimi-code"), "memory must fail closed");
+            assert!(!s.standing_scope.grants.iter().any(|g| g.member == "kimi-code"));
+            assert!(s.standing_scope_dirty);
+            let chain = s.recent_chain(20);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retire_intent").count(), 1);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        }
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+        let scope: crate::server::standing_scope::StandingScopeStore = crate::vault::load_doc(
+            &reopened, "scope", "standing", "standing-scope.json",
+        ).unwrap();
+        assert!(!scope.grants.iter().any(|g| g.member == "kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn post_rename_reinstatement_error_reloads_committed_authority() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        let (st, _) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::OK);
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, body) = reinstate(&state, "kimi-code", serde_json::json!({"reason":"restore"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["terminal"], "not_attempted");
+        {
+            let s = state.lock().await;
+            assert!(!s.retired_members.is_retired("kimi-code"));
+            let chain = s.recent_chain(20);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_reinstate_intent").count(), 1);
+            assert_eq!(chain.iter().filter(|e| e.event_type == "member_reinstated").count(), 0);
+        }
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(!crate::server::retirement::load(&reopened).unwrap().is_retired("kimi-code"));
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_a_journal_backed_terminal_witness_exactly_once() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        seed_grant(&state, "kimi-code", "/fixture/reach", false).await;
+        crate::vault::storage::fail_next_save_after_rename();
+        let (st, _) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        drop(state);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let chain = recovered.recent_chain(30);
+        let terminals: Vec<_> = chain.iter().filter(|e| e.event_type == "member_retired").collect();
+        assert_eq!(terminals.len(), 1, "restart must complete the committed witness once");
+        assert_eq!(terminals[0].event_data["recovered_at_startup"], true);
+        assert!(terminals[0].event_data["intent_chain_position"].is_number());
+        assert_eq!(terminals[0].event_data["revoked_standing_paths"], serde_json::json!(["/fixture/reach"]));
+        let intent_hash = terminals[0].event_data["intent"].as_str().unwrap();
+        assert!(recovered.vault.get_document("members", &format!("lifecycle-{intent_hash}")).is_none(),
+                "a verified terminal lets startup prune the journal");
+        drop(recovered);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        assert_eq!(recovered.recent_chain(30).iter()
+            .filter(|e| e.event_type == "member_retired").count(), 1, "recovery is idempotent");
+    }
+
+    #[tokio::test]
+    async fn restart_marks_an_uncommitted_intent_unknown_without_fabricating_success() {
+        let (dir, state) = test_state().await;
+        register_member(&state, "kimi-code").await;
+        state.lock().await.vault.set_pre_save_barrier(
+            std::sync::Arc::new(|| Err("synthetic pre-save refusal".into())),
+        );
+        let (st, body) = retire(&state, "kimi-code", serde_json::json!({"reason":"t", "ref":"x"})).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["retired"], false);
+        drop(state);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let chain = recovered.recent_chain(30);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_lifecycle_outcome_unknown").count(), 1);
+        drop(recovered);
+
+        let vault = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let recovered = crate::server::state::ServerState::open(vault, dir.path(), "p").unwrap();
+        let chain = recovered.recent_chain(30);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_retired").count(), 0);
+        assert_eq!(chain.iter().filter(|e| e.event_type == "member_lifecycle_outcome_unknown").count(), 1,
+                   "an unchanged UNKNOWN is not appended again on every restart");
+    }
+
     /// The chain must carry the pair, in order, with the authority change named -- so the act is
     /// auditable without trusting the response that reported it.
     #[tokio::test]
@@ -13333,6 +14041,7 @@ mod disposition_tests {
         let (st, b) = retire(&state, "caude-code", serde_json::json!({
             "reason": "typo", "ref": "dp 2026-09-08"})).await;
         assert_eq!(st, StatusCode::OK, "{b}");
+        assert_eq!(b["lifecycle_journal_pruned"], true, "a witnessed journal is no longer needed");
         let s = state.lock().await;
         let chain = s.recent_chain(50);
         let pos = |t: &str| chain.iter().find(|e| e.event_type == t).map(|e| e.chain_position);
@@ -13399,6 +14108,9 @@ mod disposition_tests {
         assert_eq!(st, StatusCode::OK, "{b}");
         let s = state.lock().await;
         let chain = s.recent_chain(20);
+        let terminal = chain.iter().find(|e| e.event_type == "member_reinstated").unwrap();
+        assert_eq!(terminal.event_data["intent"], b["intentEntryHash"],
+                   "the terminal record names its intent, not merely a nearby row");
         for t in ["member_reinstate_intent", "member_reinstated"] {
             let rec = chain.iter().find(|e| e.event_type == t)
                 .unwrap_or_else(|| panic!("{t} is witnessed"));

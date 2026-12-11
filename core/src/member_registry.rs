@@ -259,6 +259,43 @@ pub fn load_members(vault: &crate::vault::Vault) -> MemberRegistry {
     let persisted: Vec<PersistedMember> =
         crate::vault::load_doc(vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE)
             .unwrap_or_default();
+    registry_from_persisted(persisted)
+}
+
+/// An authority-sensitive caller must not treat an unreadable or ambiguous
+/// identity map as a known-empty registry.
+pub fn load_members_checked(vault: &crate::vault::Vault) -> anyhow::Result<MemberRegistry> {
+    Ok(registry_from_persisted(load_persisted_members_checked(vault)?))
+}
+
+fn load_persisted_members_checked(vault: &crate::vault::Vault) -> anyhow::Result<Vec<PersistedMember>> {
+    use anyhow::Context as _;
+    let persisted: Vec<PersistedMember> = crate::vault::load_doc_checked(
+        vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE,
+    )?;
+    let mut ids = HashSet::new();
+    let mut identities = HashSet::new();
+    for member in &persisted {
+        (|| -> anyhow::Result<()> {
+            anyhow::ensure!(!member.plugin_id.trim().is_empty() && member.plugin_id.trim() == member.plugin_id,
+                            "member registry contains an empty or noncanonical member id");
+            anyhow::ensure!(ids.insert(member.plugin_id.clone()), "member registry contains a duplicate member id");
+            anyhow::ensure!(identities.insert(member.lct.lct_id()), "member registry contains a duplicate member identity");
+            anyhow::ensure!(member.lct.verify_binding(), "member registry contains an invalid identity binding");
+            let decoded = zeroize::Zeroizing::new(hex::decode(&member.keypair_secret_hex)
+                .map_err(|_| anyhow::anyhow!("member registry contains an invalid custodial key"))?);
+            let secret = zeroize::Zeroizing::new(<[u8; 32]>::try_from(decoded.as_slice())
+                .map_err(|_| anyhow::anyhow!("member registry contains an invalid custodial key"))?);
+            let keypair = web4_core::crypto::KeyPair::from_secret_bytes(&secret);
+            anyhow::ensure!(keypair.verifying_key() == member.lct.public_key,
+                            "member registry contains a custodial key that does not bind its identity");
+            Ok(())
+        })().with_context(|| format!("checking member registry entry '{}'", member.plugin_id))?;
+    }
+    Ok(persisted)
+}
+
+fn registry_from_persisted(persisted: Vec<PersistedMember>) -> MemberRegistry {
     let mut members = HashMap::new();
     let mut fillers = HashSet::new();
     for p in persisted {
@@ -270,12 +307,26 @@ pub fn load_members(vault: &crate::vault::Vault) -> MemberRegistry {
     MemberRegistry { members, fillers }
 }
 
+/// Write a whole validated roster without retaining a failed pre-save mutation
+/// in the vault's in-memory document index. Crash and ambiguous storage outcomes
+/// require caller-side reconciliation.
+fn save_persisted_members(vault: &mut crate::vault::Vault, rows: &[PersistedMember]) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(rows)?;
+    vault.put_documents(MEMBERS_NAMESPACE, &[(MEMBERS_DOC.to_string(), bytes)])?;
+    if let Some(legacy) = vault.home_dir().map(|home| home.join(MEMBERS_LEGACY_FILE)) {
+        if legacy.exists() {
+            let _ = std::fs::remove_file(legacy);
+        }
+    }
+    Ok(())
+}
+
 /// Attach a citizenship reference to a member's LCT and re-persist, so the member
 /// now *carries* proof-of-citizenship (a tamper-evident pointer to the ledger
 /// record — the authoritative home stays the ledger). Located by `plugin_id`, not
 /// by lct_id, since that's the durable member key. Idempotent: a reference already
-/// present (same society + entry) is not duplicated. Returns `true` if the member
-/// exists and the reference is now attached (added or already present).
+/// present (same society + entry) is not duplicated. `Ok(false)` refuses before
+/// the save attempt. `Err` can mean the save took effect and requires reconciliation.
 ///
 /// The subject's `citizenships` is plural (one per society), so this appends —
 /// it never overwrites another society's citizenship (the plurality reshape).
@@ -284,31 +335,25 @@ pub fn attach_citizenship(
     registry: &mut MemberRegistry,
     plugin_id: &str,
     citizenship: web4_core::BirthCertificateRef,
-) -> bool {
-    let Some(lct) = registry.members.get_mut(plugin_id) else {
-        return false;
-    };
-    if !lct.citizenships.contains(&citizenship) {
-        lct.citizenships.push(citizenship);
+) -> anyhow::Result<bool> {
+    let Some(current) = registry.members.get(plugin_id) else { return Ok(false); };
+    let mut persisted = load_persisted_members_checked(vault)?;
+    let Some(saved) = persisted.iter_mut().find(|p| p.plugin_id == plugin_id) else { return Ok(false); };
+    if serde_json::to_value(current)? != serde_json::to_value(&saved.lct)? {
+        return Ok(false);
     }
-    // Re-persist the whole roster (the member's keypair secret is reloaded from
-    // the existing doc so the persisted record stays complete).
-    let mut persisted: Vec<PersistedMember> =
-        crate::vault::load_doc(vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE)
-            .unwrap_or_default();
-    if let Some(p) = persisted.iter_mut().find(|p| p.plugin_id == plugin_id) {
-        p.lct = lct.clone();
-        if let Err(e) = crate::vault::save_doc(
-            vault,
-            MEMBERS_NAMESPACE,
-            MEMBERS_DOC,
-            MEMBERS_LEGACY_FILE,
-            &persisted,
-        ) {
-            eprintln!("[members] WARNING: persisting citizenship for '{plugin_id}' failed ({e})");
-        }
+    let mut updated = current.clone();
+    if !updated.citizenships.contains(&citizenship) {
+        updated.citizenships.push(citizenship);
     }
-    true
+    saved.lct = updated.clone();
+    if let Err(e) = save_persisted_members(vault, &persisted) {
+        return Err(anyhow::anyhow!(
+            "citizenship attachment outcome is unknown for '{plugin_id}' ({e}); inspect and reconcile before retry"
+        ));
+    }
+    registry.members.insert(plugin_id.to_string(), updated);
+    Ok(true)
 }
 
 /// Vouch a member's **operational witnessing key** on its LCT (concord ruling (B),
@@ -319,20 +364,31 @@ pub fn attach_citizenship(
 ///
 /// A one-time, vault-attended act (the sealed binding key signs once); thereafter
 /// the member witnesses autonomously with the operational key. Located by
-/// `plugin_id`; re-persists. Returns `false` if the member is unknown or its
-/// sealed binding secret can't be recovered (fail-closed — never a forged vouch).
+/// `plugin_id`; re-persists. `Ok(false)` is a refusal before the save attempt.
+/// `Err` reports a read, serialization or save failure. A save error can have an
+/// unknown durable outcome: callers must inspect and reconcile before retrying.
 pub fn vouch_witnessing_key(
     vault: &mut crate::vault::Vault,
     registry: &mut MemberRegistry,
     plugin_id: &str,
     operational_pubkey: web4_core::PublicKey,
-) -> bool {
-    let mut persisted: Vec<PersistedMember> =
-        crate::vault::load_doc(vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE)
-            .unwrap_or_default();
+) -> anyhow::Result<bool> {
+    let mut persisted = load_persisted_members_checked(vault)?;
     let Some(p) = persisted.iter_mut().find(|p| p.plugin_id == plugin_id) else {
-        return false;
+        return Ok(false);
     };
+    let Some(current) = registry.members.get(plugin_id) else {
+        eprintln!("[members] REFUSED: member is absent from the current registry; reconcile first");
+        return Ok(false);
+    };
+    let same = match (serde_json::to_value(current), serde_json::to_value(&p.lct)) {
+        (Ok(current), Ok(saved)) => current == saved,
+        _ => false,
+    };
+    if !same {
+        eprintln!("[members] REFUSED: in-memory and saved member identities disagree; reconcile first");
+        return Ok(false);
+    }
     // A FILLER IS NEVER A WITNESS. Three minted fillers conferring the plane's own being
     // is the lean path's refusal one altitude up (cbp, 2026-09-03): a filler's key is the
     // plane's key, so its attestation is the plane witnessing itself under another name —
@@ -344,7 +400,7 @@ pub fn vouch_witnessing_key(
             "[members] REFUSED: '{plugin_id}' is a filler (an invoked role occupant signed \
              custodially by this plane), and a filler is never a witness — vouch refused"
         );
-        return false;
+        return Ok(false);
     }
     // Recover the custodial binding keypair (sealed in the vault) to sign the vouch.
     let Some(binding_kp) = hex::decode(&p.keypair_secret_hex)
@@ -355,32 +411,24 @@ pub fn vouch_witnessing_key(
         eprintln!(
             "[members] WARNING: cannot recover binding key for '{plugin_id}' — vouch refused"
         );
-        return false;
+        return Ok(false);
     };
     if binding_kp.verifying_key() != p.lct.public_key {
         eprintln!(
             "[members] WARNING: sealed key for '{plugin_id}' does not bind its LCT — vouch refused"
         );
-        return false;
+        return Ok(false);
     }
     p.lct
         .authorize_operational_key(web4_core::WITNESS_PURPOSE, operational_pubkey, &binding_kp);
-    if let Some(lct) = registry.members.get_mut(plugin_id) {
-        *lct = p.lct.clone();
+    let updated = p.lct.clone();
+    if let Err(e) = save_persisted_members(vault, &persisted) {
+        return Err(anyhow::anyhow!(
+            "witnessing-key vouch outcome is unknown for '{plugin_id}' ({e}); inspect and reconcile before retry"
+        ));
     }
-    if let Err(e) = crate::vault::save_doc(
-        vault,
-        MEMBERS_NAMESPACE,
-        MEMBERS_DOC,
-        MEMBERS_LEGACY_FILE,
-        &persisted,
-    ) {
-        eprintln!(
-            "[members] WARNING: persisting witnessing-key vouch for '{plugin_id}' failed ({e})"
-        );
-        return false;
-    }
-    true
+    registry.members.insert(plugin_id.to_string(), updated);
+    Ok(true)
 }
 
 /// Build the verifiable legacy alias tying a member LCT to its pre-LCT label.
@@ -404,8 +452,9 @@ fn member_legacy_alias(plugin_id: &str, sovereign_anchor: &str) -> LegacyAlias {
 ///
 /// `sovereign_lct` is the LCT-anchor string (for the legacy alias + `created_by`
 /// lineage); `sovereign_lct_id` is the sovereign's canonical id (the `mrh.bound`
-/// parent target). Persist failure is logged and swallowed — the member simply
-/// isn't published yet (fail-open; presence is not a safety gate).
+/// parent target). Persist failure returns no identity, so this boot does not advertise
+/// presence it cannot reproduce. If the row reached disk, a later mint attempt refuses
+/// and asks for a daemon restart rather than replacing that identity.
 pub fn ensure_member(
     vault: &mut crate::vault::Vault,
     registry: &mut MemberRegistry,
@@ -512,21 +561,19 @@ fn persist_mint(
     let secret_hex = hex::encode(secret);
     let public_key = keypair.verifying_key();
 
-    // Persist: reload the doc, append, save (append-only; other members untouched).
-    // An absent doc loads as `Ok(empty)`; a present-but-unreadable one is `Err`, and
-    // minting over it would both run the duplicate check against nothing and save a
-    // roster that erases every earlier member — so refuse before signing or saving.
-    let mut persisted: Vec<PersistedMember> =
-        match crate::vault::load_doc(vault, MEMBERS_NAMESPACE, MEMBERS_DOC, MEMBERS_LEGACY_FILE) {
-            Ok(persisted) => persisted,
-            Err(e) => {
-                eprintln!(
-                    "[members] REFUSED: '{id}' mint — the member document is unreadable ({e:#}); \
-                     not minting over it"
-                );
-                return None;
-            }
-        };
+    // An absent doc loads as `Ok(empty)`; unreadable or ambiguous identity authority
+    // refuses the mint before it can replace the roster with an incomplete one.
+    let mut persisted = match load_persisted_members_checked(vault) {
+        Ok(persisted) => persisted,
+        Err(e) => {
+            eprintln!("[members] REFUSED: '{id}' mint — member registry is unreadable or ambiguous ({e:#})");
+            return None;
+        }
+    };
+    if persisted.iter().any(|member| member.plugin_id == id) {
+        eprintln!("[members] REFUSED: '{id}' is persisted but not loaded; restart the daemon to load it");
+        return None;
+    }
     if let Some(existing) = persisted
         .iter()
         .find(|p| p.keypair_secret_hex == secret_hex || p.lct.public_key == public_key)
@@ -563,7 +610,7 @@ fn persist_mint(
     ) {
         eprintln!(
             "[members] WARNING: persisting member LCT for '{id}' failed ({e}) — \
-             not published this boot; re-mints on next sighting"
+             not published this boot; if the row reached disk, restart to load it before retrying"
         );
         return None; // not durable → don't advertise presence we can't reproduce
     }
@@ -731,6 +778,226 @@ mod tests {
     }
 
     #[test]
+    fn checked_member_registry_refuses_ambiguous_ids_and_preserves_valid() {
+        let (_dir, mut vault) = fresh_vault();
+        assert!(load_members_checked(&vault).unwrap().is_empty());
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        assert!(load_members_checked(&vault).unwrap().get("test-seat").is_some());
+        let original = vault.get_document(MEMBERS_NAMESPACE, MEMBERS_DOC).unwrap().to_vec();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&original).unwrap();
+        let mut same_id = rows.clone();
+        same_id.push(rows[0].clone());
+        vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, serde_json::to_vec(&same_id).unwrap()).unwrap();
+        assert!(load_members_checked(&vault).is_err(), "duplicate member id must refuse");
+        let mut same_lct = rows.clone();
+        let mut other = rows[0].clone();
+        other["plugin_id"] = serde_json::json!("other-seat");
+        same_lct.push(other);
+        vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, serde_json::to_vec(&same_lct).unwrap()).unwrap();
+        assert!(load_members_checked(&vault).is_err(), "duplicate canonical identity must refuse");
+    }
+
+    #[test]
+    fn checked_member_registry_rejects_sealed_document_even_with_legacy() {
+        let (dir, mut vault) = fresh_vault();
+        std::fs::write(dir.path().join(MEMBERS_LEGACY_FILE), b"[]").unwrap();
+        vault.seal_document(MEMBERS_NAMESPACE, MEMBERS_DOC, b"[]", "other-key").unwrap();
+        assert!(load_members_checked(&vault).is_err());
+    }
+
+    #[test]
+    fn checked_member_registry_rejects_unbound_or_wrong_custodial_key() {
+        let (_dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let bytes = vault.get_document(MEMBERS_NAMESPACE, MEMBERS_DOC).unwrap().to_vec();
+        let original: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        let mut unsigned = original.clone();
+        unsigned[0]["lct"]["binding_proof"] = serde_json::Value::Null;
+        vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, serde_json::to_vec(&unsigned).unwrap()).unwrap();
+        let error = load_members_checked(&vault).err().unwrap();
+        assert!(format!("{error:#}").contains("test-seat"), "the refusal must name the member to inspect: {error:#}");
+        let mut wrong_secret = original;
+        wrong_secret[0]["keypair_secret_hex"] = serde_json::json!(hex::encode([9u8; 32]));
+        vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, serde_json::to_vec(&wrong_secret).unwrap()).unwrap();
+        assert!(load_members_checked(&vault).is_err(), "a custodial secret must bind the stored identity");
+    }
+
+    #[test]
+    fn member_mint_must_not_overwrite_unreadable_registry() {
+        for sealed in [false, true] {
+            let (dir, mut vault) = fresh_vault();
+            if sealed {
+                vault.seal_document(MEMBERS_NAMESPACE, MEMBERS_DOC, b"[]", "other-key").unwrap();
+            } else {
+                vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, b"not json".to_vec()).unwrap();
+            }
+            let before = std::fs::read(dir.path().join("v.enc")).unwrap();
+            let mut registry = MemberRegistry::default();
+            let created = ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor");
+            let after = std::fs::read(dir.path().join("v.enc")).unwrap();
+            assert!(created.is_none() && before == after && registry.is_empty(),
+                    "unreadable registry was overwritten or advertised; sealed={sealed}, created={}, file_changed={}",
+                    created.is_some(), before != after);
+        }
+    }
+
+    #[test]
+    fn member_mint_must_not_replace_a_persisted_identity_missing_from_memory() {
+        let (dir, mut vault) = fresh_vault();
+        let mut original = MemberRegistry::default();
+        let existing = ensure_member(&mut vault, &mut original, "test-seat", false, "", "anchor").unwrap();
+        let before = std::fs::read(dir.path().join("v.enc")).unwrap();
+        let mut stale = MemberRegistry::default();
+        assert!(ensure_member(&mut vault, &mut stale, "test-seat", false, "", "anchor").is_none());
+        assert_eq!(std::fs::read(dir.path().join("v.enc")).unwrap(), before);
+        assert_eq!(load_members_checked(&vault).unwrap().get("test-seat").unwrap().lct_id(), existing);
+    }
+
+    #[test]
+    fn failed_witness_vouch_must_not_change_published_member_identity() {
+        let (_dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let before = serde_json::to_vec(registry.get("test-seat").unwrap()).unwrap();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        let key = web4_core::crypto::KeyPair::generate();
+        assert!(vouch_witnessing_key(&mut vault, &mut registry, "test-seat", key.verifying_key()).is_err());
+        let after = serde_json::to_vec(registry.get("test-seat").unwrap()).unwrap();
+        assert!(before == after, "a failed vouch must not publish the new key in memory");
+    }
+
+    #[test]
+    fn citizenship_attach_must_not_succeed_or_publish_with_unreadable_registry() {
+        let (_dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let before = serde_json::to_vec(registry.get("test-seat").unwrap()).unwrap();
+        vault.put_document(MEMBERS_NAMESPACE, MEMBERS_DOC, b"not json".to_vec()).unwrap();
+        let reference = web4_core::BirthCertificateRef {
+            issuing_society: "synthetic-society".into(), entry_id: "1".into(), entry_hash: "test".into(),
+        };
+        let result = attach_citizenship(&mut vault, &mut registry, "test-seat", reference);
+        let after = serde_json::to_vec(registry.get("test-seat").unwrap()).unwrap();
+        assert!(result.is_err() && before == after,
+                "unreadable registry must not report or publish a citizenship attachment");
+    }
+
+    #[test]
+    fn citizenship_attach_pre_save_failure_does_not_leak_to_later_save() {
+        let (dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let reference = web4_core::BirthCertificateRef {
+            issuing_society: "synthetic-society".into(), entry_id: "1".into(), entry_hash: "test".into(),
+        };
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        let result = attach_citizenship(&mut vault, &mut registry, "test-seat", reference.clone());
+        assert!(format!("{:#}", result.unwrap_err()).contains("outcome is unknown"));
+        assert!(!registry.get("test-seat").unwrap().citizenships.contains(&reference));
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("fixture", "unrelated", b"synthetic".to_vec()).unwrap();
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(!load_members_checked(&reopened).unwrap().get("test-seat").unwrap().citizenships.contains(&reference));
+    }
+
+    #[test]
+    fn citizenship_attach_post_rename_reports_unknown_effect() {
+        let (dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let reference = web4_core::BirthCertificateRef {
+            issuing_society: "synthetic-society".into(), entry_id: "1".into(), entry_hash: "test".into(),
+        };
+        crate::vault::storage::fail_next_save_after_rename();
+        let result = attach_citizenship(&mut vault, &mut registry, "test-seat", reference.clone());
+        assert!(format!("{:#}", result.unwrap_err()).contains("outcome is unknown"));
+        assert!(!registry.get("test-seat").unwrap().citizenships.contains(&reference));
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(load_members_checked(&reopened).unwrap().get("test-seat").unwrap().citizenships.contains(&reference),
+                "the fault must happen after replacement and leave the effect ambiguous");
+    }
+
+    #[test]
+    fn citizenship_attach_idempotent_call_migrates_legacy_registry() {
+        let (dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let reference = web4_core::BirthCertificateRef {
+            issuing_society: "synthetic-society".into(), entry_id: "1".into(), entry_hash: "test".into(),
+        };
+        assert!(attach_citizenship(&mut vault, &mut registry, "test-seat", reference.clone()).unwrap());
+        let bytes = vault.get_document(MEMBERS_NAMESPACE, MEMBERS_DOC).unwrap().to_vec();
+        vault.remove_document(MEMBERS_NAMESPACE, MEMBERS_DOC).unwrap();
+        let legacy = dir.path().join(MEMBERS_LEGACY_FILE);
+        std::fs::write(&legacy, bytes).unwrap();
+        assert!(attach_citizenship(&mut vault, &mut registry, "test-seat", reference.clone()).unwrap());
+        assert!(!legacy.exists());
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert_eq!(load_members_checked(&reopened).unwrap().get("test-seat").unwrap().citizenships,
+                   vec![reference]);
+    }
+
+    #[test]
+    fn failed_witness_vouch_must_not_land_on_unrelated_save() {
+        let (dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let key = web4_core::crypto::KeyPair::generate();
+        let pubkey = key.verifying_key();
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Err("synthetic barrier failure".into())));
+        assert!(vouch_witnessing_key(&mut vault, &mut registry, "test-seat", pubkey.clone()).is_err());
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(load_members_checked(&reopened).unwrap().get("test-seat").unwrap()
+                    .operational_key_for(web4_core::WITNESS_PURPOSE) != Some(pubkey.clone()),
+                "the fault must precede the initial persisted effect");
+        vault.set_pre_save_barrier(std::sync::Arc::new(|| Ok(())));
+        vault.put_document("fixture", "unrelated", b"synthetic".to_vec()).unwrap();
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert!(load_members_checked(&reopened).unwrap().get("test-seat").unwrap()
+                    .operational_key_for(web4_core::WITNESS_PURPOSE) != Some(pubkey),
+                "a failed vouch must not be persisted by an unrelated save");
+    }
+
+    #[test]
+    fn witness_vouch_preserves_legacy_registry_migration() {
+        let (dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let bytes = vault.get_document(MEMBERS_NAMESPACE, MEMBERS_DOC).unwrap().to_vec();
+        vault.remove_document(MEMBERS_NAMESPACE, MEMBERS_DOC).unwrap();
+        let legacy = dir.path().join(MEMBERS_LEGACY_FILE);
+        std::fs::write(&legacy, bytes).unwrap();
+        let key = web4_core::crypto::KeyPair::generate();
+        let pubkey = key.verifying_key();
+        assert!(vouch_witnessing_key(&mut vault, &mut registry, "test-seat", pubkey.clone()).unwrap());
+        assert!(!legacy.exists(), "successful migration should remove the legacy sidecar");
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        assert_eq!(load_members_checked(&reopened).unwrap().get("test-seat").unwrap()
+                   .operational_key_for(web4_core::WITNESS_PURPOSE), Some(pubkey));
+    }
+
+    #[test]
+    fn witness_vouch_reports_unknown_effect_after_rename() {
+        let (dir, mut vault) = fresh_vault();
+        let mut registry = MemberRegistry::default();
+        ensure_member(&mut vault, &mut registry, "test-seat", false, "", "anchor").unwrap();
+        let key = web4_core::crypto::KeyPair::generate();
+        let pubkey = key.verifying_key();
+        crate::vault::storage::fail_next_save_after_rename();
+        let result = vouch_witnessing_key(&mut vault, &mut registry, "test-seat", pubkey.clone());
+        let reopened = crate::vault::Vault::open(dir.path().join("v.enc"), "p".into()).unwrap();
+        let disk_has_key = load_members_checked(&reopened).unwrap().get("test-seat").unwrap()
+            .operational_key_for(web4_core::WITNESS_PURPOSE) == Some(pubkey.clone());
+        let memory_has_key = registry.get("test-seat").unwrap()
+            .operational_key_for(web4_core::WITNESS_PURPOSE) == Some(pubkey);
+        assert!(result.is_err() && disk_has_key && !memory_has_key,
+                "fault must reproduce an ambiguous saved effect, not a pre-commit failure");
+        assert!(format!("{:#}", result.unwrap_err()).contains("outcome is unknown"));
+    }
+
+    #[test]
     fn ensure_member_mints_persists_and_is_idempotent() {
         let (_dir, mut vault) = fresh_vault();
         let mut reg = MemberRegistry::default();
@@ -819,7 +1086,7 @@ mod tests {
                 &mut reg,
                 "ollama:qwen3:2b@sha256:8f1c",
                 op.verifying_key()
-            ),
+            ).unwrap(),
             "a filler is never a witness"
         );
         assert_eq!(
@@ -843,7 +1110,7 @@ mod tests {
             &mut reg,
             "claude-code",
             op.verifying_key()
-        ));
+        ).unwrap());
         assert_eq!(
             reg.get("claude-code")
                 .unwrap()
@@ -903,13 +1170,13 @@ mod tests {
             &mut reg,
             "claude-code",
             cref.clone()
-        ));
+        ).unwrap());
         assert_eq!(
             reg.get("claude-code").unwrap().citizenships,
             vec![cref.clone()]
         );
         // idempotent: attaching the same ref again does not duplicate
-        attach_citizenship(&mut vault, &mut reg, "claude-code", cref.clone());
+        assert!(attach_citizenship(&mut vault, &mut reg, "claude-code", cref.clone()).unwrap());
         assert_eq!(reg.get("claude-code").unwrap().citizenships.len(), 1);
         // a SECOND society's citizenship appends (plurality), never overwrites
         let cref2 = web4_core::BirthCertificateRef {
@@ -917,13 +1184,13 @@ mod tests {
             entry_id: "7".into(),
             entry_hash: "cafe".into(),
         };
-        attach_citizenship(&mut vault, &mut reg, "claude-code", cref2.clone());
+        assert!(attach_citizenship(&mut vault, &mut reg, "claude-code", cref2.clone()).unwrap());
         assert_eq!(reg.get("claude-code").unwrap().citizenships.len(), 2);
         // persisted: a reload sees both citizenships
         let reloaded = load_members(&vault);
         assert_eq!(reloaded.get("claude-code").unwrap().citizenships.len(), 2);
         // an unknown member → false, no panic
-        assert!(!attach_citizenship(&mut vault, &mut reg, "ghost", cref));
+        assert!(!attach_citizenship(&mut vault, &mut reg, "ghost", cref).unwrap());
     }
 
     #[test]
@@ -947,7 +1214,7 @@ mod tests {
             &mut reg,
             "legion-witness",
             operational.verifying_key()
-        ));
+        ).unwrap());
         // resolvable from the member LCT, no roster
         let lct = reg.get("legion-witness").unwrap();
         assert_eq!(
@@ -969,7 +1236,7 @@ mod tests {
             &mut reg,
             "ghost",
             operational.verifying_key()
-        ));
+        ).unwrap());
     }
 
     #[test]
