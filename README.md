@@ -322,14 +322,16 @@ SDKs release in lockstep (dp, 2026-10-11; web4#904). The number lives in the roo
   of route errors. Bump `hestia_wire::OPERATOR_API_COMPAT` in the same commit as any breaking
   change to an operator route the app calls.
 - **One tag, one release.** Pushing `vX.Y.Z` runs `.github/workflows/release.yml`, which builds
-  the daemon (Linux x86_64/aarch64, macOS arm64), the desktop app (Linux x86_64 AppImage + deb,
-  macOS arm64 dmg + `.app.tar.gz`) and the Android APK from that tag, with web4 at `web4.pin`,
-  and publishes them under one GitHub Release with a `.sha256` per asset and a `SHA256SUMS`. The
-  release is created as a draft. `tools/release_publish.py` publishes it only when every asset
-  job succeeded and the draft holds exactly the expected 17 files; otherwise it stays a draft.
-  Dispatching
+  the daemon (Linux x86_64/aarch64, macOS arm64/x86_64, Windows x86_64), the desktop app (Linux
+  x86_64 and aarch64 AppImage + deb, macOS arm64 and x86_64 dmg + `.app.tar.gz`, Windows x86_64
+  NSIS installer) and the Android APK from that tag, with web4 at `web4.pin`, and publishes them
+  under one GitHub Release with a `.sha256` per asset and a `SHA256SUMS`. The release is created
+  as a draft. `tools/release_publish.py` publishes it only when every asset job succeeded and the
+  draft holds exactly the expected 31 files; otherwise it stays a draft. Dispatching
   `release.yml` with no tag is a dry run: every build runs and uploads artifacts, and no release
-  is created. No Windows build yet: the app follows the daemon (#342).
+  is created. The same run compiles the iOS app (`app-ios.yml`: a simulator build and an
+  unsigned device archive) as a workflow artifact only; it is never attached to a release,
+  because without an Apple Developer account an iOS build cannot be installed on a device.
 
 ### Installing the daemon
 
@@ -337,8 +339,14 @@ The daemon is the part everything else talks to: the vault, the society chain, t
 and the dashboard. Install it first, then the app from the **same release**.
 
 **Prerequisites.** Linux with a systemd user session (a normal desktop login; on a headless box
-run `loginctl enable-linger $USER` first), or macOS on Apple Silicon. `curl`, `tar` and `python3`.
-Port 7711 on loopback free, or set `HESTIA_BIND`.
+run `loginctl enable-linger $USER` first), or macOS (Apple Silicon or Intel). `curl`, `tar` and
+`python3`. Port 7711 on loopback free, or set `HESTIA_BIND`.
+
+**Windows** has no installer script yet: the release carries the daemon as
+`hestia-vX.Y.Z-x86_64-pc-windows-msvc.tar.gz` (`tar -xzf` it; Windows 10 and 11 ship `tar`).
+Run `hestia.exe init`, then `hestia.exe serve` (with `HESTIA_PASSPHRASE` set) in a terminal you
+keep open: nothing registers it as a service or starts it at login. `init` locks the home and the
+vault to your Windows account (#342).
 
 **Install** a release by naming its tag. The installer is fetched from that tag, so it matches the
 binary it installs:
@@ -377,23 +385,30 @@ Check a download against its `.sha256` (or `SHA256SUMS`), or verify its attestat
 The desktop bundles carry provenance but no OS code signature yet, so the OS warns the first time.
 
 - **Linux, AppImage:** a download is not executable. Run
-  `chmod +x hestia-app-vX.Y.Z-x86_64-linux.AppImage`, then run the file. AppImages need FUSE 2
+  `chmod +x hestia-app-vX.Y.Z-x86_64-linux.AppImage` (`aarch64-linux` on arm64, such as a
+  Jetson), then run the file. AppImages need FUSE 2
   (`libfuse2`, `libfuse2t64` on Ubuntu 24.04+). Without it, run the file with
   `--appimage-extract-and-run`.
 - **Linux, deb:** `sudo apt install ./hestia-app-vX.Y.Z-x86_64-linux.deb`. The package and its
   binary are both `hestia-app` (`/usr/bin/hestia-app`); the name `hestia` is kept for the daemon.
-- **macOS (Apple Silicon):** open the `.dmg` and drag Hestia to Applications. The app is ad-hoc
-  signed but not notarized, so Gatekeeper blocks the first launch ("cannot be opened" or
-  "damaged"). Either open it once and then use System Settings → Privacy & Security → **Open
-  Anyway**, or clear the quarantine flag: `xattr -dr com.apple.quarantine /Applications/Hestia.app`.
-  Intel Macs are not built.
+- **Linux, both forms:** built on Ubuntu 22.04, so they need glibc 2.35 or newer and WebKitGTK
+  4.1 (`libwebkit2gtk-4.1-0`).
+- **macOS:** `aarch64-macos` for Apple Silicon, `x86_64-macos` for Intel. Open the `.dmg` and
+  drag Hestia to Applications. The app is ad-hoc signed but not notarized, so Gatekeeper blocks
+  the first launch ("cannot be opened" or "damaged"). Either open it once and then use System
+  Settings → Privacy & Security → **Open Anyway**, or clear the quarantine flag:
+  `xattr -dr com.apple.quarantine /Applications/Hestia.app`.
+- **Windows:** run `hestia-app-vX.Y.Z-x86_64-windows-setup.exe`. It installs for your account
+  only, with no administrator prompt. The installer is not code-signed, so SmartScreen shows
+  "Windows protected your PC": choose **More info** → **Run anyway**. The app needs Microsoft
+  Edge WebView2, which Windows 11 and current Windows 10 already have; the installer downloads it
+  if it is missing.
 - **Android:** the APK is signed with the project's release key (since v0.3.0-rc.3). It is not
   on an app store: allow "install unknown apps" for your browser or file manager, then open it.
-- **Linux arm64 (a Jetson, a Raspberry Pi):** not in releases yet. The `app-linux` workflow
-  builds an arm64 AppImage and deb (and the x86_64 pair) for every pull request that touches the
-  app, as workflow artifacts: `gh run download <run-id> --repo dp-web4/hestia -n hestia-app-aarch64-linux`,
-  then install as above. They are built on Ubuntu 22.04, so they need glibc 2.35 or newer and
-  WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`).
+  A phone runs no daemon of its own: point the app at a daemon on another machine, such as its
+  tailnet address.
+- **iOS:** not released. Without an Apple Developer account an iOS build cannot be installed on
+  a device; CI compiles it on every release run to keep it building.
 
 The app checks the daemon's version over `/api/version` when it connects, so install the app and
 the daemon from the same release.
