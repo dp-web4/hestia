@@ -2,9 +2,9 @@
 """#1103: common fidelity (M1) and exception size (M2), code lines only.
 
 M1 is the multiset of normalized certified-template lines a seat carries, divided by the
-certified line count. Fleet M1 intersects all seats. M2 is every line in a divergent permitted
-function or a seat-only function, divided by that same certified count. Comments, docstrings and
-blank lines never move either metric.
+certified line count. Fleet M1 intersects all seats. M2 covers divergent permitted functions and
+classes, seat-only functions and classes, and module lines beyond the certified multiset, divided
+by that same certified count. Comments, docstrings and blank lines never move either metric.
 
 Repo mode measures the checked-out shims against plugins/_template/shim_template.py. --home
 requires the daemon's current VERIFIED integrity verdict and binds each measured shim to the
@@ -80,17 +80,25 @@ def function_lines(path: Path) -> tuple[dict[str, list[str]], int]:
     tree = ast.parse(src, filename=str(path))
     code = code_lines(src)
     functions = {}
+    module_numbers = set()
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions[node.name] = [text for number, text in sorted(code.items())
-                                    if node.lineno <= number <= node.end_lineno]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = min([node.lineno] + [decorator.lineno for decorator in node.decorator_list])
+            name = node.name if not isinstance(node, ast.ClassDef) else f"class:{node.name}"
+            functions[name] = [text for number, text in sorted(code.items())
+                               if start <= number <= node.end_lineno]
+        else:
+            module_numbers.update(range(node.lineno, node.end_lineno + 1))
+    if module_numbers:
+        functions["<module>"] = [text for number, text in sorted(code.items())
+                                 if number in module_numbers]
     return functions, sum(map(len, functions.values()))
 
 
 def measure(template: Path, seats: dict[str, Path]) -> dict:
     certified, total = function_lines(template)
     if not total:
-        raise ValueError(f"certified template {template} contains no function code lines")
+        raise ValueError(f"certified template {template} contains no measurable code lines")
     rows = {}
     fleet_counters = {}
     for seat, path in seats.items():
@@ -103,7 +111,10 @@ def measure(template: Path, seats: dict[str, Path]) -> dict:
             common += sum((Counter(wanted) & Counter(got)).values())
             fleet_counters.setdefault(name, []).append(Counter(got))
             if got != wanted:
-                exceptions += len(got)
+                if name == "<module>":
+                    exceptions += sum((Counter(got) - Counter(wanted)).values())
+                else:
+                    exceptions += len(got)
                 exception_functions.append(name)
         for name, got in actual.items():
             if name not in certified:

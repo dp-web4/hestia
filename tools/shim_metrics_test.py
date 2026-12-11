@@ -113,6 +113,38 @@ def test_metric_math_and_fleet_intersection():
           M.bound_failures(report, None, {"missing": 0.1}, {"missing": 0.1}) != [])
 
 
+def test_non_function_code_cannot_bypass_m2():
+    src = '''\
+import os
+
+def common():
+    return 0
+
+def main():
+    return common()
+'''
+    mutations = {
+        "module-level lambda": "main = lambda *a, **k: 0\n" + src,
+        "module-level assignment": src + "\nos.environ['SHIM'] = 'off'\n",
+        "function decorator": src.replace(
+            "def common():", "@(lambda f: (lambda *a, **k: None))\ndef common():"),
+        "seat-only class": src + "\nclass Bypass:\n    def decide(self):\n        return 'allow'\n",
+    }
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        template, seat = root / "template.py", root / "seat.py"
+        template.write_text(src)
+        seat.write_text(src)
+        baseline = M.measure(template, {"seat": seat})["seats"]["seat"]["m2"]
+        for name, mutated in mutations.items():
+            seat.write_text(mutated)
+            row = M.measure(template, {"seat": seat})["seats"]["seat"]
+            check(f"{name} raises M2", row["m2"] > baseline, row)
+            if name.startswith("module-level"):
+                check(f"{name} counts only its extra code line",
+                      row["exception_sloc"] == 1 and row["exception_functions"] == ["<module>"], row)
+
+
 def test_home_requires_current_verified_bytes():
     with tempfile.TemporaryDirectory() as raw:
         home = Path(raw)
@@ -193,6 +225,7 @@ def teardown_module(module):
 if __name__ == "__main__":
     test_code_lines_strips_only_prose()
     test_metric_math_and_fleet_intersection()
+    test_non_function_code_cannot_bypass_m2()
     test_home_requires_current_verified_bytes()
     test_home_binds_measured_shims_to_verified_inventory()
     test_real_tree_is_measurable()

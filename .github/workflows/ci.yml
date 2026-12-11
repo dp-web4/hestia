@@ -584,17 +584,20 @@ jobs:
           # M2 (divergent or seat-only code lines / the same certified denominator). Comments,
           # docstrings and blank lines do not move either number. Fleet M1 intersects all seats
           # AND the template, so it cannot exceed 100%. Per-seat M2 names the actual exceptions.
-          # Pins below are the measured values on this head: M1 0.9818 fleet and per-seat;
-          # M2 0.1637 for claude-code/codex/kimi and 0.3394 for gemini. M1 only rises; M2 only
-          # falls. --home also requires the daemon's current VERIFIED integrity verdict before
+          # Pins below include module code, decorators and classes: M1 0.8157 fleet,
+          # 0.8289 claude-code/codex/kimi, 0.8201 gemini and 0.8333 antigravity. M2 ceilings:
+          # claude-code 0.2193, codex 0.1799, kimi 0.1667, gemini 0.3158, antigravity 0.6667.
+          # M1 only rises; M2 only falls. --home requires the daemon's current VERIFIED verdict before
           # measuring deployed bytes; CI has no installed seats, so repo mode is the pin here.
           python3 tools/gate_collapse_meter.py --max-divergent-forked 0 --max-verbatim-forked 0
           python3 tools/shim_metrics.py \
-            --min-fleet-m1 0.9818 \
-            --min-seat-m1 claude-code=0.9818 --min-seat-m1 codex=0.9818 \
-            --min-seat-m1 gemini=0.9818 --min-seat-m1 kimi=0.9818 \
-            --max-seat-m2 claude-code=0.1637 --max-seat-m2 codex=0.1637 \
-            --max-seat-m2 gemini=0.3394 --max-seat-m2 kimi=0.1637
+            --min-fleet-m1 0.8157 \
+            --min-seat-m1 claude-code=0.8289 --min-seat-m1 codex=0.8289 \
+            --min-seat-m1 gemini=0.8201 --min-seat-m1 kimi=0.8289 \
+            --min-seat-m1 antigravity=0.8333 \
+            --max-seat-m2 claude-code=0.2193 --max-seat-m2 codex=0.1799 \
+            --max-seat-m2 gemini=0.3158 --max-seat-m2 kimi=0.1667 \
+            --max-seat-m2 antigravity=0.6667
 
       - name: Do the forked predicates actually disagree with the engine?
         run: |
