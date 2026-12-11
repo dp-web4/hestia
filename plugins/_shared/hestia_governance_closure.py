@@ -965,16 +965,57 @@ def _oog_tokens(toks: list) -> list:
     return out
 
 
-def _vocab_tokens(command: str) -> list:
+def _strip_inert_heredoc_bodies(command: str) -> str:
+    """Drop only heredoc bodies proven to be data for a read-only consumer."""
+    lines = command.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        matches = list(_HEREDOC_OP.finditer(line))
+        out.append(line)
+        i += 1
+        plain_line = not any(mark in line for mark in ("|", "<(", ">(", "$(", "`"))
+        for match in matches:
+            body_start = i
+            delim = match.group(2)
+            while i < len(lines) and lines[i].strip() != delim:
+                i += 1
+            body = lines[body_start:i]
+            if i < len(lines):
+                i += 1
+            inert = False
+            if plain_line and (match.group(1) or
+                               not any("$(" in text or "`" in text for text in body)):
+                try:
+                    before = _tokenize(line[:match.start()])
+                    start = 0
+                    for j, token in enumerate(before):
+                        if token in _SEPARATORS:
+                            start = j + 1
+                    stripped = _strip_wrappers(before[start:])
+                    inert = bool(stripped) and os.path.basename(stripped[0]) in _OOG_READ_HEADS
+                except Exception:
+                    inert = False
+            if not inert:
+                out.extend(body)
+    return "\n".join(out)
+
+
+def _vocab_tokens(command: str, _depth: int = 0) -> list:
     """Write-capable tokens for the out-of-grammar path, not every read-only mention."""
+    if _depth > 4:
+        return command.split()
     if _has_ansi_c_quote(command):
         return command.split()
     try:
-        toks = _tokenize(_strip_heredoc_bodies(command))
+        stripped = _strip_inert_heredoc_bodies(command)
+        retained_body = stripped != _strip_heredoc_bodies(command)
+        toks = _tokenize(stripped)
     except Exception:
         return command.split()
     if "$(" in command or "`" in command:
-        return [t for t in toks if not _is_punct(t)]
+        return ([t for t in toks if not _is_punct(t)]
+                + (command.split() if retained_body else []))
     try:
         out = _oog_tokens(toks)
     except _OutOfGrammar:
@@ -985,15 +1026,23 @@ def _vocab_tokens(command: str) -> list:
     for i, t in enumerate(toks):
         base = os.path.basename(t) if isinstance(t, str) else ""
         if base in _SUBSHELL_CMDS or base == "eval":
-            for s in toks[i + 1:]:
+            for k in range(i + 1, len(toks)):
+                s = toks[k]
                 if isinstance(s, str) and s.startswith("-"):
                     continue
                 if isinstance(s, str) and s:
                     try:
-                        out.extend(_oog_tokens(_tokenize(s)))
+                        out.extend(_vocab_tokens(s, _depth + 1))
                     except Exception:
                         out.append(s)
+                    for a in toks[k + 1:]:
+                        if isinstance(a, str) and a in _SEPARATORS:
+                            break
+                        if isinstance(a, str) and not _is_punct(a):
+                            out.append(a)
                 break
+    if retained_body:
+        out.extend(command.split())
     return out
 
 
@@ -1761,6 +1810,8 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         raise _OutOfGrammar()
 
     if name == "shopt":
+        if any(_has_subst(arg) for arg in args):
+            raise _OutOfGrammar()
         if "allexport" in args:
             set_opt = any(a == "-s" or (a.startswith("-") and not a.startswith("--")
                                       and "s" in a[1:]) for a in args)
