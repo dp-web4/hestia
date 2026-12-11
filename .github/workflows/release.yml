@@ -478,8 +478,9 @@ jobs:
   # no Apple Developer account (DV-014 open) nothing can be installed on a device, so its output
   # is a workflow artifact named `ios-*`: `assemble` collects only `asset-*`, and nothing here
   # attaches it to a release. Not a dependency of assemble or publish, so an iOS failure marks the
-  # run red without holding the release. The signing step inside skips cleanly until the Apple
-  # values exist (app-ios.yml lists them).
+  # run red without holding the release. The signing step inside runs only on a release run
+  # (`sign`, like Android's `release_key`) and skips cleanly until the Apple values exist
+  # (app-ios.yml lists them).
   ios:
     name: ios
     needs: version
@@ -487,6 +488,7 @@ jobs:
     with:
       ref: ${{ needs.version.outputs.ref }}
       label: ${{ needs.version.outputs.label }}
+      sign: ${{ needs.version.outputs.publish == 'true' }}
     secrets:
       APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
       IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}

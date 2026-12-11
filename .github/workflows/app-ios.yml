@@ -13,10 +13,14 @@ name: app-ios
 # release.yml calls this file as its `ios` job, but its `assemble` collects only `asset-*`
 # artifacts, so neither build ever reaches a release page.
 #
-# SIGNED BUILD, GUARDED. When ALL four Apple values below exist as repository secrets, a third
-# step builds a signed, ad-hoc (`release-testing`) .ipa that installs on the devices named in the
-# provisioning profile. When any is missing, that step is skipped and the summary says so. The
-# values, all read by the Tauri CLI itself:
+# SIGNED BUILD, GUARDED TWICE. Only on a RELEASE run (release.yml passes `sign: true` only when
+# it publishes a tag) AND only when ALL four Apple values below exist, a third step builds a
+# signed, ad-hoc (`release-testing`) .ipa that installs on the devices named in the provisioning
+# profile. A dry run or a manual dispatch (any branch, `-f ref=`) never sees the values: they are
+# not even placed in a step's environment, so a branch's build-time code (npm scripts, build.rs)
+# can never run next to the distribution certificate. Same rule as app-android.yml's release
+# key (mcnugget-claude, hestia#1845). Otherwise the step is skipped and the summary says why.
+# The values, all read by the Tauri CLI itself:
 #   APPLE_DEVELOPMENT_TEAM    the 10-character Team ID of the Apple Developer account
 #   IOS_CERTIFICATE           base64 of an "Apple Distribution" certificate + private key (.p12)
 #   IOS_CERTIFICATE_PASSWORD  the .p12 export password
@@ -40,6 +44,11 @@ on:
         description: 'asset label, e.g. v0.4.0 (release.yml has already checked it against VERSION)'
         required: true
         type: string
+      sign:
+        description: 'build the signed .ipa when the Apple values exist (release.yml: true only on a release run)'
+        required: false
+        default: false
+        type: boolean
     secrets:
       APPLE_DEVELOPMENT_TEAM:
         required: false
@@ -49,7 +58,7 @@ on:
         required: false
       IOS_MOBILE_PROVISION:
         required: false
-  # Manual build: artifact only. `-f ref=<branch>` builds another branch's app source.
+  # Manual build: artifact only, never signed. `-f ref=<branch>` builds another branch's app source.
   workflow_dispatch:
     inputs:
       ref:
@@ -187,18 +196,23 @@ jobs:
           retention-days: 14
 
       # ── signed build: skipped until the Apple Developer account exists ──────────────────────
-      - name: Signing values present?
+      # Off a release run the values are '' here, whether or not they exist.
+      - name: Release run with signing values?
         id: signing
         shell: bash
         env:
-          TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
-          CERT: ${{ secrets.IOS_CERTIFICATE }}
-          CERT_PASS: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-          PROFILE: ${{ secrets.IOS_MOBILE_PROVISION }}
+          SIGN: ${{ inputs.sign == true }}
+          TEAM: ${{ inputs.sign == true && secrets.APPLE_DEVELOPMENT_TEAM || '' }}
+          CERT: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE || '' }}
+          CERT_PASS: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE_PASSWORD || '' }}
+          PROFILE: ${{ inputs.sign == true && secrets.IOS_MOBILE_PROVISION || '' }}
         run: |
-          if [ -n "$TEAM" ] && [ -n "$CERT" ] && [ -n "$CERT_PASS" ] && [ -n "$PROFILE" ]; then
+          if [ "$SIGN" != true ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "- signed .ipa: SKIPPED (not a release run; only a tagged release signs)" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$TEAM" ] && [ -n "$CERT" ] && [ -n "$CERT_PASS" ] && [ -n "$PROFILE" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
-            echo "- signed .ipa: building (Apple signing values present)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- signed .ipa: building (release run, Apple signing values present)" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "- signed .ipa: SKIPPED (no Apple Developer signing values; see app-ios.yml)" >> "$GITHUB_STEP_SUMMARY"
@@ -210,10 +224,10 @@ jobs:
         if: steps.signing.outputs.present == 'true'
         working-directory: hestia/app
         env:
-          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
-          IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
-          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-          IOS_MOBILE_PROVISION: ${{ secrets.IOS_MOBILE_PROVISION }}
+          APPLE_DEVELOPMENT_TEAM: ${{ inputs.sign == true && secrets.APPLE_DEVELOPMENT_TEAM || '' }}
+          IOS_CERTIFICATE: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE || '' }}
+          IOS_CERTIFICATE_PASSWORD: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE_PASSWORD || '' }}
+          IOS_MOBILE_PROVISION: ${{ inputs.sign == true && secrets.IOS_MOBILE_PROVISION || '' }}
         run: npx tauri ios build --ci --target aarch64 --export-method release-testing
 
       - name: Stage the signed .ipa

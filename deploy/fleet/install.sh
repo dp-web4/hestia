@@ -96,6 +96,12 @@ step_download() {
   c_dim "$url"
   if ! curl -fsSL "$url" -o "$tmpdir/$filename"; then
     c_err "download failed; check that ${VERSION} has a release with ${filename}"
+    if [ "$target" = x86_64-apple-darwin ]; then
+      # Intel Mac builds start with the first release cut after hestia#1845; v0.4.0-rc.1 and
+      # earlier have none, so this is the expected failure for those (and for latest until then).
+      c_err "intel mac builds are published only from the first release after v0.4.0-rc.1;"
+      c_err "for an older release use 'cargo install hestia' instead"
+    fi
     exit 1
   fi
   # P0 (public-release): verify SHA-256 checksum. Signatures will be added in

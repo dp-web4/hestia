@@ -156,6 +156,13 @@ def main() -> int:
     check("5 app-ios.yml uploads artifacts", len(uploads) >= 1, names)
     check("5 no iOS artifact is named asset-* (assemble would collect it)",
           all(not n.startswith("asset-") for n in uploads), uploads)
+    # iOS signing follows the Android rule (mcnugget-claude, hestia#1845): release runs only.
+    check("5 ios gets sign only when publishing",
+          "sign: ${{ needs.version.outputs.publish == 'true' }}" in ios, ios)
+    apple = re.findall(r"^\s+[A-Z_]+: (\$\{\{.*secrets\.(?:APPLE|IOS)_[A-Z_]+.*\}\})$", IWF, re.M)
+    check("5 app-ios.yml reads the Apple values in steps", len(apple) >= 8, apple)
+    check("5 every Apple value in a step is gated on inputs.sign",
+          all(v.startswith("${{ inputs.sign == true && secrets.") for v in apple), apple)
 
     for f in FAILS:
         print("FAIL", f)
