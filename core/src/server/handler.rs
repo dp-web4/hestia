@@ -44695,6 +44695,8 @@ mod session_acquisition_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    /// The map as [`map_uid_to`] writes it, plus the operator's `law_askers`.
+    #[cfg(unix)]
     fn declare_law_askers(home: &std::path::Path, uid: u32, member: &str, askers: &[&str]) {
         use std::os::unix::fs::PermissionsExt;
         let path = home.join(CALLER_UID_MAP_FILE);
