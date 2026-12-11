@@ -199,6 +199,16 @@ impl AppState {
         *self.session_unclaimed.lock().unwrap() = false;
     }
 
+    /// Is the session for `ep` still waiting for its one handoff to the dashboard page?
+    /// A peek: it does not claim it. See `shell::session_for_page`.
+    pub fn has_unclaimed_session(&self, ep: &Endpoint) -> bool {
+        let guard = self.operator.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation == ep.generation)
+            && *self.session_unclaimed.lock().unwrap()
+    }
+
     /// Hand the current session's token to the dashboard page, once. `None` if there is no
     /// session for `ep`, or if this session's token was already handed over: a second request
     /// means the page's copy stopped working, and the caller mints a new session instead.

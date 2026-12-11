@@ -240,12 +240,25 @@ pub async fn session_for_page(state: &AppState, page: &Url) -> Result<String, St
         return Err(NOT_THE_DAEMON.into());
     }
     require_transport(state, &ep)?;
+    // The session minted when the vault was unlocked is handed over once, and a recent
+    // compatibility answer is enough for that. Every later call means the page's session
+    // stopped working (it expired, or the daemon restarted), so a new one is minted from the
+    // vault. A restart can be a different daemon, so the cached answer is dropped and the
+    // daemon is asked again before it is sent anything to sign: the same cue `daemon::request`
+    // takes from a 401.
+    let replacing = !state.has_unclaimed_session(&ep);
+    if replacing {
+        state.forget_handshake();
+    }
     ensure_compatible(state, &ep).await?;
-    // The session minted when the vault was unlocked is handed over once. Every later call
-    // means the page's session stopped working (it expired, or the daemon restarted), so a
-    // new one is minted from the vault.
     if let Some(token) = state.claim_operator_token(&ep) {
         return Ok(token);
+    }
+    if !replacing {
+        // Another call claimed the handoff between the check above and here: this call is a
+        // replacement after all, and the answer it used may be cached.
+        state.forget_handshake();
+        ensure_compatible(state, &ep).await?;
     }
     let vault = state.operator_vault().ok_or(NOT_SIGNED_IN)?;
     match crate::operator::authenticate(&ep.url, vault).await {
@@ -640,6 +653,9 @@ mod tests {
 
         let call = ask(&state, &format!("{a_url}/?view=govern"));
         let (s, req) = next(&a).await;
+        assert!(req.starts_with("GET /api/version "), "{req}");
+        json(s, "200 OK", &version(handshake::APP_API_COMPAT)).await;
+        let (s, req) = next(&a).await;
         assert!(req.starts_with("POST /api/operator/challenge "), "{req}");
         json(s, "200 OK", r#"{"challenge":"c-2"}"#).await;
         let (s, req) = next(&a).await;
@@ -727,6 +743,40 @@ mod tests {
         );
     }
 
+    /// A replacement session is asked for within the handshake cache window, after the daemon
+    /// behind the same address was swapped for one with another API generation. The cached
+    /// "compatible" answer is not trusted: the daemon is asked again, the refusal comes back,
+    /// and nothing is sent to sign. The first handoff still uses the cached answer.
+    #[tokio::test]
+    async fn a_replacement_session_rechecks_compatibility_before_signing() {
+        let (a, a_url) = daemon().await;
+        let (_dir, state) = signed_in(&a_url, "token-a");
+        compatible_cached(&state, &a_url);
+        assert_eq!(
+            outcome(ask(&state, &format!("{a_url}/"))).await.unwrap(),
+            "token-a"
+        );
+        assert!(silent(&a).await, "the first handoff re-probed");
+        assert!(
+            state.cached_handshake(&a_url).is_some(),
+            "the test must run inside the cache window"
+        );
+
+        let call = ask(&state, &format!("{a_url}/"));
+        let (s, req) = next(&a).await;
+        assert!(
+            req.starts_with("GET /api/version "),
+            "a replacement session went past the cached handshake: {req}"
+        );
+        json(s, "200 OK", &version(handshake::APP_API_COMPAT + 1)).await;
+        let err = outcome(call).await.unwrap_err();
+        assert!(err.contains("incompatible"), "{err}");
+        assert!(
+            silent(&a).await,
+            "a changed daemon was asked for a challenge before its compatibility was checked"
+        );
+    }
+
     /// The address changes while the new session is being minted: it is discarded.
     #[tokio::test]
     async fn a_session_minted_after_the_address_changed_is_discarded() {
@@ -739,6 +789,9 @@ mod tests {
             "token-a"
         );
         let call = ask(&state, &format!("{a_url}/"));
+        let (s, req) = next(&a).await;
+        assert!(req.starts_with("GET /api/version "), "{req}");
+        json(s, "200 OK", &version(handshake::APP_API_COMPAT)).await;
         let (s, _) = next(&a).await;
         json(s, "200 OK", r#"{"challenge":"c"}"#).await;
         let (s, _) = next(&a).await;
