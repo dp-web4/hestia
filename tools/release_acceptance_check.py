@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only release acceptance: manifest, checksum metadata, tag and latest identity.
 
-Uses authenticated gh GET requests. Downloads only the nine small checksum files,
+Uses authenticated gh GET requests. Downloads only the sixteen small checksum files,
 not executable bundles. PASS establishes consistency with GitHub-reported asset
 digests, NOT independent hashing of downloaded binaries or runtime compatibility.
 No tag, release, installation, or local file is changed.
@@ -53,7 +53,7 @@ def validate(release: dict, latest: dict, tag: str, expected_latest: str,
     names = [a["name"] for a in assets]
     expected = manifest(tag)
     if sorted(names) != expected:
-        errors.append("asset names differ from the exact 17-file manifest")
+        errors.append("asset names differ from the exact 31-file manifest")
     by_name = {a["name"]: a for a in assets}
     for asset in assets:
         if not isinstance(asset.get("size"), int) or asset["size"] <= 0:
@@ -64,7 +64,7 @@ def validate(release: dict, latest: dict, tag: str, expected_latest: str,
     payload_names = [n for n in expected if n != "SHA256SUMS" and not n.endswith(".sha256")]
     checksum_names = {"SHA256SUMS", *(n + ".sha256" for n in payload_names)}
     if set(checksums) != checksum_names:
-        errors.append("checksum downloads differ from the expected nine files")
+        errors.append("checksum downloads differ from the expected sixteen files")
     for name, data in checksums.items():
         asset = by_name.get(name, {})
         if len(data) != asset.get("size"):
@@ -74,7 +74,7 @@ def validate(release: dict, latest: dict, tag: str, expected_latest: str,
     try:
         combined = checksum_rows(checksums.get("SHA256SUMS", b""))
         if set(combined) != set(payload_names):
-            errors.append("SHA256SUMS does not enumerate exactly the eight bundles")
+            errors.append("SHA256SUMS does not enumerate exactly the fifteen bundles")
         for name in payload_names:
             rows = checksum_rows(checksums.get(name + ".sha256", b""))
             digest = combined.get(name)

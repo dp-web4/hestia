@@ -1128,6 +1128,34 @@ manifest_build_id() {
   sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$HESTIA_HOME/current-build.json" | head -1
 }
 
+warn_current_build_env() {
+  [ "$MODE" = full ] || return 0
+  [ "$OS" = Linux ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local expected="$HESTIA_HOME/current-build.json" actual authority assignment unit_home
+  local -a assignments
+  authority="$expected"
+  unit_home=""
+  actual="$(systemctl --user show "$UNIT" -p Environment --value 2>/dev/null || true)"
+  # Match the daemon: an explicit authority wins; otherwise use the unit's home, falling
+  # back to this deploy's home. Only a readable absolute non-symlink regular file verifies.
+  read -r -a assignments <<< "$actual"
+  for assignment in "${assignments[@]}"; do
+    case "$assignment" in
+      HESTIA_CURRENT_BUILD_FILE=*) authority="${assignment#*=}" ;;
+      HESTIA_HOME=*) unit_home="${assignment#*=}" ;;
+    esac
+  done
+  case " $actual " in
+    *" HESTIA_CURRENT_BUILD_FILE="*) ;;
+    *) [ -z "$unit_home" ] || authority="$unit_home/current-build.json" ;;
+  esac
+  case "$authority" in
+    /*) [ -f "$authority" ] && [ ! -L "$authority" ] && [ -r "$authority" ] && return 0 ;;
+  esac
+  log "WARN deployment authority: $UNIT resolves ${authority:-<empty>}, which is not a readable absolute non-symlink regular file; dashboard may read deployment: unknown"
+}
+
 # What a hooks value means for the exit code, and how the tail is worded. ONE table for the
 # three places that end a cycle with a hooks value (DEPLOYED, CURRENT-with-repair, HOOKS-ONLY).
 #   ok, or skipped by explicit HESTIA_DEPLOY_HOOKS=0            -> 0
@@ -1383,6 +1411,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
     install_inventory
     install_mesh
     run_post_deploy "$target"
+    warn_current_build_env
     log "CURRENT $target manifest-repair hooks=$hooks inventory=$inventory mesh=$mesh seats=$seats post_deploy=$post_deploy"
     case "$hooks" in
       ok) DEPLOY_COMPLETED=1; exit 0 ;;
@@ -1393,6 +1422,7 @@ if same_build "$running" "$target" && same_build "$ondisk" "$target"; then
   # one, and the inventory's source moves without the daemon's binary moving with it.
   if [ "$MODE" = "full" ]; then install_inventory; install_mesh; run_post_deploy "$target"; fi
   secret_hygiene
+  warn_current_build_env
   log "CURRENT $target${inventory:+ inventory=$inventory}${mesh:+ mesh=$mesh}${post_deploy:+ post_deploy=$post_deploy}"
   DEPLOY_COMPLETED=1
   exit 0
@@ -1484,6 +1514,7 @@ ls -1t "$HESTIA_HOME"/hestia.prev-* 2>/dev/null | tail -n +"$(( KEEP_BACKUPS + 1
 done
 
 secret_hygiene
+warn_current_build_env
 log "DEPLOYED ${running:-none} -> $newv (hestia $target_sha, web4 $web4_sha, atlas $atlas) hooks=$hooks inventory=$inventory mesh=$mesh seats=$seats post_deploy=$post_deploy in $(( $(date +%s) - T0 ))s"
 # The new binary is live, so this box now runs the latest main: no update is available.
 running="$newv"

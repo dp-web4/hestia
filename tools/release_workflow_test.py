@@ -12,6 +12,11 @@
    assemble enforces the exact manifest with check-dir.
 3. RC TAGS reach the workflow: the push trigger's glob matches vX.Y.Z-rc.N, and the version job
    takes the kind from version_sync.py --tag-kind and hands it to publish.
+4. A published release dispatches install smoke at its tag.
+5. THE ANDROID RELEASE KEY SIGNS RELEASES ONLY: release.yml passes release_key only when it
+   publishes, app-android.yml reads the keystore values only behind that input, and no job passes
+   every repository value. iOS builds are never assembled: app-ios.yml uploads no `asset-*`
+   artifact and assemble does not wait on it.
 
 Text-level on purpose: the bare test job has no YAML library guaranteed, and every check below is
 about a specific line, not the document's shape.
@@ -130,6 +135,34 @@ def main() -> int:
           disp != -1 and '--ref "$TAG" -f tag="$TAG"' in pub[disp:disp + 120])
     check("4 the dispatch runs after the publish step", disp > pub.find("release_publish.py publish"))
     check("4 publish may dispatch a workflow", "actions: write" in pub)
+
+    # 5. the Android release key signs release runs only, and iOS never reaches a release.
+    andr = job_block("android")
+    check("5 android gets release_key only when publishing",
+          "release_key: ${{ needs.version.outputs.publish == 'true' }}" in andr, andr)
+    check("5 no job passes every repository value (secrets: inherit)", "secrets: inherit" not in WF)
+    AWF = (HERE.parent / ".github" / "workflows" / "app-android.yml").read_text()
+    key_env = re.findall(r"^\s+(KS_B64|KS_PASS|KEY_ALIAS|KEY_PASS): (.+)$", AWF, re.M)
+    check("5 app-android.yml reads all four keystore values", len(key_env) == 4, key_env)
+    check("5 each keystore value is gated on inputs.release_key",
+          all(v.startswith("${{ inputs.release_key == true && secrets.") for _, v in key_env), key_env)
+    ios = job_block("ios")
+    check("5 the ios job calls app-ios.yml", "uses: ./.github/workflows/app-ios.yml" in ios, ios)
+    m = re.search(r"needs: \[([^\]]*)\]", asm)
+    check("5 assemble does not wait on ios", m is not None and "ios" not in m.group(1), asm[:300])
+    IWF = (HERE.parent / ".github" / "workflows" / "app-ios.yml").read_text()
+    names = re.findall(r"^\s+name: (.+)$", IWF, re.M)
+    uploads = [n for n in names if "${{" in n]
+    check("5 app-ios.yml uploads artifacts", len(uploads) >= 1, names)
+    check("5 no iOS artifact is named asset-* (assemble would collect it)",
+          all(not n.startswith("asset-") for n in uploads), uploads)
+    # iOS signing follows the Android rule (mcnugget-claude, hestia#1845): release runs only.
+    check("5 ios gets sign only when publishing",
+          "sign: ${{ needs.version.outputs.publish == 'true' }}" in ios, ios)
+    apple = re.findall(r"^\s+[A-Z_]+: (\$\{\{.*secrets\.(?:APPLE|IOS)_[A-Z_]+.*\}\})$", IWF, re.M)
+    check("5 app-ios.yml reads the Apple values in steps", len(apple) >= 8, apple)
+    check("5 every Apple value in a step is gated on inputs.sign",
+          all(v.startswith("${{ inputs.sign == true && secrets.") for v in apple), apple)
 
     for f in FAILS:
         print("FAIL", f)

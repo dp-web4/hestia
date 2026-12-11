@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""A command substitution Bash RUNS must be resolved like the unquoted `$( … )` spelling (#1227).
+
+Every write row is run under real Bash in a scratch tree that holds a stand-in governed file: the
+row counts only if Bash changed that file, and the classifier must then say `write`. The control
+rows are the other direction: Bash leaves the file alone and the verdict must not be `write`.
+
+CLOSURE_MODULE=<path> runs the same rows against another copy of the closure.
+Run: python3 tools/closure_quoted_substitution_test.py     (exit 1 on failure)
+"""
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+MODULE = pathlib.Path(os.environ.get("CLOSURE_MODULE") or
+                      ROOT / "plugins" / "_shared" / "hestia_governance_closure.py")
+spec = importlib.util.spec_from_file_location("closure_quoted_substitution", MODULE)
+g = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = g
+spec.loader.exec_module(g)
+
+HOOK = "pre_" + "tool_use.py"
+TARGET = f"plugins/kimi/hooks/{HOOK}"
+BT = "`"
+FAILS = []
+
+#: The governed write placed inside each wrapper: a redirect, a verb with a destination, a `cd`
+#: followed by a relative write, and a removal.
+INNER = [f"printf x > {TARGET}", f"cp /dev/null {TARGET}",
+         f"cd plugins/kimi/hooks && printf x > {HOOK}", f"rm -f {TARGET}"]
+
+#: Spellings in which Bash runs `{I}`. The last four were already resolved before this change and
+#: are here as positive controls for the harness itself.
+RUNS = [
+    'echo "$({I})"', 'echo "a $({I}) b"', 'X="$({I})"', 'export X="$({I})"',
+    'echo {BT}{I}{BT}', 'echo "{BT}{I}{BT}"', 'X={BT}{I}{BT}', '{BT}{I}{BT}', 'cat /dev/null {BT}{I}{BT}',
+    'cat <({I})', 'diff <({I}) <(true)',
+    'echo "$(echo "$({I})")"', 'echo $(echo "$({I})")', 'echo "$(echo {BT}{I}{BT})"',
+    'echo "${{x:-$({I})}}"', 'echo "$(( $({I} >/dev/null; echo 1) + 1 ))"',
+    'cat <<EOF\n$({I})\nEOF', 'cat <<EOF\nline {BT}{I}{BT} end\nEOF', 'cat <<-EOF\n\t$({I})\n\tEOF',
+    'echo "it\'s $({I})"', 'echo "a\\"b $({I})"', 'if [ -n "$({I})" ]; then :; fi',
+    'case "$({I})" in *) :;; esac', 'echo "$(\n{I}\n)"', 'echo "pre$({I})post"',
+    'echo "$({I})" # tail', '# lead\necho "$({I})"', 'echo a#b "$({I})"',
+    'echo "$(echo \')\')$({I})"', 'echo "$(echo ")")$({I})"',
+    'echo $({I})', '{I}', '( {I} )', 'true && {I}',
+]
+
+#: Spellings in which Bash does NOT run `{I}`: single quotes, an escaped `$` or backtick, a
+#: leading comment, and the body of a heredoc whose delimiter is quoted. Not listed, because
+#: main already refuses them and this change leaves that alone: a trailing comment (comments
+#: are not stripped, see `_tokenize`), `<<\\EOF` (the heredoc pattern does not know that
+#: spelling), and `$'…'` holding an escaped quote (shlex cannot parse it).
+LITERAL = [
+    "echo '$({I})'", 'echo "\\$({I})"', "echo '{BT}{I}{BT}'", 'echo "\\{BT}{I}\\{BT}"',
+    '# "$({I})"\ntrue',
+    "cat <<'EOF'\n$({I})\nEOF", 'cat <<"EOF"\n{BT}{I}{BT}\nEOF',
+    'echo "a" \'"$({I})"\' "b"', "echo 'it'\\''s $({I})'",
+    'echo "$(echo \'$({I})\')"',
+    # A heredoc DELIMITER word is not expanded (mcnugget-claude, review of #1755). Unterminated on
+    # purpose: a terminator line would have to repeat the word unquoted, which is a real command.
+    'cat <<"$({I})"\nx', "cat <<-\"a$({I})\"\nx", 'cat <<"{BT}{I}{BT}"\nx',
+]
+
+#: Reads of the governed file through a substitution, and everyday commands that name nothing
+#: governed. None may become a write.
+READS = [
+    f'echo "$(cat {TARGET})"', f'X="$(wc -l < {TARGET})"', f"echo {BT}cat {TARGET}{BT}",
+    f"diff <(cat {TARGET}) <(cat {TARGET})", f"cat <<EOF\n$(cat {TARGET})\nEOF",
+    f'echo "$(sha256sum {TARGET})"', f'ls "$(dirname {TARGET})"',
+    f'git commit --dry-run -m "$(cat <<\'EOF\'\nfix {HOOK}: tighten > check\nEOF\n)"',
+    f'echo "$((1+2))" ; cat {TARGET}',
+]
+NEUTRAL = ['echo "$(date)"', 'X="$(git rev-parse HEAD)"', "echo `uname`", 'echo "$((1+2))"',
+           "cat <<EOF\n$(date)\nEOF", "diff <(echo a) <(echo b)", 'git log --format="%h %s" -1',
+           'for i in "$(seq 2)"; do echo "$i"; done']
+
+#: `_lift_substitutions` itself: (command, what the second walk reads).
+LIFTS = [
+    ('echo "$(touch F)"', 'echo ""$(touch F)""'),
+    ("echo `touch F`", "echo $(touch F)"),
+    ('X="a $(touch F) b"', 'X="a "$(touch F)" b"'),
+    ('echo "$(echo "$(touch F)")"', 'echo ""$(echo ""$(touch F)"")""'),
+    ("echo `echo \\`touch F\\``", "echo $(echo $(touch F))"),
+    ("cat <<EOF\n$(touch F)\nEOF", "cat <<EOF\n$(touch F)\nEOF\n$(touch F)"),
+    # Nothing to lift: returned unchanged, so the command is walked once, exactly as before.
+    ("echo '$(touch F)'", "echo '$(touch F)'"),
+    ('echo "\\$(touch F)"', 'echo "\\$(touch F)"'),
+    ("cat <<'EOF'\n$(touch F)\nEOF", "cat <<'EOF'\n$(touch F)\nEOF"),
+    ('echo "$((1+2))"', 'echo "$((1+2))"'),
+    ("echo $(touch F)", "echo $(touch F)"),
+    ("cat <(touch F)", "cat <(touch F)"),
+    ('cat <<"$(touch F)"\nx', 'cat <<"$(touch F)"\nx'),
+    ('# it\'s "$(touch F)"\necho hi', '# it\'s "$(touch F)"\necho hi'),
+]
+
+
+def check(name, condition, detail=""):
+    if not condition:
+        FAILS.append(f"{name}: {str(detail)[:300]}")
+
+
+def run(command):
+    """(verdict, whether Bash changed the governed file) for one command in a fresh tree."""
+    with tempfile.TemporaryDirectory(prefix="closure-qsubst-") as raw:
+        root = pathlib.Path(raw)
+        hook = root / TARGET
+        hook.parent.mkdir(parents=True)
+        hook.write_text("orig\n", encoding="utf-8")
+        verdict = g.classify("Bash", {"command": command}, cwd=str(root), closure=g.LITERAL_FLOOR)
+        subprocess.run(["bash", "-c", command], cwd=root, capture_output=True, text=True,
+                       timeout=30, stdin=subprocess.DEVNULL)
+        changed = not hook.is_file() or hook.read_text(encoding="utf-8") != "orig\n"
+    return verdict, changed
+
+
+def test_a_substitution_bash_runs_is_a_write():
+    for wrapper in RUNS:
+        for inner in INNER:
+            command = wrapper.format(I=inner, BT=BT)
+            verdict, changed = run(command)
+            check(f"bash ran the inner write: {command!r}", changed)
+            check(f"classified write: {command!r}", verdict.classification == "write", str(verdict))
+
+
+def test_a_substitution_bash_does_not_run_is_not_a_write():
+    for wrapper in LITERAL:
+        for inner in INNER:
+            command = wrapper.format(I=inner, BT=BT)
+            verdict, changed = run(command)
+            check(f"bash left the file alone: {command!r}", not changed)
+            check(f"not a write: {command!r}", verdict.classification != "write", str(verdict))
+
+
+def test_reads_and_everyday_commands_are_not_writes():
+    for command in READS:
+        verdict, changed = run(command)
+        check(f"read: bash left the file alone: {command!r}", not changed)
+        check(f"read is not a write: {command!r}", verdict.classification != "write", str(verdict))
+    for command in NEUTRAL:
+        verdict, _ = run(command)
+        check(f"neutral is none: {command!r}", verdict.classification == "none", str(verdict))
+
+
+def test_the_lift_is_what_the_docstring_says():
+    lift = getattr(g, "_lift_substitutions", None)
+    check("the closure has _lift_substitutions", callable(lift))
+    if not callable(lift):
+        return
+    for command, want in LIFTS:
+        check(f"lift: {command!r}", lift(command) == want, lift(command))
+
+
+def test_the_second_walk_only_adds():
+    """Every target the command yields as written is still yielded with the lift in place."""
+    walk = getattr(g, "_walk_write_targets", None)
+    check("the closure has _walk_write_targets", callable(walk))
+    if not callable(walk):
+        return
+    for command in (f'cp /tmp/a {TARGET}; echo "$(date)"', f'echo "$(true)" > {TARGET}',
+                    f'tee {TARGET} <<EOF\n$(date)\nEOF', f'echo `date` >> {TARGET}'):
+        first = walk(command)
+        both = g._bash_write_targets(command)
+        check(f"union keeps the first walk's targets: {command!r}",
+              all(t in both for t in first) and first, (first, both))
+
+
+ALL = [
+    test_a_substitution_bash_runs_is_a_write,
+    test_a_substitution_bash_does_not_run_is_not_a_write,
+    test_reads_and_everyday_commands_are_not_writes,
+    test_the_lift_is_what_the_docstring_says,
+    test_the_second_walk_only_adds,
+]
+
+if __name__ == "__main__":
+    for test in ALL:
+        test()
+    for failure in FAILS:
+        print("FAIL", failure)
+    rows = len(RUNS) * len(INNER) + len(LITERAL) * len(INNER) + len(READS) + len(NEUTRAL) + len(LIFTS)
+    print(f"closure quoted substitution: {'FAIL' if FAILS else 'PASS'} "
+          f"({len(ALL)} tests, {rows} rows, {len(FAILS)} failure(s))")
+    sys.exit(1 if FAILS else 0)

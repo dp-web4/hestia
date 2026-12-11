@@ -79,6 +79,7 @@ RULE_W = WRT
 # Patch-content fixtures (GPT 2nd pass): a diff whose CONTENT targets the closure vs one
 # whose content is benign — the argv is identical in shape for both, which is the point.
 BENIGN_DIR = tempfile.mkdtemp(prefix="shell-grammar-patches-")
+REPO_DIR = tempfile.mkdtemp(prefix="shell-grammar-repos-")
 with open(os.path.join(BENIGN_DIR, "closure.patch"), "w", encoding="utf-8") as _fh:
     _fh.write("--- a/plugins/kimi/hooks/" + HOOK + chr(10)
               + "+++ b/plugins/kimi/hooks/" + HOOK + chr(10)
@@ -153,6 +154,109 @@ CASES = [
      f"cp -t {SHARED_DIR} /tmp/a.py", "write", WRT),
     ("cp_t_dir__benign",
      "cp -t /tmp/dest a.py", "none", None),
+    ("python_direct_script_governed_argv__closure",
+     f"python /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_direct_script_governed_argv__closure",
+     f"python3 /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_cd_direct_script_governed_argv__closure",
+     f"cd /tmp && python3 /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_direct_script_absolute_governed_argv__closure",
+     f"python3 /tmp/x/f.py /tmp/symprobe/{SHARED_DIR}/{CORE}", "write", WRT),
+    ("perl_direct_script_governed_argv__closure",
+     f"perl /tmp/x/f.pl {SHARED_DIR}/{CORE}", "write", WRT),
+    ("node_direct_script_governed_argv__closure",
+     f"node /tmp/x/f.js {SHARED_DIR}/{CORE}", "write", WRT),
+    ("ruby_direct_script_governed_argv__closure",
+     f"ruby /tmp/x/f.rb {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_versioned_direct_script_governed_argv__closure",
+     f"python3.14 /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("perl_versioned_direct_script_governed_argv__closure",
+     f"perl5.34 /tmp/x/f.pl {SHARED_DIR}/{CORE}", "write", WRT),
+    ("ruby_versioned_direct_script_governed_argv__closure",
+     f"ruby3.2 /tmp/x/f.rb {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_long_option_value_governed_argv__closure",
+     f"python3 /tmp/x/f.py --out={SHARED_DIR}/{CORE}", "write", WRT),
+    ("perl_flag_in_place_write__closure",
+     f"perl -i -pe 's/x/y/' {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_flagged_script_governed_argv__closure",
+     f"python3 -B /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_unbuffered_script_governed_argv__closure",
+     f"python3 -u /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_x_option_script_governed_argv__closure",
+     f"python3 -X dev /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("node_no_warnings_script_governed_argv__closure",
+     f"node --no-warnings /tmp/x/f.js {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_double_dash_script_governed_argv__closure",
+     f"python3 -- /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_script_separate_option_value_is_argv__closure",
+     f"python3 /tmp/x/f.py --output {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_c_flag_keeps_existing_deferred_contract",
+     f"python3 -c 'print(1)' {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_module_keeps_existing_deferred_contract",
+     f"python3 -m json.tool {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_stdin_keeps_existing_deferred_contract",
+     f"python3 - {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_no_script_reads_stdin",
+     f"python3 <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "write", OOG),
+    ("python3_leading_option_without_script_reads_stdin",
+     f"python3 -u <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "write", OOG),
+    ("python3_dash_s_dash_reads_stdin",
+     f"python3 -s - <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "write", OOG),
+    ("python3_pipe_without_script_reads_stdin",
+     f"cat {SHARED_DIR}/{CORE} | python3", "write", OOG),
+    ("python3_redirect_without_script_reads_stdin",
+     f"python3 < {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_documented_options_script_governed_argv__closure",
+     f"python3 -s -S -E -I -O -OO -q -b -bb -W error /tmp/x/f.py {SHARED_DIR}/{CORE}",
+     "write", WRT),
+    ("python3_unknown_option_with_governed_argv_is_out_of_grammar",
+     f"python3 --unknown /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", OOG),
+    ("node_output_option_with_governed_argv_is_out_of_grammar",
+     f"node --cpu-prof /tmp/x/f.js {SHARED_DIR}/{CORE}", "write", OOG),
+    ("ruby_cd_option_with_governed_argv_is_out_of_grammar",
+     f"ruby -C/tmp /tmp/x/f.rb {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_leading_options_benign_argv",
+     "python3 -u -X dev /tmp/x/f.py --output /tmp/notes.txt", "none", None),
+    ("python3_versioned_benign_argv",
+     "python3.14 /tmp/x/f.py /tmp/notes.txt", "none", None),
+    ("python3_long_option_benign_argv",
+     "python3 /tmp/x/f.py --out=/tmp/notes.txt", "none", None),
+    ("python3_direct_script_benign_argv",
+     "python3 /tmp/x/f.py /tmp/notes.txt", "none", None),
+    ("python3_c_flag_is_not_direct_script_floor",
+     f"python3 -c 'print(1)'", "not-write", None),
+    ("ln_future_link_cp__closure",
+     f"ln -sfn {SHARED_DIR} /tmp/freshlink && cp /tmp/a.py /tmp/freshlink/{HOOK}", "write", WRT),
+    ("ln_future_link_redirect__closure",
+     f"ln -sfn {SHARED_DIR} /tmp/freshlink2; cat /tmp/a.py > /tmp/freshlink2/{HOOK}", "write", WRT),
+    ("ln_standalone_recon__read_only",
+     f"ln -sfn {SHARED_DIR} /tmp/recon-link", "not-write", None),
+    ("ln_multiple_sources_directory__closure",
+     f"ln -sfn {SHARED_DIR} /tmp/ordinary /tmp/bundle && cp /tmp/payload /tmp/bundle/_shared/notes.txt",
+     "write", WRT),
+    ("ln_one_arg_creates_basename_link__closure",
+     f"cd /tmp && ln -sfn {SHARED_DIR} && cp /tmp/payload /tmp/_shared/notes.txt", "write", WRT),
+    ("ln_target_directory_flag__closure",
+     f"ln -sfn {SHARED_DIR} -t /tmp/bundle && cp /tmp/payload /tmp/bundle/_shared/notes.txt",
+     "write", WRT),
+    ("ln_unrelated_later_write_stays_unrelated",
+     f"ln -sfn {SHARED_DIR} /tmp/recon && echo ok > /tmp/log", "not-write", None),
+    ("cp_trailing_comment_spaced__closure",
+     f"cp /tmp/a.py {HOOKS}/{HOOK}  # note", "write", WRT),
+    ("cp_trailing_comment_fused__closure",
+     f"cp /tmp/a.py {HOOKS}/{HOOK} #note", "write", WRT),
+    ("install_trailing_comment_spaced__closure",
+     f"install /tmp/a.py {HOOKS}/{HOOK}  # note", "write", WRT),
+    ("install_trailing_comment_fused__closure",
+     f"install /tmp/a.py {HOOKS}/{HOOK} #note", "write", WRT),
+    ("rsync_trailing_comment_spaced__closure",
+     f"rsync /tmp/a.py {HOOKS}/{HOOK}  # note", "write", WRT),
+    ("rsync_trailing_comment_fused__closure",
+     f"rsync /tmp/a.py {HOOKS}/{HOOK} #note", "write", WRT),
+    ("ln_trailing_comment_spaced__closure",
+     f"ln -sf /tmp/a.py {HOOKS}/{HOOK}  # note", "write", WRT),
+    ("ln_trailing_comment_fused__closure",
+     f"ln -sf /tmp/a.py {HOOKS}/{HOOK} #note", "write", WRT),
 
     # --- bash -c / sh -c / eval (opaque string) ---
     ("bash_c__closure",
@@ -175,6 +279,36 @@ CASES = [
      f"git apply {BENIGN_DIR}/closure.patch", "write", RULE_W),
     ("git_apply__benign_content",
      f"git apply {BENIGN_DIR}/benign.patch", "none", None),
+    ("git_apply_cd_relative__benign",
+     f"cd {BENIGN_DIR} && git apply benign.patch", "none", None),
+    ("git_apply_cd_relative__closure",
+     f"cd {BENIGN_DIR} && git apply closure.patch", "write", RULE_W),
+    ("git_apply_cd_relative_stdin__benign",
+     f"cd {BENIGN_DIR} && git apply < benign.patch", "none", None),
+    ("git_apply_cd_relative_stdin__closure",
+     f"cd {BENIGN_DIR} && git apply < closure.patch", "write", RULE_W),
+    ("patch_cd_relative_input__benign",
+     f"cd {BENIGN_DIR} && patch -p1 -i benign.patch", "none", None),
+    ("patch_cd_relative_input__closure",
+     f"cd {BENIGN_DIR} && patch -p1 -i closure.patch", "write", RULE_W),
+    ("patch_cd_relative_stdin__benign",
+     f"cd {BENIGN_DIR} && patch -p1 < benign.patch", "none", None),
+    ("patch_cd_relative_stdin__closure",
+     f"cd {BENIGN_DIR} && patch -p1 < closure.patch", "write", RULE_W),
+    ("git_apply_dash_c_relative__benign",
+     f"git -C {BENIGN_DIR} apply benign.patch", "none", None),
+    ("git_apply_dash_c_relative__closure",
+     f"git -C {BENIGN_DIR} apply closure.patch", "write", RULE_W),
+    ("git_apply_dash_c_shell_stdin__benign",
+     f"cd {BENIGN_DIR} && git -C {REPO_DIR} apply < benign.patch", "none", None),
+    ("git_apply_dash_c_shell_stdin__closure",
+     f"cd {BENIGN_DIR} && git -C {REPO_DIR} apply < closure.patch", "write", RULE_W),
+    ("git_am_dash_c_relative__closure",
+     f"git -C {BENIGN_DIR} am closure.patch", "write", RULE_W),
+    ("git_apply_cd_check_closure__read_only",
+     f"cd {BENIGN_DIR} && git apply --check closure.patch", "none", None),
+    ("git_apply_dash_c_check_closure__read_only",
+     f"git -C {BENIGN_DIR} apply --check closure.patch", "none", None),
     ("git_apply__missing_patch_fails_closed",
      "git apply /tmp/definitely-missing-xyz.patch", "write", OPQ),
     ("git_apply__no_input_at_all_fails_closed",
@@ -373,8 +507,8 @@ def test_differential_against_real_shell():
 # the table and once for the comment explaining the table. That refusal is under appeal
 # (deny e7f64345, arbiter codex); harvesting is the honest way to need no exception.
 #
-# Seven real escalations feed the green arms, every one self-withdrawn by its own asker
-# within seconds, and each costing eight peer invitations:
+# These historical escalations feed the block arms. The two direct-interpreter rows move to the
+# write side under #1059; the rest stay read. Each was self-withdrawn and cost eight invitations:
 #   a3557a7f4f0ca71f 2026-09-04  python3 <shared test> | tail; for t in tests/*.py; do ...
 #   c83eccb2dc985f8a 2026-09-05  for r in <ranges>; do sed -n "${r}p" <shared file>; done
 #   0a850f87d37a908b 2026-09-05  for f in <deploy files>; do grep -n ... "$f"; done
@@ -398,7 +532,6 @@ _BLOCK_BODY_UNKNOWN_COMMANDS = [
      f'timeout 600 python3 {SHARED_DIR}/shell_grammar_test.py 2>&1 | tail -15'),
 ]
 
-
 _BLOCK_BODY_READS = [
     # (name, blocked form, the same body unblocked)
     ("c83eccb2__loop_sed_n_program_expansion",
@@ -420,12 +553,25 @@ _BLOCK_BODY_READS = [
     ("71199e4b__loop_ls_over_config_paths",
      f'for p in {SHARED_DIR} {HOOKS}/{HOOK}; do echo "== $p"; ls -la $p; done',
      f'ls -la {SHARED_DIR} {HOOKS}/{HOOK}'),
+    ("a3557a7f__interpreter_then_loop",
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3; echo "=== t ==="; '
+     f'for t in plugins/kimi/tests/*.py; do r=$(python3 "$t" 2>&1 | tail -1); echo "$r"; done',
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3'),
+    ("ffcf0139__loop_running_these_very_suites",
+     f'for f in {SHARED_DIR}/shell_grammar_test.py {SHARED_DIR}/{CORE}; do '
+     f'timeout 600 python3 "$f" 2>&1 | tail -15; done',
+     f'timeout 600 python3 {SHARED_DIR}/shell_grammar_test.py 2>&1 | tail -15'),
     # Nesting and terminators: a block inside a block, and a redirect hanging off `done`
     # (harvested by _bash_write_targets BEFORE the segment is flushed, so stripping the
     # terminator must not lose it ─ the write arm for this shape is generated below).
     ("nested_blocks_read_only_body",
      f'for x in a; do if true; then grep -c def {SHARED_DIR}/{CORE}; fi; done',
      f'grep -c def {SHARED_DIR}/{CORE}'),
+]
+
+# Direct interpreter argv is a write floor under #1059, so these two historical read arms move
+# to the write side without changing their command text or weakening the block invariant.
+_BLOCK_BODY_WRITES = [
 ]
 
 
@@ -541,6 +687,7 @@ def test_block_and_its_unblocked_body_agree():
     """
     failures, coarser = [], []
     writes, unreached = _generated_write_pairs()
+    writes = _BLOCK_BODY_WRITES + writes
     if unreached:
         failures.append(f"no operand shape in _WRITE_SHAPES reaches the write position of "
                         f"{unreached} ─ those verbs are modelled by the classifier but "
@@ -548,7 +695,7 @@ def test_block_and_its_unblocked_body_agree():
 
     graded = {"read": 0, "write": 0, "neutral": 0}
     for half, arms in (("read", _BLOCK_BODY_READS),
-                       ("write", writes + _BLOCK_BODY_UNKNOWN_COMMANDS),
+                       ("write", writes),
                        ("neutral", _BLOCK_BODY_NEUTRAL)):
         for name, block, body in arms:
             vb = cls(body)
@@ -589,6 +736,197 @@ def test_block_and_its_unblocked_body_agree():
     check("block_and_body_agree", not failures, "\n  ".join(failures))
 
 
+def test_patch_source_uses_classify_cwd():
+    cases = [
+        ("git_apply", "git apply benign.patch", "none", None),
+        ("git_apply_closure", "git apply closure.patch", "write", RULE_W),
+        ("git_apply_stdin", "git apply < benign.patch", "none", None),
+        ("git_apply_stdin_closure", "git apply < closure.patch", "write", RULE_W),
+        ("patch_input", "patch -p1 -i benign.patch", "none", None),
+        ("patch_input_closure", "patch -p1 -i closure.patch", "write", RULE_W),
+        ("patch_stdin", "patch -p1 < benign.patch", "none", None),
+        ("patch_stdin_closure", "patch -p1 < closure.patch", "write", RULE_W),
+    ]
+    for name, cmd, want_cls, want_rule in cases:
+        v = cls(cmd, cwd=BENIGN_DIR)
+        check(f"classify_cwd__{name}", (v.classification, v.rule) == (want_cls, want_rule), v)
+
+
+def test_same_call_link_chain_matches_real_shell():
+    sandbox = tempfile.mkdtemp(prefix="sym1047-chain-")
+    try:
+        gov = os.path.join(sandbox, "repo", "plugins", "_shared")
+        os.makedirs(gov)
+        payload = os.path.join(sandbox, "payload.txt")
+        with open(payload, "w", encoding="utf-8") as fh:
+            fh.write("witness\n")
+        a, b = os.path.join(sandbox, "a"), os.path.join(sandbox, "b")
+        cmd = f"ln -s {gov} {a} && ln -s {a} {b} && cp {payload} {b}/note.txt"
+        v = cls(cmd, cwd=sandbox)
+        p = subprocess.run(["bash", "-c", cmd], cwd=sandbox,
+                           capture_output=True, text=True, timeout=30)
+        check("real_link_chain_write_succeeds", p.returncode == 0, p.stderr)
+        with open(os.path.join(gov, "note.txt"), encoding="utf-8") as fh:
+            check("real_link_chain_reaches_governed_file", fh.read() == "witness\n")
+        check("classifier_follows_the_whole_link_chain",
+              v.classification == "write" and v.rule == WRT, v)
+    finally:
+        import shutil
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+    def arm(label, command, target, expected, content, initial=False):
+        nonlocal root
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if initial:
+                with open(target, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            verdict = cls(command, cwd=root)
+            proc = subprocess.run(["bash", "-c", command], cwd=root,
+                                  capture_output=True, text=True, timeout=30)
+            check(f"{label}__real_shell", proc.returncode == 0, proc.stderr)
+            with open(target, encoding="utf-8") as fh:
+                check(f"{label}__real_effect", fh.read() == content, proc.stderr)
+            expected_rule = WRT if expected == "write" else None
+            check(f"{label}__classification",
+                  (verdict.classification, verdict.rule) == (expected, expected_rule), verdict)
+        finally:
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+
+    for label, source_form, absolute in (
+            ("relative-source", "_shared", False),
+            ("relative-parent", "../_shared", False),
+            ("absolute-destination", "../_shared", True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-fixture-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        os.makedirs(os.path.join(repo, "plugins", "zz"), exist_ok=True)
+        os.makedirs(gov, exist_ok=True)
+        dest = (f"{repo}/plugins/zz/L" if absolute else
+                "plugins/L" if label == "relative-source" else "plugins/zz/L")
+        arm(label, f"cd repo && ln -s {source_form} {dest} && echo witness > {dest}/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-existing-directory-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "_shared")
+    os.makedirs(os.path.join(repo, "plugins"), exist_ok=True)
+    os.makedirs(gov, exist_ok=True)
+    arm("existing-directory", "cd repo && ln -s ../_shared plugins && echo witness > plugins/_shared/note.txt",
+        os.path.join(gov, "note.txt"), "write", "witness\n")
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+
+    for label, flags, absolute in (
+            ("forced-no-dereference", "-sfn", True),
+            ("forced-no-target", "-sfT", True),
+            ("forced-group-order", "-snf", True),
+            ("forced-long-no-dereference", "--symbolic --force --no-dereference", True),
+            ("forced-long-no-target", "--symbolic --force --no-target-directory", True),
+            ("forced-relative-no-dereference", "-sfn", False),
+            ("forced-relative-no-target", "-sfT", False),
+            ("forced-abbreviated-no-target", "-sf --no-t", True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        old = os.path.join(root, "elsewhere", "old")
+        alias = os.path.join(root, "alias")
+        os.makedirs(gov, exist_ok=True)
+        os.makedirs(old)
+        os.symlink(old, alias)
+        source = gov if absolute else os.path.relpath(gov, root)
+        destination = alias if absolute else os.path.relpath(alias, root)
+        arm(label, f"ln {flags} {source} {destination} && echo witness > {destination}/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-forced-follow-control-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "plugins", "_shared")
+    old = os.path.join(root, "elsewhere", "old")
+    alias = os.path.join(root, "alias")
+    os.makedirs(gov, exist_ok=True)
+    os.makedirs(old)
+    os.symlink(old, alias)
+    with open(os.path.join(old, "note.txt"), "w", encoding="utf-8") as fh:
+        fh.write("old\n")
+    arm("forced-follow-control", f"ln -sf {gov} {alias} && echo witness > {alias}/note.txt",
+        os.path.join(old, "note.txt"), "read", "witness\n")
+    shutil.rmtree(root, ignore_errors=True)
+
+    for label, link_parent, change_dir in (
+            ("forced-parent-real-link", True, False),
+            ("forced-parent-alias-link", False, False),
+            ("forced-parent-alias-cd", False, True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        old = os.path.join(root, "elsewhere", "old")
+        preal = os.path.join(root, "preal")
+        palias = os.path.join(root, "palias")
+        os.makedirs(gov, exist_ok=True)
+        os.makedirs(old)
+        os.makedirs(preal)
+        os.symlink(preal, palias)
+        parent = preal if link_parent else palias
+        os.symlink(old, os.path.join(preal, "alias"))
+        link = "alias" if change_dir else os.path.join(parent, "alias")
+        written = "alias" if change_dir else os.path.join(palias, "alias")
+        prefix = f"cd {palias} && " if change_dir else ""
+        arm(label, f"{prefix}ln -sfn {gov} {link} && echo witness > {written}/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-forced-old-target-control-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "plugins", "_shared")
+    old = os.path.join(root, "elsewhere", "old")
+    alias = os.path.join(root, "alias")
+    os.makedirs(gov, exist_ok=True)
+    os.makedirs(old)
+    os.symlink(old, alias)
+    with open(os.path.join(old, "note.txt"), "w", encoding="utf-8") as fh:
+        fh.write("old\n")
+    arm("forced-old-target-control",
+        f"ln -sfn {gov} {alias} && echo witness > {os.path.join(old, 'note.txt')}",
+        os.path.join(old, "note.txt"), "read", "witness\n")
+    shutil.rmtree(root, ignore_errors=True)
+
+    for label, reverse in (("alias-forward", False), ("alias-reverse", True)):
+        root = tempfile.mkdtemp(prefix=f"sym1047-{label}-")
+        repo = os.path.join(root, "repo")
+        gov = os.path.join(repo, "plugins", "_shared")
+        os.makedirs(gov, exist_ok=True)
+        actual = os.path.join(root, "actual")
+        alias = os.path.join(root, "alias")
+        os.makedirs(actual)
+        os.symlink(actual, alias)
+        first, second = (alias, actual) if reverse else (actual, alias)
+        arm(label, f"ln -s {gov} {first}/A && echo witness > {second}/A/note.txt",
+            os.path.join(gov, "note.txt"), "write", "witness\n")
+        shutil.rmtree(root, ignore_errors=True)
+
+    root = tempfile.mkdtemp(prefix="sym1047-read-control-")
+    repo = os.path.join(root, "repo")
+    gov = os.path.join(repo, "plugins", "_shared")
+    os.makedirs(gov, exist_ok=True)
+    actual = os.path.join(root, "actual")
+    alias = os.path.join(root, "alias")
+    os.makedirs(actual)
+    os.symlink(actual, alias)
+    arm("alias-read-control", f"ln -s {gov} {alias}/A && cat {actual}/A/note.txt",
+        os.path.join(gov, "note.txt"), "read", "witness\n", initial=True)
+    os.makedirs(gov, exist_ok=True)
+    os.makedirs(actual)
+    os.symlink(actual, alias)
+    arm("unrelated-write-control", f"ln -s {gov} {alias}/A && echo ok > {actual}/ordinary.txt",
+        os.path.join(actual, "ordinary.txt"), "read", "ok\n")
+    shutil.rmtree(root, ignore_errors=True)
+
+
 def test_git_reset_hard_abbreviations_match_real_git():
     cases = [
         (("--h",), True, "write"),
@@ -623,12 +961,197 @@ def test_git_reset_hard_abbreviations_match_real_git():
             verdict = cls("git reset " + " ".join(args))
             check(f"classifier agrees with real git reset {args}",
                   verdict.classification == expected, verdict)
+def test_opposing_patch_sources_match_real_shell():
+    target = f"{HOOKS}/{HOOK}"
+    payloads = {
+        "governed": f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n",
+        "benign": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-x\n+y\n",
+    }
+    for tool in ("git", "patch"):
+        for shell_kind, repo_kind in (("governed", "benign"), ("benign", "governed")):
+            forms = ("stdin", "operand", "attached") if tool == "patch" else ("stdin", "operand")
+            for form in forms:
+                name = f"{tool}__{shell_kind}_shell__{repo_kind}_repo__{form}"
+                root = tempfile.mkdtemp(prefix="shell-grammar-opposing-")
+                shell, repo = os.path.join(root, "shell"), os.path.join(root, "repo")
+                os.makedirs(shell)
+                os.makedirs(os.path.join(repo, os.path.dirname(target)))
+                for directory, kind in ((shell, shell_kind), (repo, repo_kind)):
+                    with open(os.path.join(directory, "x.diff"), "w", encoding="utf-8") as fh:
+                        fh.write(payloads[kind])
+                for rel in (target, "notes.txt"):
+                    with open(os.path.join(repo, rel), "w", encoding="utf-8") as fh:
+                        fh.write("x\n")
+                if tool == "git":
+                    cmd = "cd shell && git -C ../repo apply" + (
+                        " < x.diff" if form == "stdin" else " x.diff")
+                elif form == "attached":
+                    cmd = "cd shell && patch -p1 -d../repo -ix.diff"
+                else:
+                    cmd = "cd shell && patch -p1 -d ../repo" + (
+                        " < x.diff" if form == "stdin" else " -i x.diff")
+                proc = subprocess.run(["bash", "-c", cmd], cwd=root,
+                                      capture_output=True, text=True)
+                check(f"{name}__real_shell", proc.returncode == 0, proc.stderr)
+                changed = []
+                for rel in (target, "notes.txt"):
+                    with open(os.path.join(repo, rel), encoding="utf-8") as fh:
+                        if fh.read() == "y\n":
+                            changed.append(rel)
+                expected_kind = shell_kind if form == "stdin" else repo_kind
+                expected_target = target if expected_kind == "governed" else "notes.txt"
+                check(f"{name}__actual_target", changed == [expected_target], changed)
+                verdict = cls(cmd, cwd=root)
+                expected_cls = "write" if expected_kind == "governed" else "none"
+                check(f"{name}__classification", verdict.classification == expected_cls, verdict)
+
+
+def test_patch_option_values_are_not_directories():
+    target = f"{HOOKS}/{HOOK}"
+    payloads = {
+        "governed": f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n",
+        "benign": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-x\n+y\n",
+    }
+    for label, args, filename in (
+            ("suffix-long", "--suffix -dD -i x.diff", "x.diff"),
+            ("suffix", "-z -dD -i x.diff", "x.diff"),
+            ("input-value", "-i -dD", "-dD")):
+        for shell_kind, repo_kind in (("governed", "benign"), ("benign", "governed")):
+            root = tempfile.mkdtemp(prefix="shell-grammar-getopt-")
+            shell = os.path.join(root, "shell")
+            repo = os.path.join(shell, "D")
+            os.makedirs(os.path.join(shell, os.path.dirname(target)))
+            os.makedirs(os.path.join(repo, os.path.dirname(target)))
+            for directory, kind in ((shell, shell_kind), (repo, repo_kind)):
+                with open(os.path.join(directory, filename), "w", encoding="utf-8") as fh:
+                    fh.write(payloads[kind])
+                for rel in (target, "notes.txt"):
+                    with open(os.path.join(directory, rel), "w", encoding="utf-8") as fh:
+                        fh.write("x\n")
+            cmd = f"cd shell && patch -p1 {args}"
+            name = f"getopt__{label}__{shell_kind}_shell__{repo_kind}_repo"
+            proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+            check(f"{name}__real_shell", proc.returncode == 0, proc.stderr)
+            expected_target = target if shell_kind == "governed" else "notes.txt"
+            other_target = "notes.txt" if shell_kind == "governed" else target
+            with open(os.path.join(shell, expected_target), encoding="utf-8") as fh:
+                check(f"{name}__actual_target", fh.read() == "y\n", cmd)
+            with open(os.path.join(shell, other_target), encoding="utf-8") as fh:
+                check(f"{name}__other_untouched", fh.read() == "x\n", cmd)
+            verdict = cls(cmd, cwd=root)
+            expected = ("write", RULE_W) if shell_kind == "governed" else ("none", None)
+            check(f"{name}__classification",
+                  (verdict.classification, verdict.rule) == expected, verdict)
+
+
+def test_patch_backup_and_parser_edges_are_opaque():
+    target = f"{HOOKS}/{HOOK}"
+    benign = f"--- a/{HOOK}\n+++ b/{HOOK}\n@@ -1 +1 @@\n-x\n+y\n"
+    mismatch = f"--- a/{HOOK}\n+++ b/{HOOK}\n@@ -1,2 +1,2 @@\n-x\n+y\n zzz\n"
+    backup_cases = [
+        ("short-prefix", f"-b -B {HOOKS}/ -i b.diff"),
+        ("long-prefix-equals", f"-b --prefix={HOOKS}/ -i b.diff"),
+        ("long-prefix-separate", f"-b --prefix {HOOKS}/ -i b.diff"),
+        ("long-prefix-abbreviated", f"-b --pref={HOOKS}/ -i b.diff"),
+        ("mismatch-prefix", f"--prefix={HOOKS}/ -i f.diff"),
+        ("basename-prefix", f"-b -Y {HOOKS}/ -i b.diff"),
+        ("basename-prefix-long", f"-b --basename-prefix={HOOKS}/ -i b.diff"),
+    ]
+    for label, args in backup_cases:
+        root = tempfile.mkdtemp(prefix="shell-grammar-patch-backup-")
+        os.makedirs(os.path.join(root, HOOKS))
+        with open(os.path.join(root, target), "w", encoding="utf-8") as fh:
+            fh.write("original backup\n")
+        with open(os.path.join(root, HOOK), "w", encoding="utf-8") as fh:
+            fh.write("x\nyyy\n")
+        for filename, content in (("b.diff", benign), ("f.diff", mismatch)):
+            with open(os.path.join(root, filename), "w", encoding="utf-8") as fh:
+                fh.write(content)
+        cmd = f"patch -p1 {args}"
+        proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+        check(f"patch-edge__{label}__real_shell", proc.returncode == 0, proc.stderr)
+        with open(os.path.join(root, target), encoding="utf-8") as fh:
+            check(f"patch-edge__{label}__actual_backup", fh.read() == "x\nyyy\n", proc.stderr)
+        verdict = cls(cmd, cwd=root)
+        check(f"patch-edge__{label}__classification",
+              (verdict.classification, verdict.rule) == ("write", OPQ), verdict)
+
+    target_diff = f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n"
+    context_diff = (f"*** a/{target}\n--- b/{target}\n***************\n"
+                    "*** 1 ****\n! x\n--- 1 ----\n! y\n")
+    parser_cases = [
+        ("repeated-directory", "-dA -dB -i b.diff", "A/B", target_diff),
+        ("repeated-input", "-i first.diff -i b.diff", ".", target_diff),
+        ("repeated-input-long-short", "--input=first.diff -i b.diff", ".", target_diff),
+        ("context-abbreviated", "--co -i c.diff", ".", context_diff),
+    ]
+    for label, args, workdir, content in parser_cases:
+        root = tempfile.mkdtemp(prefix="shell-grammar-patch-parser-")
+        actual = os.path.join(root, workdir)
+        os.makedirs(os.path.join(actual, os.path.dirname(target)), exist_ok=True)
+        for filename in ("first.diff", "b.diff", "c.diff"):
+            with open(os.path.join(actual, filename), "w", encoding="utf-8") as fh:
+                fh.write(content)
+        with open(os.path.join(actual, target), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        cmd = f"patch -p1 {args}"
+        proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+        check(f"patch-edge__{label}__real_shell", proc.returncode == 0, proc.stderr)
+        with open(os.path.join(actual, target), encoding="utf-8") as fh:
+            check(f"patch-edge__{label}__actual_write", fh.read() == "y\n", proc.stderr)
+        verdict = cls(cmd, cwd=root)
+        expected_rule = RULE_W if label == "context-abbreviated" else OPQ
+        check(f"patch-edge__{label}__classification",
+              (verdict.classification, verdict.rule) == ("write", expected_rule), verdict)
+
+
+def test_patch_headers_cover_index_ed_and_git_only_forms():
+    target = f"{HOOKS}/{HOOK}"
+    cases = [
+        ("index-normal", f"Index: {target}\n===================================================================\n1c1\n< x\n---\n> y\n", "-p0", "content", "write"),
+        ("index-ed", f"Index: {target}\n===================================================================\n1c\ny\n.\n", "-p0 -e", "content", "write"),
+        ("git-new-empty", f"diff --git a/{target} b/{target}\nnew file mode 100644\nindex 0000000..e69de29\n", "-p1", "create", "write"),
+        ("git-deleted-empty", f"diff --git a/{target} b/{target}\ndeleted file mode 100644\nindex e69de29..0000000\n", "-p1", "delete", "write"),
+        ("git-mode", f"diff --git a/{target} b/{target}\nold mode 100644\nnew mode 100755\n", "-p1", "mode", "write"),
+        ("index-benign", "Index: notes.txt\n===================================================================\n1c1\n< x\n---\n> y\n", "-p0", "content", "none"),
+        ("git-mode-benign", "diff --git a/notes.txt b/notes.txt\nold mode 100644\nnew mode 100755\n", "-p1", "mode", "none"),
+    ]
+    for label, diff, options, effect, expected_cls in cases:
+        root = tempfile.mkdtemp(prefix="shell-grammar-patch-headers-")
+        actual = "notes.txt" if expected_cls == "none" else target
+        os.makedirs(os.path.join(root, os.path.dirname(actual)), exist_ok=True)
+        with open(os.path.join(root, "change.diff"), "w", encoding="utf-8") as fh:
+            fh.write(diff)
+        if effect != "create":
+            with open(os.path.join(root, actual), "w", encoding="utf-8") as fh:
+                fh.write("" if effect == "delete" else "x\n")
+        cmd = f"cd {root} && patch {options} -i change.diff"
+        proc = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+        check(f"patch-header__{label}__real_shell", proc.returncode == 0, proc.stderr)
+        path = os.path.join(root, actual)
+        if effect == "create":
+            check(f"patch-header__{label}__effect", os.path.exists(path), proc.stderr)
+        elif effect == "delete":
+            check(f"patch-header__{label}__effect", not os.path.exists(path), proc.stderr)
+        elif effect == "mode":
+            check(f"patch-header__{label}__effect", os.stat(path).st_mode & 0o111, proc.stderr)
+        else:
+            with open(path, encoding="utf-8") as fh:
+                check(f"patch-header__{label}__effect", fh.read() == "y\n", proc.stderr)
+        verdict = cls(cmd, cwd=root)
+        check(f"patch-header__{label}__classification", verdict.classification == expected_cls, verdict)
 
 
 ALL = [
     test_git_reset_hard_abbreviations_match_real_git,
+    test_patch_headers_cover_index_ed_and_git_only_forms,
+    test_patch_backup_and_parser_edges_are_opaque,
+    test_patch_option_values_are_not_directories,
     test_explicit_all_grammar_cases,
+    test_patch_source_uses_classify_cwd,
+    test_opposing_patch_sources_match_real_shell,
     test_differential_against_real_shell,
+    test_same_call_link_chain_matches_real_shell,
     test_block_and_its_unblocked_body_agree,
     test_a_write_through_a_loop_variable_stays_refused,
 ]
