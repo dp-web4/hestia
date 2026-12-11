@@ -1,0 +1,145 @@
+--- a/plugins/_shared/hestia_gate_core.py
++++ b/plugins/_shared/hestia_gate_core.py
+@@ -3402,7 +3402,8 @@
+     it. Search operands come from the same grammar as the other scope passes, so pattern text is
+     not mistaken for a path. Named repo grants, explicit recursive grants, exact FILE grants,
+     temp roots and member homes keep their existing meaning. Only absolute operands are handled
+-    here; relative candidates retain the existing relative-pass judgement.
++    here; relative candidates retain the existing relative-pass judgement. Command newlines are
++    explicit segment breaks, so shell-heredoc bodies retained by the caller's scan are judged too.
+     """
+     roots = _scope_roots_with_reach(scopes, workspace)
+     if not roots:
+@@ -3411,7 +3412,46 @@
+     ws = os.path.realpath(os.path.expanduser(workspace)).replace("\\", "/").rstrip("/")
+     profile = HarnessProfile(member_id="command-scope", identity_path="",
+                              home_markers=tuple(home_markers or ()))
+-    for seg in _reach_segments(cmd):
++    def join_continuations(text):
++        out, quote, comment = [], None, False
++        i = 0
++        while i < len(text):
++            if text[i] == "\\" and quote != "'" and not comment:
++                j = i
++                while j < len(text) and text[j] == "\\":
++                    j += 1
++                if j == len(text):
++                    out.append(text[i:j])
++                    i = j
++                    continue
++                pairs = (j - i) // 2 * 2
++                out.append(text[i:i + pairs])
++                if text[j] == "\n":
++                    i = j + 1 if (j - i) % 2 else j
++                    continue
++                if (j - i) % 2:
++                    out.append(text[j - 1:j + 1])
++                    i = j + 1
++                else:
++                    i = j
++                continue
++            c = text[i]
++            previous = out[-1][-1] if out and out[-1] else ""
++            if c == "#" and quote is None and not comment \
++                    and (not previous or previous.isspace() or previous in ";|&()"):
++                comment = True
++            elif c == "'" and quote != '"' and not comment:
++                quote = None if quote == "'" else "'" if quote is None else quote
++            elif c == '"' and quote != "'" and not comment:
++                quote = None if quote == '"' else '"' if quote is None else quote
++            elif c == "\n":
++                comment = False
++            out.append(c)
++            i += 1
++        return "".join(out)
++
++    cmd = join_continuations(cmd)
++    for seg in _reach_segments(cmd.replace("\n", "\n;")):
+         words = [word for word, _quoted in seg]
+         if not words or not _recursive_search_words(words):
+             continue
+@@ -3523,19 +3563,21 @@
+     # (`cat <root>/lib/link/x`), because the exemption was lexical. A caller-controlled
+     # environment must not become authority.
+     patterns, judged_words = _grammar_patterns(cmd, cwd)
+-    exact_search = _exact_grant_recursive_search(cmd, scopes, workspace, cwd, home_markers)
+-    if exact_search is not None:
+-        return False, exact_search[0], exact_search[1]
+-    # THE TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every DATA heredoc
+-    # body removed (`_strip_data_heredocs`). Before this they read the raw command, so prose in a
+-    # quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a scope request for the
+-    # workspace's parent. A body the shell runs, an interpreter's path literals and every `$( )` in
+-    # an unquoted-delimiter body are kept by that function, so they stay judged. A heredoc it cannot
+-    # read leaves the raw text here: pass 3 refuses that act as unenumerated anyway.
++    # THE EXACT-SEARCH AND TEXT PASSES 1 AND 2 SCAN (#1594): the same text pass 3 judges, with every
++    # DATA heredoc body removed (`_strip_data_heredocs`). Before the text passes they read the raw
++    # command, so prose in a quoted `cat > f <<'EOF'` body naming `<ws>/..` was refused and opened a
++    # scope request for the workspace's parent. A body the shell runs, an interpreter's path literals
++    # and every `$( )` in an unquoted-delimiter body are kept by that function, so they stay judged.
++    # The exact-grant search check uses this scan too: a shell heredoc cannot hide a recursive read,
++    # while the same search written as data prose is not a reach. An unreadable heredoc leaves the raw
++    # text here: pass 3 refuses that act as unenumerated anyway.
+     try:
+         scan = _strip_data_heredocs(cmd)
+     except _Unmodelled:
+         scan = cmd
++    exact_search = _exact_grant_recursive_search(scan, scopes, workspace, cwd, home_markers)
++    if exact_search is not None:
++        return False, exact_search[0], exact_search[1]
+     for after in scan.split(workspace)[1:]:
+         # Resolve the whole token before reading a segment off it (kimi #940 B7). Taking the
+         # head lexically let `cat <ws>/repo-a/../repo-b/secret` pass on `repo-a` while
+diff --git a/tools/gate_grep_patterns_and_toolchain_grant_test.py b/tools/gate_grep_patterns_and_toolchain_grant_test.py
+index 5159c37a..995ec7ec 100755
+--- a/tools/gate_grep_patterns_and_toolchain_grant_test.py
++++ b/tools/gate_grep_patterns_and_toolchain_grant_test.py
+@@ -159,6 +159,49 @@ def main() -> int:
+               f"ok={ok} off={off} resolved={resolved}")
+         ok, off, _ = reach_exact(c, recursive_dir)
+         check(f"an explicitly recursive grant admits the same search: {c}", ok, off)
++        carried = f"bash <<'EOF'\n{c}\nEOF"
++        ok, off, resolved = reach_exact(carried, exact_dir)
++        check(f"a shell heredoc cannot hide recursive search from an EXACT grant: {c}",
++              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
++              f"ok={ok} off={off} resolved={resolved}")
++        ok, off, _ = reach_exact(carried, recursive_dir)
++        check(f"a recursive grant admits the same shell-heredoc search: {c}", ok, off)
++    continued = "\\" + "\n"
++    slashes = "\\"
++    continuations = (
++        f"grep -r needle {continued}{xws}/granted",
++        f"grep -r needle {continued}   {xws}/granted",
++        f"grep {continued} -r needle {xws}/granted",
++        f"bash <<'EOF'\ngrep -r needle {continued}{xws}/granted\nEOF",
++    )
++    for c in continuations:
++        ok, off, resolved = reach_exact(c, exact_dir)
++        check(f"a backslash-newline continuation cannot hide recursive search: {c!r}",
++              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
++              f"ok={ok} off={off} resolved={resolved}")
++        ok, off, _ = reach_exact(c, recursive_dir)
++        check(f"a recursive grant admits the continued search: {c!r}", ok, off)
++    boundary_searches = (
++        f"# note\n{searches[0]}",
++        f"# don't\n{searches[0]}",
++        f"true # note\n{searches[0]}",
++        f"# note {continued}{searches[0]}",
++        f"true # note {continued}{searches[0]}",
++        f"grep -r -e '#needle' {continued}{xws}/granted",
++        f"echo a {continued}#not-a-comment\n{searches[0]}",
++        *(f"echo a {slashes * n}\n{searches[0]}" for n in (2, 4, 6)),
++        f"bash <<'EOF'\necho a {slashes * 2}\n{searches[0]}\nEOF",
++    )
++    for c in boundary_searches:
++        ok, off, resolved = reach_exact(c, exact_dir)
++        check(f"comment and even-backslash boundaries preserve search refusal: {c!r}",
++              not ok and resolved and os.path.realpath(resolved) == os.path.realpath(f"{xws}/granted"),
++              f"ok={ok} off={off} resolved={resolved}")
++        ok, off, _ = reach_exact(c, recursive_dir)
++        check(f"a recursive grant admits the boundary search: {c!r}", ok, off)
++    data_prose = f"cat > /tmp/exact-grant-prose <<'EOF'\n{searches[0]}\nEOF"
++    ok, off, _ = reach_exact(data_prose, exact_dir)
++    check("a recursive search written only as data-heredoc prose is not a reach", ok, off)
+     ok, off, resolved = reach_exact(
+         f"grep -r -e '{xws}/other/never-opened' -- {xws}/granted", exact_dir)
+     check("the exact-directory refusal is the operand, never the pattern",
