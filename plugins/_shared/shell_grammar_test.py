@@ -154,6 +154,77 @@ CASES = [
      f"cp -t {SHARED_DIR} /tmp/a.py", "write", WRT),
     ("cp_t_dir__benign",
      "cp -t /tmp/dest a.py", "none", None),
+    ("python_direct_script_governed_argv__closure",
+     f"python /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_direct_script_governed_argv__closure",
+     f"python3 /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_cd_direct_script_governed_argv__closure",
+     f"cd /tmp && python3 /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_direct_script_absolute_governed_argv__closure",
+     f"python3 /tmp/x/f.py /tmp/symprobe/{SHARED_DIR}/{CORE}", "write", WRT),
+    ("perl_direct_script_governed_argv__closure",
+     f"perl /tmp/x/f.pl {SHARED_DIR}/{CORE}", "write", WRT),
+    ("node_direct_script_governed_argv__closure",
+     f"node /tmp/x/f.js {SHARED_DIR}/{CORE}", "write", WRT),
+    ("ruby_direct_script_governed_argv__closure",
+     f"ruby /tmp/x/f.rb {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_versioned_direct_script_governed_argv__closure",
+     f"python3.14 /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("perl_versioned_direct_script_governed_argv__closure",
+     f"perl5.34 /tmp/x/f.pl {SHARED_DIR}/{CORE}", "write", WRT),
+    ("ruby_versioned_direct_script_governed_argv__closure",
+     f"ruby3.2 /tmp/x/f.rb {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_long_option_value_governed_argv__closure",
+     f"python3 /tmp/x/f.py --out={SHARED_DIR}/{CORE}", "write", WRT),
+    ("perl_flag_in_place_write__closure",
+     f"perl -i -pe 's/x/y/' {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_flagged_script_governed_argv__closure",
+     f"python3 -B /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_unbuffered_script_governed_argv__closure",
+     f"python3 -u /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_x_option_script_governed_argv__closure",
+     f"python3 -X dev /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("node_no_warnings_script_governed_argv__closure",
+     f"node --no-warnings /tmp/x/f.js {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_double_dash_script_governed_argv__closure",
+     f"python3 -- /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_script_separate_option_value_is_argv__closure",
+     f"python3 /tmp/x/f.py --output {SHARED_DIR}/{CORE}", "write", WRT),
+    ("python3_c_flag_keeps_existing_deferred_contract",
+     f"python3 -c 'print(1)' {SHARED_DIR}/{CORE}", "not-write", None),
+    ("python3_module_keeps_existing_deferred_contract",
+     f"python3 -m json.tool {SHARED_DIR}/{CORE}", "not-write", None),
+    ("python3_stdin_keeps_existing_deferred_contract",
+     f"python3 - {SHARED_DIR}/{CORE}", "not-write", None),
+    ("python3_no_script_reads_stdin",
+     f"python3 <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "not-write", None),
+    ("python3_leading_option_without_script_reads_stdin",
+     f"python3 -u <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "not-write", None),
+    ("python3_dash_s_dash_reads_stdin",
+     f"python3 -s - <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "not-write", None),
+    ("python3_pipe_without_script_reads_stdin",
+     f"cat {SHARED_DIR}/{CORE} | python3", "not-write", None),
+    ("python3_redirect_without_script_reads_stdin",
+     f"python3 < {SHARED_DIR}/{CORE}", "not-write", None),
+    ("python3_documented_options_script_governed_argv__closure",
+     f"python3 -s -S -E -I -O -OO -q -b -bb -W error /tmp/x/f.py {SHARED_DIR}/{CORE}",
+     "write", WRT),
+    ("python3_unknown_option_with_governed_argv_is_out_of_grammar",
+     f"python3 --unknown /tmp/x/f.py {SHARED_DIR}/{CORE}", "write", OOG),
+    ("node_output_option_with_governed_argv_is_out_of_grammar",
+     f"node --cpu-prof /tmp/x/f.js {SHARED_DIR}/{CORE}", "write", OOG),
+    ("ruby_cd_option_with_governed_argv_is_out_of_grammar",
+     f"ruby -C/tmp /tmp/x/f.rb {SHARED_DIR}/{CORE}", "write", OOG),
+    ("python3_leading_options_benign_argv",
+     "python3 -u -X dev /tmp/x/f.py --output /tmp/notes.txt", "none", None),
+    ("python3_versioned_benign_argv",
+     "python3.14 /tmp/x/f.py /tmp/notes.txt", "none", None),
+    ("python3_long_option_benign_argv",
+     "python3 /tmp/x/f.py --out=/tmp/notes.txt", "none", None),
+    ("python3_direct_script_benign_argv",
+     "python3 /tmp/x/f.py /tmp/notes.txt", "none", None),
+    ("python3_c_flag_is_not_direct_script_floor",
+     f"python3 -c 'print(1)'", "not-write", None),
     ("ln_future_link_cp__closure",
      f"ln -sfn {SHARED_DIR} /tmp/freshlink && cp /tmp/a.py /tmp/freshlink/{HOOK}", "write", WRT),
     ("ln_future_link_redirect__closure",
@@ -436,8 +507,8 @@ def test_differential_against_real_shell():
 # the table and once for the comment explaining the table. That refusal is under appeal
 # (deny e7f64345, arbiter codex); harvesting is the honest way to need no exception.
 #
-# Seven real escalations feed the green arms, every one self-withdrawn by its own asker
-# within seconds, and each costing eight peer invitations:
+# These historical escalations feed the block arms. The two direct-interpreter rows move to the
+# write side under #1059; the rest stay read. Each was self-withdrawn and cost eight invitations:
 #   a3557a7f4f0ca71f 2026-09-04  python3 <shared test> | tail; for t in tests/*.py; do ...
 #   c83eccb2dc985f8a 2026-09-05  for r in <ranges>; do sed -n "${r}p" <shared file>; done
 #   0a850f87d37a908b 2026-09-05  for f in <deploy files>; do grep -n ... "$f"; done
@@ -451,10 +522,6 @@ def test_differential_against_real_shell():
 # whole wake on a co-seat. The cost of this FP is not bounded by the asker who pays it.
 _BLOCK_BODY_READS = [
     # (name, blocked form, the same body unblocked)
-    ("a3557a7f__interpreter_then_loop",
-     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3; echo "=== t ==="; '
-     f'for t in plugins/kimi/tests/*.py; do r=$(python3 "$t" 2>&1 | tail -1); echo "$r"; done',
-     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3'),
     ("c83eccb2__loop_sed_n_program_expansion",
      f'for r in 1-3 5-7; do echo "--- $r"; sed -n "${{r}}p" {SHARED_DIR}/{CORE}; done',
      f'sed -n "${{r}}p" {SHARED_DIR}/{CORE}'),
@@ -474,6 +541,10 @@ _BLOCK_BODY_READS = [
     ("71199e4b__loop_ls_over_config_paths",
      f'for p in {SHARED_DIR} {HOOKS}/{HOOK}; do echo "== $p"; ls -la $p; done',
      f'ls -la {SHARED_DIR} {HOOKS}/{HOOK}'),
+    ("a3557a7f__interpreter_then_loop",
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3; echo "=== t ==="; '
+     f'for t in plugins/kimi/tests/*.py; do r=$(python3 "$t" 2>&1 | tail -1); echo "$r"; done',
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3'),
     ("ffcf0139__loop_running_these_very_suites",
      f'for f in {SHARED_DIR}/shell_grammar_test.py {SHARED_DIR}/{CORE}; do '
      f'timeout 600 python3 "$f" 2>&1 | tail -15; done',
@@ -484,6 +555,11 @@ _BLOCK_BODY_READS = [
     ("nested_blocks_read_only_body",
      f'for x in a; do if true; then grep -c def {SHARED_DIR}/{CORE}; fi; done',
      f'grep -c def {SHARED_DIR}/{CORE}'),
+]
+
+# Direct interpreter argv is a write floor under #1059, so these two historical read arms move
+# to the write side without changing their command text or weakening the block invariant.
+_BLOCK_BODY_WRITES = [
 ]
 
 
@@ -598,6 +674,7 @@ def test_block_and_its_unblocked_body_agree():
     """
     failures, coarser = [], []
     writes, unreached = _generated_write_pairs()
+    writes = _BLOCK_BODY_WRITES + writes
     if unreached:
         failures.append(f"no operand shape in _WRITE_SHAPES reaches the write position of "
                         f"{unreached} ─ those verbs are modelled by the classifier but "

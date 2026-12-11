@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: f02055ae0de87c0d2e2e3f2872f594bcd56a4bb8923d9b1d61063c019b589657  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 8d18e3c124c284adcf79a7677eccd484010ece1d829abf44d9648894feb23f20  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -1583,6 +1583,53 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         return _positionals(args)
     if name == "touch":
         return _positionals(args, opts_with_value=("-d", "-t", "-r", "--date", "--reference"))
+    if re.fullmatch(r"python[\d.]*|perl[\d.]*|node|ruby[\d.]*", name):
+        # Direct script ARGV is a WRITE floor. Leading options do not disarm it: skip only
+        # modeled script-preserving options. Inline code/module/stdin forms keep their existing
+        # deferred behavior; output-changing and unknown options stay out of grammar.
+        family = re.match(r"[a-z]+", name).group()
+        no_value = {
+            "python": {"-b", "-bb", "-B", "-d", "-E", "-i", "-I", "-O", "-OO",
+                       "-P", "-q", "-s", "-S", "-u", "-v", "-x"},
+            "node": {"--no-warnings"},
+            "perl": {"-n", "-p"},
+            "ruby": set(),
+        }[family]
+        with_value = {"python": {"-W", "-X", "--check-hash-based-pycs"}}.get(family, set())
+        inline = {
+            "python": ("-c", "-m"),
+            "node": ("-e", "--eval", "-p", "--print"),
+            "perl": (),
+            "ruby": ("-e",),
+        }[family]
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--":
+                i += 1
+                break
+            if not arg.startswith("-"):
+                break
+            if arg == "-" or any(arg.startswith(opt) for opt in inline):
+                return []
+            if family == "perl" and re.match(r"-[np]*[eE]", arg):
+                return []
+            if arg in no_value:
+                i += 1
+                continue
+            if arg in with_value:
+                i += 2
+                continue
+            if any(arg.startswith(opt) and len(arg) > len(opt) for opt in with_value):
+                i += 1
+                continue
+            raise _OutOfGrammar()
+        if i >= len(args):
+            return []
+        if args[i] == "-":
+            return []
+        return [a.split("=", 1)[1] if a.startswith("--") and "=" in a and a.split("=", 1)[1]
+                else a for a in args[i + 1:]]
     verb_out = _output_verb_write_targets(name, args, path_pinned)
     if verb_out is not None:
         return verb_out
