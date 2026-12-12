@@ -44,6 +44,22 @@ def patch_gate(src):
 """, """        return replace(d, evidence_committed=True, receipt_status=receipt.status,
                        deny_hash=receipt.entry_hash if d.decision == "deny" else None)
 """)
+    src = once(src, """        denial = f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}"
+        if deny_hash:
+            denial += f" DENY {deny_hash} — appeal with this chain hash."
+        v = core._deny(
+""", """        denial = f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}"
+        v = core._deny(
+""")
+    src = once(src, """        denial = (f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
+                  f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}")
+        if deny_hash:
+            denial += f" DENY {deny_hash} — appeal with this chain hash."
+        v = core._deny("gate.self_access", denial, innate=True)
+""", """        denial = (f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
+                  f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}")
+        v = core._deny("gate.self_access", denial, innate=True)
+""")
     src = once(src, '''    the daemon wrote it — that is its steering text — followed by the remedy when it does not
     already carry it."""
 ''', '''    the daemon wrote it — that is its steering text — followed by the remedy when it does not
@@ -131,6 +147,25 @@ def patch_test(src):
           and "appeal with this chain hash" not in rendered, rendered)
     check("committed-scope-keeps-negative-appeal-guidance", "Do NOT appeal this" in rendered, rendered)
 
+    for branch, tool, tool_input, expected_rule in (
+            ("governance-surface", "Write", {"file_path": str(SHARED / "hestia_gate_core.py"),
+                                             "content": "x"}, "gate.self_access"),
+            ("opaque-writer", "Bash", {"command": f"git -C {REPO} apply "
+                                                  f"{REPO}/scratchpad/decide-parity-missing.patch"},
+             "gate.self_access.opaque_writer")):
+        stub = Stub()
+        try:
+            with _Env(m, stub.url, home):
+                d, _ = _decide(g, "kimi", tool, tool_input, home)
+            rendered = g.render(d)
+            hash_lines = [line for line in rendered.splitlines() if line.startswith("DENY ")]
+            check(f"committed-self-access-{branch}-has-one-evidence-line",
+                  d.rule == expected_rule and d.deny_hash == "b" * 64
+                  and hash_lines == [f"DENY {'b' * 64} (this denial's chain hash)."]
+                  and "appeal with this chain hash" not in rendered, rendered)
+        finally:
+            stub.close()
+
     for rule, remedy in g.core.REMEDIES.items():
         if rule == "society.safety":
             continue
@@ -186,11 +221,19 @@ def test_the_key_from_the_raw_event_reaches_every_join(m, g, wc, home):
 
 
 def patch_seat(src):
-    src = once(src, """            check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
-""", """            check(f"{seat}-denial-hash-is-evidence",
-                  f"DENY {'b' * 64} (this denial's chain hash)." in text
+    src = once(src, """            check(f"{seat}-deny-hash-surfaced",
+                  "DENY " + "c" * 64 in text and "appeal" in text, text)
+""", """            check(f"{seat}-denial-hash-is-single-evidence-line",
+                  {line for line in text.splitlines() if line.startswith("DENY ")}
+                  == {f"DENY {'b' * 64} (this denial's chain hash)."}
                   and "appeal with this chain hash" not in text, text)
-            check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
+""")
+    src = once(src, """            check(f"{seat}-opaque-writer-deny-hash-surfaced",
+                  "DENY " + "c" * 64 in text and "appeal" in text, text)
+""", """            check(f"{seat}-opaque-writer-denial-hash-is-single-evidence-line",
+                  {line for line in text.splitlines() if line.startswith("DENY ")}
+                  == {f"DENY {'b' * 64} (this denial's chain hash)."}
+                  and "appeal with this chain hash" not in text, text)
 """)
     return once(src, """        v, text, _ = run(seat, home, native(seat, "Write", {"file_path": gate_file(fx, seat), "content": "x"}))
         check(f"{seat}-gate-write-still-gate-self", v == "deny" and "gate.self_access" in text, text)
@@ -218,11 +261,13 @@ def hunks(section):
             m = re.match(r"@@ -(\d+)(?:,(\d+))?", line)
             cur = {"start": int(m.group(1)) - 1, "old": [], "new": []}
             out.append(cur)
-        elif cur is not None and line[:1] in " +-" and not line.startswith(("--- ", "+++ ")):
-            if line[0] in " -":
-                cur["old"].append(line[1:])
-            if line[0] in " +":
-                cur["new"].append(line[1:])
+        elif cur is not None and (line == "\n" or (
+                line[:1] in " +-" and not line.startswith(("--- ", "+++ ")))):
+            marker, content = (" ", "\n") if line == "\n" else (line[0], line[1:])
+            if marker in " -":
+                cur["old"].append(content)
+            if marker in " +":
+                cur["new"].append(content)
     return out
 
 
@@ -272,7 +317,7 @@ def main():
     print(f"hooks_gt emitted {n} files")
 
     body = (diff(GATE, blob(GATE), gate) + gt_out.read_text(encoding="utf-8")
-            + diff(TEST, blob(TEST), test_new) + diff(SEAT, blob(SEAT), seat_new))
+            + diff(TEST, blob(TEST), test_new) + diff(SEAT, blob(SEAT), seat_new)).replace("\n \n", "\n\n")
     gt_out.unlink()
     sha = hashlib.sha256(body.encode()).hexdigest()
     (OUT / f"{sha}.patch").write_text(body, encoding="utf-8")

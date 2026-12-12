@@ -1,15 +1,15 @@
 diff --git a/plugins/_shared/hestia_single_gate.py b/plugins/_shared/hestia_single_gate.py
 --- a/plugins/_shared/hestia_single_gate.py
 +++ b/plugins/_shared/hestia_single_gate.py
-@@ -187,6 +187,7 @@
+@@ -192,6 +192,7 @@
      notices: tuple = ()                   # informational lines (an approved closure write)
      evidence_committed: bool = False
      receipt_status: str = ""              # the record_decision status of THIS verdict
 +    deny_hash: Optional[str] = None       # the committed deny row an appeal may name
      supersedes_uncommitted: Optional[str] = None  # the permit gate.evidence_uncommitted replaced
      budget_seconds: float = 0.0           # the deadline this verdict was reached inside
- 
-@@ -834,10 +835,12 @@
+
+@@ -843,10 +844,12 @@
              f"[supersedes uncommitted {d.decision}:{d.rule}] {inv.attempted}")[:400])
          _tally(inv, False)
          return replace(denied, evidence_committed=second.committed,
@@ -24,8 +24,26 @@ diff --git a/plugins/_shared/hestia_single_gate.py b/plugins/_shared/hestia_sing
      # A denial stays a denial without evidence; a read permit keeps the C11 read posture (allowed,
      # its missing record surfaced as an anomaly).
      return replace(d, evidence_committed=False, receipt_status=receipt.status,
-@@ -1591,7 +1594,8 @@
- 
+@@ -1161,8 +1164,6 @@
+            f"write afterwards to claim the approval." if esc_id else "")
+     if cv.rule == closure.RULE_OPAQUE_WRITER:
+         denial = f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}"
+-        if deny_hash:
+-            denial += f" DENY {deny_hash} — appeal with this chain hash."
+         v = core._deny(
+             "gate.self_access.opaque_writer",
+             denial,
+@@ -1172,8 +1173,6 @@
+     else:
+         denial = (f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
+                   f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}")
+-        if deny_hash:
+-            denial += f" DENY {deny_hash} — appeal with this chain hash."
+         v = core._deny("gate.self_access", denial, innate=True)
+     return _verdict_deny(v, escalation_id=esc_id)
+
+@@ -1648,7 +1647,8 @@
+
      Empty for a silent allow. A daemon-composed message (it starts with `hestia:`) is shown as
      the daemon wrote it — that is its steering text — followed by the remedy when it does not
 -    already carry it."""
@@ -34,7 +52,7 @@ diff --git a/plugins/_shared/hestia_single_gate.py b/plugins/_shared/hestia_sing
      lines = [str(n) for n in (getattr(decision, "notices", ()) or ()) if n]
      verb = getattr(decision, "decision", "deny")
      rule = getattr(decision, "rule", "") or ""
-@@ -1605,7 +1609,24 @@
+@@ -1662,7 +1662,24 @@
          text = reason
      else:
          text = f"hestia: {verb} [{rule}] — {reason}" if reason else f"hestia: {verb} [{rule}]"
@@ -63,20 +81,20 @@ diff --git a/hooks-gt/_shared/hestia_single_gate.py b/hooks-gt/_shared/hestia_si
 --- a/hooks-gt/_shared/hestia_single_gate.py
 +++ b/hooks-gt/_shared/hestia_single_gate.py
 @@ -1,4 +1,4 @@
--# hestia-gt-sha256: 3ce0c64177e6fd221833fb97a0dd23769ec708ad4f8c83ddd0d40f1c84a19f21  (published ground truth; manifest: hooks-gt)
-+# hestia-gt-sha256: d12a6e8fdcd98866ff8ec86278f0a849f6897bc6b17f853472045eaded86ac03  (published ground truth; manifest: hooks-gt)
+-# hestia-gt-sha256: bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: af3ff9dfd996f388120af7a82966e0c31eac9c8c537db9e6a641e2377fd8aea4  (published ground truth; manifest: hooks-gt)
  """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
- 
+
  One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
-@@ -188,6 +188,7 @@
+@@ -193,6 +193,7 @@
      notices: tuple = ()                   # informational lines (an approved closure write)
      evidence_committed: bool = False
      receipt_status: str = ""              # the record_decision status of THIS verdict
 +    deny_hash: Optional[str] = None       # the committed deny row an appeal may name
      supersedes_uncommitted: Optional[str] = None  # the permit gate.evidence_uncommitted replaced
      budget_seconds: float = 0.0           # the deadline this verdict was reached inside
- 
-@@ -835,10 +836,12 @@
+
+@@ -844,10 +845,12 @@
              f"[supersedes uncommitted {d.decision}:{d.rule}] {inv.attempted}")[:400])
          _tally(inv, False)
          return replace(denied, evidence_committed=second.committed,
@@ -91,8 +109,26 @@ diff --git a/hooks-gt/_shared/hestia_single_gate.py b/hooks-gt/_shared/hestia_si
      # A denial stays a denial without evidence; a read permit keeps the C11 read posture (allowed,
      # its missing record surfaced as an anomaly).
      return replace(d, evidence_committed=False, receipt_status=receipt.status,
-@@ -1592,7 +1595,8 @@
- 
+@@ -1162,8 +1165,6 @@
+            f"write afterwards to claim the approval." if esc_id else "")
+     if cv.rule == closure.RULE_OPAQUE_WRITER:
+         denial = f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}"
+-        if deny_hash:
+-            denial += f" DENY {deny_hash} — appeal with this chain hash."
+         v = core._deny(
+             "gate.self_access.opaque_writer",
+             denial,
+@@ -1173,8 +1174,6 @@
+     else:
+         denial = (f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
+                   f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}")
+-        if deny_hash:
+-            denial += f" DENY {deny_hash} — appeal with this chain hash."
+         v = core._deny("gate.self_access", denial, innate=True)
+     return _verdict_deny(v, escalation_id=esc_id)
+
+@@ -1649,7 +1648,8 @@
+
      Empty for a silent allow. A daemon-composed message (it starts with `hestia:`) is shown as
      the daemon wrote it — that is its steering text — followed by the remedy when it does not
 -    already carry it."""
@@ -101,7 +137,7 @@ diff --git a/hooks-gt/_shared/hestia_single_gate.py b/hooks-gt/_shared/hestia_si
      lines = [str(n) for n in (getattr(decision, "notices", ()) or ()) if n]
      verb = getattr(decision, "decision", "deny")
      rule = getattr(decision, "rule", "") or ""
-@@ -1606,7 +1610,24 @@
+@@ -1663,7 +1663,24 @@
          text = reason
      else:
          text = f"hestia: {verb} [{rule}] — {reason}" if reason else f"hestia: {verb} [{rule}]"
@@ -133,8 +169,8 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
      },
      {
        "path": "hestia_single_gate.py",
--      "sha256": "3ce0c64177e6fd221833fb97a0dd23769ec708ad4f8c83ddd0d40f1c84a19f21",
-+      "sha256": "d12a6e8fdcd98866ff8ec86278f0a849f6897bc6b17f853472045eaded86ac03",
+-      "sha256": "bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb",
++      "sha256": "af3ff9dfd996f388120af7a82966e0c31eac9c8c537db9e6a641e2377fd8aea4",
        "source": "plugins/_shared/hestia_single_gate.py"
      },
      {
@@ -142,8 +178,36 @@ diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
    ],
    "engine": null,
    "requires": [],
--  "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069"
-+  "gt_version": "b0c4168bf00e2540a86779c0ab5bc3151ec1e297dc62bc083d41d2d91edc0c83"
+-  "gt_version": "0a65cb3d8673ed17c958b05d0652c872689f9d9015d9f4fc4e410e93bd6b906f"
++  "gt_version": "ecc36d09429bb5a724b57a3b16e5b5ecfe84351d2277affb8c7090cdcacebc53"
+ }
+diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
+--- a/hooks-gt/antigravity/manifest.json
++++ b/hooks-gt/antigravity/manifest.json
+@@ -23,7 +23,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "0a65cb3d8673ed17c958b05d0652c872689f9d9015d9f4fc4e410e93bd6b906f",
++    "gt_version": "ecc36d09429bb5a724b57a3b16e5b5ecfe84351d2277affb8c7090cdcacebc53",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -43,7 +43,7 @@
+       },
+       {
+         "path": "hestia_single_gate.py",
+-        "sha256": "bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb"
++        "sha256": "af3ff9dfd996f388120af7a82966e0c31eac9c8c537db9e6a641e2377fd8aea4"
+       },
+       {
+         "path": "hestia_witness_core.py",
+@@ -52,5 +52,5 @@
+     ]
+   },
+   "requires": [],
+-  "gt_version": "f6bf4bf635be9b5b0ecd4ea37b7096388800046e2c7f81da9a824b219ff572b5"
++  "gt_version": "8c946b802800710c9ba70bc46bb0a35d16166dbbe2cf16197e47f5f6037860e6"
  }
 diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
 --- a/hooks-gt/claude-code/manifest.json
@@ -152,8 +216,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "b0c4168bf00e2540a86779c0ab5bc3151ec1e297dc62bc083d41d2d91edc0c83",
+-    "gt_version": "0a65cb3d8673ed17c958b05d0652c872689f9d9015d9f4fc4e410e93bd6b906f",
++    "gt_version": "ecc36d09429bb5a724b57a3b16e5b5ecfe84351d2277affb8c7090cdcacebc53",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -161,8 +225,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "3ce0c64177e6fd221833fb97a0dd23769ec708ad4f8c83ddd0d40f1c84a19f21"
-+        "sha256": "d12a6e8fdcd98866ff8ec86278f0a849f6897bc6b17f853472045eaded86ac03"
+-        "sha256": "bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb"
++        "sha256": "af3ff9dfd996f388120af7a82966e0c31eac9c8c537db9e6a641e2377fd8aea4"
        },
        {
          "path": "hestia_witness_core.py",
@@ -170,8 +234,8 @@ diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "cbd883492ed6635518bed0e032296f50cbbaafd2e385a8db92ca92204cf4ff63"
-+  "gt_version": "ffe53ecaa05b9cd37a544f95c4646db5ce2781fcd23be40866956f049d25d51b"
+-  "gt_version": "22fd502a33f00a052e442f17349ef39e979816cd38313d815bf664eca4e6c878"
++  "gt_version": "a83d245511ff63590b41a2cfb5507d5bc2d63566821472d407f8dc8c63cf1c58"
  }
 diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
 --- a/hooks-gt/codex/manifest.json
@@ -180,8 +244,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "b0c4168bf00e2540a86779c0ab5bc3151ec1e297dc62bc083d41d2d91edc0c83",
+-    "gt_version": "0a65cb3d8673ed17c958b05d0652c872689f9d9015d9f4fc4e410e93bd6b906f",
++    "gt_version": "ecc36d09429bb5a724b57a3b16e5b5ecfe84351d2277affb8c7090cdcacebc53",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -189,8 +253,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "3ce0c64177e6fd221833fb97a0dd23769ec708ad4f8c83ddd0d40f1c84a19f21"
-+        "sha256": "d12a6e8fdcd98866ff8ec86278f0a849f6897bc6b17f853472045eaded86ac03"
+-        "sha256": "bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb"
++        "sha256": "af3ff9dfd996f388120af7a82966e0c31eac9c8c537db9e6a641e2377fd8aea4"
        },
        {
          "path": "hestia_witness_core.py",
@@ -198,8 +262,8 @@ diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "4ac83b5081a460ab4e7dc453e58ff774996018710cb0e7a62cb82026a20b91c7"
-+  "gt_version": "a90c3f8a64a130ac308cdd28ce9ca98a42196dbd112e89640eed93f4b2eb510f"
+-  "gt_version": "1e590395b28ad3113d2e84dcf93018c837955edf4aa7d66cb832b74b3760c201"
++  "gt_version": "88b6ba56537ace788c9cf60c06627e8ccb4ee2d8a2e5ba70f8ad8650092cff88"
  }
 diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
 --- a/hooks-gt/gemini/manifest.json
@@ -208,8 +272,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "b0c4168bf00e2540a86779c0ab5bc3151ec1e297dc62bc083d41d2d91edc0c83",
+-    "gt_version": "0a65cb3d8673ed17c958b05d0652c872689f9d9015d9f4fc4e410e93bd6b906f",
++    "gt_version": "ecc36d09429bb5a724b57a3b16e5b5ecfe84351d2277affb8c7090cdcacebc53",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -217,8 +281,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "3ce0c64177e6fd221833fb97a0dd23769ec708ad4f8c83ddd0d40f1c84a19f21"
-+        "sha256": "d12a6e8fdcd98866ff8ec86278f0a849f6897bc6b17f853472045eaded86ac03"
+-        "sha256": "bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb"
++        "sha256": "af3ff9dfd996f388120af7a82966e0c31eac9c8c537db9e6a641e2377fd8aea4"
        },
        {
          "path": "hestia_witness_core.py",
@@ -226,8 +290,8 @@ diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
      ]
    },
    "requires": [],
--  "gt_version": "3516ff0e8543bb9a2bb36cbe568caa2ffc900e976ddc79813f48fb93d40d4709"
-+  "gt_version": "20ff98156bc975ffc52c742eb8bbb0b8e48d1e10f44181bcbbc861b37088de46"
+-  "gt_version": "958a03db66a928f6711142967fc54d3a6f42b18d3433a522062752c6e7509cff"
++  "gt_version": "47b25bd8bc06d78f1f0f79d9a19428f75e22e9f2b3092facee26294dcb1c3364"
  }
 diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
 --- a/hooks-gt/kimi/manifest.json
@@ -236,8 +300,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
    ],
    "engine": {
      "unit": "_shared",
--    "gt_version": "d2eee298bcd869f6768a674bc3fa9889d58f77087d7419166a1f1da242f17069",
-+    "gt_version": "b0c4168bf00e2540a86779c0ab5bc3151ec1e297dc62bc083d41d2d91edc0c83",
+-    "gt_version": "0a65cb3d8673ed17c958b05d0652c872689f9d9015d9f4fc4e410e93bd6b906f",
++    "gt_version": "ecc36d09429bb5a724b57a3b16e5b5ecfe84351d2277affb8c7090cdcacebc53",
      "files": [
        {
          "path": "hestia_gate_core.py",
@@ -245,8 +309,8 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        },
        {
          "path": "hestia_single_gate.py",
--        "sha256": "3ce0c64177e6fd221833fb97a0dd23769ec708ad4f8c83ddd0d40f1c84a19f21"
-+        "sha256": "d12a6e8fdcd98866ff8ec86278f0a849f6897bc6b17f853472045eaded86ac03"
+-        "sha256": "bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb"
++        "sha256": "af3ff9dfd996f388120af7a82966e0c31eac9c8c537db9e6a641e2377fd8aea4"
        },
        {
          "path": "hestia_witness_core.py",
@@ -254,15 +318,15 @@ diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
        "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
      }
    ],
--  "gt_version": "edb260ca779f9f5019b61f38152e7302e84662a8a1afe9834156ecdf095e2d73"
-+  "gt_version": "223a26b620e4bfca472d6cb32aba1ccd1320c3798b70270925d6b7b6cde4d7e0"
+-  "gt_version": "ade1f7eb7be333d72feb252f11af9d073bef551f8fb8445539971a4da5b2f871"
++  "gt_version": "02cca15ebf133d843df73496aee8dc522dd80e5d07f5197f4dd7b20b38b5ad72"
  }
 diff --git a/tools/one_gate_decide_contract_test.py b/tools/one_gate_decide_contract_test.py
 --- a/tools/one_gate_decide_contract_test.py
 +++ b/tools/one_gate_decide_contract_test.py
-@@ -481,6 +481,103 @@
+@@ -484,6 +484,122 @@
          stub.close()
- 
+
  
 +def test_the_deny_receipt_carries_recourse_evidence_622(m, g, wc, home):
 +    def decided(policy):
@@ -315,6 +379,25 @@ diff --git a/tools/one_gate_decide_contract_test.py b/tools/one_gate_decide_cont
 +          and "appeal with this chain hash" not in rendered, rendered)
 +    check("committed-scope-keeps-negative-appeal-guidance", "Do NOT appeal this" in rendered, rendered)
 +
++    for branch, tool, tool_input, expected_rule in (
++            ("governance-surface", "Write", {"file_path": str(SHARED / "hestia_gate_core.py"),
++                                             "content": "x"}, "gate.self_access"),
++            ("opaque-writer", "Bash", {"command": f"git -C {REPO} apply "
++                                                  f"{REPO}/scratchpad/decide-parity-missing.patch"},
++             "gate.self_access.opaque_writer")):
++        stub = Stub()
++        try:
++            with _Env(m, stub.url, home):
++                d, _ = _decide(g, "kimi", tool, tool_input, home)
++            rendered = g.render(d)
++            hash_lines = [line for line in rendered.splitlines() if line.startswith("DENY ")]
++            check(f"committed-self-access-{branch}-has-one-evidence-line",
++                  d.rule == expected_rule and d.deny_hash == "b" * 64
++                  and hash_lines == [f"DENY {'b' * 64} (this denial's chain hash)."]
++                  and "appeal with this chain hash" not in rendered, rendered)
++        finally:
++            stub.close()
++
 +    for rule, remedy in g.core.REMEDIES.items():
 +        if rule == "society.safety":
 +            continue
@@ -364,28 +447,44 @@ diff --git a/tools/one_gate_decide_contract_test.py b/tools/one_gate_decide_cont
  def test_the_key_from_the_raw_event_reaches_every_join(m, g, wc, home):
      cases = (("kimi", "Bash", {"command": "ls"}), ("gemini", "Bash", {"command": "ls"}),
               ("codex", "Bash", {"command": "ls"}), ("claude-code", "Bash", {"command": "ls"}))
-@@ -1825,6 +1922,7 @@
- 
+@@ -1888,6 +2004,7 @@
  CONTRACT_TESTS = [
+     test_attempted_exact_preserves_raw_whitespace_identity,
      test_c11_the_real_recorder_turns_an_uncommitted_permit_into_a_denial,
 +    test_the_deny_receipt_carries_recourse_evidence_622,
      test_the_key_from_the_raw_event_reaches_every_join,
+     test_escalation_record_carries_the_full_held_patch_apply,
      test_the_gate_owns_no_cache_no_client_and_one_recorder,
-     test_one_deadline_bounds_the_whole_invocation,
 diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_gate_boundary_test.py
 --- a/plugins/_shared/seat_gate_boundary_test.py
 +++ b/plugins/_shared/seat_gate_boundary_test.py
-@@ -314,6 +314,9 @@
-             # write-position paths, which name the file even when the marker is a directory.
-             check(f"{seat}-claim-carries-resolved-target",
-                   claims and claims[0].get("resolved_targets") == [gate_file(fx, seat)], claims)
-+            check(f"{seat}-denial-hash-is-evidence",
-+                  f"DENY {'b' * 64} (this denial's chain hash)." in text
+@@ -376,8 +376,10 @@
+                   < stub.names().index("hestia_gate_escalation_claim"), stub.names())
+             check(f"{seat}-claim-answers-deny",
+                   claims and claims[0].get("answers_deny") == "c" * 64, claims)
+-            check(f"{seat}-deny-hash-surfaced",
+-                  "DENY " + "c" * 64 in text and "appeal" in text, text)
++            check(f"{seat}-denial-hash-is-single-evidence-line",
++                  {line for line in text.splitlines() if line.startswith("DENY ")}
++                  == {f"DENY {'b' * 64} (this denial's chain hash)."}
 +                  and "appeal with this chain hash" not in text, text)
-             check(f"{seat}-witnessed", any(a.get("event_type") == "gate_self_access"
-                                            for a in stub.args("hestia_request_witness")), stub.calls)
              check(f"{seat}-pre-daemon", "hestia_begin_action" not in stub.names(), stub.names())
-@@ -681,8 +684,15 @@
+         finally:
+             stub.close()
+@@ -868,8 +870,10 @@
+             claims = stub.args("hestia_gate_escalation_claim")
+             check(f"{seat}-opaque-writer-claim-answers-deny",
+                   claims and claims[0].get("answers_deny") == "c" * 64, claims)
+-            check(f"{seat}-opaque-writer-deny-hash-surfaced",
+-                  "DENY " + "c" * 64 in text and "appeal" in text, text)
++            check(f"{seat}-opaque-writer-denial-hash-is-single-evidence-line",
++                  {line for line in text.splitlines() if line.startswith("DENY ")}
++                  == {f"DENY {'b' * 64} (this denial's chain hash)."}
++                  and "appeal with this chain hash" not in text, text)
+             check(f"{seat}-opaque-writer-explains-unreadable-patch",
+                   "cannot read" in text and "sage-fix.patch" in text, text)
+             check(f"{seat}-opaque-writer-offers-two-call-route",
+@@ -885,8 +889,15 @@
  def test_daemon_down():
      def arm(seat, fx):
          home = fx.home(seat, DEAD)
