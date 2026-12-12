@@ -9897,6 +9897,7 @@ async fn chain_query(
     Json(serde_json::json!({
         "entries": entries, "before_position": before_position, "read_error": read_error
     }))
+    .into_response()
 }
 
 /// `GET /api/governance/ledger?status=&range=&limit=` — the operator's ledger of ADMIN acts.
