@@ -48,7 +48,7 @@ def patch_gate(src):
     already carry it."""
 ''', '''    the daemon wrote it — that is its steering text — followed by the remedy when it does not
     already carry it. An unrecorded deny drops only hash-dependent remedy sentences, preserves
-    other recourse, and explains how a later committed record supplies an appeal hash."""
+    other recourse, and uses neutral receipt-recovery wording for every unrecorded denial."""
 ''')
     return once(src, """    if remedy and remedy not in text:
         text = f"{text.rstrip('.')}. {remedy}"
@@ -73,7 +73,7 @@ def patch_gate(src):
         else:
             lines.append(f"DENY {deny_hash} (this denial's chain hash).")
     elif verb == "deny":
-        lines.append("UNRECORDED — the deny stands. Retry once the record is reachable to get an appeal hash.")
+        lines.append("UNRECORDED — the deny stands. Retry once the witness record is reachable to obtain a committed denial receipt.")
     return "\\n".join(lines)
 """)
 
@@ -105,7 +105,7 @@ def patch_test(src):
     check("uncommitted-deny-says-record-is-unavailable",
           "UNRECORDED — the deny stands." in rendered and "DENY " not in rendered, rendered)
     check("uncommitted-deny-offers-retry",
-          "Retry once the record is reachable to get an appeal hash." in rendered, rendered)
+          "Retry once the witness record is reachable to obtain a committed denial receipt." in rendered, rendered)
     check("uncommitted-deny-drops-the-hash-dependent-remedy",
           "chain hash" not in rendered and "hestia_appeal" not in rendered, rendered)
 
@@ -119,6 +119,9 @@ def patch_test(src):
           "Do NOT appeal this" in rendered and "hestia_appeal" in rendered, rendered)
     check("uncommitted-scope-has-no-fabricated-hash",
           "chain hash" not in rendered and "UNRECORDED — the deny stands." in rendered, rendered)
+    check("uncommitted-scope-footer-is-receipt-neutral",
+          "Retry once the witness record is reachable to obtain a committed denial receipt." in rendered
+          and "appeal hash" not in rendered, rendered)
 
     committed_scope = g.GateDecision("deny", rule="mrh.path", reason="outside the granted roots",
                                      remedy=g.core.REMEDIES["mrh.path"].text, deny_hash="c" * 64)
@@ -164,8 +167,9 @@ def patch_test(src):
     check("uncommitted-replacement-deny-has-no-hash", d.rule == "gate.evidence_uncommitted"
           and not d.evidence_committed and d.receipt_status == "refused" and d.deny_hash is None, d)
     check("uncommitted-replacement-deny-is-integrity-anomaly", d.anomaly, d)
-    check("uncommitted-replacement-deny-says-appeal-unavailable",
-          "UNRECORDED — the deny stands." in rendered and "DENY " not in rendered, rendered)
+    check("uncommitted-replacement-deny-has-receipt-neutral-footer",
+          "UNRECORDED — the deny stands." in rendered and "DENY " not in rendered
+          and "committed denial receipt" in rendered and "appeal hash" not in rendered, rendered)
 
     d, rendered = decided(Policy())
     check("allow-has-no-deny-hash", d.decision == "allow" and d.deny_hash is None, d)
@@ -194,7 +198,8 @@ def patch_seat(src):
         check(f"{seat}-gate-write-still-gate-self", v == "deny" and "gate.self_access" in text, text)
         check(f"{seat}-unrecorded-deny-has-no-appeal-hash",
               "UNRECORDED — the deny stands." in text and "DENY " not in text
-              and "chain hash" not in text and "hestia_appeal" not in text, text)
+              and "chain hash" not in text and "hestia_appeal" not in text
+              and "committed denial receipt" in text and "appeal hash" not in text, text)
         expected_channel = "policy-json" if seat in ("gemini", "antigravity") else "exit2"
         check(f"{seat}-unrecorded-decided-deny-preserves-policy-channel",
               channel == expected_channel, channel)

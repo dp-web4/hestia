@@ -2,7 +2,7 @@
 
 | file | sha256 |
 |---|---|
-| `bf33fc0f6aa01d3f08b754465f84183cd5e801e4ea89a49e2c1906e54e31e0d6.patch` | `bf33fc0f6aa01d3f08b754465f84183cd5e801e4ea89a49e2c1906e54e31e0d6` (base main `1f5ad1565a0bf1e80e38b4abdaedcf738475bb6d`) |
+| `c53c56b4b3adab13070087a258819beefc1415f4c0b1d70a1ad2481ef38a84ed.patch` | `c53c56b4b3adab13070087a258819beefc1415f4c0b1d70a1ad2481ef38a84ed` (base HEAD `a52b84174322262a04ff35c4aa5fa89b925f5f8c`) |
 
 ## The defect
 
@@ -20,28 +20,32 @@ uncommitted denial must not acquire a fabricated hash or a remedy that promises 
   therefore gains no contradictory appeal imperative. New rules default to evidence even when their remedy
   mentions an appeal only to explain that it cannot help.
 - An uncommitted deny preserves main's existing anomaly classification and renders `UNRECORDED — the deny
-  stands.` followed by retry guidance. Only remedy sentences that require a chain hash or `deny_hash` are
-  withheld; hash-free scope routes and legitimate warnings not to appeal remain visible. Daemon-composed reason
-  text is filtered by the same rule,
-  so it cannot advertise an unavailable appeal above the UNRECORDED line.
-- The deny still stands when recording fails; this patch does not create a synthetic appeal route. A later
-  committed record can supply a real appeal hash after the member retries.
+  stands.` followed by neutral guidance to retry once the witness record is reachable and obtain a committed
+  denial receipt. Only remedy sentences that require a chain hash or `deny_hash` are withheld; hash-free scope
+  routes and legitimate warnings not to appeal remain visible. Daemon-composed reason text is filtered by the
+  same rule, so it cannot advertise an unavailable appeal above the UNRECORDED line.
+- The deny still stands when recording fails; this patch does not create a synthetic appeal route or direct
+  non-appealable denials toward one. A later committed record can supply real receipt evidence after the member
+  retries.
 
 ## Verification
 
-On base `1f5ad156`, with the generated gate supplied through the tests' documented overlay seam:
+On base `a52b8417`, with the generated gate supplied through the tests' documented overlay seam:
 
-- `one_gate_decide_contract_test.py`: **PASS, 28 contract tests + 31x4 shim-parity cells**. New cases cover a
+- `one_gate_decide_contract_test.py`: **PASS, 26 contract tests + 31x4 shim-parity cells**. New cases cover a
   direct committed deny, a direct uncommitted deny, both C11 replacement-deny receipt outcomes, and an allow.
   An unrecorded `mrh.path` rendering retains `hestia_request_scope`, `hestia_scope_status`, and its explicit
-  negative appeal guidance while fabricating no hash. Every current non-appeal remedy, the C11 replacement
-  denial, and a synthetic future fault whose remedy says "do not appeal with hestia_appeal" render a committed
-  hash as evidence without an appeal imperative; the society-law remedy retains the appeal route. An unrecorded
-  daemon-composed appeal sentence is dropped while preserving the denial itself. A direct unrecorded decided deny keeps main's non-anomaly
-  classification. Without the overlay, the revised suite fails at the missing `GateDecision.deny_hash` attribute.
-- `seat_gate_boundary_test.py`: **PASS, 19 tests x 5 seats**. Every real shim exposes a committed deny hash as
-  evidence, not an appeal imperative; daemon-down denials say unrecorded, contain no hash-dependent appeal
-  remedy, and preserve each seat's existing decided-deny channel.
+  negative appeal guidance while fabricating no hash. Direct, scope, and C11 replacement-deny controls all pin
+  the same neutral committed-receipt footer with no appeal-hash direction. Every current non-appeal remedy, the
+  C11 replacement denial, and a synthetic future fault whose remedy says "do not appeal with hestia_appeal"
+  render a committed hash as evidence without an appeal imperative; the society-law remedy retains the appeal
+  route. An unrecorded daemon-composed appeal sentence is dropped while preserving the denial itself. A direct
+  unrecorded decided deny keeps main's non-anomaly classification. Without the overlay, the revised suite fails
+  at the missing `GateDecision.deny_hash` attribute.
+- `seat_gate_boundary_test.py`: **PASS, 17 tests x 4 seats**. Every seat present at this base exposes a
+  committed deny hash as evidence, not an appeal imperative; daemon-down denials say unrecorded, carry the
+  neutral committed-receipt footer, contain no hash-dependent appeal remedy, and preserve each seat's existing
+  decided-deny channel.
 - The isolated real-daemon arm was not run (`HESTIA_DECIDE_CONTRACT_ENDPOINT` unset); no live daemon was touched.
 - `git apply --check` passes. The builder strictly reproduces all nine patch files from HEAD, including the
   hooks-gt copy and five manifests.
