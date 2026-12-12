@@ -1,0 +1,22 @@
+# The app's own commands, in two groups. Defining any permission here switches Tauri from
+# "the app's own page may call every app command" to "every app command needs a permission",
+# so both groups are spelled out and nothing is allowed by default.
+
+[[permission]]
+identifier = "local-shell"
+description = "The app's own page: daemon address, version check, unlock the identity vault, open the dashboard. Granted to the bundled page only (capabilities/default.json)."
+commands.allow = [
+  "shell_status",
+  "set_daemon_url",
+  "operator_sign_in",
+  "operator_sign_out",
+  "open_dashboard",
+]
+
+[[permission]]
+identifier = "dashboard-bridge"
+description = "The daemon's dashboard page: ask the app for a session, or sign out. Two commands, no arguments. Granted at run time to the configured daemon's origin only (src/commands/shell.rs, grant_bridge)."
+commands.allow = [
+  "dashboard_session",
+  "dashboard_leave",
+]

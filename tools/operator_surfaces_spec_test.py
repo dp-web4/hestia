@@ -17,6 +17,10 @@ What this checks, against the daemon's router (core/src/server/http.rs `.route(`
      unless the pair is in `known_gaps` (the ratchet: that list may only shrink, and a gap
      that has been closed must be removed from it, or this fails);
   4. no surface calls a route the spec does not know (an undocumented feature is drift too).
+
+Since #1833 the app is a window onto the dashboard. A capability the app carries that way is
+`delegated`: nothing in the app's own code is checked for it, but the dashboard must be
+`required` to carry it, so "the app has it" stays true only while the dashboard does.
 Semantics (reason rules, 409 handling, UNKNOWN rendering) are stated in the spec's `rules`
 and referenced per capability; they are reviewed, not pattern-matched.
 
@@ -51,6 +55,7 @@ KNOWN_GAPS_BASELINE = {
     1: frozenset({("gates-verify", "dashboard"), ("gates-ratify", "dashboard")}),
     2: frozenset(),   # #1137 closed both dashboard gates gaps
     3: frozenset(),   # per-gate ratify + forget: required on both surfaces, no gap opened
+    4: frozenset(),   # #1833: the app shows the dashboard; adds the `delegated` status, no gap opened
 }
 GAP_GROWTH_MIGRATIONS: dict[int, str] = {}   # {version: why this version may ADD gaps}
 FAILS: list[str] = []
@@ -171,8 +176,16 @@ def resolve(calls: set[tuple[str, str]], routes: set[tuple[str, str]]) -> tuple[
     return matched, stray
 
 
+def app_sources() -> list[Path]:
+    """The app's Rust files that are compiled. A file under commands/ that commands/mod.rs no
+    longer declares is not part of the app (the pages retired by #1833 are still on disk)."""
+    declared = set(re.findall(r"^\s*pub mod (\w+);", (APP_SRC / "commands" / "mod.rs").read_text(), flags=re.M))
+    return [p for p in sorted(APP_SRC.rglob("*.rs"))
+            if p.parent.name != "commands" or p.stem == "mod" or p.stem in declared]
+
+
 def surface_calls() -> dict[str, set[tuple[str, str]]]:
-    app_src = "\n".join(p.read_text() for p in sorted(APP_SRC.rglob("*.rs")))
+    app_src = "\n".join(p.read_text() for p in app_sources())
     return {"dashboard": dashboard_calls(DASHBOARD.read_text()), "app": app_calls(app_src)}
 
 
@@ -266,10 +279,14 @@ def main(argv: list[str]) -> int:
             check(f"{c['id']}: states an obligation for surface '{s}'", e is not None)
             if e is None:
                 continue
-            check(f"{c['id']}/{s}: status is required|planned|excluded",
-                  e.get("status") in ("required", "planned", "excluded"))
-            if e.get("status") in ("planned", "excluded"):
+            check(f"{c['id']}/{s}: status is required|planned|excluded|delegated",
+                  e.get("status") in ("required", "planned", "excluded", "delegated"))
+            if e.get("status") in ("planned", "excluded", "delegated"):
                 check(f"{c['id']}/{s}: a {e.get('status')} surface says why", bool(e.get("why")))
+            if e.get("status") == "delegated":
+                check(f"{c['id']}/{s}: only the app delegates, and only to the dashboard", s == "app")
+                check(f"{c['id']}/{s}: delegated to the dashboard, which is not `required` to carry it",
+                      (c["surfaces"].get("dashboard") or {}).get("status") == "required")
 
     # 1. every route is accounted for
     for r in sorted(routes, key=lambda x: (x[1], x[0])):

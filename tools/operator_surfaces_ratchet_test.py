@@ -87,6 +87,14 @@ def main() -> int:
     rc, out = run(REAL_SPEC, REAL_CALLS, b)
     expect("slack in the current baseline fails", rc, True, out, "record the closure")
 
+    # `delegated` (#1833) means "the app shows the dashboard's": it holds only while the dashboard
+    # is required to carry the capability.
+    spec = copy.deepcopy(REAL_SPEC)
+    cap = next(c for c in spec["capabilities"] if c["surfaces"]["app"]["status"] == "delegated")
+    cap["surfaces"]["dashboard"] = {"status": "planned", "why": "x"}
+    rc, out = run(spec, REAL_CALLS)
+    expect("delegating to a dashboard that is not required fails", rc, True, out, "not `required` to carry it")
+
     for f in FAILS:
         print("FAIL", f)
     print(f"operator surfaces ratchet: {'FAILED' if FAILS else 'PASS'} ({len(FAILS)} failure(s))")

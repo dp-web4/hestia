@@ -1,8 +1,14 @@
 # Operator surfaces — the canonical spec
 
 **`spec.json` here is the ground truth for what an operator can see and do.** The daemon's web
-dashboard (`core/src/server/dashboard/index.html`) and the desktop app (`app/`) are two
-*implementations* of it, and `tools/operator_surfaces_spec_test.py` checks both against it in CI.
+dashboard (`core/src/server/dashboard/index.html`) is the *implementation* of it, and
+`tools/operator_surfaces_spec_test.py` checks it against the spec in CI.
+
+**Since #1833 the desktop app (`app/`) is a window onto that same dashboard**, not a second
+implementation. It implements two capabilities itself (operator sign-in, from its identity vault,
+and the version handshake) and carries every other one as **`delegated`**: the dashboard's
+implementation, shown in the app's window. The history below is why the spec exists; the drift it
+describes between two implementations is what #1833 removes.
 
 dp, 2026-09-28: *"there needs to be a canonical ground-truth UI and functionality spec, that
 evolves, and then dashboard and app versions can be checked against it."*
@@ -25,7 +31,8 @@ this file makes it checkable.
   - its `place` (Me / Communities / Activity, `PRD_APP.md` §4.1);
   - the `rules` it must honour;
   - for each surface, an obligation: **`required`** (must be there), **`planned`** (not yet, with
-    the reason), or **`excluded`** (must NOT be there, with the reason).
+    the reason), **`excluded`** (must NOT be there, with the reason), or, for the app only,
+    **`delegated`** (shown through the dashboard; allowed only where the dashboard is `required`).
   - optionally **`obligations`** (since version 3): the concrete behaviours a surface must show
     for that capability, beyond calling its routes. For example, per-gate ratify: a control per gate,
     and ratify-all only when every gate is the deployed bytes. Like `rules`, they are reviewed in
@@ -73,7 +80,9 @@ this file makes it checkable.
 - **Removing something**: remove the capability, and say in the PR who relied on it.
 - Bump `version` when the meaning of a field changes, not for every capability edit.
   Version 3 (2026-09-28) added `obligations` and the `per-item-trust` rule, for per-gate
-  ratification and `gates-forget`.
+  ratification and `gates-forget`. Version 4 (#1833) added `delegated`, when the app became a
+  window onto the dashboard. One capability lost its only surface in that change: `chain-browse`
+  (the raw chain browser was an app page; it is `planned` on both surfaces now).
 
 The spec leads, and the surfaces follow. When they disagree, the surface is the thing to fix,
 unless the PR changing the spec says otherwise and why.

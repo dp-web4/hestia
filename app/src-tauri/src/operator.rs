@@ -74,7 +74,8 @@ pub async fn authenticate(
     daemon_url: &str,
     vault: Arc<IdentityVault>,
 ) -> Result<OperatorSession, String> {
-    let client = reqwest::Client::new();
+    // No redirects, bounded waits: see `daemon::http_client`.
+    let client = crate::daemon::http_client()?;
     let challenge: serde_json::Value = client
         .post(format!("{daemon_url}/api/operator/challenge"))
         .send()

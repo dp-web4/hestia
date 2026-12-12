@@ -5,9 +5,12 @@ operator surface, nor an agent, can delete or write the daemon's own entries.
 
 Source-level, in the house idiom (runtime_config_operator_surface_test.py): each check names
 the construct it pins. The Rust tests prove the handlers refuse and witness. They cannot see
-that the dashboard pane exists, that the list never renders a value, that the app hides delete
-on a daemon entry, or that nobody has since added a reveal. Those are properties of what is
-ABSENT from a surface, and a unit test of present behaviour never checks them.
+that the dashboard pane exists, that the list never renders a value, or that nobody has since
+added a reveal. Those are properties of what is ABSENT from a surface, and a unit test of
+present behaviour never checks them.
+
+The app no longer has a vault page of its own: its window shows the dashboard (#1833), so the
+dashboard checks below are the app's too.
 """
 from pathlib import Path
 
@@ -15,7 +18,6 @@ vault_rs = Path('core/src/vault/mod.rs').read_text(encoding='utf-8')
 http = Path('core/src/server/http.rs').read_text(encoding='utf-8')
 handler = Path('core/src/server/handler.rs').read_text(encoding='utf-8')
 ui = Path('core/src/server/dashboard/index.html').read_text(encoding='utf-8')
-app_page = Path('app/src/pages/Vault.tsx').read_text(encoding='utf-8')
 
 def between(text, a, b):
     i = text.index(a)
@@ -57,9 +59,6 @@ checks = {
     'dashboard offers no delete on a daemon row': "${e.system ? '' : '<button type=\"button\" class=\"grant-revoke vault-del\">delete</button>'}" in pane_js,
     'dashboard delete requires typing the name': 'typed.trim() !== name' in pane_js,
     'dashboard value input is a password field': 'id="vault-new-value" type="password"' in pane_html,
-    # --- app: same API, no delete on a daemon row, confirmation
-    'app hides delete on a daemon entry': '{entry.system ? (' in app_page,
-    'app delete requires typing the name': 'typed.trim() !== name' in app_page,
 }
 failed = [name for name, ok in checks.items() if not ok]
 for name, ok in checks.items():
