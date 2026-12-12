@@ -22,6 +22,26 @@ slint::include_modules!();
 /// How often the list of screens (and what is waiting on the operator) is re-read.
 const MANIFEST_REFRESH: Duration = Duration::from_secs(10);
 
+/// The desktop id: the menu entry is `hestia-app-slint.desktop` (app-slint/linux/). On Wayland
+/// the dock finds the entry, and so the icon, through this id; on X11 it is the WM_CLASS that
+/// the entry's StartupWMClass names.
+const DESKTOP_ID: &str = "hestia-app-slint";
+
+/// The window icon, 128 x 128 RGBA, white outline on black (tools/app_icons.py writes it).
+/// Raw pixels rather than a PNG, because no image decoder is compiled into the app.
+const WINDOW_ICON_SIDE: u32 = 128;
+const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../icons/window-icon-128.rgba");
+const _: () = assert!(WINDOW_ICON_RGBA.len() == (WINDOW_ICON_SIDE * WINDOW_ICON_SIDE * 4) as usize);
+
+fn window_icon() -> slint::Image {
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        WINDOW_ICON_RGBA,
+        WINDOW_ICON_SIDE,
+        WINDOW_ICON_SIDE,
+    );
+    slint::Image::from_rgba8(pixels)
+}
+
 /// An action whose dialog is open.
 struct Dialog {
     /// Which dialog this is. A request's result touches the dialog only if this still matches
@@ -1029,8 +1049,14 @@ pub fn run(mut options: Options) -> Result<(), String> {
         .renderer_name("software".into())
         .select()
         .map_err(|e| format!("cannot start the window system: {e}"))?;
+    // Before the window is shown. Only Wayland and X11 use it; a failure costs the dock icon
+    // on Wayland, not the app, so it is not fatal.
+    if let Err(e) = slint::set_xdg_app_id(DESKTOP_ID) {
+        eprintln!("hestia-app-slint: cannot set the desktop id: {e}");
+    }
 
     let ui = AppWindow::new().map_err(|e| format!("cannot create the window: {e}"))?;
+    ui.set_window_icon(window_icon());
     // One worker is plenty: the app makes a handful of small requests.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)

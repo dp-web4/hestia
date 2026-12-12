@@ -2,9 +2,11 @@ name: app-slint
 
 # The Hestia app without a web engine (app-slint/, #1833).
 #
-# 1. `build`: tests the crate and builds it in release mode on Linux x86_64 and arm64, and
-#    uploads each binary as a workflow artifact, so a small machine (a Jetson, say) can
-#    download and run it without compiling anything.
+# 1. `build`: tests the crate and builds it in release mode on Linux x86_64 and arm64, packs
+#    it as a deb (menu entry "Hestia (native)" and icon), installs that deb on the runner and
+#    launches the app from its menu entry under a virtual display (tools/linux_desktop_check.sh),
+#    and uploads the binary and the deb as a workflow artifact, so a small machine (a Jetson,
+#    say) can download and install it without compiling anything.
 # 2. `live`: builds the daemon from this same commit and starts it with a throwaway home.
 #    A test then signs in with the app's code, reads every described screen and performs
 #    actions taken from the descriptions (tests/live.rs). Finally the app itself runs under a
@@ -17,6 +19,7 @@ on:
   pull_request:
     paths:
       - 'app-slint/**'
+      - 'tools/linux_desktop_check.sh'
       # The sign-in modules app-slint compiles by path, and the constants both sides share.
       - 'app/src-tauri/src/*.rs'
       - 'wire/**'
@@ -29,6 +32,7 @@ on:
     branches: [main]
     paths:
       - 'app-slint/**'
+      - 'tools/linux_desktop_check.sh'
       - 'app/src-tauri/src/*.rs'
       - 'wire/**'
       - 'core/src/server/http/screens.rs'
@@ -117,16 +121,50 @@ jobs:
             echo "- version: $("$bin" --version)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # The installed form: a deb with the binary, a menu entry ("Hestia (native)") and the
+      # white-on-black icon under hicolor. Names are all hestia-app-slint, so it installs beside
+      # the Tauri app's hestia-app deb. See [package.metadata.deb] in app-slint/Cargo.toml.
+      - name: Build the deb
+        working-directory: hestia/app-slint
+        run: |
+          set -euo pipefail
+          cargo install cargo-deb --locked
+          cargo deb --no-build
+          deb="$(ls target/debian/hestia-app-slint_*.deb)"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          test "$(dpkg-deb -f "$deb" Package)" = hestia-app-slint
+          echo "DEB=$GITHUB_WORKSPACE/hestia/app-slint/$deb" >> "$GITHUB_ENV"
+
+      # What installing the deb gives a person: a valid menu entry with a category, the icon
+      # under hicolor, and a window that opens from the entry with its icon and the WM_CLASS
+      # the entry names. Screenshots of the desktop and its taskbar.
+      - name: Desktop integration (install the deb, check the menu entry and icon, launch from it)
+        run: |
+          set -euo pipefail
+          hestia/tools/linux_desktop_check.sh "$DEB" hestia-app-slint hestia-app-slint \
+            hestia/app-slint/icons/hicolor/256x256/hestia-app-slint.png Hestia \
+            "$RUNNER_TEMP/desktop-out"
+
+      - name: Upload desktop integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-slint-desktop-${{ matrix.arch }}
+          path: ${{ runner.temp }}/desktop-out
+          if-no-files-found: ignore
+
       - name: Package
         working-directory: hestia
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/hestia-app-slint-linux-${{ matrix.arch }}"
           mkdir -p "$out"
+          cp "$DEB" "$out/"
           cp app-slint/target/release/hestia-app-slint "$out/"
           cp app-slint/README.md "$out/README.md"
           cp LICENSE "$out/LICENSE"
-          (cd "$out" && sha256sum hestia-app-slint > hestia-app-slint.sha256)
+          (cd "$out" && sha256sum hestia-app-slint > hestia-app-slint.sha256 && sha256sum hestia-app-slint_*.deb > deb.sha256)
           echo "PKG_DIR=$out" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4

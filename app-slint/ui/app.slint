@@ -476,6 +476,10 @@ component NavRow inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Hestia";
+    // The taskbar and dock picture where the window system takes it from the window (X11,
+    // Windows). Set from Rust (ui.rs, `window_icon`): the app has no image decoder compiled in.
+    in property <image> window-icon;
+    icon: root.window-icon;
     preferred-width: 1180px;
     preferred-height: 780px;
     min-width: 860px;

@@ -21,8 +21,22 @@ no-web-engine variant.
 
 ## Run it
 
-Download the binary for your machine from the `app-slint` workflow run of the commit you want
-(artifacts `hestia-app-slint-linux-x86_64` and `hestia-app-slint-linux-arm64`), then:
+Download the artifact for your machine from the `app-slint` workflow run of the commit you
+want (`hestia-app-slint-linux-x86_64` or `hestia-app-slint-linux-arm64`). It holds a deb and
+the bare binary.
+
+**Installed, with a menu entry:**
+
+```bash
+sudo apt install ./hestia-app-slint_*.deb
+```
+
+The app then appears in the applications menu as **Hestia (native)**, with a white outline on
+black. Type "Hestia" in the launcher, and pin it to the dock from there. It installs beside the
+Tauri app's `hestia-app` deb ("Hestia", green outline): the package, binary, menu entry and icon
+names all differ. `sudo apt remove hestia-app-slint` removes it.
+
+**Or the bare binary**, with no menu entry:
 
 ```bash
 chmod +x hestia-app-slint

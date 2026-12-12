@@ -1,4 +1,13 @@
 # Reviewed non-text public product assets. Any content change requires an explicit hash update.
+dbaf16991ca4e72fc97f91e5b0138808f98b19b8994b346daeb677581ea06993  app-slint/icons/hicolor/128x128/hestia-app-slint.png
+2475a02913b1cdfd702149bc226d374a6c3ac6d917abc9a5bdd46ee3aea68540  app-slint/icons/hicolor/16x16/hestia-app-slint.png
+2c487884ad1febea939fce85804275012cd6c812a7ef6648c1ab147c16a6fd61  app-slint/icons/hicolor/24x24/hestia-app-slint.png
+5ee16ca658961763d8d40022ccc2ed673e4e2fd4ae559f6c36b7c62db374252e  app-slint/icons/hicolor/256x256/hestia-app-slint.png
+9d36727ea7086dedbedd5d575e95a0fe4cbfb0899d3b52225014e837db2c8bec  app-slint/icons/hicolor/32x32/hestia-app-slint.png
+2a816f708dfd189335fb547845ea32c79f44bfb723c86432b8fe36ec6c9e1b29  app-slint/icons/hicolor/48x48/hestia-app-slint.png
+c93e1ee73f429b719de61b82051e4c20247a7e33d20dcb6e5bb875161715d21d  app-slint/icons/hicolor/512x512/hestia-app-slint.png
+d14b26167e235f5627aca586d6247907ca42a23f92651b75a57d0ca35d70377a  app-slint/icons/hicolor/64x64/hestia-app-slint.png
+a62a76828a8df748f2f06e90eacf02a7f99f929d078293efc83e23e31e5dccd5  app-slint/icons/window-icon-128.rgba
 68e8c3b933da9b40bbc5fb67143d2fa729ddcc64c4b4e7b9de2b99929e664aaa  app/public/brand/hestia-logotype-white-128.png
 52ad505daf51bb0e3470e1d1ecbb2c19b94c9708bcdcbaff0c66293d9106b37b  app/public/brand/hestia-mark-white-256.png
 fc04a37ed7b7f729fdaa35a56ea74ee46d12f1145dc603938e4e049489585e30  app/public/brand/hestia-mark-white-64.png
@@ -55,3 +64,4 @@ cb54fc0802948cca3b813802d58c3b528b34ff8b6bf57a76155de5b16b9fff1e  app/src-tauri/
 6d5bae395c7ad0d4e7796485f29b9b6b7e9debba18e5c49b1c23580160259c35  app/src-tauri/icons/ios/AppIcon-76x76@2x.png
 a9d10c40b39961544f0183f959ab3d42d08667035ee7d728fcd653958e97b63c  app/src-tauri/icons/ios/AppIcon-83.5x83.5@2x.png
 1dd2113f3819b0bf84d6eab21d26844cd392cc46566d2e42bd6a54e0edf395ea  docs/screenshots/dashboard-web.png
+595b195a988168e17bd80496285532656187be18ae09bde1665ba17eb164d9fb  tools/app_icons/hestia-mark-white-master.png

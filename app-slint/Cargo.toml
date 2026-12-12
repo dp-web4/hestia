@@ -54,6 +54,36 @@ hestia-wire = { path = "../wire" }
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
+# The Linux package, built by CI with `cargo deb --no-build` (app-slint.yml). Its names are all
+# hestia-app-slint (package, binary, menu entry, icon), so it installs beside the Tauri app's
+# hestia-app deb. The menu entry is "Hestia (native)", white outline on black; the Tauri app's
+# is "Hestia", green on black. The icons come from tools/app_icons.py.
+[package.metadata.deb]
+name = "hestia-app-slint"
+maintainer = "dp-web4 <dp-web4@users.noreply.github.com>"
+section = "utils"
+priority = "optional"
+# winit opens the X11 and keyboard libraries at run time (dlopen), so the automatic shared
+# library scan does not see them; they are named here.
+depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2"
+recommends = "fonts-dejavu-core"
+extended-description = """\
+Signs in to your Hestia daemon with your operator key and draws the screens the daemon \
+describes, with no web engine. For machines where memory is scarce."""
+assets = [
+    ["target/release/hestia-app-slint", "usr/bin/", "755"],
+    ["linux/hestia-app-slint.desktop", "usr/share/applications/", "644"],
+    ["icons/hicolor/16x16/hestia-app-slint.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["icons/hicolor/24x24/hestia-app-slint.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["icons/hicolor/32x32/hestia-app-slint.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["icons/hicolor/48x48/hestia-app-slint.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["icons/hicolor/64x64/hestia-app-slint.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["icons/hicolor/128x128/hestia-app-slint.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["icons/hicolor/256x256/hestia-app-slint.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["icons/hicolor/512x512/hestia-app-slint.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["README.md", "usr/share/doc/hestia-app-slint/", "644"],
+]
+
 # Small and lean: this app exists for machines where memory is scarce.
 [profile.release]
 opt-level = "s"
