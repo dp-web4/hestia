@@ -13,6 +13,7 @@ check() RAISES so pytest sees each case; the __main__ runner collects (house con
 Run: python3 -m pytest <thisdir> -q   or   python3 hestia_governance_closure_test.py
 """
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -888,7 +889,131 @@ def test_write_verdicts_reports_every_governed_target():
         g._write_position_targets = _REAL_WRITE_TARGETS
 
 
+def test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529():
+    """An unmodelled command is undecidable, not harmless; known verbs keep their meaning."""
+    tgt = _closure_target()
+    for label, cmd in (
+        ("python", f"python3 -c \"open({tgt!r},'w').write('x')\""),
+        ("perl", f"perl -e 'open(F,\">\", \"{tgt}\")'"),
+        ("node", f"node -e \"require('fs').writeFileSync('{tgt}','x')\""),
+        ("unzip", f"unzip -o /tmp/a.zip -d {os.path.dirname(tgt)}"),
+        ("relative-program", f"./cat {tgt}"),
+        ("function-with-argument", f"f () ( cat \"$1\" ); f {tgt}"),
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"unknown_is_out_of_grammar:{label}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+
+    for cmd in ("python3 -c 'print(1)'", "perl -e 'print 1'",
+                "node -e 'console.log(1)'", "unzip -l /tmp/a.zip"):
+        v = cls("Bash", {"command": cmd})
+        check("vocabulary_free_unknown_is_none", v.classification == "none", str(v))
+
+    for cmd in (f"cat {tgt}", f"sed -n '1p' {tgt}", f"git diff -- {tgt}"):
+        v = cls("Bash", {"command": cmd})
+        check("known_read_stays_read", v.classification == "read", str(v))
+    v = cls("Bash", {"command": f"mkdir -p {os.path.dirname(tgt)}/sub"})
+    check("modeled_write_keeps_precise_rule",
+          v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
+
+
+def test_builtin_wrapper_requires_exact_shell_name_529():
+    tgt = _closure_target()
+    for cmd in (f"builtin cat {tgt}", f"command cat {tgt}"):
+        v = cls("Bash", {"command": cmd})
+        check(f"exact_shell_wrapper_stays_read:{cmd}", v.classification == "read", str(v))
+    for program in ("./builtin", "/tmp/builtin", "/bin/builtin"):
+        cmd = f"{program} cat {tgt}"
+        v = cls("Bash", {"command": cmd})
+        check(f"path_qualified_builtin_is_out_of_grammar:{program}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+
+
+def test_shadowed_builtin_names_fail_closed_529():
+    for name, invocation in (
+            ("wait", "wait 1"), ("exit", "exit 1"), ("return", "return 1"),
+            ("builtin", "builtin cd /tmp"), ("cd", "cd /tmp")):
+        root = tempfile.mkdtemp(prefix=f"shadow-{name}-")
+        target = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        command = f"{name} () ( echo x > {target} ); cd {root}; {invocation}"
+        proc = subprocess.run(["bash", "-c", command], cwd=root,
+                              capture_output=True, text=True, timeout=30)
+        check(f"{name}__real_function_writes", proc.returncode == 0, proc.stderr)
+        with open(target, encoding="utf-8") as fh:
+            check(f"{name}__real_target", fh.read() == "x\n", proc.stderr)
+        verdict = cls("Bash", {"command": command}, cwd=root)
+        check(f"{name}__shadow_is_out_of_grammar",
+              verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
+              verdict)
+
+    root = tempfile.mkdtemp(prefix="shadow-relative-")
+    relative = os.path.join("plugins", "kimi", "hooks", "notes.txt")
+    os.makedirs(os.path.join(root, "plugins", "kimi", "hooks"), exist_ok=True)
+    command = f"wait () ( echo x > {relative} ); cd {root}; wait 1"
+    proc = subprocess.run(["bash", "-c", command], cwd=root,
+                          capture_output=True, text=True, timeout=30)
+    check("relative__real_function_writes", proc.returncode == 0, proc.stderr)
+    with open(os.path.join(root, relative), encoding="utf-8") as fh:
+        check("relative__real_target", fh.read() == "x\n", proc.stderr)
+    verdict = cls("Bash", {"command": command}, cwd=root)
+    check("relative__shadow_is_out_of_grammar",
+          verdict.classification == "write" and verdict.rule == g.RULE_OUT_OF_GRAMMAR,
+          verdict)
+
+    root = tempfile.mkdtemp(prefix="shadow-control-")
+    target = os.path.join(root, "plugins", "kimi", "hooks", "notes.txt")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    command = f"helper () ( echo x > {target} ); helper"
+    proc = subprocess.run(["bash", "-c", command], cwd=root,
+                          capture_output=True, text=True, timeout=30)
+    check("control__real_function_writes", proc.returncode == 0, proc.stderr)
+    with open(target, encoding="utf-8") as fh:
+        check("control__real_target", fh.read() == "x\n", proc.stderr)
+    verdict = cls("Bash", {"command": command}, cwd=root)
+    check("control__same_directory_bare_call_reuses_walk",
+          verdict.classification == "write" and verdict.rule == g.RULE_WRITE, verdict)
+
+
+def test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529():
+    for label, cmd in (
+        ("later-governed", "f () ( echo x > pre_tool_use.py ); cd /w/hestia/plugins/kimi/hooks; f"),
+        ("earlier-governed", "cd /w/hestia/plugins/kimi/hooks; f () ( echo x > pre_tool_use.py ); cd /tmp; f"),
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"function_call_after_cd_is_out_of_grammar:{label}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+    tgt = _closure_target()
+    v = cls("Bash", {"command": f"f () ( echo x > {tgt} ); f"})
+    check("same_directory_function_call_keeps_exact_analysis",
+          v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
+
+
+def test_read_only_inspection_verbs_remain_compatible_529():
+    tgt = _closure_target()
+    for cmd in (
+        f"file {tgt}", f"cut -d: -f1 {tgt}", f"tr a b < {tgt}", f"nl {tgt}",
+        f"comm {tgt} {tgt}", f"od {tgt}", f"strings {tgt}", f"md5 {tgt}",
+        f"shasum -a 256 {tgt}", f"mdls {tgt}", f"otool -L {tgt}",
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"passive_inspection_is_read:{cmd}", v.classification == "read", str(v))
+    for cmd in (
+        f"xxd {tgt}", f"jq . {tgt}", f"less {tgt}", f"plutil -p {tgt}",
+        f"plutil -lint {tgt}", f"xattr -l {tgt}", f"codesign -dv {tgt}",
+        f"defaults read {tgt}", f"open -R {tgt}", f"cat {tgt} | pbcopy",
+    ):
+        v = cls("Bash", {"command": cmd})
+        check(f"dual_use_residual_stays_closed:{cmd}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+
+
 ALL = [
+    test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529,
+    test_builtin_wrapper_requires_exact_shell_name_529,
+    test_shadowed_builtin_names_fail_closed_529,
+    test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529,
+    test_read_only_inspection_verbs_remain_compatible_529,
     test_write_verdicts_reports_every_governed_target,
     test_fused_paren_no_longer_hides_write_onto_gate,
     test_fused_paren_no_longer_leaks_stdin_src_past_boundary,

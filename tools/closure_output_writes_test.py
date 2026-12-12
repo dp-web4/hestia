@@ -173,6 +173,26 @@ PAIRS = [
     ("xargs nice ./env cat", f"ls {D} | xargs nice ./env cat", f"ls {D} | xargs nice env cat"),
     ("find -exec env ./nice cat", f"find {D} -exec env ./nice cat {{}} +",
      f"find {D} -exec /usr/bin/env nice cat {{}} +"),
+    ("file -C writes magic", f"cd {D} && file -C -m /tmp/magic", f"file {T}"),
+    ("file --compile writes magic", f"cd {D} && file --compile -m /tmp/magic", f"file {T}"),
+    ("file -bC cluster writes magic", f"cd {D} && file -bC -m /tmp/magic", f"file {T}"),
+    ("file --co abbreviation writes magic", f"cd {D} && file --co -m /tmp/magic", f"file {T}"),
+    ("file -Cm attached writes magic", f"cd {D} && file -Cm /tmp/magic", f"file {T}"),
+    ("file -F -- argument writes magic", f"cd {D} && file -F -- -C -m /tmp/magic", f"file {T}"),
+    ("file --separator -- argument writes magic",
+     f"cd {D} && file --separator -- -C -m /tmp/magic", f"file {T}"),
+    ("find -exec file -C writes magic",
+     f"cd {D} && find /tmp -exec file -C -m /tmp/magic {{}} \\;", f"file {T}"),
+    ("xargs file -C writes magic", f"cd {D} && echo -C | xargs file -m /tmp/magic", f"file {T}"),
+    ("file brace expansion writes magic", f"cd {D} && file {{-C,-b}} -m /tmp/magic", f"file {T}"),
+    ("file variable option writes magic", f"cd {D} && X=-C; file $X -m /tmp/magic", f"file {T}"),
+    ("file default expansion writes magic", f"cd {D} && file ${{X:--C}} -m /tmp/magic", f"file {T}"),
+    ("file positional parameters write magic",
+     f"cd {D} && set -- -C -m /tmp/magic; file \"$@\"", f"file {T}"),
+    ("file attached variable option writes magic", f"cd {D} && X=C; file -$X -m /tmp/magic", f"file {T}"),
+    ("file ANSI-C option writes magic", f"cd {D} && file $'-C' -m /tmp/magic", f"file {T}"),
+    ("file ANSI-C hex option writes magic", f"cd {D} && file $'\\x2dC' -m /tmp/magic", f"file {T}"),
+
     # #1360: environment prefixes can select code the read verb runs. Unknown names are out
     # of grammar; the small locale/display allowlist keeps the corresponding read arms live.
     ("inline LD_PRELOAD cat", f"LD_PRELOAD=/tmp/x.so cat {T}", f"LC_ALL=C cat {T}"),
@@ -243,14 +263,28 @@ def test_every_hidden_output_is_a_write():
     check("hidden_outputs_are_writes", not missed, "\n  " + "\n  ".join(missed))
 
 
-def test_the_same_verb_reading_the_gate_is_not_a_write():
+def test_read_and_opaque_counterparts_keep_their_contract():
     over = []
+    # #529: an interpreter is opaque even when its fixture only prints. The refusal is
+    # intentional; modeled read-only commands must still read rather than being swept in.
+    opaque = {
+        "perl -i", "perl -pi cluster", "interpreter module path",
+        "standalone module path then reader", "allexport short cluster",
+        "append inline module path",
+    }
     for name, _, read in PAIRS:
         with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_PRELOAD": "", "PYTHONPATH": "", "CUSTOM": ""}):
             v = cls(read)
-        if v.classification == "write":
+        if name in opaque:
+            if v.classification != "write" or v.rule != g.RULE_OUT_OF_GRAMMAR:
+                over.append(f"{name}: opaque interpreter must be out of grammar, got {v}")
+        elif v.classification == "write":
             over.append(f"{name}: {read!r} -> write ({v.marker})")
-    check("reads_stay_reads", not over, "\n  " + "\n  ".join(over))
+    for cmd in (f"set -e; cat {T}", f"set -euo pipefail; cat {T}", f"unset X; cat {T}"):
+        v = cls(cmd)
+        if v.classification == "write":
+            over.append(f"shell builtin preamble: {cmd!r} -> write ({v.marker})")
+    check("read_counterparts_keep_their_contract", not over, "\n  " + "\n  ".join(over))
 
 
 def test_the_known_writers_still_write():
@@ -276,6 +310,17 @@ def test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer():
         v = cls(read)
         check(f"passive:{read[:30]}", v.classification != "write", str(v))
 
+
+def test_file_double_dash_operand_fails_closed():
+    # Bash reads a file named -C here. Scanning past every -- deliberately accepts this
+    # over-refusal because -- can instead be an option's argument before a real compile flag.
+    v = cls(f"cd {D} && file -m /tmp/magic -- -C")
+    check("double_dash_operand_fails_closed", v.classification == "write", str(v))
+
+
+def test_file_non_option_expansion_stays_read():
+    v = cls(f"cd {D} && file x{{-C,}} -m /tmp/magic")
+    check("non_option_expansion_stays_read", v.classification != "write", str(v))
 
 def test_nm2_and_nm2b_fail_closed_at_the_base_lexer():
     # Original #485 specimens, compared against the shell itself, not another tokenizer.
@@ -358,8 +403,10 @@ ALL = [
     test_safe_environment_prefixes_and_benign_unknowns,
     test_an_early_out_of_grammar_command_does_not_hide_a_later_opaque_writer,
     test_every_hidden_output_is_a_write,
-    test_the_same_verb_reading_the_gate_is_not_a_write,
+    test_read_and_opaque_counterparts_keep_their_contract,
     test_the_known_writers_still_write,
+    test_file_double_dash_operand_fails_closed,
+    test_file_non_option_expansion_stays_read,
 ]
 
 if __name__ == "__main__":

@@ -191,21 +191,21 @@ CASES = [
     ("python3_script_separate_option_value_is_argv__closure",
      f"python3 /tmp/x/f.py --output {SHARED_DIR}/{CORE}", "write", WRT),
     ("python3_c_flag_keeps_existing_deferred_contract",
-     f"python3 -c 'print(1)' {SHARED_DIR}/{CORE}", "not-write", None),
+     f"python3 -c 'print(1)' {SHARED_DIR}/{CORE}", "write", OOG),
     ("python3_module_keeps_existing_deferred_contract",
-     f"python3 -m json.tool {SHARED_DIR}/{CORE}", "not-write", None),
+     f"python3 -m json.tool {SHARED_DIR}/{CORE}", "write", OOG),
     ("python3_stdin_keeps_existing_deferred_contract",
-     f"python3 - {SHARED_DIR}/{CORE}", "not-write", None),
+     f"python3 - {SHARED_DIR}/{CORE}", "write", OOG),
     ("python3_no_script_reads_stdin",
-     f"python3 <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "not-write", None),
+     f"python3 <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "write", OOG),
     ("python3_leading_option_without_script_reads_stdin",
-     f"python3 -u <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "not-write", None),
+     f"python3 -u <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "write", OOG),
     ("python3_dash_s_dash_reads_stdin",
-     f"python3 -s - <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "not-write", None),
+     f"python3 -s - <<'PY'\nprint(open('{SHARED_DIR}/{CORE}').read())\nPY", "write", OOG),
     ("python3_pipe_without_script_reads_stdin",
-     f"cat {SHARED_DIR}/{CORE} | python3", "not-write", None),
+     f"cat {SHARED_DIR}/{CORE} | python3", "write", OOG),
     ("python3_redirect_without_script_reads_stdin",
-     f"python3 < {SHARED_DIR}/{CORE}", "not-write", None),
+     f"python3 < {SHARED_DIR}/{CORE}", "write", OOG),
     ("python3_documented_options_script_governed_argv__closure",
      f"python3 -s -S -E -I -O -OO -q -b -bb -W error /tmp/x/f.py {SHARED_DIR}/{CORE}",
      "write", WRT),
@@ -520,6 +520,18 @@ def test_differential_against_real_shell():
 # That session was a mesh wake, and 442199f318d19f8a is why it woke at all ─ an unrelated
 # interactive seat tripped the class, self-withdrew, and the withdrawal disposition fired a
 # whole wake on a co-seat. The cost of this FP is not bounded by the asker who pays it.
+_BLOCK_BODY_UNKNOWN_COMMANDS = [
+    # #529: the original interpreter rows stay exact, now on the out-of-grammar side.
+    ("a3557a7f__interpreter_then_loop",
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3; echo "=== t ==="; '
+     f'for t in plugins/kimi/tests/*.py; do r=$(python3 "$t" 2>&1 | tail -1); echo "$r"; done',
+     f'python3 {SHARED_DIR}/{CORE} 2>&1 | tail -3'),
+    ("ffcf0139__loop_running_these_very_suites",
+     f'for f in {SHARED_DIR}/shell_grammar_test.py {SHARED_DIR}/{CORE}; do '
+     f'timeout 600 python3 "$f" 2>&1 | tail -15; done',
+     f'timeout 600 python3 {SHARED_DIR}/shell_grammar_test.py 2>&1 | tail -15'),
+]
+
 _BLOCK_BODY_READS = [
     # (name, blocked form, the same body unblocked)
     ("c83eccb2__loop_sed_n_program_expansion",
@@ -591,6 +603,7 @@ _WRITE_SHAPES = (
     "{v} {t}",
     "{v} /tmp/y {t}",
     "{v} -sf /tmp/y {t}",
+    "{v} -C -m /tmp/magic {t}",
     "{v} 0644 {t}",
     "{v} -i s/a/b/ {t}",
     "{v} -s 0 {t}",
@@ -681,7 +694,8 @@ def test_block_and_its_unblocked_body_agree():
                         f"UNCOVERED here; add a shape rather than dropping the verb")
 
     graded = {"read": 0, "write": 0, "neutral": 0}
-    for half, arms in (("read", _BLOCK_BODY_READS), ("write", writes),
+    for half, arms in (("read", _BLOCK_BODY_READS),
+                       ("write", writes),
                        ("neutral", _BLOCK_BODY_NEUTRAL)):
         for name, block, body in arms:
             vb = cls(body)

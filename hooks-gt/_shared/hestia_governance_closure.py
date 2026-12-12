@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: 8d18e3c124c284adcf79a7677eccd484010ece1d829abf44d9648894feb23f20  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 93cedae7543a81fe22e7ed54432a2ac091ec0b47e9766174dd510575aa044869  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -660,7 +660,7 @@ _OPERATORS = tuple(sorted(
 # finite thing to maintain (#496).
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;", "\n"})
 _WRAPPERS = frozenset({"sudo", "doas", "env", "command", "exec", "nohup", "nice", "time",
-                       "stdbuf"})
+                       "stdbuf", "builtin"})
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Shell-block / control-flow keywords: a simple command headed by one of these means the line
 # is a compound construct the write-position parser does not model — out of grammar.
@@ -937,6 +937,8 @@ def _strip_wrappers(words: list) -> list:
             return words
         head = os.path.basename(words[0])
         if head in _WRAPPERS:
+            if head == "builtin" and words[0] != "builtin":
+                return words
             if head == "env" and len(words) > 1 and words[1].startswith("-"):
                 # env -S hides a new argv in one word; -C changes the write cwd. Rather
                 # than stripping an option table as if every option were inert, keep all
@@ -1225,7 +1227,9 @@ _AWK_WRITE = re.compile(r"\bprintf?\b[^;{}]*?(?:>|\|)|\|\s*getline|\bsystem\s*\(
 _PASSIVE_VERBS = frozenset({"grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "ls",
                             "stat", "sha256sum", "sha1sum", "md5sum", "b2sum", "cksum",
                             "echo", "printf", "basename", "dirname", "realpath", "readlink",
-                            "du", "test", "[", "true", "diff", "cmp"})
+                            "du", "test", "[", "true", "diff", "cmp",
+                            "file", "cut", "nl", "comm", "od", "strings", "tr", "md5",
+                            "shasum", "mdls", "otool"})
 #: find primaries: name -> (arity, kind). kind None = read; "w" = writes its first argument.
 _FIND_PRIMARIES = dict(
     [(p, (0, None)) for p in (
@@ -1284,6 +1288,8 @@ def _inner_is_passive(words: list, path_pinned: bool = False) -> bool:
             return False
         prev = os.path.basename(w)
     prog = stripped[0]
+    if os.path.basename(prog) == "file":
+        return False  # -C/--compile writes .mgc; this predicate sees only the program name.
     if os.path.basename(prog) not in _PASSIVE_VERBS:
         return False
     return _is_trusted_program(prog, path_pinned)
@@ -1451,11 +1457,12 @@ def _output_verb_write_targets(name: str, args: list, path_pinned: bool = False)
             w.append(".")
         return [x for x in w if x != ""]
     if name in ("perl", "ruby"):
-        if any(a.startswith("-") and not a.startswith("--")
-               and re.match(r"^-[A-Za-z]*i", a) is not None for a in args):
-            raise _OutOfGrammar()  # rewrites every file operand; the script is opaque
-        return []
+        raise _OutOfGrammar()  # the program is opaque, with or without an in-place option
     return None
+
+
+_FALLBACK_READ_ONLY_VERBS = _PASSIVE_VERBS | {
+    "date", "export", "false", ":", "pwd", "read", "set", "sleep", "unset", "exit", "return", "wait"}
 
 
 # One literal word: plain path characters only (#1583). A lone cp/install/rsync/ln positional made of
@@ -1480,14 +1487,19 @@ def _last_positional_dest(pos: list) -> list:
 
 def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = False,
                            cwd=None) -> list:
-    """Write-position arguments of ONE simple command. Unknown commands contribute NONE —
-    their file args are read positions by default (the anti-FP stance; the daemon's
-    destructive preset stays behind anything exotic)."""
+    """Write-position arguments of ONE simple command. A trusted read-only verb contributes
+    none; an unmodelled command is undecidable and raises _OutOfGrammar (#529)."""
     words = _strip_wrappers(words)
     if not words:
         return []
     name = os.path.basename(words[0])
     args = words[1:]
+
+    # These handlers return before the #529 fallback. Apply its program-identity check
+    # here too, before treating a matching basename as an environment-only operation.
+    if (name in ("set", "export", "readonly", "declare", "typeset", "local")
+            and not _is_trusted_program(words[0], path_pinned)):
+        raise _OutOfGrammar()
 
     if name == "set":
         # allexport makes every later bare assignment a child-environment mutation.
@@ -1510,6 +1522,16 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var) and not _safe_env_assignment(var):
                 raise _OutOfGrammar()
         return []
+
+    if name == "file":
+        # file -C / --compile writes a .mgc database; only inspection forms stay passive.
+        if any(arg[:1] in ("$", "{") or (arg[:1] == "-" and ("$" in arg or "{" in arg))
+               for arg in args):
+            raise _OutOfGrammar()  # an expansion at a word start can produce -C: $X, {-C,}, "$@"
+        for arg in args:
+            if ((arg.startswith("-") and not arg.startswith("--") and "C" in arg[1:])
+                    or (arg.startswith("--") and len(arg) > 3 and "compile".startswith(arg[2:]))):
+                raise _OutOfGrammar()
 
     if name in ("cp", "mv", "install", "rsync"):
         ovals = ("-t", "--target-directory", "-S", "--suffix", "-m", "-o", "-g",
@@ -1585,8 +1607,8 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         return _positionals(args, opts_with_value=("-d", "-t", "-r", "--date", "--reference"))
     if re.fullmatch(r"python[\d.]*|perl[\d.]*|node|ruby[\d.]*", name):
         # Direct script ARGV is a WRITE floor. Leading options do not disarm it: skip only
-        # modeled script-preserving options. Inline code/module/stdin forms keep their existing
-        # deferred behavior; output-changing and unknown options stay out of grammar.
+        # modeled script-preserving options. Inline code/module/stdin forms are out of grammar;
+        # output-changing and unknown options stay out of grammar too.
         family = re.match(r"[a-z]+", name).group()
         no_value = {
             "python": {"-b", "-bb", "-B", "-d", "-E", "-i", "-I", "-O", "-OO",
@@ -1611,9 +1633,9 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
             if not arg.startswith("-"):
                 break
             if arg == "-" or any(arg.startswith(opt) for opt in inline):
-                return []
+                raise _OutOfGrammar()
             if family == "perl" and re.match(r"-[np]*[eE]", arg):
-                return []
+                raise _OutOfGrammar()
             if arg in no_value:
                 i += 1
                 continue
@@ -1625,9 +1647,9 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
                 continue
             raise _OutOfGrammar()
         if i >= len(args):
-            return []
+            raise _OutOfGrammar()
         if args[i] == "-":
-            return []
+            raise _OutOfGrammar()
         return [a.split("=", 1)[1] if a.startswith("--") and "=" in a and a.split("=", 1)[1]
                 else a for a in args[i + 1:]]
     verb_out = _output_verb_write_targets(name, args, path_pinned)
@@ -1766,7 +1788,11 @@ def _command_write_targets(words: list, stdin_src=None, path_pinned: bool = Fals
         if sub == "bundle" and rest[:1] == ["create"] and len(rest) > 1:
             out.append(rest[1])
         return out
-    return []
+    if (((name == "systemctl" and args[:1] == ["status"])
+         or name in _FALLBACK_READ_ONLY_VERBS)
+            and _is_trusted_program(words[0], path_pinned)):
+        return []
+    raise _OutOfGrammar()
 
 
 def _future_link_target(eff, cwd, target, links):
@@ -1837,12 +1863,10 @@ def _flush_simple_command(words: list, eff: str, targets: list, stdin_src=None,
             return eff
         # The strip consumes what it models and hands back the rest unchanged. If what it
         # hands back STILL starts with a block keyword — `{`, `}`, `((`, `[[`, `function`,
-        # `select` — the construct is unmodelled and must stay out of grammar. This check is
-        # load-bearing here and not in the classifier: an unknown head REFUSES there (it is
-        # absent from the read-only allowlist) but contributes NO write targets here (the
-        # anti-FP default), so without it `{ cp x GATE; }` resolved to nothing and was
-        # permitted. Caught by test_control_flow_read_is_read_fp12's write arm before it
-        # shipped, 2026-09-04.
+        # `select` — the construct is unmodelled and must stay out of grammar. Before #529
+        # an unknown head contributed NO write targets here, so this check was the only
+        # thing that kept `{ cp x GATE; }` from resolving to nothing. Keep the explicit
+        # block-shape refusal as the documented contract, not a fallback side effect.
         if remainder[0] in _SHELL_BLOCK_KEYWORDS:
             raise _OutOfGrammar()
         words = stripped = remainder
@@ -2028,6 +2052,19 @@ def _bash_write_targets(command: str, cwd=None) -> list:
     # A bare name run by find -exec / xargs is found through PATH; trust it only when no word of
     # this line (heredoc bodies included, to err toward refusing) names PATH (Nova, #1356).
     path_pinned = not _PATH_WORD.search(command)
+    defined_functions = {}
+
+    def flush(words, effective, found, stdin):
+        # Same-directory bare calls reuse the walked definition; a later cd makes that
+        # definition-time target analysis undecidable rather than executable evidence.
+        used = next((name for name in words if name in defined_functions), None)
+        if used is not None:
+            if len(words) == 1 and words[0] == used and effective == defined_functions[used]:
+                return effective
+            raise _OutOfGrammar()
+        return _flush_simple_command(words, effective, found, stdin, path_pinned,
+                                     cwd=cwd, future_ln=future_ln)
+
     i = 0
     while i < len(toks):
         t = toks[i]
@@ -2040,10 +2077,17 @@ def _bash_write_targets(command: str, cwd=None) -> list:
             cur.append(t)
             i += 1
             continue
+        if (t == "(" and len(cur) == 1 and _FOR_NAME.fullmatch(cur[0])
+                and i + 1 < len(toks) and toks[i + 1] == ")"):
+            # `name ()` declares, rather than invokes, the function whose body is walked next.
+            defined_functions[cur[0]] = eff
+            cur = []
+            i += 1
+            continue
         if t in _SEPARATORS:
             if cur:
                 try:
-                    eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned, cwd=cwd, future_ln=future_ln)
+                    eff = flush(cur, eff, targets, stdin_src)
                 except _OutOfGrammar:
                     deferred_oog = True
                 cur = []
@@ -2077,7 +2121,7 @@ def _bash_write_targets(command: str, cwd=None) -> list:
         i += 1
     if cur:
         try:
-            eff = _flush_simple_command(cur, eff, targets, stdin_src, path_pinned, cwd=cwd, future_ln=future_ln)
+            eff = flush(cur, eff, targets, stdin_src)
         except _OutOfGrammar:
             deferred_oog = True
     if deferred_oog:
