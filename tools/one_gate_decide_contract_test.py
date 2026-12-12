@@ -1991,7 +1991,7 @@ PARITY_CASES = [
                                               "old_string": "a", "new_string": "b"}, "no-verdict", "warn"),
     # TIGHTENING: an unreadable patch on a write-class apply fails closed (hestia #1197, last
     # comment; corpus cells digest-apply-missing-*). Measured 2026-10-04: every seat's current
-    # gate (governance-closure-opaque-writer) AND decide() (gate.self_access) deny, so these are
+    # gate (governance-closure-opaque-writer) AND decide() (gate.self_access.opaque_writer) deny, so these are
     # MATCHING cells, not DECLARED_DIVERGENCES. kimi's 8 hostile-probe "divergences" came from
     # comparing a missing-patch run against a baseline measured with the patch present. Pinned
     # here so neither side can loosen it silently.

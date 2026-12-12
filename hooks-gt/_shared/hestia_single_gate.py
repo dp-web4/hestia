@@ -1,4 +1,4 @@
-# hestia-gt-sha256: 0222116511b2c5c7fd46c5e3616e8a69180a687eceb3d8e28a1ef511fbb86cdd  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 770a7516b025ad1717eaec27cc2b829351682e9e0c45585b2aeb2d370607b354  (published ground truth; manifest: hooks-gt)
 """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
 One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -10,7 +10,8 @@ sequence governance. Everything law-bearing is here, in ONE sequence, in this or
 
    0. launch     the seat's launch role against the roles its vault projection permits (#1084);
    1. closure    the governance closure: a read is witnessed; a write needs a human approval
-                 claimed with this call's invocation key, else `gate.self_access` (innate);
+                 claimed with this call's invocation key, else `gate.self_access` (innate; an unreadable patch writer gets its
+                 `gate.self_access.opaque_writer` sub-rule);
    2. egress     innate `egress.secret` over the egress surfaces the core's paths/command do
                  not cover (web-tool urls/prompts/queries, the MCP transport context);
    3. snapshot   the policy snapshot; with none, every act is DENIED (gate.degraded), reads
@@ -1160,11 +1161,22 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
         return None
     esc = (f" Escalation {esc_id} is open — a human decides out of band ({how}); re-issue the "
            f"write afterwards to claim the approval." if esc_id else "")
-    denial = (f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
-              f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}")
-    if deny_hash:
-        denial += f" DENY {deny_hash} — appeal with this chain hash."
-    v = core._deny("gate.self_access", denial, innate=True)
+    if cv.rule == closure.RULE_OPAQUE_WRITER:
+        denial = f"'{ev.tool}' writes a patch the gate cannot read yet: {cv.resource or 'stdin'}. {detail}.{esc}"
+        if deny_hash:
+            denial += f" DENY {deny_hash} — appeal with this chain hash."
+        v = core._deny(
+            "gate.self_access.opaque_writer",
+            denial,
+            innate=True,
+            target=cv.resource or marker,
+        )
+    else:
+        denial = (f"'{ev.tool}' would WRITE the governance surface: {cv.resource or marker} "
+                  f"(matched marker {marker!r}; rule {cv.rule or 'gate-self'}; {detail}).{esc}")
+        if deny_hash:
+            denial += f" DENY {deny_hash} — appeal with this chain hash."
+        v = core._deny("gate.self_access", denial, innate=True)
     return _verdict_deny(v, escalation_id=esc_id)
 
 

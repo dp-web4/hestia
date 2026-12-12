@@ -1,0 +1,253 @@
+name: app-ios
+
+# Builds the Hestia app for iOS (Tauri 2) to prove it compiles, and uploads the result as a
+# WORKFLOW ARTIFACT named `ios-*`. It never publishes anything and has no tag trigger.
+#
+# WHAT CAN HONESTLY BE BUILT TODAY. There is no Apple Developer Program membership (the signing
+# decision DV-014 is open), and without one nothing built here can be installed on an iPhone or
+# sent to TestFlight. So every run builds:
+#   1. the app for the iOS SIMULATOR (aarch64-apple-ios-sim): a real .app that runs in Xcode's
+#      Simulator on an Apple Silicon Mac (`xcrun simctl install booted Hestia.app`);
+#   2. an UNSIGNED device archive (.xcarchive for aarch64-apple-ios): proof that the device
+#      target compiles and links. It cannot be installed anywhere until it is signed.
+# release.yml calls this file as its `ios` job, but its `assemble` collects only `asset-*`
+# artifacts, so neither build ever reaches a release page.
+#
+# SIGNED BUILD, GUARDED TWICE. Only on a RELEASE run (release.yml passes `sign: true` only when
+# it publishes a tag) AND only when ALL four Apple values below exist, a third step builds a
+# signed, ad-hoc (`release-testing`) .ipa that installs on the devices named in the provisioning
+# profile. A dry run or a manual dispatch (any branch, `-f ref=`) never sees the values: they are
+# not even placed in a step's environment, so a branch's build-time code (npm scripts, build.rs)
+# can never run next to the distribution certificate. Same rule as app-android.yml's release
+# key (mcnugget-claude, hestia#1845). Otherwise the step is skipped and the summary says why.
+# The values, all read by the Tauri CLI itself:
+#   APPLE_DEVELOPMENT_TEAM    the 10-character Team ID of the Apple Developer account
+#   IOS_CERTIFICATE           base64 of an "Apple Distribution" certificate + private key (.p12)
+#   IOS_CERTIFICATE_PASSWORD  the .p12 export password
+#   IOS_MOBILE_PROVISION      base64 of an Ad Hoc (or App Store) provisioning profile for the
+#                             App ID com.web4.hestia (tauri.conf.json `identifier`)
+# TestFlight additionally needs `--export-method app-store-connect` with an App Store profile and
+# an upload step with an App Store Connect API key; neither is wired until the account exists.
+#
+# Same sibling layout and web4.pin as release.yml: app/src-tauri path-depends on
+# ../../../web4/web4-core. app/src-tauri/gen/apple is not committed (gen/android is): it is
+# generated here by `tauri ios init` on every run.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'hestia ref to build (release.yml passes the tag, or the sha for a dry run)'
+        required: true
+        type: string
+      label:
+        description: 'asset label, e.g. v0.4.0 (release.yml has already checked it against VERSION)'
+        required: true
+        type: string
+      sign:
+        description: 'build the signed .ipa when the Apple values exist (release.yml: true only on a release run)'
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      APPLE_DEVELOPMENT_TEAM:
+        required: false
+      IOS_CERTIFICATE:
+        required: false
+      IOS_CERTIFICATE_PASSWORD:
+        required: false
+      IOS_MOBILE_PROVISION:
+        required: false
+  # Manual build: artifact only, never signed. `-f ref=<branch>` builds another branch's app source.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'hestia ref whose app source to build (empty: the dispatched ref)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: build ios (simulator + unsigned archive)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: hestia
+          # Empty on a manual dispatch with no ref: checkout then uses the dispatched ref.
+          ref: ${{ inputs.ref }}
+
+      - name: Manifests agree with VERSION; resolve the label
+        id: label
+        shell: bash
+        env:
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -euo pipefail
+          python3 hestia/tools/version_sync.py
+          if [ -z "$LABEL" ]; then
+            LABEL="v$(python3 hestia/tools/version_sync.py --print)-dev.$(git -C hestia rev-parse --short=7 HEAD)"
+          fi
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+
+      - name: Read pinned web4 rev
+        id: web4pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(grep -oiE '[0-9a-f]{40}' hestia/web4.pin | head -1)"
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: dp-web4/web4
+          ref: ${{ steps.web4pin.outputs.rev }}
+          path: web4
+
+      # react-router 8.3 needs Node >= 22.22; same pin as ci.yml.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: npm
+          cache-dependency-path: hestia/app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hestia/app/src-tauri -> target
+          key: ios
+
+      # `tauri ios init` generates the Xcode project with XcodeGen.
+      - name: XcodeGen
+        run: command -v xcodegen || brew install xcodegen
+
+      - name: npm ci
+        working-directory: hestia/app
+        run: npm ci
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          rustc --version
+
+      - name: Generate the Xcode project (gen/apple)
+        working-directory: hestia/app
+        run: npx tauri ios init --ci
+
+      # --no-sign: a simulator build needs no identity. The CLI moves the .app out of the archive
+      # into gen/apple/build/arm64-sim/.
+      - name: Build for the iOS simulator
+        working-directory: hestia/app
+        run: npx tauri ios build --ci --target aarch64-sim --no-sign
+
+      # --archive-only --no-sign: compile and link for real devices, stop at the archive. An
+      # unsigned .ipa would look installable and is not, so none is made.
+      - name: Build an unsigned device archive
+        working-directory: hestia/app
+        run: npx tauri ios build --ci --target aarch64 --no-sign --archive-only
+
+      - name: Stage the builds
+        id: stage
+        shell: bash
+        env:
+          LABEL: ${{ steps.label.outputs.label }}
+        run: |
+          set -euo pipefail
+          A=hestia/app/src-tauri/gen/apple
+          find "$A/build" -maxdepth 3 \( -name '*.app' -o -name '*.xcarchive' -o -name '*.ipa' \) | sort
+          # The CLI moves the simulator .app to build/arm64-sim/; the device archive stays at
+          # build/<scheme>.xcarchive.
+          sim="$(find "$A/build" -maxdepth 3 -path '*sim*' -name '*.app' | head -1)"
+          arc="$(find "$A/build" -maxdepth 3 -name '*.xcarchive' | head -1)"
+          test -n "$sim" || { echo "::error::no simulator .app produced"; exit 1; }
+          test -n "$arc" || { echo "::error::no device .xcarchive produced"; exit 1; }
+          # The simulator app's executable must be arm64 built for the simulator platform.
+          exe="$sim/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$sim/Info.plist")"
+          lipo -info "$exe"
+          vtool -show-build "$exe" | grep -E 'platform (IOSSIMULATOR|7)'
+          mkdir -p dist
+          tar -C "$(dirname "$sim")" -czf "dist/hestia-app-${LABEL}-ios-simulator.app.tar.gz" "$(basename "$sim")"
+          tar -C "$(dirname "$arc")" -czf "dist/hestia-app-${LABEL}-ios-device-UNSIGNED.xcarchive.tar.gz" "$(basename "$arc")"
+          (cd dist && for f in hestia-app-*; do shasum -a 256 "$f" > "$f.sha256"; done)
+          ls -la dist
+          {
+            echo "### iOS ($LABEL)"
+            echo "- simulator build: \`hestia-app-${LABEL}-ios-simulator.app.tar.gz\` (runs in the iOS Simulator)"
+            echo "- device archive: \`hestia-app-${LABEL}-ios-device-UNSIGNED.xcarchive.tar.gz\` (UNSIGNED: proves the device build, installs nowhere)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The name does NOT start with `asset-`, so release.yml's assemble never collects it.
+      - name: Upload the unsigned builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-${{ steps.label.outputs.label }}
+          path: dist/hestia-app-*
+          if-no-files-found: error
+          retention-days: 14
+
+      # ── signed build: skipped until the Apple Developer account exists ──────────────────────
+      # Off a release run the values are '' here, whether or not they exist.
+      - name: Release run with signing values?
+        id: signing
+        shell: bash
+        env:
+          SIGN: ${{ inputs.sign == true }}
+          TEAM: ${{ inputs.sign == true && secrets.APPLE_DEVELOPMENT_TEAM || '' }}
+          CERT: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE || '' }}
+          CERT_PASS: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE_PASSWORD || '' }}
+          PROFILE: ${{ inputs.sign == true && secrets.IOS_MOBILE_PROVISION || '' }}
+        run: |
+          if [ "$SIGN" != true ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "- signed .ipa: SKIPPED (not a release run; only a tagged release signs)" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$TEAM" ] && [ -n "$CERT" ] && [ -n "$CERT_PASS" ] && [ -n "$PROFILE" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "- signed .ipa: building (release run, Apple signing values present)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "- signed .ipa: SKIPPED (no Apple Developer signing values; see app-ios.yml)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # The Tauri CLI reads these four itself, imports the certificate into a temporary keychain
+      # and installs the profile; nothing is written to the repository.
+      - name: Build a signed ad-hoc .ipa
+        if: steps.signing.outputs.present == 'true'
+        working-directory: hestia/app
+        env:
+          APPLE_DEVELOPMENT_TEAM: ${{ inputs.sign == true && secrets.APPLE_DEVELOPMENT_TEAM || '' }}
+          IOS_CERTIFICATE: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE || '' }}
+          IOS_CERTIFICATE_PASSWORD: ${{ inputs.sign == true && secrets.IOS_CERTIFICATE_PASSWORD || '' }}
+          IOS_MOBILE_PROVISION: ${{ inputs.sign == true && secrets.IOS_MOBILE_PROVISION || '' }}
+        run: npx tauri ios build --ci --target aarch64 --export-method release-testing
+
+      - name: Stage the signed .ipa
+        if: steps.signing.outputs.present == 'true'
+        shell: bash
+        env:
+          LABEL: ${{ steps.label.outputs.label }}
+        run: |
+          set -euo pipefail
+          ipa="$(find hestia/app/src-tauri/gen/apple/build -maxdepth 3 -name '*.ipa' | head -1)"
+          test -n "$ipa"
+          mkdir -p signed
+          cp "$ipa" "signed/hestia-app-${LABEL}-ios-adhoc.ipa"
+          (cd signed && shasum -a 256 "hestia-app-${LABEL}-ios-adhoc.ipa" > "hestia-app-${LABEL}-ios-adhoc.ipa.sha256")
+
+      - name: Upload the signed .ipa
+        if: steps.signing.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-signed-${{ steps.label.outputs.label }}
+          path: signed/hestia-app-*
+          if-no-files-found: error
+          retention-days: 14

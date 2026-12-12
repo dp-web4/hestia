@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: a20a0af34b0627659e56d9753141ddc764da61afba09d0ea0fce87a7df95af09  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: c3bdf6a07989888ccec43bd41ef1abf9d747d273fc7031ff9a154cc4bec4b0de  (published ground truth; manifest: hooks-gt)
 """hestia-mesh — member-mesh CLI for a local hestia member (Kimi's send/receive surface).
 
 Usage:
@@ -152,8 +152,8 @@ class Undetermined(Exception):
     reply had landed.
 
     This matters because rc decides what the CALLER does next. rc=1 invites a retry;
-    `send` has no idempotency key, so a retry after a committed write duplicates the
-    notice. rc=4 means: it may have landed, and a blind retry is not safe.
+    An UNKEYED `send` has no idempotency key, so a retry after a committed write duplicates the
+    notice. For an UNKEYED send, rc=4 means: it may have landed, and a blind retry is not safe.
 
     Deliberately NOT rc=1 and NOT rc=3. rc=3 is DaemonRefusal — "something answered and
     declined", which is a decision. This is the absence of one.
@@ -610,7 +610,12 @@ def main():
                       f"--operation-id {op_id!r}; the daemon will recover the first result.")
         else:
             advice = ("  The request may have been COMMITTED. This send has no operation id, "
-                      "so retrying may duplicate it. Check unanswered (or peek) first.")
+                      "so retrying may duplicate it. Check unanswered 0 for a bound response, "
+                      "not for proof of non-delivery: the plain command's six-hour default "
+                      "would hide a new send, and even a zero-age result counts only "
+                      "review_request/reply, omits forwarded notices, and drops answered "
+                      "notices. A new operation id cannot deduplicate the original; "
+                      "do not blind-retry.")
         print(f"hestia-mesh: UNDETERMINED — {EP} did not answer in time: {u}\n{advice}",
               file=sys.stderr)
         sys.exit(4)

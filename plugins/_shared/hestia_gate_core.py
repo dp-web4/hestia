@@ -316,6 +316,11 @@ REMEDIES: dict[str, Remedy] = {
         "the behaviour this rule exists to make visible, and it scores BELOW plain compliance.",
         ("hestia_gate_escalation_open", "hestia_gate_escalation_claim"),
     ),
+    "gate.self_access.opaque_writer": Remedy(
+        "Create or expose the patch in its own call first, then run the write separately "
+        "so its targets can be reviewed.",
+        (),
+    ),
     # ── society safety ───────────────────────────────────────────────────────────────────
     "society.safety": Remedy(
         "This is society law, not a local rule — it binds every member equally. If it blocks "
