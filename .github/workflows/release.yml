@@ -436,12 +436,16 @@ jobs:
             printf '%s\n' "$entry" | grep -qE '^Categories=[A-Za-z]+;'
           elif [ "$RUNNER_OS" = Windows ]; then
             cp "$(one "$B/nsis/*-setup.exe")" "dist/${base}-setup.exe"
-            # Install it silently on this runner (per user, as a person would) and require the
-            # Start-menu shortcut that makes it launchable without a terminal.
-            timeout 600 "dist/${base}-setup.exe" /S
-            menu="$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs"
-            find "$menu" -iname 'Hestia*.lnk' | tee "$RUNNER_TEMP/start-menu.txt"
-            test -s "$RUNNER_TEMP/start-menu.txt" || { echo "::error::the installer made no Start-menu shortcut"; exit 1; }
+            # The Start-menu shortcut and the installer's own icon (bundle.windows.nsis
+            # .installerIcon; the shortcut takes the app's icon from the exe), read from the NSIS script the
+            # installer was compiled from. (Running the installer here is not a test: on a runner
+            # without the WebView2 runtime its silent install sat in the WebView2 bootstrapper
+            # until a 10-minute timeout.) Tauri's script creates $SMPROGRAMS\Hestia.lnk on every
+            # install except /NS and in-place updates.
+            nsi="$(one "hestia/app/src-tauri/target/release/nsis/x64/installer.nsi")"
+            grep -n 'CreateShortcut "\$SMPROGRAMS' "$nsi"
+            grep -n '!define INSTALLERICON' "$nsi" | grep -i 'icon\.ico'
+            grep -n '!define PRODUCTNAME' "$nsi" | grep -F '"Hestia"'
           else
             app="$(one "$B/macos/*.app")"
             # The Dock and Finder icon: Info.plist names an .icns that the bundle carries.
