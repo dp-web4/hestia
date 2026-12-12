@@ -426,10 +426,33 @@ jobs:
             test "$(dpkg-deb -f "dist/${base}.deb" Package)" = hestia-app
             test "$(dpkg-deb -f "dist/${base}.deb" Architecture)" = "$DEB_ARCH"
             dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/bin/hestia-app$'   # no -q: an early exit would SIGPIPE dpkg-deb under pipefail
+            # The menu entry and its icon. The entry is what puts the app in the applications
+            # menu; an empty Categories= leaves it out of every menu section on some desktops.
+            dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/share/icons/hicolor/256x256/apps/hestia-app\.png$'
+            # Member names are `usr/...` in Tauri's deb, `./usr/...` in others: match either.
+            entry="$(dpkg-deb --fsys-tarfile "dist/${base}.deb" | tar -xO --wildcards '*usr/share/applications/hestia-app.desktop')"
+            printf '%s\n' "$entry"
+            printf '%s\n' "$entry" | grep -qx 'Icon=hestia-app'
+            printf '%s\n' "$entry" | grep -qE '^Categories=[A-Za-z]+;'
           elif [ "$RUNNER_OS" = Windows ]; then
             cp "$(one "$B/nsis/*-setup.exe")" "dist/${base}-setup.exe"
+            # The Start-menu shortcut and the installer's own icon (bundle.windows.nsis
+            # .installerIcon; the shortcut takes the app's icon from the exe), read from the NSIS script the
+            # installer was compiled from. (Running the installer here is not a test: on a runner
+            # without the WebView2 runtime its silent install sat in the WebView2 bootstrapper
+            # until a 10-minute timeout.) Tauri's script creates $SMPROGRAMS\Hestia.lnk on every
+            # install except /NS and in-place updates.
+            nsi="$(one "hestia/app/src-tauri/target/release/nsis/x64/installer.nsi")"
+            grep -n 'CreateShortcut "\$SMPROGRAMS' "$nsi"
+            grep -n '!define INSTALLERICON' "$nsi" | grep -i 'icon\.ico'
+            grep -n '!define PRODUCTNAME' "$nsi" | grep -F '"Hestia"'
           else
             app="$(one "$B/macos/*.app")"
+            # The Dock and Finder icon: Info.plist names an .icns that the bundle carries.
+            iconfile="$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")"
+            echo "CFBundleIconFile=$iconfile"
+            case "$iconfile" in *.icns) ;; *) iconfile="$iconfile.icns" ;; esac
+            test -s "$app/Contents/Resources/$iconfile"
             codesign --verify --deep --strict --verbose=2 "$app"
             codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature|Format'
             tar -C "$(dirname "$app")" -czf "dist/${base}.app.tar.gz" "$(basename "$app")"
