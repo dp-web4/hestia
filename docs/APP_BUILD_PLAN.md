@@ -2,8 +2,9 @@
 
 **Date**: 2026-05-23 · **Status reconciled**: 2026-08-08 at `9a6a5c2`
 **Author**: Legion (Opus 4.7); current-state reconciliation by Codex
-**Status**: source prototype built; Android APK publicly released; desktop/mobile parity and
-public desktop packaging are **not demonstrated**.
+**Status**: the app is publicly released from v0.4.0 (2026-12-12) for Linux, macOS, Windows and
+Android, as a shell onto the daemon's own dashboard (#1834); no clean-device install by a person
+and no iOS release yet. Platform rows below updated 2026-12-12 from the v0.4.0 release notes.
 
 The original size and build-time figures were development measurements, not release guarantees.
 They are not repeated as current because the repository has no automated artifact-budget check.
@@ -16,13 +17,13 @@ The table below is the current authority; the sprint list is retained as histori
 
 | capability | source | CI/release | honest status |
 |---|---|---|---|
-| React/Tauri app shell | dashboard, vault, policy, chain, fleet, hubs, delegation, settings, and operator-session code exist | frontend build is exercised indirectly; no full live-client job | **built in source, thinly exercised** |
-| Android | generated target and tag workflow exist | `app-v0.1.2` publishes one APK | **released, stale relative to current daemon** |
-| Windows desktop app | Tauri bundle config targets desktop | no app workflow publishes MSI; no MSI release asset | **source/bundle-capable, not publicly released** |
-| Linux desktop app | Tauri bundle config targets desktop | no app workflow publishes AppImage/deb/rpm | **source/bundle-capable, not publicly released** |
-| macOS desktop app | Tauri bundle config targets desktop | no app workflow publishes dmg/app bundle | **source/bundle-capable, not publicly released** |
-| iOS | product requirement and mobile design exist | no public artifact or release workflow | **not demonstrated** |
-| daemon/app contract | two live Rust integration tests exist | both are `#[ignore]`; no workflow boots a daemon and runs them | **not continuously enforced** |
+| React/Tauri app shell | since #1834 a shell: it chooses the daemon, holds the identity vault, signs in and shows the daemon's own dashboard; the old screens are no longer built (`app/README.md`) | `app-linux.yml` drives the built app in a real window on Linux x86_64 and arm64 per pull request | **released (v0.4.0), not yet used by hand** |
+| Android | generated target; `app-android.yml` called by `release.yml` | v0.4.0 publishes the shell's universal APK, release-key signed | **released; nobody has signed in from the shell's APK yet** |
+| Windows desktop app | Tauri bundle config targets desktop | v0.4.0 publishes a per-user NSIS installer (`-setup.exe`), not code-signed | **released, built by CI, not yet installed by a person** |
+| Linux desktop app | Tauri bundle config targets desktop | v0.4.0 publishes AppImage and deb for x86_64 and arm64 (built on Ubuntu 22.04) | **released; arm64 built by CI, not yet installed by a person** |
+| macOS desktop app | Tauri bundle config targets desktop | v0.4.0 publishes dmg and `.app.tar.gz` for Apple Silicon and Intel, ad-hoc signed, not notarized | **released; Intel built by CI, not yet installed by a person; not notarized until an Apple Developer account exists** |
+| iOS | `app-ios.yml` compiles a simulator build and an unsigned device archive on every release run | workflow artifact only, never attached to a release | **compiled, not released** (needs an Apple Developer account to sign) |
+| daemon/app contract | `operator_live.rs` (handshake, sign-in, gated routes) and the dashboard bridge test | `ci.yml` (`app-daemon-contract`) runs them against a daemon built from the same commit; the app checks `/api/version` on connect | **enforced per commit in CI; no run recorded against a released pair** |
 | Sovereign mode | daemon/core and UI paths exist | no clean-device end-to-end artifact | **plumbed** |
 | Mirror/fleet mode | remote client and fleet UI code exist | no current multi-device release-pair run | **plumbed** |
 | secure mobile key storage | design names platform keystores | no acceptance artifact located | **requirement, not demonstrated** |
@@ -36,8 +37,9 @@ A release may claim a platform only when all four are attached to the same relea
 3. a clean-device install/connect transcript;
 4. a live client-contract run against the shipping pair.
 
-Current public state satisfies the artifact rung for Android only. The current reference daemon
-deployment proves that `main` can run; it is not a public app release.
+At v0.4.0 the artifact rung and the same-tag daemon rung are met for Linux, macOS, Windows and
+Android. Rung 3 is not: the new platform builds have not been installed by a person. Rung 4 runs
+per commit in CI on Linux, not against the released pair.
 
 ## What we're building
 

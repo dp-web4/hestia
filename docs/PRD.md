@@ -22,6 +22,13 @@ One rung never proves the next. The 2026-08-08 snapshot is:
 - **User evidence:** no clean-machine nontechnical cold run, owner-seat correct-deny transcript, or
   second-device constellation run yet.
 
+**Release update, 2026-12-12:** the public daemon and app lines above are superseded.
+[v0.4.0](https://github.com/dp-web4/hestia/releases/tag/v0.4.0) publishes the daemon (Linux x86_64
+and aarch64, macOS Apple Silicon and Intel, Windows x86_64), the desktop app (Linux, macOS,
+Windows) and the Android APK from one tag. iOS is compiled but not released. The new platform
+builds come from CI and have not yet been installed by a person. The other lines of the snapshot
+are not re-measured here.
+
 The 2026-08-08 reproducible matrix and issue dispositions remain in `STATUS_AUDIT_2026-08-08.md` as a historical snapshot. The incrementally maintained capability ledger (a snapshot pinned to a source commit and measured-at time) is [`PRD_READINESS.md`](PRD_READINESS.md), generated from `PRD_READINESS.json` by `tools/prd_readiness.py`; it separates evidence rungs from requirement coverage and mechanically indexes open work.
 
 ## 1. One-line
@@ -353,6 +360,8 @@ OAuth on-behalf-of token, the local session is a courier and the consumer is rem
   APK and no desktop app artifact. Release the current daemon and a version-matched app, or narrow
   the public promise to the artifact that actually exists. The absent release-profile strip setting
   remains part of that release pass.
+  *Update 2026-12-12:* v0.4.0 releases the current daemon with a version-matched app (desktop and
+  Android) under one tag; the strip setting is not re-checked here.
 
 ## 9. Success criteria
 
@@ -371,7 +380,7 @@ same gap §11's last risk names, stated where the coverage claim is made.
 | 3 | No legitimate credential read is ever wrongly denied (fail-secure, not fragile). | A regression corpus built from *real* false-denies — the primer-path and scope-lag cases are the seed; the empty-`allowed_consumers` migration will generate more. Every new false-deny lands here as a case before it is fixed. **Rows 2 and 3 are one principle seen from both sides (§4.1) and are scheduled, funded, and passed together — splitting them is the decoupling §4.1 exists to prevent.** |
 | 4 | Concurrent sessions never clobber each other's work or misattribute an action. | The two-caller harness (Legion) run against each coordinator batch; fail-closed-under-concurrency assertions in `session/own`. |
 | 5 | Every consequential surface has a passing RWOA audit on the record. | **Marked gap.** "Grep the commit history for the audit block" is a process hope, not an artifact, and it cannot fail on the defect class the fleet has actually hit twice: the connect-idempotency composition satisfied crit 5 *completely* — both commits carried passing audits — and still shipped, because the defect lived *between* them. Owed: a CI check for the audit block **and** a cross-surface invariant test. **The audit block gains one clause with a defined miss condition, aimed at the two mechanisms we have actually shipped (§7.3):** *the block names every boundary-crossing default the commit introduces or changes — both sides' reading of it — and every surface the commit adds outside an existing guard. A commit that changes a default or adds an unguarded surface without naming it fails the block.* That is checkable and can fail, which "grep the history" cannot. Until both the CI check and the invariant test exist, this row is an intention. |
-| 6 | The app runs identically on laptop, phone, and Jetson. | **Partial.** Current source contains a Tauri/React app and Android release automation. Every public `app-*` release asset is an Android APK; there is no public desktop app bundle and no iOS artifact. The live client-contract tests remain `#[ignore]` and no workflow runs them, so current daemon/app compatibility is not automatically demonstrated. The public APK and daemon releases are from different dates and have no recorded version-match run. |
+| 6 | The app runs identically on laptop, phone, and Jetson. | **Partial.** Current source contains a Tauri/React app and Android release automation. Every public `app-*` release asset is an Android APK; there is no public desktop app bundle and no iOS artifact. The live client-contract tests remain `#[ignore]` and no workflow runs them, so current daemon/app compatibility is not automatically demonstrated. The public APK and daemon releases are from different dates and have no recorded version-match run. *Update 2026-12-12:* v0.4.0 ships the daemon, desktop app (Linux, macOS, Windows) and Android APK from one tag, so the release pair is now version-matched, and the live client-contract tests run in CI (`app-daemon-contract` in `ci.yml`) against a daemon built from the same commit. No iOS artifact, and no run by a person on the new platforms yet. |
 
 ## 10. Non-goals (for now)
 
