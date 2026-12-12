@@ -327,7 +327,8 @@ impl Default for ReadBasis {
 /// Deployment identity as observed by the daemon.
 ///
 /// `HESTIA_CURRENT_BUILD_FILE` points at a small supervisor-owned JSON manifest,
-/// for example `{ "build_id": "v0.3.0-12-ge720d0a" }` — the exact
+/// defaulting to `current-build.json` under the server home, for example
+/// `{ "build_id": "v0.3.0-12-ge720d0a" }` — the exact
 /// `git describe --tags --match 'v[0-9]*'` provenance string the deployed binary reports in
 /// `hestia --version` (see docs/DASHBOARD.md; a short hash never matches).
 /// Missing or unreadable authority is
@@ -562,6 +563,14 @@ fn deployment_update_status(
             request_id,
             Some("deployment supervisor reported success but the running build is still stale".into()),
         ),
+        // A system host's cycle stages a release and stops (#1763): the install is the operator's
+        // root step. Not a failure, and not done.
+        "staged" if (0..=7 * 24 * 60 * 60).contains(&age_secs) => (
+            true,
+            "staged".into(),
+            request_id,
+            Some("a release is staged and waits for the operator's root install step (sudo hestia-system-install)".into()),
+        ),
         "requested" | "held" | "running" => (
             true,
             "failed".into(),
@@ -604,6 +613,32 @@ pub(crate) fn same_deployed_build(manifest_build: &str, manifest_head_sha: Optio
     man.starts_with(run) || run.starts_with(man)
 }
 
+pub(super) fn deployment_authority_path(home: &Path) -> std::path::PathBuf {
+    deployment_authority_path_from(
+        std::env::var_os("HESTIA_CURRENT_BUILD_FILE")
+            .as_deref()
+            .map(Path::new),
+        home,
+    )
+}
+
+pub(super) fn deployment_authority_path_from(configured: Option<&Path>, home: &Path) -> std::path::PathBuf {
+    configured
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("current-build.json"))
+}
+
+pub(super) fn deployment_authority_file_error(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        return Some("deployment authority must not be a symlink".into());
+    }
+    if !metadata.is_file() {
+        return Some("deployment authority must be a regular file".into());
+    }
+    None
+}
+
 fn deployment_health_from_path(path: Option<&Path>) -> DeploymentHealth {
     let running_build = env!("HESTIA_GIT_VERSION").to_string();
     let Some(path) = path else {
@@ -623,6 +658,23 @@ fn deployment_health_from_path(path: Option<&Path>) -> DeploymentHealth {
             check_capable: false,
         };
     };
+    if let Some(error) = deployment_authority_file_error(path) {
+        return DeploymentHealth {
+            state: "unknown".into(),
+            running_build,
+            current_build: None,
+            note: error.clone(),
+            update_capable: false,
+            update_state: "unavailable".into(),
+            update_request_id: None,
+            update_note: Some(error),
+            gate_engine: GateEngineHealth::default(),
+            auto_update: String::new(),
+            last_cycle: None,
+            check: None,
+            check_capable: false,
+        };
+    }
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(error) => {
@@ -814,11 +866,8 @@ fn last_deploy_cycle(log_path: &Path) -> Option<DeployCycle> {
 }
 
 fn deployment_health(state: &ServerState) -> DeploymentHealth {
-    let mut health = deployment_health_from_path(
-        std::env::var_os("HESTIA_CURRENT_BUILD_FILE")
-            .as_deref()
-            .map(Path::new),
-    );
+    let authority = deployment_authority_path(&state.home);
+    let mut health = deployment_health_from_path(Some(&authority));
     const CAPABILITY: &str = "society-floor:v1";
     let mut capable_members = Vec::new();
     let mut unknown_members = Vec::new();
@@ -863,8 +912,7 @@ fn deployment_health(state: &ServerState) -> DeploymentHealth {
             .into(),
     };
     health.auto_update = auto_update_state().into();
-    let home = std::env::var_os("HESTIA_CURRENT_BUILD_FILE")
-        .and_then(|p| Path::new(&p).parent().map(Path::to_path_buf));
+    let home = authority.parent().map(Path::to_path_buf);
     health.last_cycle = home.as_ref().and_then(|d| last_deploy_cycle(&d.join("deploy.log")));
     health.check = home
         .as_ref()
@@ -1039,6 +1087,30 @@ pub struct RecentEntry {
     /// denies from gates that do not report it yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_via: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar: Option<String>,
+    /// An escalation ruling's outcome as its writers record it: `"approved"` / `"denied"`
+    /// (`esc.stored_status()` at the operator decide in `http.rs` and the peer decide in
+    /// `handler.rs`). The ruling row has no `granted` key; that name exists only on the
+    /// caller's reply (`EscalationStore::decision_reply`), which never reaches the chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_met: Option<bool>,
+    /// On a `gate_escalation_expired` row, WHICH lapse it was, as `record_newly_lapsed` writes
+    /// it: `"undecided"` (the deadline passed with no ruling) or `"approved_unclaimed"` (an
+    /// approval whose claim window passed unspent). Without it the feed cannot tell the two
+    /// apart and called an approved escalation "expired unruled".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lapse_kind: Option<String>,
 }
 
 /// Flatten a `ChainEntry` into the UI-facing `RecentEntry` shape.
@@ -1081,6 +1153,23 @@ pub fn flatten_entry(e: crate::storage::ChainEntry) -> RecentEntry {
             .get("attempted")
             .and_then(|v| v.as_str())
             .map(String::from),
+        escalation_id: d
+            .get("escalation_id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        marker: d.get("marker").and_then(|v| v.as_str()).map(String::from),
+        decided_by: d
+            .get("decided_by")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        decided_via: d
+            .get("decided_via")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        bar: d.get("bar").and_then(|v| v.as_str()).map(String::from),
+        status: d.get("status").and_then(|v| v.as_str()).map(String::from),
+        bar_met: d.get("bar_met").and_then(|v| v.as_bool()),
+        lapse_kind: d.get("lapse_kind").and_then(|v| v.as_str()).map(String::from),
     }
 }
 
@@ -1088,7 +1177,7 @@ pub fn flatten_entry(e: crate::storage::ChainEntry) -> RecentEntry {
 ///
 /// This is the whole memory fix in one type. `ChainEntry.event_data` is a parsed
 /// `serde_json::Value`, so reading a 10,000-row window built 10,000 documents to harvest
-/// fourteen scalars from each. Serde skips unknown keys **without allocating them**, so
+/// the scalars each consumer reads. Serde skips unknown keys **without allocating them**, so
 /// deserialising into this struct costs the fields named here and nothing more.
 ///
 /// Measured 2026-08-06: the daemon reached 1.35 GB in twenty-one minutes of ordinary use,
@@ -1109,6 +1198,33 @@ struct EventFields {
     rule_name: Option<String>,
     reason: Option<String>,
     attempted: Option<String>,
+    escalation_id: Option<String>,
+    marker: Option<String>,
+    decided_by: Option<String>,
+    decided_via: Option<String>,
+    bar: Option<String>,
+    #[serde(default, deserialize_with = "str_or_none")]
+    status: Option<String>,
+    bar_met: Option<bool>,
+    #[serde(default, deserialize_with = "str_or_none")]
+    lapse_kind: Option<String>,
+}
+
+/// `status` is a generic key. Escalation rulings write a string, but a row of another kind
+/// that wrote anything else must not blank every other field of its streamed projection
+/// (`project().unwrap_or_default()` drops the whole struct on one type mismatch), and must
+/// project as `flatten_entry` does: a non-string `status` is simply absent.
+fn str_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum StrOrOther {
+        Str(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match <StrOrOther as serde::Deserialize>::deserialize(d)? {
+        StrOrOther::Str(s) => Some(s),
+        StrOrOther::Other(_) => None,
+    })
 }
 
 /// `flatten_entry`'s sibling, fed by a streaming row instead of a parsed entry.
@@ -1140,6 +1256,14 @@ pub fn flatten_row(r: crate::storage::chain::ChainRowRef<'_>) -> RecentEntry {
         rule_name: f.rule_name,
         reason: f.reason,
         attempted: f.attempted,
+        escalation_id: f.escalation_id,
+        marker: f.marker,
+        decided_by: f.decided_by,
+        decided_via: f.decided_via,
+        bar: f.bar,
+        status: f.status,
+        bar_met: f.bar_met,
+        lapse_kind: f.lapse_kind,
     }
 }
 
@@ -1241,7 +1365,16 @@ impl ServerState {
             // Track per-(instance, role) last-seen across any event that carries a
             // plugin_id. Outcomes are the main signal now that session_started is
             // no longer written; historical chains may still contain older entries.
-            if let Some(pid) = e.plugin_id.as_deref() {
+            //
+            // Except a `session_acquired` row. It carries `plugin_id` because it says whose
+            // session was handed out, and it is written for EVERY id that connects, once per
+            // daemon run. Connecting is not acting: read as activity, it gave a trust row and
+            // a chip to ids that only connect and append a witness row (`agent-inventory`,
+            // whose own row nests its id under `requested_by` and so never listed it), and
+            // because the row has no `role_lct` it gave every harness on a non-default role
+            // a second, empty grain at the default one.
+            let acted = e.event_type != crate::server::peer_cred::ACQUIRED_EVENT;
+            if let Some(pid) = e.plugin_id.as_deref().filter(|_| acted) {
                 let role = e.role_lct.as_deref()
                     .unwrap_or(crate::reputation::DEFAULT_CONSTELLATION_ROLE);
                 let key = self.trust_entity_key(pid, role);
@@ -1372,8 +1505,8 @@ impl ServerState {
         // (kimi-code) falls out of it entirely though its grain is intact. Seed the active set
         // from the trust store for every registry harness so it shows its most recent standing.
         // Insert-if-absent: a harness active in the window keeps its window entry untouched.
-        // The derived LEVEL comes from the derivation cache, over `derivation::scan_window`, whose
-        // governance budget is deep precisely so a member idle for days still shows the
+        // The derived LEVEL comes from the derivation cache, over per-member subject windows
+        // whose governance budget is deep precisely so a member idle for days still shows the
         // standing it earned. When this comment last claimed the window "reaches back much
         // further", the dashboard was in fact passing STATS_WINDOW (~17 hours of chain) and
         // kimi-code/codex rendered `unmeasured` beside 24k and 8k actions.
@@ -1639,6 +1772,17 @@ impl ServerState {
             }));
         }
 
+        // WIRED IS KNOWN (dp, 2026-12-02, #1782): a member whose gate is wired and verified is
+        // a harness on this seat whether or not it has acted. The two sources above draw a
+        // chip only for what is running or acted in the window, so a gated member the registry
+        // does not know (antigravity) vanished the moment it went quiet.
+        // Nova, #1783 finding 2: the positive evidence also reaches chips ALREADY drawn. A running
+        // registry member whose gate is registered in project/local scope has `installed: false`
+        // from the HOME-config probe, so without this it stays a '+ connect' offer.
+        apply_wired_evidence(&mut orchestrators, &self.gate_wired_verified);
+        let wired = wired_harness_chips(&self.gate_wired_verified, &orchestrators, &retired_ids, &running);
+        orchestrators.extend(wired);
+
         DashboardSnapshot {
             orchestrators,
             policy,
@@ -1699,6 +1843,7 @@ impl ServerState {
                             // claim as an identity — the operator is deciding
                             // partly ON this string, and it is not authenticated.
                             "claimed_by": e.plugin_id,
+                            "asker_basis": e.asker_basis,
                             "role": e.role,
                             "tool_name": e.tool_name,
                             "marker": e.marker,
@@ -1800,7 +1945,7 @@ impl ServerState {
                             // answers: the act the operator rules on, the rule, the tool, how
                             // often the member re-issued it, and whether only a recursive grant
                             // can cover it (a glob). `once_available` says whether "this act
-                            // once" is a choice: a member-filed ask names no act to bind.
+                            // once" has a complete-act authorization digest to bind.
                             "origin": if r.ext.gate.is_some() { "gate_deny" } else { "member_request" },
                             "rule": r.ext.gate.as_ref().map(|g| g.rule.clone()),
                             "tool": r.ext.gate.as_ref().map(|g| g.tool.clone()),
@@ -1809,7 +1954,7 @@ impl ServerState {
                             "member_reason": r.ext.gate.as_ref().and_then(|g| g.member_reason.clone()),
                             "escalated_from": r.ext.gate.as_ref().and_then(|g| g.escalated_from.clone()),
                             "subtree": r.ext.gate.as_ref().is_some_and(|g| g.subtree),
-                            "once_available": r.ext.gate.is_some(),
+                            "once_available": r.ext.gate.as_ref().is_some_and(|g| !g.act_digest.is_empty()),
                             // dp, 2026-10-10 (#1232 narrowed): an act the gate could not
                             // enumerate names no path — "this act once" is the ONLY grant.
                             "once_only": crate::server::state::is_unpriceable_scope_path(&r.path),
@@ -1818,11 +1963,15 @@ impl ServerState {
                             // exactly these, so no button is refused after the click.
                             "enumerable": !crate::server::state::is_unpriceable_scope_path(&r.path),
                             "allowed_decisions": crate::server::state::scope_allowed_decisions(
-                                &r.path, r.ext.gate.is_some()),
+                                &r.path, r.ext.gate.as_ref().is_some_and(|g| !g.act_digest.is_empty())),
                             // dp, 2026-10-05: NOT-SAME peers decide gate-opened requests; the
                             // operator surfaces show who was invited and offer the OVERRIDE.
                             "invited_peers": r.ext.invited_peers,
-                            "asker_basis": r.ext.gate.as_ref().map(|g| g.asker_basis),
+                            // A member-filed ask records its basis on `ext.asker_basis`
+                            // (hestia#1409); a gate-opened one on `ext.gate`. Neither = null,
+                            // which the surfaces render as "no attribution recorded".
+                            "asker_basis": r.ext.asker_basis
+                                .or_else(|| r.ext.gate.as_ref().map(|g| g.asker_basis)),
                             // dp, 2026-10-13: a peer-routed request ESCALATES to the operator
                             // when no peer has ruled within the window (scope_decided_by).
                             "decided_by_default": crate::server::state::scope_decided_by(
@@ -2015,8 +2164,111 @@ pub struct FailuresSnapshot {
     pub generated_at: DateTime<Utc>,
 }
 
+/// Chips for members known from a wired, verified gate and not already drawn (#1782).
+///
+/// Liveness is observed, never assumed: `engaged` is false because the caller drew every member
+/// that acted in the window already, and `connected` is the same alive-and-wired formula the
+/// registry branch uses. `wired` is the new fact, and the only reason the chip exists. A retired
+/// member is not drawn unless it is running, the rule the other two sources follow.
+/// Mark already-drawn chips whose member is wired and verified: `wired` and `installed` become true,
+/// and `connected` becomes true when the chip is running (alive and wired, the same formula a new
+/// wired chip uses). `running` and `engaged` are left exactly as observed.
+fn apply_wired_evidence(chips: &mut [serde_json::Value], wired_verified: &[String]) {
+    for chip in chips.iter_mut() {
+        let Some(id) = chip["id"].as_str() else { continue };
+        if !wired_verified.iter().any(|w| w == id) {
+            continue;
+        }
+        let running = chip["running"].as_bool().unwrap_or(false);
+        let connected = chip["connected"].as_bool().unwrap_or(false) || running;
+        chip["wired"] = serde_json::json!(true);
+        chip["installed"] = serde_json::json!(true);
+        chip["connected"] = serde_json::json!(connected);
+    }
+}
+
+fn wired_harness_chips(
+    wired_verified: &[String],
+    already: &[serde_json::Value],
+    retired: &[String],
+    running: &std::collections::HashSet<String>,
+) -> Vec<serde_json::Value> {
+    let drawn: std::collections::HashSet<&str> = already.iter().filter_map(|o| o["id"].as_str()).collect();
+    wired_verified
+        .iter()
+        .filter(|id| !drawn.contains(id.as_str()))
+        .filter(|id| running.contains(id.as_str()) || !retired.iter().any(|r| r == *id))
+        .map(|id| {
+            let known = crate::orchestrators::lookup(id);
+            let running_now = running.contains(id.as_str());
+            serde_json::json!({
+                "id": id,
+                "name": known.map(|o| o.name).unwrap_or(id.as_str()),
+                "running": running_now,
+                "engaged": false,
+                "installed": true,
+                "connected": running_now,
+                "wired": true,
+                "plugin_available": known.map(|o| o.plugin_available).unwrap_or(true),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wired_verified_member_gets_a_chip_without_having_acted() {
+        let already = vec![serde_json::json!({"id": "claude-code", "connected": true})];
+        let wired = vec!["antigravity".to_string(), "claude-code".to_string(), "codex".to_string(), "old-seat".to_string()];
+        let retired = vec!["old-seat".to_string()];
+        let running: std::collections::HashSet<String> = ["codex".to_string()].into_iter().collect();
+        let chips = wired_harness_chips(&wired, &already, &retired, &running);
+        let ids: Vec<&str> = chips.iter().filter_map(|c| c["id"].as_str()).collect();
+        // claude-code is already drawn; the retired, not-running seat is not drawn.
+        assert_eq!(ids, vec!["antigravity", "codex"]);
+        // Never acted, not running: known and wired, and nothing more is claimed.
+        assert_eq!(chips[0]["wired"], true);
+        assert_eq!(chips[0]["engaged"], false);
+        assert_eq!(chips[0]["connected"], false);
+        assert_eq!(chips[0]["name"], "antigravity");
+        // A registry member keeps its display name, and alive-and-wired reads connected.
+        assert_eq!(chips[1]["name"], "Codex");
+        assert_eq!(chips[1]["connected"], true);
+        // A retired member that is running is news, not something to hide.
+        let running_retired: std::collections::HashSet<String> = ["old-seat".to_string()].into_iter().collect();
+        let again = wired_harness_chips(&["old-seat".to_string()], &[], &retired, &running_retired);
+        assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn wired_evidence_reaches_a_chip_that_was_already_drawn() {
+        // Nova, #1783 finding 2: a running registry member whose gate is registered in project
+        // scope was drawn with installed:false / connected:false (a '+ connect' offer).
+        let mut chips = vec![
+            serde_json::json!({"id": "codex", "running": true, "engaged": false,
+                               "installed": false, "connected": false}),
+            serde_json::json!({"id": "kimi-code", "running": false, "engaged": true,
+                               "installed": false, "connected": true}),
+            serde_json::json!({"id": "gemini", "running": true, "engaged": false,
+                               "installed": false, "connected": false}),
+        ];
+        apply_wired_evidence(&mut chips, &["codex".to_string(), "kimi-code".to_string()]);
+        // Alive and wired reads connected; engagement and liveness are untouched.
+        assert_eq!(chips[0]["wired"], true);
+        assert_eq!(chips[0]["installed"], true);
+        assert_eq!(chips[0]["connected"], true);
+        assert_eq!(chips[0]["engaged"], false);
+        assert_eq!(chips[0]["running"], true);
+        // Not running but engaged: connected stays what it was observed to be.
+        assert_eq!(chips[1]["connected"], true);
+        assert_eq!(chips[1]["running"], false);
+        // Not wired-and-verified: nothing is claimed.
+        assert!(chips[2].get("wired").is_none());
+        assert_eq!(chips[2]["installed"], false);
+        assert_eq!(chips[2]["connected"], false);
+    }
+
     use super::*;
     use crate::Vault;
     use serde_json::json;
@@ -2098,6 +2350,122 @@ mod tests {
     }
 
     #[test]
+    fn deployment_authority_defaults_to_the_server_home() {
+        let home = Path::new("/state/hestia");
+        assert_eq!(
+            deployment_authority_path_from(None, home),
+            home.join("current-build.json")
+        );
+        let configured = Path::new("/supervisor/build.json");
+        assert_eq!(
+            deployment_authority_path_from(Some(configured), home),
+            configured
+        );
+    }
+
+    #[test]
+    fn pending_escalations_carry_their_recorded_asker_basis() {
+        let (_dir, mut state) = make_state();
+        let now = crate::server::gate_escalation::now_secs();
+        let session = state
+            .gate_escalations
+            .open(
+                "session-member",
+                "role:constellation:member",
+                "Edit",
+                "plugins/_shared",
+                Some("Edit -> a governance file"),
+                Some("test the attribution projection"),
+                None,
+                now,
+                600,
+            )
+            .unwrap();
+        assert!(state.gate_escalations.record_asker_basis(
+            &session.id,
+            crate::arbiter::AskerBasis::Session,
+        ));
+        let asserted = state
+            .gate_escalations
+            .open(
+                "asserted-member",
+                "role:constellation:member",
+                "Edit",
+                "plugins/_shared",
+                Some("Edit -> a governance file"),
+                Some("test the attribution projection"),
+                None,
+                now,
+                600,
+            )
+            .unwrap();
+
+        let snapshot = state.dashboard_snapshot(20);
+        for (id, basis) in [(session.id, "session"), (asserted.id, "asserted")] {
+            let row = snapshot
+                .pending_escalations
+                .iter()
+                .find(|row| row["id"] == id)
+                .expect("the pending fixture must be present");
+            assert_eq!(row["asker_basis"], basis, "the decision surface needs the recorded basis: {row}");
+        }
+    }
+
+    /// A MEMBER-FILED scope request records its attribution on `ext.asker_basis`, not on
+    /// `ext.gate` (it has none). The decision surface must carry that recorded basis: a
+    /// session-attributed ask projected as `null` renders as "no asker attribution recorded".
+    #[tokio::test]
+    async fn member_filed_scope_requests_carry_their_recorded_asker_basis() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        let sid = crate::server::handler::tool_connect(
+            &state,
+            &json!({"plugin_id": "codex", "host_agent": "codex"}),
+        )
+        .await
+        .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let f = dir.path().join("member-filed.txt");
+        std::fs::write(&f, "x").unwrap();
+        let session = crate::server::handler::tool_request_scope(
+            &state,
+            &json!({"plugin_id": "codex", "session_id": sid, "path": f.to_str().unwrap(),
+                    "reason": "a session-attributed member-filed ask"}),
+        )
+        .await
+        .unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let g = dir.path().join("member-asserted.txt");
+        std::fs::write(&g, "x").unwrap();
+        let asserted = crate::server::handler::tool_request_scope(
+            &state,
+            &json!({"plugin_id": "codex", "path": g.to_str().unwrap(),
+                    "reason": "an asserted member-filed ask"}),
+        )
+        .await
+        .unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let snapshot = state.lock().await.dashboard_snapshot(20);
+        for (id, basis) in [(session, "session"), (asserted, "asserted")] {
+            let row = snapshot
+                .pending_scope_requests
+                .iter()
+                .find(|row| row["request_id"] == id)
+                .expect("the pending member-filed request must be present");
+            assert_eq!(row["origin"], "member_request", "{row}");
+            assert_eq!(row["asker_basis"], basis, "the decision surface needs the recorded basis: {row}");
+        }
+    }
+
+    #[test]
     fn deployment_health_distinguishes_current_stale_and_unknown() {
         let dir = TempDir::new().unwrap();
         let manifest = dir.path().join("current-build.json");
@@ -2118,6 +2486,48 @@ mod tests {
         let current = deployment_health_from_path(Some(&manifest));
         assert_eq!(current.state, "current");
         assert_eq!(current.current_build.as_deref(), Some(running));
+    }
+
+    #[test]
+    fn deployment_health_does_not_conflate_wrong_home_and_explicit_override() {
+        let dir = TempDir::new().unwrap();
+        let server_home = dir.path().join("server");
+        let install_home = dir.path().join("install");
+        std::fs::create_dir_all(&server_home).unwrap();
+        std::fs::create_dir_all(&install_home).unwrap();
+        let running = env!("HESTIA_GIT_VERSION");
+        std::fs::write(server_home.join("current-build.json"), r#"{"build_id":"wrong-home-build"}"#).unwrap();
+        let install_manifest = install_home.join("current-build.json");
+        std::fs::write(&install_manifest, format!(r#"{{"build_id":"{running}"}}"#)).unwrap();
+
+        let server_path = deployment_authority_path_from(None, &server_home);
+        assert_eq!(server_path, server_home.join("current-build.json"));
+        assert_eq!(deployment_health_from_path(Some(&server_path)).state, "stale");
+        let override_path = deployment_authority_path_from(Some(&install_manifest), &server_home);
+        assert_eq!(override_path, install_manifest);
+        assert_eq!(deployment_health_from_path(Some(&override_path)).state, "current");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deployment_health_rejects_partial_and_symlinked_authority() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert_eq!(deployment_health_from_path(Some(&missing)).state, "unknown");
+
+        let manifest = dir.path().join("current-build.json");
+        std::fs::write(&manifest, "{").unwrap();
+        assert_eq!(deployment_health_from_path(Some(&manifest)).state, "unknown");
+        std::fs::write(&manifest, "{}").unwrap();
+        assert_eq!(deployment_health_from_path(Some(&manifest)).state, "unknown");
+
+        std::fs::write(&manifest, format!(r#"{{"build_id":"{}"}}"#, env!("HESTIA_GIT_VERSION"))).unwrap();
+        let linked = dir.path().join("linked.json");
+        std::os::unix::fs::symlink(&manifest, &linked).unwrap();
+        let health = deployment_health_from_path(Some(&linked));
+        assert_eq!(health.state, "unknown");
+        assert!(health.note.contains("symlink"));
+        assert!(!health.update_capable);
     }
 
     #[test]
@@ -2152,7 +2562,7 @@ mod tests {
         std::fs::write(&manifest, format!(r#"{{"build_id":"{}"}}"#, env!("HESTIA_GIT_VERSION"))).unwrap();
         let status = dir.path().join("deploy-status.tsv");
         let now = chrono::Utc::now();
-        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "idle")] {
+        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "idle"), ("staged", "idle")] {
             std::fs::write(&status, format!("{wire}\treq-2\ttarget-build\t{}\n", now.to_rfc3339())).unwrap();
             let health = deployment_health_from_path(Some(&manifest));
             assert_eq!(health.state, "current");
@@ -2242,7 +2652,7 @@ mod tests {
         std::fs::write(&manifest, r#"{"build_id":"authority-build"}"#).unwrap();
         let status = dir.path().join("deploy-status.tsv");
         let now = chrono::Utc::now();
-        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "failed")] {
+        for (wire, expected) in [("requested", "requested"), ("held", "held"), ("running", "running"), ("failed", "failed"), ("succeeded", "failed"), ("staged", "staged")] {
             std::fs::write(&status, format!("{wire}\treq-1\ttarget-build\t{}\n", now.to_rfc3339())).unwrap();
             let health = deployment_health_from_path(Some(&manifest));
             assert_eq!(health.state, "stale");
@@ -2383,6 +2793,91 @@ mod tests {
         assert!(row.get("secs_remaining").is_some());
     }
 
+    #[test]
+    fn escalation_fields_survive_both_feed_projections() {
+        // The ruling row's keys as both decide writers record them (`http.rs` operator decide,
+        // `handler.rs` peer decide): the outcome is `status`, there is no `granted`. The
+        // end-to-end shape is pinned against the real writers in
+        // `handler::tests::the_dashboard_feed_fixture_matches_what_the_daemon_writes`.
+        let data = json!({
+            "escalation_id": "0123456789abcdef",
+            "plugin_id": "kimi-code",
+            "marker": "policy.json",
+            "decided_by": "dp",
+            "decided_via": "operator_session",
+            "bar": "single_approver",
+            "status": "approved",
+            "bar_met": true,
+            "lapse_kind": "approved_unclaimed",
+        });
+        let parsed = flatten_entry(crate::storage::ChainEntry {
+            hash: "h".into(),
+            prev_hash: "p".into(),
+            timestamp: Utc::now(),
+            event_type: "gate_escalation_decided".into(),
+            event_data: data.clone(),
+            signer_lct: "signer".into(),
+            chain_position: 9,
+        });
+        let raw = data.to_string();
+        let timestamp = Utc::now().to_rfc3339();
+        let streamed = flatten_row(crate::storage::chain::ChainRowRef {
+            chain_position: 9,
+            hash: "h",
+            prev_hash: "p",
+            event_type: "gate_escalation_decided",
+            event_data: &raw,
+            signer_lct: "signer",
+            timestamp: &timestamp,
+        });
+        for projected in [parsed, streamed] {
+            assert_eq!(projected.escalation_id.as_deref(), Some("0123456789abcdef"));
+            assert_eq!(projected.plugin_id.as_deref(), Some("kimi-code"));
+            assert_eq!(projected.marker.as_deref(), Some("policy.json"));
+            assert_eq!(projected.decided_by.as_deref(), Some("dp"));
+            assert_eq!(projected.decided_via.as_deref(), Some("operator_session"));
+            assert_eq!(projected.bar.as_deref(), Some("single_approver"));
+            assert_eq!(projected.status.as_deref(), Some("approved"));
+            assert_eq!(projected.bar_met, Some(true));
+            assert_eq!(projected.lapse_kind.as_deref(), Some("approved_unclaimed"));
+            let wire = serde_json::to_value(projected).unwrap();
+            for key in ["escalation_id", "marker", "decided_by", "decided_via", "bar", "status", "bar_met", "lapse_kind"] {
+                assert!(wire.get(key).is_some(), "{key} must reach the browser");
+            }
+        }
+    }
+
+    /// `status` is a generic key: a row of another kind that wrote a non-string `status` must
+    /// keep every other field in the streamed projection, exactly as the parsed one does.
+    #[test]
+    fn a_non_string_status_does_not_blank_a_streamed_row() {
+        let data = json!({"plugin_id": "kimi-code", "status": {"code": 3}});
+        let parsed = flatten_entry(crate::storage::ChainEntry {
+            hash: "h".into(),
+            prev_hash: "p".into(),
+            timestamp: Utc::now(),
+            event_type: "outcome".into(),
+            event_data: data.clone(),
+            signer_lct: "signer".into(),
+            chain_position: 9,
+        });
+        let raw = data.to_string();
+        let timestamp = Utc::now().to_rfc3339();
+        let streamed = flatten_row(crate::storage::chain::ChainRowRef {
+            chain_position: 9,
+            hash: "h",
+            prev_hash: "p",
+            event_type: "outcome",
+            event_data: &raw,
+            signer_lct: "signer",
+            timestamp: &timestamp,
+        });
+        for projected in [parsed, streamed] {
+            assert_eq!(projected.plugin_id.as_deref(), Some("kimi-code"));
+            assert_eq!(projected.status, None);
+        }
+    }
+
     /// A FAILED FEED READ MUST BE DISTINGUISHABLE FROM AN EMPTY CHAIN.
     ///
     /// dp, 2026-08-04: "chain display still blank for all agents all timelines." The feed read
@@ -2514,5 +3009,48 @@ mod tests {
         // Recent feed still includes both — the chain is authoritative,
         // we only filter aggregations.
         assert_eq!(s.recent.len(), 2);
+    }
+
+    /// A `session_acquired` row names the id that connected. It is not an act: an id that
+    /// only connects (the hourly inventory script) gets no trust row and no chip from it, and
+    /// a harness acting under a non-default role gets no second grain at the default role.
+    /// The row is built by the function the connect path uses, so its shape is the real one.
+    #[test]
+    fn a_session_acquired_row_lists_no_one() {
+        use crate::server::peer_cred::{acquired_data, via, Acquisition, Transport, ACQUIRED_EVENT};
+        let (_dir, state) = make_state();
+        let acquired = |id: &str| {
+            acquired_data(id, Acquisition::Asserted, Transport::Tcp, via::CONNECT, false, None)
+        };
+
+        state
+            .append_chain(
+                "outcome",
+                json!({"tool_name": "Read", "success": true, "magnitude": 0.2,
+                       "plugin_id": "worker", "role_lct": "role:constellation:reviewer"}),
+            )
+            .unwrap();
+        state.append_chain(ACQUIRED_EVENT, acquired("worker")).unwrap();
+        state.append_chain(ACQUIRED_EVENT, acquired("agent-inventory")).unwrap();
+        // What the inventory script itself appends: its id is nested, never top-level.
+        state
+            .append_chain(
+                "agent_inventory",
+                json!({"requested_by": {"plugin_id": "agent-inventory"}, "data": {}}),
+            )
+            .unwrap();
+
+        let s = state.dashboard_snapshot(20);
+        let listed: Vec<(&str, &str)> =
+            s.trust.iter().map(|t| (t.plugin_id.as_str(), t.entity_id.as_str())).collect();
+        assert_eq!(s.trust.len(), 1, "one grain, the one that acted: {listed:?}");
+        assert_eq!(s.trust[0].plugin_id, "worker");
+        assert!(s.trust[0].entity_id.ends_with("#role:constellation:reviewer"), "{listed:?}");
+        let chips: Vec<&str> =
+            s.orchestrators.iter().filter_map(|o| o["id"].as_str()).collect();
+        assert!(!chips.contains(&"agent-inventory"), "{chips:?}");
+        assert!(chips.contains(&"worker"), "{chips:?}");
+        // The rows are still on the feed: the chain is authoritative, only the fold changed.
+        assert_eq!(s.recent.iter().filter(|r| r.event_type == ACQUIRED_EVENT).count(), 2);
     }
 }

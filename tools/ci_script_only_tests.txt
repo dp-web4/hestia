@@ -136,3 +136,19 @@ tools/upgrade_path_plumbing_test.py
 tools/vault_operator_surface_test.py
 tools/version_sync_test.py
 tools/witness_closure_census_test.py
+
+# Script suites that reached main after this manifest was cut (found when #1683 was merged with main
+# 3ee3c6d5). Same house style and same measurement: `pytest --collect-only` yields no tests for each
+# (antigravity's gate_contract_test.py exits at module scope, so collection errors rather than
+# returning zero). CI executes every one with bare python3.
+deploy/from-main/systemd_scope_test.py
+deploy/passphrase_file_test.py
+deploy/system/system_deploy_test.py
+deploy/system/system_layout_test.py
+plugins/_shared/daemon_socket_transport_test.py
+plugins/antigravity/tests/gate_contract_test.py
+plugins/claude-code/tests/python_ambient_import_test.py
+tools/build_lock_manifest_test.py
+tools/dashboard_escalation_feed_test.py
+tools/fixture_git_isolation_test.py
+tools/hub_memberships_error_contract_test.py
