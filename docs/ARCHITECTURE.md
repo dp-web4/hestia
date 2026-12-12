@@ -7,7 +7,8 @@ This document explains the intended component boundaries; it is not the current 
 Use `STATUS_AUDIT_2026-08-08.md` for source/deployment/release status and
 `PRD_GOVERNANCE.md` for the active governance architecture. In particular:
 
-- the Tauri source exists, but only an older Android APK is publicly released;
+- the Tauri app is publicly released from v0.4.0 (2026-12-12) for Linux, macOS, Windows and
+  Android, as a shell onto the daemon's own dashboard; it has not yet been used by hand;
 - the web dashboard, not the Tauri app, is the routinely exercised operator surface;
 - the intended shared gate core exists but is **not wired** into syntax-only harness shims;
 - session/plugin identity is not yet transport-authenticated at connect;

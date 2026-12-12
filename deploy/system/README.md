@@ -2,6 +2,8 @@
 
 **Status: slices 1 to 3 of #1763: the layout, the unit, the release step and gate entry files out of the member's reach, for Linux with systemd. No machine is cut over by anything here, and nothing here is a cutover recipe to follow yet.** macOS (launchd) is a separate slice.
 
+**Released:** first in v0.4.0-rc.1 (#1763, #1786); [v0.4.0](https://github.com/dp-web4/hestia/releases/tag/v0.4.0) is the first release the installer serves with it. Its known limits are carried in that release's notes: system mode is a partial deploy cycle (see below), and seat projections are readable by every member.
+
 Today the daemon is a user unit in the operator's session and every agent runs as that same user. Agents are moving to their own operating-system accounts (SAGE #834), and a daemon in one user's session cannot serve other accounts or tell its callers apart. This directory is the layout that lets it.
 
 ## The layout
