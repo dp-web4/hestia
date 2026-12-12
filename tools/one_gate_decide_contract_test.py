@@ -842,6 +842,31 @@ def test_c_threads_the_deadline_through_the_mechanism(m, g, wc, home):
         stub.close()
 
 
+def test_innate_precheck_is_unconditional_and_identifier_aware(m, g, wc, home):
+    """#604: a forbidden token denies with or without a snapshot, but os.environ is not the file."""
+    stub = Stub()
+    try:
+        for seat in SEATS:
+            with _Env(m, stub.url, home):
+                benign = "python3 -c 'import os; print(os.environ.get(\"HOME\"))'"
+                ev = to_event(g, seat, native_event(seat, "Bash", {"command": benign}, str(REPO), 7))
+                ev.egress = [benign]
+                d = g.decide(ev, profile_for(g, seat, home))
+                check(f"{seat}-benign-env-identifier-allowed", d.decision == "allow", d)
+                control = "python3 -c 'import os; print(os.getpid())'"
+                ev = to_event(g, seat, native_event(seat, "Bash", {"command": control}, str(REPO), 8))
+                ev.egress = [control]
+                d = g.decide(ev, profile_for(g, seat, home))
+                check(f"{seat}-no-secret-control-allowed", d.decision == "allow", d)
+                d, _ = _decide(g, seat, "Read", {"file_path": CRED_PATH}, home)
+                check(f"{seat}-credential-up-denied", d.decision == "deny" and d.rule == "egress.secret", d)
+            with _Env(m, closed_port_url(), home):
+                d, _ = _decide(g, seat, "Read", {"file_path": CRED_PATH}, home)
+                check(f"{seat}-credential-down-denied", d.decision == "deny" and d.rule == "egress.secret", d)
+    finally:
+        stub.close()
+
+
 def test_superseded_is_denied_in_every_mode(m, g, wc, home):
     for mode in ("enforce", "warn"):
         stub = Stub(Policy(superseded=True))
@@ -1894,6 +1919,7 @@ CONTRACT_TESTS = [
     test_one_deadline_bounds_the_whole_invocation,
     test_c_threads_the_deadline_through_the_mechanism,
     test_reads_meet_the_same_local_law_on_every_seat,
+    test_innate_precheck_is_unconditional_and_identifier_aware,
     test_superseded_is_denied_in_every_mode,
     test_daemon_verdicts_and_the_warn_rollout,
     test_a_declared_probe_opens_no_scope_request,

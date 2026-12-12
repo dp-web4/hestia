@@ -924,6 +924,39 @@ impl OpenedVia {
     }
 }
 
+/// Which preimage `act_digest` commits to. `act_text` is always a display summary for
+/// `CanonicalV1`; the full normalized request is bound but is not retained on the ask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActTextBinding {
+    #[default]
+    Display,
+    CanonicalV1,
+}
+
+impl ActTextBinding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Display => "display",
+            Self::CanonicalV1 => "canonical-v1",
+        }
+    }
+
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("canonical-v1") => Self::CanonicalV1,
+            _ => Self::Display,
+        }
+    }
+
+    fn digest_of(self, text: &str) -> String {
+        match self {
+            Self::Display => EscalationStore::act_digest_of(text),
+            Self::CanonicalV1 => EscalationStore::canonical_act_digest_of(text),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Escalation {
     pub id: String,
@@ -960,7 +993,8 @@ pub struct Escalation {
     /// under-claims this finding rather than over-claiming it.
     #[serde(default)]
     pub invited_without_reader: Vec<String>,
-    /// Digest of the EXACT act text this approval was rendered from (#539).
+    /// Digest of the act this approval binds (#539). Display rows hash the exact summary;
+    /// canonical-v1 rows hash the full normalized request under a separate domain.
     ///
     /// The claim join was `(plugin_id, marker, claimable)` and compared nothing to the act
     /// the operator saw. Measured on a 21,000-entry chain walk and replicated by a second
@@ -973,10 +1007,11 @@ pub struct Escalation {
     /// same walk found 33 distinct act shapes under one `(plugin_id, marker)` key, none
     /// holding more than a quarter of them.
     ///
-    /// NOT canonicalised, deliberately. A canonical form is a rendering nobody was shown,
-    /// and with 33 shapes under one key there is no safe normalisation. Exact bytes of the
-    /// stated act, so a near-miss — the same act with one path absolute and one relative,
-    /// which several of the 23 were — requires a fresh ask. That is what all three seat
+    /// Legacy display rows are NOT canonicalised: they bind the exact stated summary, so a
+    /// near-miss — the same act with one path absolute and one relative, which several of the
+    /// 23 were — requires a fresh ask. Canonical-v1 instead binds the complete normalized tool
+    /// input, working directory and host session, with the domain separator and binding marker
+    /// preventing a legacy claim from spending a canonical approval. All seat gate scripts
     /// gate-scripts already promise the operator, in those words: "Approving authorises
     /// this one write."
     ///
@@ -986,19 +1021,17 @@ pub struct Escalation {
     /// one TTL, and failing closed for that hour is the safe direction for a permit.
     #[serde(default)]
     pub act_digest: Option<String>,
-    /// THE ACT ITSELF — the exact (trimmed) text `act_digest` was computed from (#1066).
-    ///
-    /// Before this field `open` hashed the act and discarded the text, so the only place it
-    /// survived was `stated_reason`, and only on the claim door, which takes `reason` AS the
-    /// act. The evidence bundle read it from there — and on the member door, where `reason` is
-    /// a RATIONALE, a rationale containing some other valid `cp` was shown to the decider as
-    /// the act, with a measured write effect for a write the approval does not bind (GPT,
-    /// review of #1064). Retained at the mint from the same string the digest is computed
-    /// from, so `act_digest_of(act_text) == act_digest` holds by construction: the evidence
-    /// and the permit are about one object. `None` only on rows restored from before this
-    /// field; a reader must render that as unavailable, never recover it from the reason.
+    /// The display summary retained at open. For `Display`, it is also the `act_digest`
+    /// preimage. For `CanonicalV1`, `act_digest` binds the full normalized request instead.
     #[serde(default)]
     pub act_text: Option<String>,
+    #[serde(default)]
+    pub act_text_binding: ActTextBinding,
+    /// Display-domain digest of `act_text`. Canonical rows need this separate binding:
+    /// their approval digest commits to the full request, not to the retained summary.
+    /// Display and legacy rows authenticate the summary with `act_digest` instead.
+    #[serde(default)]
+    pub act_text_digest: Option<String>,
     /// WHICH DOOR opened this row, on the struct and not only on the chain row (#1066). The
     /// door says what `stated_reason` MEANS — a rationale on `open`, possibly the act itself on
     /// `claim` — so a reader of the struct must not have to guess it from which fields happen
@@ -2333,14 +2366,20 @@ impl EscalationStore {
                             // Restored from the entry, so a restart keeps the binding.
                             // Absent on legacy rows opened before #539 -> None -> unspendable.
                             act_digest: s(d, "act_digest"),
-                            // The act text (#1066), restored ONLY if it hashes to the row's
-                            // own digest. A text that does not is evidence about some other
-                            // object, and the one property this field exists for is that
-                            // what a decider reads is what the permit binds. Rows written
-                            // before the field restore None -> rendered UNAVAILABLE.
+                            // Canonical rows authenticate the summary against act_text_digest;
+                            // display rows and rows without a marker use the legacy act_digest.
+                            act_text_binding: ActTextBinding::parse(
+                                s(d, "act_text_binding").as_deref()),
+                            act_text_digest: s(d, "act_text_digest"),
                             act_text: s(d, "act_text").filter(|t| {
-                                s(d, "act_digest").as_deref()
-                                    == Some(Self::act_digest_of(t).as_str())
+                                let binding = ActTextBinding::parse(
+                                    s(d, "act_text_binding").as_deref());
+                                let recorded_digest = match binding {
+                                    ActTextBinding::CanonicalV1 => s(d, "act_text_digest"),
+                                    ActTextBinding::Display => s(d, "act_digest"),
+                                };
+                                recorded_digest.as_deref()
+                                    == Some(ActTextBinding::Display.digest_of(t).as_str())
                             }),
                             opened_via: OpenedVia::parse(s(d, "opened_via").as_deref()),
                             stated_reason: s(d, "stated_reason"),
@@ -2616,6 +2655,8 @@ impl EscalationStore {
             act_digest: act.map(Self::act_digest_of),
             // The same string, kept (#1066). Not re-derived anywhere: one source for both.
             act_text: act.map(str::to_string),
+            act_text_binding: ActTextBinding::Display,
+            act_text_digest: None,
             // The door records itself via `record_opened_via`; `open` takes no view of it.
             opened_via: OpenedVia::Unknown,
             payload_sha256: binding.and_then(|b| b.sha256.clone()),
@@ -2758,10 +2799,15 @@ impl EscalationStore {
         act: Option<&str>,
         resolved_targets: &[String],
         binding: Option<&PayloadBinding>,
+        canonical_act: Option<&str>,
         now: u64,
     ) -> Option<&Escalation> {
         let a = act.map(str::trim).filter(|v| !v.is_empty())?;
-        let digest = Self::act_digest_of(a);
+        let digest = canonical_act
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(Self::canonical_act_digest_of)
+            .unwrap_or_else(|| Self::act_digest_of(a));
         // A FOLD MUST NOT LOWER THE PRICE. The twin was priced from what ITS ask carried; an
         // ask for the same act that prices HIGHER (a resolved target the first ask lacked —
         // an old hook then a new one, across an upgrade) is not folded into the weaker row,
@@ -2789,12 +2835,48 @@ impl EscalationStore {
         now: u64,
         ttl_secs: u64,
     ) -> Result<Opened, OpenError> {
-        if let Some(twin) = self.coalesce_target(plugin_id, marker, act, resolved_targets, binding, now) {
+        self.open_or_coalesce_with_act_digest(
+            plugin_id, role, tool_name, marker, act, resolved_targets, stated_reason,
+            stated_detail, binding, None, now, ttl_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_or_coalesce_with_act_digest(
+        &mut self,
+        plugin_id: &str,
+        role: &str,
+        tool_name: &str,
+        marker: &str,
+        act: Option<&str>,
+        resolved_targets: &[String],
+        stated_reason: Option<&str>,
+        stated_detail: Option<&str>,
+        binding: Option<&PayloadBinding>,
+        canonical_act: Option<&str>,
+        now: u64,
+        ttl_secs: u64,
+    ) -> Result<Opened, OpenError> {
+        let canonical_act = canonical_act.map(str::trim).filter(|v| !v.is_empty());
+        if let Some(twin) = self.coalesce_target(
+            plugin_id, marker, act, resolved_targets, binding, canonical_act, now,
+        ) {
             return Ok(Opened::Coalesced(twin.clone()));
         }
-        self.open_with_payload(plugin_id, role, tool_name, marker, act, resolved_targets,
+        let opened = self.open_with_payload(plugin_id, role, tool_name, marker, act, resolved_targets,
                                stated_reason, stated_detail, binding, now, ttl_secs)
-            .map(Opened::Minted)
+            .map(Opened::Minted)?;
+        if let Some(canonical_act) = canonical_act {
+            if let Opened::Minted(esc) = opened {
+                let mut bound = esc;
+                bound.act_digest = Some(Self::canonical_act_digest_of(canonical_act));
+                bound.act_text_binding = ActTextBinding::CanonicalV1;
+                bound.act_text_digest = bound.act_text.as_deref().map(Self::act_digest_of);
+                self.by_id.insert(bound.id.clone(), bound.clone());
+                return Ok(Opened::Minted(bound));
+            }
+        }
+        Ok(opened)
     }
 
     /// Record which seats were INVITED to participate — the production writer the invitation
@@ -2989,14 +3071,27 @@ impl EscalationStore {
         attempted_act: Option<&str>,
         now: u64,
     ) -> Vec<String> {
+        self.observe_reissue_with_act_digest(plugin_id, host_session_id, marker, attempted_act, None, now)
+    }
+
+    pub fn observe_reissue_with_act_digest(
+        &mut self,
+        plugin_id: &str,
+        host_session_id: &str,
+        marker: &str,
+        attempted_act: Option<&str>,
+        canonical_act: Option<&str>,
+        now: u64,
+    ) -> Vec<String> {
         let (plugin_id, marker) = (plugin_id.trim(), marker.trim());
         if host_session_id.trim().is_empty() || plugin_id.is_empty() || marker.is_empty() {
             return Vec::new();
         }
-        let Some(want) = attempted_act
+        let Some(want) = canonical_act
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .map(Self::act_digest_of)
+            .map(Self::canonical_act_digest_of)
+            .or_else(|| attempted_act.map(str::trim).filter(|v| !v.is_empty()).map(Self::act_digest_of))
         else {
             return Vec::new();
         };
@@ -3373,6 +3468,13 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
         format!("{:x}", h.finalize())
     }
 
+    pub fn canonical_act_digest_of(act: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(b"hestia-canonical-act-v1\0");
+        h.update(act.trim().as_bytes());
+        format!("{:x}", h.finalize())
+    }
+
     /// Spend an approval — now keyed on the ACT, not merely on the rule that refused it.
     ///
     /// `attempted_act` is the caller's statement of what it is about to do, at claim time.
@@ -3412,6 +3514,23 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
         at_least: Bar,
         now: u64,
     ) -> Option<Escalation> {
+        self.claim_bound_with_digest(
+            plugin_id, "", marker, attempted_act, None, attempted_payload, at_least, now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_bound_with_digest(
+        &mut self,
+        plugin_id: &str,
+        tool_name: &str,
+        marker: &str,
+        attempted_act: Option<&str>,
+        canonical_act: Option<&str>,
+        attempted_payload: Option<&str>,
+        at_least: Bar,
+        now: u64,
+    ) -> Option<Escalation> {
         let plugin_id = plugin_id.trim();
         let marker = marker.trim();
         if plugin_id.is_empty() || marker.is_empty() {
@@ -3426,11 +3545,13 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
             .or_default()
             .insert(marker.to_string());
         // Oldest claimable first, so a member that somehow holds two approvals spends the one
-        // closest to expiring rather than stranding it.
-        let want_digest = attempted_act
+        // closest to expiring rather than stranding it. The canonical request wins when present;
+        // legacy display-act claims still have to arrive under the approved tool.
+        let want_digest = canonical_act
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .map(Self::act_digest_of);
+            .map(Self::canonical_act_digest_of)
+            .or_else(|| attempted_act.map(str::trim).filter(|v| !v.is_empty()).map(Self::act_digest_of));
         let want_payload = Self::normalize_payload(attempted_payload);
         let mut ids: Vec<(u64, String)> = self
             .by_id
@@ -3440,6 +3561,7 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
                 // digest and they must be equal: `None == None` is NOT a match, because an
                 // approval that named no act cannot authorise this one.
                 e.plugin_id == plugin_id
+                    && (tool_name.is_empty() || e.tool_name == tool_name)
                     && e.marker == marker
                     && match (&e.act_digest, &want_digest) {
                         (Some(bound), Some(asked)) => bound == asked,
@@ -3707,8 +3829,24 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
         attempted_payload: Option<&str>,
         proven_host_session_id: Option<&str>,
         invocation_key: Option<&str>,
-        // The INCOMING act's price (see `claim_bound`): a lost answer is recovered only for an
-        // act that prices no higher than the approval the first claim spent.
+        at_least: Bar,
+        now: u64,
+    ) -> Result<RequestKeyRecord, &'static str> {
+        self.reclaimable_with_act_digest(key, plugin_id, marker, attempted_act, None,
+            attempted_payload, proven_host_session_id, invocation_key, at_least, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reclaimable_with_act_digest(
+        &self,
+        key: &str,
+        plugin_id: &str,
+        marker: &str,
+        attempted_act: Option<&str>,
+        canonical_act: Option<&str>,
+        attempted_payload: Option<&str>,
+        proven_host_session_id: Option<&str>,
+        invocation_key: Option<&str>,
         at_least: Bar,
         now: u64,
     ) -> Result<RequestKeyRecord, &'static str> {
@@ -3730,10 +3868,12 @@ pub fn normalize_payload(v: Option<&str>) -> Option<String> {
         if rec.plugin_id != plugin_id.trim() || rec.marker != marker.trim() {
             return Err("different member or marker");
         }
-        let asked = attempted_act
+        let asked = canonical_act
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .map(Self::act_digest_of)
+            .map(Self::canonical_act_digest_of)
+            .or_else(|| attempted_act.map(str::trim).filter(|v| !v.is_empty())
+                .map(Self::act_digest_of))
             .ok_or("the retry names no act")?;
         if rec.act_digest.as_deref() != Some(asked.as_str()) {
             return Err("different act");
@@ -4267,6 +4407,180 @@ mod tests {
         table.sort();
         assert!(declared.len() >= 4, "found {declared:?}");
         assert_eq!(table, declared, "MEMBER_GATE_ENTRIES drifted from plugins/*/expects.json");
+    }
+
+    #[test]
+    fn canonical_act_digest_binds_domain_and_golden_vector() {
+        let request = r#"{"cwd":"/repo","input":{"content":"one\n","file_path":"/repo/policy.json"},"session":"wake-1","tool":"Write","v":1}"#;
+        assert_eq!(
+            EscalationStore::canonical_act_digest_of(request),
+            "9b50fae64b379274f3f1d5521c2253f3863c7d26b3b67916cee5d121a294a90b"
+        );
+        assert_eq!(
+            EscalationStore::act_digest_of(request),
+            "87c05583360fd1c47d3bab744c3004473d1c0d0fc62e61c3d4fe29ad48fb1e7d"
+        );
+        assert_ne!(
+            EscalationStore::canonical_act_digest_of(request),
+            EscalationStore::act_digest_of(request)
+        );
+    }
+
+    #[test]
+    fn canonical_reclaim_uses_the_full_act_digest() {
+        let key = "d".repeat(64);
+        let request = r#"{"cwd":"/repo","input":{"content":"one","file_path":"/repo/policy.json"},"session":"wake-1","tool":"Write","v":1}"#;
+        let changed = request.replace("one", "two");
+        let payload = "ab".repeat(32);
+        let mut store = EscalationStore::default();
+        store.record_request_key(
+            &key,
+            RequestKeyRecord {
+                outcome: "claimed".into(),
+                escalation_id: "E1".into(),
+                at: T0,
+                plugin_id: "codex".into(),
+                marker: "policy.json".into(),
+                act_digest: Some(EscalationStore::canonical_act_digest_of(request)),
+                payload_sha256: Some(payload.clone()),
+                host_session_id: Some("wake-1".into()),
+                invocation_key: Some("toolu_first".into()),
+                supersession_hard_stop: true,
+            },
+        );
+        let retry = |act, canonical| {
+            store.reclaimable_with_act_digest(
+                &key,
+                "codex",
+                "policy.json",
+                act,
+                canonical,
+                Some(&payload),
+                Some("wake-1"),
+                Some("toolu_retry"),
+                Bar::SingleApprover,
+                T0 + 5,
+            )
+        };
+        assert!(retry(Some("Write -> summary"), Some(request)).is_ok());
+        assert_eq!(
+            retry(Some("Write -> summary"), Some(&changed)),
+            Err("different act")
+        );
+        assert_eq!(retry(Some(request), None), Err("different act"));
+    }
+
+    #[test]
+    fn canonical_asks_do_not_fold_across_wakes() {
+        let first =
+            r#"{"cwd":"/repo","input":{"command":"true"},"session":"wake-1","tool":"Bash","v":1}"#;
+        let second = first.replace("wake-1", "wake-2");
+        let mut store = EscalationStore::default();
+        let mut open = |request| {
+            store
+                .open_or_coalesce_with_act_digest(
+                    "codex",
+                    "role",
+                    "Bash",
+                    "policy.json",
+                    Some("Bash -> /repo/policy.json"),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    Some(request),
+                    T0,
+                    3600,
+                )
+                .unwrap()
+        };
+        let (Opened::Minted(a), Opened::Minted(b)) = (open(first), open(&second)) else {
+            panic!("different wakes must mint separate asks");
+        };
+        assert_ne!(a.id, b.id);
+        assert_ne!(a.act_digest, b.act_digest);
+        let summary_digest = Some(EscalationStore::act_digest_of("Bash -> /repo/policy.json"));
+        assert_eq!(a.act_text_digest, summary_digest);
+        assert_eq!(b.act_text_digest, summary_digest);
+    }
+
+    #[test]
+    fn replay_verifies_display_text_separately_from_the_canonical_act() {
+        let request = r#"{"cwd":"/repo","input":{"content":"one","file_path":"/repo/policy.json"},"session":"wake-1","tool":"Write","v":1}"#;
+        let opened = |id, binding, text, digest, text_digest| {
+            chain_entry_at(
+                "gate_escalation_opened",
+                serde_json::json!({
+                    "escalation_id": id, "plugin_id": "codex", "role": "role",
+                    "tool_name": "Write", "marker": "policy.json", "opened_at": T0,
+                    "expires_at": T0 + 3600, "act_digest": digest,
+                    "act_text": text, "act_text_binding": binding,
+                    "act_text_digest": text_digest,
+                }),
+                T0,
+            )
+        };
+        let canonical_digest = EscalationStore::canonical_act_digest_of(request);
+        let summary_digest = EscalationStore::act_digest_of("Write -> summary");
+        let rows = vec![
+            opened(
+                "canonical-summary",
+                Some("canonical-v1"),
+                "Write -> summary",
+                &canonical_digest,
+                Some(&summary_digest),
+            ),
+            opened(
+                "tampered",
+                Some("canonical-v1"),
+                "a different summary",
+                &canonical_digest,
+                Some(&summary_digest),
+            ),
+            opened(
+                "display",
+                Some("display"),
+                "Write -> summary",
+                &summary_digest,
+                None::<&String>,
+            ),
+            opened(
+                "legacy",
+                None,
+                "Write -> summary",
+                &summary_digest,
+                None::<&String>,
+            ),
+            opened(
+                "canonical-without-text-digest",
+                Some("canonical-v1"),
+                "Write -> summary",
+                &canonical_digest,
+                None::<&String>,
+            ),
+        ];
+        let mut store = EscalationStore::default();
+        assert_eq!(store.rehydrate(&rows, T0 + 10), 5);
+        let canonical = store.get("canonical-summary").unwrap();
+        assert_eq!(canonical.act_text_binding, ActTextBinding::CanonicalV1);
+        assert_eq!(canonical.act_text.as_deref(), Some("Write -> summary"));
+        assert_eq!(store.get("tampered").unwrap().act_text, None);
+        assert_eq!(
+            store.get("display").unwrap().act_text_binding,
+            ActTextBinding::Display
+        );
+        assert_eq!(
+            store.get("display").unwrap().act_text.as_deref(),
+            Some("Write -> summary")
+        );
+        assert_eq!(
+            store.get("legacy").unwrap().act_text.as_deref(),
+            Some("Write -> summary")
+        );
+        assert_eq!(
+            store.get("canonical-without-text-digest").unwrap().act_text,
+            None
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: de0f10ed2a3a6ed9e31c7fd9792ad6f6843c8d0892761a5fcd424b1a99f284dd  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 09567ba8b91d9a3f0f64af9eed56360e36940a1c705712cd656c8dc8e3763eb9  (published ground truth; manifest: hooks-gt)
 """Shared in-process daemon-query mechanism — the society-safety verdict path.
 
 PRD gate-consolidation §6.E (the shared TRANSPORT / mechanism module). Extracted from the
@@ -1671,7 +1671,7 @@ def resolved_targets_for_claim(targets, complete=True):
 
 def claim_self_write(marker, tool_name, attempted, *,
                      plugin_id, role, client_name, host_session_id=None, invocation_key=None,
-                     supersession=None, deadline=None, resolved_targets=None,
+                     supersession=None, deadline=None, canonical_act=None, resolved_targets=None,
                      resolved_targets_complete=True, refusal_rule=None, answers_deny=None):
     """Ask ONCE whether a human has already approved this exact (member, marker) write.
     Returns (verdict, detail, escalation_id, how_to_decide); only 'approved' permits.
@@ -1696,7 +1696,12 @@ def claim_self_write(marker, tool_name, attempted, *,
     enumerate the write set; the daemon then prices the highest bar. Not part of the request
     key: they are derived from the same act. Old daemons ignore the key; callers that omit
     it price exactly as before. `answers_deny` is the committed gate_self_access receipt (#537);
-    `refusal_rule` names the classifier rule on the daemon's deliberate refusal record (#608)."""
+    `refusal_rule` names the classifier rule on the daemon's deliberate refusal record (#608).
+
+    `canonical_act` binds the complete normalized request rather than its display summary.
+    Rollout is DAEMON-FIRST: an old daemon rejects the unknown key, and this hook refuses with
+    upgrade guidance. It never retries without the binding, because that could make the approved
+    canonical act unclaimable or re-price a different act."""
     claim_args = {
         "plugin_id": plugin_id,
         "role": role,
@@ -1732,6 +1737,8 @@ def claim_self_write(marker, tool_name, attempted, *,
     # this spend, which only costs a lost answer a fresh petition.
     if supersession:
         claim_args["supersession"] = supersession
+    if canonical_act:
+        claim_args["canonical_act"] = canonical_act
     rts = resolved_targets_for_claim(resolved_targets, resolved_targets_complete)
     if rts:
         claim_args["resolved_targets"] = rts
@@ -1772,6 +1779,11 @@ def claim_self_write(marker, tool_name, attempted, *,
         # An old daemon answers {} to a tool it does not know — which must not permit a write by
         # failing to understand the question, but also cannot open an escalation. Say which.
         why = r.get("error") or "this daemon has no escalation channel (is it upgraded?)"
+        if canonical_act and "canonical_act" in str(why) and "unknown" in str(why).lower():
+            return ("no-channel",
+                    f"refused, and NO escalation was opened — {why}. Upgrade the daemon BEFORE "
+                    "installing this hook; the act was NOT retried without its canonical binding",
+                    None, None)
         return "no-channel", f"refused, and NO escalation was opened — {why}", None, None
     return ("escalated", "refused; escalation opened for out-of-band decision",
             esc_id, r.get("how_to_decide") or f"hestia gate approve {esc_id}")
@@ -1792,21 +1804,27 @@ def scope_request_key(plugin_id: str, path: str) -> str:
                           .encode("utf-8")).hexdigest()
 
 
-def scope_act_digest(tool_name, tool_input, cwd, host_session_id) -> str:
-    """THE ACT BINDING for a one-time scope approval: sha256 over the canonical, COMPLETE act —
-    the whole tool input (Write/Edit contents, the unmasked command), the working directory and
-    the host session. Never over the masked/truncated display summary (Codex review of #1232,
-    P1-1; the #1229 / #627 class: a scrubbed preview must never be an authorisation preimage).
-    Only the digest leaves this process. `description` is dropped: it is the harness's prose
-    about the act, not the act, and an identical retry must redeem the approval. Invocation ids
-    are excluded for the same reason."""
-    import hashlib
+def scope_act_canonical(tool_name, tool_input, cwd, host_session_id) -> str:
+    """The canonical, COMPLETE act for a one-time approval: the whole tool input (Write/Edit
+    contents, the unmasked command), the working directory and the host session. Never the
+    masked/truncated display summary (#600 / N6). `description` and invocation ids are harness
+    metadata, not the act, so an identical retry redeems the approval."""
     ti = tool_input if isinstance(tool_input, dict) else {"_raw": tool_input}
     ti = {k: v for k, v in ti.items() if k != "description"}
-    canon = json.dumps({"v": 1, "tool": tool_name, "input": ti, "cwd": cwd or "",
-                        "session": host_session_id or ""},
-                       sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    return json.dumps({"v": 1, "tool": tool_name, "input": ti, "cwd": cwd or "",
+                       "session": host_session_id or ""},
+                      sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def scope_act_digest(tool_name, tool_input, cwd, host_session_id) -> str:
+    """THE ACT BINDING for a one-time scope approval: sha256 over `scope_act_canonical`.
+    This helper sends nothing, but the claim path sends the complete canonical JSON to the
+    configured daemon endpoint for validation and hashing. Escalation and claim witness rows
+    carry the resulting digest, not the preimage; transport and daemon logging are outside
+    this helper's control (#600)."""
+    import hashlib
+    return hashlib.sha256(scope_act_canonical(tool_name, tool_input, cwd, host_session_id)
+                          .encode("utf-8")).hexdigest()
 
 
 #: Outcome of a scope RPC whose answer did not arrive: the mutation MAY have landed.

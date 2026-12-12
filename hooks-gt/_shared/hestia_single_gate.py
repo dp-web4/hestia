@@ -1,4 +1,4 @@
-# hestia-gt-sha256: bf41dbccf9ad10b0c3388b970c66fe185f8fd47a0b49dbbbcdbf421d29deedfb  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 770a7516b025ad1717eaec27cc2b829351682e9e0c45585b2aeb2d370607b354  (published ground truth; manifest: hooks-gt)
 """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
 One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -1138,6 +1138,7 @@ def _governance_closure(inv: _Invocation) -> Optional[GateDecision]:
                 # may make the declaration that lets the daemon reclaim a lost answer (#1169).
                 supersession=mechanism.SUPERSESSION_HARD_STOP,
                 deadline=inv.phase_deadline,
+                canonical_act=mechanism.scope_act_canonical(ev.tool, ev.tool_input, ev.cwd, ev.session_id),
                 # THE ACT'S RESOLVED TARGETS (#810; recut of #812, kimi-code): EVERY write-position
                 # path the closure resolved, not only the one `cv` reports — each with its other
                 # spellings and the LOCATION it lands at (#1247). The daemon prices the bar over the marker, the act and all of
@@ -1189,7 +1190,7 @@ def _egress_precheck(inv: _Invocation, cprofile: core.HarnessProfile) -> Optiona
             continue  # only unsweepable declared egress, refused just above
         low = blob.lower()
         for token in forbidden:
-            if token in low:
+            if core.forbidden_hit(token, low):
                 return _verdict_deny(core._deny(
                     "egress.secret",
                     f"'{inv.event.tool}' carries a forbidden secret/credential token through an "

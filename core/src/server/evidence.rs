@@ -1166,18 +1166,29 @@ pub const MEMBER_DENIES_CAP: u64 = 20;
 /// prefix is a contract: `adjudicator::BaselineRung` keys on it to decline for insufficient
 /// evidence rather than abstain.
 fn act_text_source(esc: &crate::server::gate_escalation::Escalation) -> &'static str {
-    use crate::server::gate_escalation::OpenedVia;
-    match (esc.act_text.is_some(), esc.opened_via) {
-        (false, _) => "UNAVAILABLE: this escalation predates act-text retention (#1066); only \
-                       act_digest survives, and a hash is not readable evidence",
-        (true, OpenedVia::Open) => "retained at open — the member door's `act` argument, the \
-                                    exact text act_digest binds (its `reason` is a rationale \
-                                    and is never read as the act)",
-        (true, OpenedVia::Claim) => "retained at open — the claim door's act (its `act` \
-                                     argument, or `reason` taken as the act when none was \
-                                     sent), the exact text act_digest binds",
-        (true, OpenedVia::Unknown) => "retained at open — the exact text act_digest binds; the \
-                                       door that opened it was not recorded",
+    use crate::server::gate_escalation::{ActTextBinding, OpenedVia};
+    if esc.act_text.is_none() {
+        return "UNAVAILABLE: this escalation predates act-text retention (#1066); only \
+                act_digest survives, and a hash is not readable evidence";
+    }
+    if esc.act_text_binding == ActTextBinding::CanonicalV1 {
+        return "retained at open — this is the display summary; canonical-v1 act_digest binds \
+                the full normalized request, whose preimage is not retained or shown";
+    }
+    match esc.opened_via {
+        OpenedVia::Open => {
+            "retained at open — the member door's `act` argument, the exact text \
+                            act_digest binds (its `reason` is a rationale and is never the act)"
+        }
+        OpenedVia::Claim => {
+            "retained at open — the claim door's act (its `act` argument, or \
+                             `reason` taken as the act when none was sent), the exact text \
+                             act_digest binds"
+        }
+        OpenedVia::Unknown => {
+            "retained at open — the exact text act_digest binds; the door \
+                               that opened it was not recorded"
+        }
     }
 }
 
@@ -1188,6 +1199,9 @@ const PATH_KEYED_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit
 fn act_text_covers(esc: &crate::server::gate_escalation::Escalation) -> &'static str {
     if esc.act_text.is_none() {
         "nothing — no act text is retained"
+    } else if esc.act_text_binding == crate::server::gate_escalation::ActTextBinding::CanonicalV1 {
+        "display summary only — canonical-v1 act_digest binds the full tool input, working \
+         directory and host session, but the canonical preimage is not shown"
     } else if PATH_KEYED_TOOLS.contains(&esc.tool_name.as_str()) {
         "destination only — for Edit/Write the act and its digest name the target file, not \
          the content to be written; the approval does not bind the content (#1091)"
@@ -1397,6 +1411,35 @@ mod tests {
             "beyond the cap it must say it did not diff, not show a wrong one: {:?}",
             too_big.rendered
         );
+    }
+
+    #[test]
+    fn canonical_evidence_distinguishes_the_summary_from_the_full_request() {
+        use crate::server::gate_escalation::{EscalationStore, Opened};
+        let request = r#"{"cwd":"/repo","input":{"content":"one","file_path":"/repo/policy.json"},"session":"wake-1","tool":"Write","v":1}"#;
+        let mut store = EscalationStore::default();
+        let Opened::Minted(esc) = store
+            .open_or_coalesce_with_act_digest(
+                "codex",
+                "role",
+                "Write",
+                "policy.json",
+                Some("Write -> /repo/policy.json"),
+                &[],
+                None,
+                None,
+                None,
+                Some(request),
+                100,
+                3600,
+            )
+            .unwrap()
+        else {
+            panic!("the first canonical ask must mint");
+        };
+        assert!(act_text_source(&esc).contains("preimage is not retained or shown"));
+        assert!(act_text_covers(&esc).contains("full tool input"));
+        assert!(!act_text_covers(&esc).contains("approval does not bind the content"));
     }
 
     #[test]
