@@ -132,6 +132,9 @@ def gen_tauri(root):
     c = SAGE
     # Desktop PNGs. tauri.conf.json lists these; on Linux each one is installed into
     # /usr/share/icons/hicolor/<w>x<h>/apps/hestia-app.png by the deb and the AppImage.
+    # The FIRST PNG in that list becomes the window icon on Linux, and it must be 256x256 or
+    # smaller: GTK3 drops an X11 _NET_WM_ICON over 262144 longs (512x512 is 262146), silently,
+    # and the window manager then shows a generic icon.
     for n in (16, 24, 32, 48, 64, 128, 256):
         save(icon(n, c), os.path.join(icons, f"{n}x{n}.png"))
     save(icon(256, c), os.path.join(icons, "128x128@2x.png"))
