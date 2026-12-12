@@ -426,10 +426,28 @@ jobs:
             test "$(dpkg-deb -f "dist/${base}.deb" Package)" = hestia-app
             test "$(dpkg-deb -f "dist/${base}.deb" Architecture)" = "$DEB_ARCH"
             dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/bin/hestia-app$'   # no -q: an early exit would SIGPIPE dpkg-deb under pipefail
+            # The menu entry and its icon. The entry is what puts the app in the applications
+            # menu; an empty Categories= leaves it out of every menu section on some desktops.
+            dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/share/icons/hicolor/256x256/apps/hestia-app\.png$'
+            entry="$(dpkg-deb --fsys-tarfile "dist/${base}.deb" | tar -xO ./usr/share/applications/hestia-app.desktop)"
+            printf '%s\n' "$entry"
+            printf '%s\n' "$entry" | grep -qx 'Icon=hestia-app'
+            printf '%s\n' "$entry" | grep -qE '^Categories=[A-Za-z]+;'
           elif [ "$RUNNER_OS" = Windows ]; then
             cp "$(one "$B/nsis/*-setup.exe")" "dist/${base}-setup.exe"
+            # Install it silently on this runner (per user, as a person would) and require the
+            # Start-menu shortcut that makes it launchable without a terminal.
+            timeout 600 "dist/${base}-setup.exe" /S
+            menu="$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs"
+            find "$menu" -iname 'Hestia*.lnk' | tee "$RUNNER_TEMP/start-menu.txt"
+            test -s "$RUNNER_TEMP/start-menu.txt" || { echo "::error::the installer made no Start-menu shortcut"; exit 1; }
           else
             app="$(one "$B/macos/*.app")"
+            # The Dock and Finder icon: Info.plist names an .icns that the bundle carries.
+            iconfile="$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")"
+            echo "CFBundleIconFile=$iconfile"
+            case "$iconfile" in *.icns) ;; *) iconfile="$iconfile.icns" ;; esac
+            test -s "$app/Contents/Resources/$iconfile"
             codesign --verify --deep --strict --verbose=2 "$app"
             codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature|Format'
             tar -C "$(dirname "$app")" -czf "dist/${base}.app.tar.gz" "$(basename "$app")"

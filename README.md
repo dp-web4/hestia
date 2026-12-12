@@ -384,13 +384,19 @@ gh attestation verify hestia-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo dp-we
 Check a download against its `.sha256` (or `SHA256SUMS`), or verify its attestation as above.
 The desktop bundles carry provenance but no OS code signature yet, so the OS warns the first time.
 
-- **Linux, AppImage:** a download is not executable. Run
-  `chmod +x hestia-app-vX.Y.Z-x86_64-linux.AppImage` (`aarch64-linux` on arm64, such as a
-  Jetson), then run the file. AppImages need FUSE 2
+- **Linux, deb (the installed form, with a menu entry):**
+  `sudo apt install ./hestia-app-vX.Y.Z-x86_64-linux.deb` (`aarch64-linux` on arm64, such as a
+  Jetson). Hestia then appears in the applications menu with its icon (type "Hestia" in the
+  launcher; menus with sections list it under Accessories or Utilities), and can be pinned to the
+  dock or taskbar from there. The package and its binary are both `hestia-app` (`/usr/bin/hestia-app`); the name
+  `hestia` is kept for the daemon.
+- **Linux, AppImage (portable, no menu entry):** one file that runs from wherever it is. It does
+  not install itself, so it never appears in the applications menu on its own. Use the deb for a
+  menu entry, or let an AppImage integrator add one (Gear Lever or AppImageLauncher). A download
+  is not executable: run `chmod +x hestia-app-vX.Y.Z-x86_64-linux.AppImage` (or tick "Allow
+  executing file as program" in the file's properties), then run the file. AppImages need FUSE 2
   (`libfuse2`, `libfuse2t64` on Ubuntu 24.04+). Without it, run the file with
   `--appimage-extract-and-run`.
-- **Linux, deb:** `sudo apt install ./hestia-app-vX.Y.Z-x86_64-linux.deb`. The package and its
-  binary are both `hestia-app` (`/usr/bin/hestia-app`); the name `hestia` is kept for the daemon.
 - **Linux, both forms:** built on Ubuntu 22.04, so they need glibc 2.35 or newer and WebKitGTK
   4.1 (`libwebkit2gtk-4.1-0`).
 - **macOS:** `aarch64-macos` for Apple Silicon, `x86_64-macos` for Intel. Open the `.dmg` and
