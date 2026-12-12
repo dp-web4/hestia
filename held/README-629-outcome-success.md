@@ -2,7 +2,7 @@
 
 | file | sha256 |
 |---|---|
-| `ecfce79cb383ed85d14f5ab2a4bbecfb8455569c7705f8500269218b5cb7322e.patch` | `ecfce79cb383ed85d14f5ab2a4bbecfb8455569c7705f8500269218b5cb7322e` (base main `1f5ad1565a0bf1e80e38b4abdaedcf738475bb6d`) |
+| `e4e1dfe9484e6d75bccf340739e0f4ddf7fdb6ed25fb0f61020ab930ca946409.patch` | `e4e1dfe9484e6d75bccf340739e0f4ddf7fdb6ed25fb0f61020ab930ca946409` (base main `af3ab16fb884064bff24110fabb8d08519839756`) |
 
 ## The defect
 
@@ -15,10 +15,11 @@ that ran and exited nonzero is a well-formed tool call, so its process failure n
   signed ASCII numeric strings and JSON-encoded response objects. Booleans are not process statuses. Structured
   status now decides before rendered text: structured zero is success even with `Exit Code: 1`, and structured
   nonzero is failure even with `Exit Code: 0`. Malformed strings keep the legacy fallback rather than raising.
-- Gemini shell results with a documented `Exit Code: N` footer are recognized for native shell tools, including
-  signed statuses. The last label wins, because Gemini's footer follows anything the command printed. Synthetic
-  Codex-shaped strings exercise the same parser, but no live Codex `PostToolUse` payload was available; this is
-  not live Codex coverage, and Codex label placement remains an open compatibility question. Arbitrary unlabeled
+- Gemini shell results with a documented `llmContent` / `Exit Code: N` footer are recognized for native shell
+  tools, including signed statuses. The last numeric label wins, so footer precedence holds only when that footer
+  is numeric. A signal/abort footer of `(none)` is not a process status; an earlier label printed by the command
+  can then be mistaken for the outcome. `returnDisplay` and Codex-shaped strings are synthetic parser controls:
+  no captured live payload confirms either shape, and live Codex label placement remains open. Arbitrary unlabeled
   numbers are ignored, non-ASCII digits are not accepted, and oversized numeric labels keep the legacy fallback
   rather than raising.
 - Nonzero status records `success=False` with `exit status N` and bounded stderr detail when available. Explicit
@@ -33,24 +34,18 @@ Claude failure-event registration remains with #1628; this update does not settl
 
 ## Verification
 
-On base `1f5ad156`, with the generated core loaded from the scratch overlay:
+On base `af3ab16f`, with the generated core loaded from the scratch overlay:
 
-- `hestia_witness_core_test.py`: **ALL CHECKS PASSED**. Structured field spellings, Gemini `llmContent` and
-  `returnDisplay`, synthetic Codex-shaped strings, final-footer precedence, structured zero/nonzero precedence,
-  signed statuses, malformed strings, non-ASCII digits, oversized string and `llmContent` statuses, and four
-  end-to-end `hestia_record_outcome` calls all pass. The outcome records join the gate's original action.
-- Against reviewed head `93cb38bd`, the revised suite raises the reported 4300-digit `ValueError` at the new
-  5000-digit arm. Against the unpatched base it fails **exactly 16 failure-evidence checks**; the new oversized
-  fallback arms pass there.
+- `hestia_witness_core_test.py`: **ALL CHECKS PASSED**. Structured field spellings, documented Gemini `llmContent`,
+  synthetic `returnDisplay` and Codex-shaped strings, numeric-label precedence, structured zero/nonzero precedence,
+  signed statuses, malformed strings, non-ASCII digits, oversized statuses, and four end-to-end
+  `hestia_record_outcome` calls all pass. The outcome records join the gate's original action.
 - `hestia_witness_receipt_test.py`: **ALL CHECKS PASSED**.
-- `decision_witness_contract_test.py`: **PASS, 20 tests**. The isolated real-daemon arm was skipped because its
-  endpoint was unset.
-- `closure_read_tool_names_test.py`: **PASS, 8 tests**. `one_gate_decide_contract_test.py` with the generated core
-  overlay: **PASS, 25 tests + 31x4 shim-parity cells**; its real-daemon arm was also skipped because its endpoint
-  was unset.
-- `tools/hooks_gt.py check`: clean on the base. The builder strictly reproduces all eight patch files, including
-  the hooks-gt copy and five manifests. `git apply --check` passes and the patch filename matches its SHA-256.
-- Ruff was not available (`No module named ruff`).
+- `tools/hooks_gt.py check`: clean on the base. Independent builder runs produce a byte-identical patch, and the
+  builder strictly verifies all nine patch files, including the hooks-gt copy and six manifests.
+  `git apply --check` passes and the patch filename matches its SHA-256.
+- No captured live Gemini `returnDisplay` or Codex payload was available. No real-daemon arm was run in this
+  mechanical re-cut.
 
 ## Apply
 

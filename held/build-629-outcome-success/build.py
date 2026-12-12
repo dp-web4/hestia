@@ -74,7 +74,7 @@ _SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: ([+-]?[0-9]+)\\s*$", re.MULTILINE |
 def _rendered_exit_status(tool_name, response) -> Optional[int]:
     """Read a native shell tool's labeled exit status, never an arbitrary number.
 
-    The last label wins; for Gemini that is the documented footer after command output.
+    The last numeric label wins; Gemini's footer is authoritative only when it is numeric.
     """
     if tool_name not in _SHELL_RESULT_TOOLS:
         return None
@@ -98,7 +98,7 @@ def derive_success(event: dict) -> tuple[bool, Optional[str]]:
     Code lines in native shell results are parsed; arbitrary unlabeled numbers are ignored.
     """
     forced = OUTCOME_EVENTS.get(event.get("hook_event_name"))
-    if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
+    if forced is False:  # PostToolUseFailure: the event IS the failure
         err = event.get("error")
         if isinstance(err, dict):
             err = err.get("message") or json.dumps(err)
@@ -160,14 +160,14 @@ def patch_test(src):
     for name, event, response in (
             ("gemini-content", P["gemini"][1],
              {"llmContent": "Command: false\\nExit Code: 1\\nSignal: (none)"}),
-            ("gemini-display", P["gemini"][1], {"returnDisplay": "Exit Code: 1"}),
-            ("codex-string", P["codex"][1], "Exit Code: 1")):
+            ("gemini-display-synthetic", P["gemini"][1], {"returnDisplay": "Exit Code: 1"}),
+            ("codex-string-synthetic", P["codex"][1], "Exit Code: 1")):
         rendered = core.intent_from({**event, "tool_response": response})
-        check(f"B documented shell footer is failure: {name}",
+        check(f"B labeled shell status is failure: {name}",
               rendered and rendered["success"] is False
               and rendered["error"] == "exit status 1", json.dumps(rendered))
     final_zero = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: 1\\nExit Code: 0"})
-    check("B the final shell footer controls, not command output",
+    check("B the final numeric label controls in a synthetic Codex-shaped string",
           final_zero and final_zero["success"] is True, json.dumps(final_zero))
     unlabelled = core.intent_from({**P["codex"][1], "tool_response": "exit status 1"})
     check("B arbitrary output is not parsed for a status",
@@ -297,6 +297,8 @@ def main():
     (OUT / "hestia_witness_core.py").write_text(core, encoding="utf-8")
     (OUT / "hestia_witness_core_test.py").write_text(test_new, encoding="utf-8")
     (OUT / "hestia_single_gate.py").write_text(blob("plugins/_shared/hestia_single_gate.py"), encoding="utf-8")
+    (OUT / "hestia_gate_mechanism.py").write_text(blob("plugins/_shared/hestia_gate_mechanism.py"), encoding="utf-8")
+    (OUT / "hestia_witness_receipt_test.py").write_text(blob("plugins/_shared/hestia_witness_receipt_test.py"), encoding="utf-8")
     (OUT / "RUNTIME_MANIFEST.txt").write_text(blob("plugins/_shared/RUNTIME_MANIFEST.txt"), encoding="utf-8")
 
     sys.path.insert(0, str(WT / "tools"))
