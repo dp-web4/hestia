@@ -936,6 +936,8 @@ def _strip_wrappers(words: list) -> list:
             return words
         head = os.path.basename(words[0])
         if head in _WRAPPERS:
+            if head == "builtin" and words[0] != "builtin":
+                return words
             if head == "env" and len(words) > 1 and words[1].startswith("-"):
                 # env -S hides a new argv in one word; -C changes the write cwd. Rather
                 # than stripping an option table as if every option were inert, keep all

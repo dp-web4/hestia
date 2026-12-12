@@ -917,6 +917,18 @@ def test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529():
           v.classification == "write" and v.rule == g.RULE_WRITE, str(v))
 
 
+def test_builtin_wrapper_requires_exact_shell_name_529():
+    tgt = _closure_target()
+    for cmd in (f"builtin cat {tgt}", f"command cat {tgt}"):
+        v = cls("Bash", {"command": cmd})
+        check(f"exact_shell_wrapper_stays_read:{cmd}", v.classification == "read", str(v))
+    for program in ("./builtin", "/tmp/builtin", "/bin/builtin"):
+        cmd = f"{program} cat {tgt}"
+        v = cls("Bash", {"command": cmd})
+        check(f"path_qualified_builtin_is_out_of_grammar:{program}",
+              v.classification == "write" and v.rule == g.RULE_OUT_OF_GRAMMAR, str(v))
+
+
 def test_shadowed_builtin_names_fail_closed_529():
     for name, invocation in (
             ("wait", "wait 1"), ("exit", "exit 1"), ("return", "return 1"),
@@ -998,6 +1010,7 @@ def test_read_only_inspection_verbs_remain_compatible_529():
 
 ALL = [
     test_unknown_commands_fail_closed_without_refusing_vocabulary_free_529,
+    test_builtin_wrapper_requires_exact_shell_name_529,
     test_shadowed_builtin_names_fail_closed_529,
     test_zero_argument_function_call_after_cd_is_not_bound_to_definition_529,
     test_read_only_inspection_verbs_remain_compatible_529,

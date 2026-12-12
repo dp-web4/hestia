@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: d8028b323c8aaaa2e972b6ce3b29b49ad84ad42d6cdc79233891927d9d117106  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 93cedae7543a81fe22e7ed54432a2ac091ec0b47e9766174dd510575aa044869  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -937,6 +937,8 @@ def _strip_wrappers(words: list) -> list:
             return words
         head = os.path.basename(words[0])
         if head in _WRAPPERS:
+            if head == "builtin" and words[0] != "builtin":
+                return words
             if head == "env" and len(words) > 1 and words[1].startswith("-"):
                 # env -S hides a new argv in one word; -C changes the write cwd. Rather
                 # than stripping an option table as if every option were inert, keep all
