@@ -9808,6 +9808,7 @@ struct ChainQuery {
     /// churn (the filtered-window illusion).
     range: Option<String>,
     /// Exact entry hash: return the raw chain row and its complete event data.
+    /// When present, page filters are ignored.
     #[serde(rename = "filter.hash")]
     hash: Option<String>,
     /// Exclusive chain cursor returned by the previous page.
@@ -9830,7 +9831,8 @@ async fn chain_query(
             )
                 .into_response();
         }
-        return match chain.read_by_hash(hash) {
+        let hash = hash.to_ascii_lowercase();
+        return match chain.read_by_hash(&hash) {
             Ok(Some(entry)) => (StatusCode::OK, Json(entry)).into_response(),
             Ok(None) => (
                 StatusCode::NOT_FOUND,
@@ -16130,7 +16132,7 @@ mod tests {
             let s = state.lock().await;
             s.append_chain("gate_escalation_corroborated", serde_json::json!({
                 "escalation_id": "abc", "by": "codex", "stance": "dissent",
-                "independence": "cross_vendor", "argument": argument,
+                "independence": "cross_vendor", "argument": argument.clone(),
             }))
             .unwrap()
             .hash
@@ -16147,7 +16149,18 @@ mod tests {
         assert_eq!(row["hash"], hash);
         assert_eq!(row["event_type"], "gate_escalation_corroborated");
         assert_eq!(row["event_data"]["by"], "codex");
-        assert_eq!(row["event_data"]["argument"].as_str().map(str::len), Some(4_500));
+        assert_eq!(row["event_data"]["argument"].as_str(), Some(argument.as_str()));
+
+        let resp = chain_query(
+            State(state.clone()),
+            Query(ChainQuery { hash: Some(hash.to_uppercase()), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let uppercase_row: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(uppercase_row["hash"], hash);
 
         let resp = chain_query(
             State(state.clone()),
