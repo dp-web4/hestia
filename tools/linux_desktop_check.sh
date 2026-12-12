@@ -8,7 +8,7 @@
 #   2. the icon: the installed 256 px icon is byte-identical to the repository's;
 #   3. the launch: the app is started the way a menu click starts it (gtk-launch reads the
 #      .desktop file, Exec= and all) on a virtual display with a window manager and a taskbar.
-#      Its window must appear, carry an icon (_NET_WM_ICON), and carry a WM_CLASS matching the
+#      Its window must appear, carry its own icon (_NET_WM_ICON, decoded and saved), and a WM_CLASS matching the
 #      entry's StartupWMClass, which is how an X11 dock ties the running window to the entry.
 #      The whole screen and the taskbar strip are saved as PNGs.
 #
@@ -80,14 +80,31 @@ if [ -n "$startup" ] && ! grep -q "\"$startup\"" "$out/wm-class.txt"; then
   echo "::error::WM_CLASS does not contain StartupWMClass=$startup"
   exit 1
 fi
-xprop -id "$win" _NET_WM_ICON >"$out/net-wm-icon.txt" || true
-if ! grep -q 'Icon (' "$out/net-wm-icon.txt"; then
-  echo "::error::the window carries no icon (_NET_WM_ICON)"
-  exit 1
-fi
-echo "window icon sizes:"
-grep 'Icon (' "$out/net-wm-icon.txt" | tee "$out/net-wm-icon-sizes.txt"
-rm -f "$out/net-wm-icon.txt"
+# The window's own icon. A window manager may write a default icon onto a window that has
+# none (openbox does, 48 x 48), so presence proves nothing: the first icon is decoded, saved
+# as window-icon.png, and must be the app's (opaque black corner, as every Hestia icon has).
+xprop -id "$win" -notype 32c _NET_WM_ICON >"$out/net-wm-icon.raw" || true
+python3 - "$out/net-wm-icon.raw" "$out/window-icon.png" <<'PY'
+import struct, sys, zlib
+text = open(sys.argv[1]).read()
+if "=" not in text:
+    sys.exit("::error::the window carries no icon (_NET_WM_ICON)")
+v = [int(x) for x in text.split("=", 1)[1].replace(",", " ").split()]
+w, h = v[0], v[1]
+px = v[2:2 + w * h]
+rows = b"".join(b"\x00" + b"".join(struct.pack(">BBBB", (p >> 16) & 255, (p >> 8) & 255, p & 255, p >> 24)
+                                    for p in px[y * w:(y + 1) * w]) for y in range(h))
+def chunk(t, d):
+    return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+       + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+open(sys.argv[2], "wb").write(png)
+print(f"window icon: {w} x {h}, corner pixel ARGB {px[0]:#010x}")
+if px[0] != 0xFF000000:
+    sys.exit("::error::the window's icon is not the app's (corner is not opaque black): "
+             "a window-manager default, or a dropped icon")
+PY
+rm -f "$out/net-wm-icon.raw"
 
 pid="$(xdotool getwindowpid "$win" 2>/dev/null || true)"
 [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
