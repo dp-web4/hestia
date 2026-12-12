@@ -1,0 +1,1017 @@
+// The whole window of the Hestia app.
+//
+// There is no per-screen layout in this file. After sign-in the window shows a navigation
+// list and ONE generic view: a list of lines (heading, notice, table row, form, ...) that
+// the Rust side builds from the daemon's screen descriptions. A new screen in the daemon
+// appears here without any change to this file.
+
+import { LineEdit, TextEdit, ComboBox, CheckBox, ListView, AboutSlint } from "std-widgets.slint";
+
+// One entry in the navigation list. A header is a group title and cannot be picked.
+export struct NavItem {
+    screen: string,
+    title: string,
+    header: bool,
+    selected: bool,
+    indent: bool,
+}
+
+// A button. `op` is the number the Rust side gave the operation it performs.
+export struct BtnItem {
+    label: string,
+    style: string,
+    op: int,
+}
+
+export struct StatItem {
+    label: string,
+    value: string,
+    tone: string,
+}
+
+// One drawable line of a screen. `kind` selects how it is drawn; see LineView.
+export struct LineItem {
+    kind: string,
+    text: string,
+    sub: string,
+    tone: string,
+    cells: [string],
+    weights: [float],
+    buttons: [BtnItem],
+    stats: [StatItem],
+}
+
+// One input of the action dialog. `kind` is text, secret, select or bool.
+export struct FieldItem {
+    label: string,
+    help: string,
+    kind: string,
+    text: string,
+    checked: bool,
+    options: [string],
+    index: int,
+    required: bool,
+}
+
+// Something waiting on the operator, shown above every screen.
+export struct AttnItem {
+    text: string,
+    tone: string,
+}
+
+// Everything the window asks the Rust side to do.
+export global Logic {
+    callback connect(string);
+    callback accept-http(bool);
+    callback sign-in(string);
+    callback sign-out();
+    callback select-screen(string);
+    callback run-op(int);
+    callback refresh();
+    callback attention(int);
+    callback dismiss-status();
+    callback dialog-text(int, string);
+    callback dialog-bool(int, bool);
+    callback dialog-select(int, int);
+    callback dialog-ok();
+    callback dialog-cancel();
+}
+
+// The dashboard's colours (core/src/server/dashboard/index.html, `:root`).
+global Theme {
+    out property <color> bg: #1b1c1e;
+    out property <color> bg-elev: #26282a;
+    out property <color> bg-elev-2: #303335;
+    out property <color> border: #45484c;
+    out property <color> fg: #e8e8e8;
+    out property <color> fg-dim: #a8aeac;
+    out property <color> fg-faint: #7b817f;
+    out property <color> accent: #509982;
+    out property <color> accent-glow: #5fb89a;
+    out property <color> success: #4ade80;
+    out property <color> failure: #f87171;
+    out property <color> warning: #facc15;
+    out property <color> danger-bg: #5a2b2b;
+}
+
+component Btn inherits Rectangle {
+    in property <string> text;
+    // primary | normal | danger | selected
+    in property <string> kind: "normal";
+    in property <bool> enabled: true;
+    callback clicked();
+
+    property <color> base: root.kind == "primary" || root.kind == "selected" ? Theme.accent
+        : root.kind == "danger" ? Theme.danger-bg
+        : Theme.bg-elev-2;
+
+    min-height: 28px;
+    preferred-height: 28px;
+    min-width: label.preferred-width + 24px;
+    preferred-width: label.preferred-width + 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.kind == "danger" ? Theme.failure
+        : root.kind == "primary" || root.kind == "selected" ? Theme.accent-glow
+        : Theme.border;
+    background: !root.enabled ? Theme.bg-elev
+        : ta.pressed ? root.base.darker(20%)
+        : ta.has-hover ? root.base.brighter(15%)
+        : root.base;
+
+    label := Text {
+        text: root.text;
+        color: root.enabled ? Theme.fg : Theme.fg-faint;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// The cells of one table line. Every row of a table has the same weights, and a cell's
+// width is its share of the row, so columns line up without measuring any text.
+component CellRow inherits HorizontalLayout {
+    in property <[string]> cells;
+    in property <[float]> weights;
+    in property <color> ink;
+    in property <int> boldness: 400;
+
+    spacing: 10px;
+    for cell[i] in root.cells: Text {
+        text: cell;
+        horizontal-stretch: root.weights[i];
+        min-width: 0px;
+        preferred-width: 0px;
+        color: root.ink;
+        font-weight: root.boldness;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}
+
+// One line of a screen, drawn by kind.
+component LineView inherits Rectangle {
+    in property <LineItem> line;
+    callback op(int);
+
+    property <color> tone-color: root.line.tone == "ok" ? Theme.success
+        : root.line.tone == "warn" ? Theme.warning
+        : root.line.tone == "bad" ? Theme.failure
+        : root.line.tone == "info" ? Theme.accent
+        : root.line.tone == "dim" ? Theme.fg-faint
+        : Theme.border;
+
+    VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+
+        if root.line.kind == "heading": VerticalLayout {
+            padding-top: 16px;
+            padding-bottom: 4px;
+            Text {
+                text: root.line.text;
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.fg;
+            }
+        }
+
+        if root.line.kind == "title": VerticalLayout {
+            padding-top: 18px;
+            padding-bottom: 6px;
+            Text {
+                text: root.line.text;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.fg-dim;
+            }
+        }
+
+        if root.line.kind == "paragraph": VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            Text {
+                text: root.line.text;
+                wrap: word-wrap;
+                color: Theme.fg-dim;
+            }
+        }
+
+        if root.line.kind == "notice": VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 6px;
+            Rectangle {
+                background: Theme.bg-elev;
+                border-radius: 4px;
+                HorizontalLayout {
+                    Rectangle {
+                        width: 4px;
+                        background: root.tone-color;
+                    }
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        Text {
+                            text: root.line.text;
+                            wrap: word-wrap;
+                            color: Theme.fg;
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.line.kind == "kv": HorizontalLayout {
+            padding-top: 3px;
+            padding-bottom: 3px;
+            spacing: 12px;
+            Text {
+                text: root.line.text;
+                width: 220px;
+                color: Theme.fg-dim;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.line.sub;
+                wrap: word-wrap;
+                color: Theme.fg;
+                horizontal-stretch: 1;
+            }
+        }
+
+        if root.line.kind == "stats": HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            for s in root.line.stats: Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg-elev;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 2px;
+                    Text {
+                        text: s.value;
+                        font-size: 22px;
+                        font-weight: 600;
+                        overflow: elide;
+                        color: s.tone == "ok" ? Theme.success
+                            : s.tone == "warn" ? Theme.warning
+                            : s.tone == "bad" ? Theme.failure
+                            : Theme.fg;
+                    }
+
+                    Text {
+                        text: s.label;
+                        font-size: 11px;
+                        color: Theme.fg-dim;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        if root.line.kind == "choices": HorizontalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            spacing: 6px;
+            alignment: start;
+            Text {
+                text: root.line.text;
+                width: 64px;
+                color: Theme.fg-dim;
+                vertical-alignment: center;
+            }
+
+            for b in root.line.buttons: Btn {
+                text: b.label;
+                kind: b.style;
+                clicked => {
+                    root.op(b.op);
+                }
+            }
+        }
+
+        if root.line.kind == "thead": Rectangle {
+            background: Theme.bg-elev-2;
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 14px;
+                CellRow {
+                    cells: root.line.cells;
+                    weights: root.line.weights;
+                    ink: Theme.fg-dim;
+                    boldness: 600;
+                }
+            }
+        }
+
+        if root.line.kind == "trow": VerticalLayout {
+            Rectangle {
+                background: Theme.bg-elev;
+                HorizontalLayout {
+                    Rectangle {
+                        width: 4px;
+                        background: root.tone-color;
+                    }
+
+                    VerticalLayout {
+                        padding: 8px;
+                        padding-left: 10px;
+                        spacing: 6px;
+                        CellRow {
+                            cells: root.line.cells;
+                            weights: root.line.weights;
+                            ink: Theme.fg;
+                        }
+
+                        if root.line.sub != "": Text {
+                            text: root.line.sub;
+                            wrap: word-wrap;
+                            color: Theme.fg-dim;
+                            font-size: 12px;
+                        }
+
+                        if root.line.buttons.length > 0: HorizontalLayout {
+                            alignment: end;
+                            spacing: 6px;
+                            for b in root.line.buttons: Btn {
+                                text: b.label;
+                                kind: b.style;
+                                clicked => {
+                                    root.op(b.op);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // A hairline between rows.
+            Rectangle {
+                height: 1px;
+                background: Theme.bg;
+            }
+        }
+
+        if root.line.kind == "empty": VerticalLayout {
+            padding: 10px;
+            Text {
+                text: root.line.text;
+                wrap: word-wrap;
+                color: Theme.fg-faint;
+                font-italic: true;
+            }
+        }
+
+        if root.line.kind == "form": VerticalLayout {
+            padding-top: 8px;
+            padding-bottom: 4px;
+            Rectangle {
+                background: Theme.bg-elev;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text {
+                            text: root.line.text;
+                            font-weight: 600;
+                            color: Theme.fg;
+                        }
+
+                        if root.line.sub != "": Text {
+                            text: root.line.sub;
+                            wrap: word-wrap;
+                            color: Theme.fg-dim;
+                            font-size: 12px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        for b in root.line.buttons: Btn {
+                            text: b.label + "…";
+                            kind: b.style;
+                            clicked => {
+                                root.op(b.op);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.line.kind == "buttons": HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 6px;
+            alignment: start;
+            for b in root.line.buttons: Btn {
+                text: b.label;
+                kind: b.style;
+                clicked => {
+                    root.op(b.op);
+                }
+            }
+        }
+    }
+}
+
+component NavRow inherits Rectangle {
+    in property <NavItem> item;
+    callback picked();
+
+    height: 32px;
+    background: root.item.selected ? Theme.bg-elev-2
+        : ta.has-hover && !root.item.header ? Theme.bg
+        : transparent;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 3px;
+        height: 32px;
+        background: root.item.selected ? Theme.accent-glow : transparent;
+    }
+
+    HorizontalLayout {
+        padding-left: root.item.indent ? 28px : 16px;
+        padding-right: 8px;
+        Text {
+            text: root.item.title;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: root.item.header ? 11px : 13px;
+            font-weight: root.item.header ? 600 : 400;
+            color: root.item.header ? Theme.fg-faint
+                : root.item.selected ? Theme.fg
+                : Theme.fg-dim;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: !root.item.header;
+        clicked => {
+            root.picked();
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Hestia";
+    // The taskbar and dock picture where the window system takes it from the window (X11,
+    // Windows). Set from Rust (ui.rs, `window_icon`): the app has no image decoder compiled in.
+    in property <image> window-icon;
+    icon: root.window-icon;
+    preferred-width: 1180px;
+    preferred-height: 780px;
+    min-width: 860px;
+    min-height: 620px;
+    background: Theme.bg;
+    default-font-size: 13px;
+
+    // Connection and sign-in.
+    in-out property <string> daemon-url;
+    in property <string> connection-text;
+    in property <string> connection-tone;
+    // The address is plain http to another machine: nothing is sent until it is accepted.
+    in property <bool> http-risk;
+    in-out property <bool> http-accepted;
+    in property <bool> busy;
+    in property <bool> signed-in;
+    in property <string> identity;
+    in property <string> vault-text;
+    in property <string> login-error;
+    in property <string> app-version;
+
+    // The screens.
+    in property <[NavItem]> nav;
+    in property <[AttnItem]> attention;
+    in property <string> screen-title;
+    in property <[LineItem]> lines;
+    in property <string> status-text;
+    in property <string> status-tone;
+    in property <string> updated-text;
+    in property <bool> loading;
+
+    // The action dialog.
+    in property <bool> dialog-open;
+    in property <string> dialog-title;
+    in property <string> dialog-confirm;
+    in property <[FieldItem]> dialog-fields;
+    in property <string> dialog-error;
+    in property <string> dialog-ok;
+    in property <string> dialog-style;
+    in property <bool> dialog-busy;
+    // What the send button says while busy: "Reading…" or "Sending…".
+    in property <string> dialog-wait: "Sending…";
+
+    private property <bool> about-open: false;
+
+    // ---- Signed out: connect and sign in -------------------------------------------
+    if !root.signed-in: VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 540px;
+                background: Theme.bg-elev;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border;
+                VerticalLayout {
+                    padding: 26px;
+                    spacing: 8px;
+                    Text {
+                        text: "Hestia";
+                        font-size: 26px;
+                        font-weight: 700;
+                        color: Theme.accent-glow;
+                    }
+
+                    Text {
+                        text: "Sign in to a Hestia daemon. This app draws what the daemon describes.";
+                        wrap: word-wrap;
+                        color: Theme.fg-dim;
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                    }
+
+                    Text {
+                        text: "Daemon address";
+                        font-size: 12px;
+                        color: Theme.fg-dim;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            text <=> root.daemon-url;
+                            placeholder-text: "http://127.0.0.1:7711";
+                            accepted(t) => {
+                                Logic.connect(t);
+                            }
+                        }
+
+                        Btn {
+                            text: "Check";
+                            clicked => {
+                                Logic.connect(root.daemon-url);
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.connection-text;
+                        wrap: word-wrap;
+                        font-size: 12px;
+                        color: root.connection-tone == "ok" ? Theme.success
+                            : root.connection-tone == "warn" ? Theme.warning
+                            : root.connection-tone == "bad" ? Theme.failure
+                            : Theme.fg-faint;
+                    }
+
+                    if root.http-risk: CheckBox {
+                        text: "I accept an unencrypted connection to this address, for this run";
+                        checked <=> root.http-accepted;
+                        toggled => {
+                            Logic.accept-http(self.checked);
+                        }
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                    }
+
+                    Text {
+                        text: "Identity vault passphrase";
+                        font-size: 12px;
+                        color: Theme.fg-dim;
+                    }
+
+                    pass := LineEdit {
+                        input-type: password;
+                        enabled: !root.busy;
+                        accepted(t) => {
+                            Logic.sign-in(t);
+                        }
+                    }
+
+                    Text {
+                        text: root.vault-text;
+                        wrap: word-wrap;
+                        font-size: 12px;
+                        color: Theme.fg-faint;
+                    }
+
+                    if root.login-error != "": Text {
+                        text: root.login-error;
+                        wrap: word-wrap;
+                        color: Theme.failure;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        Btn {
+                            text: "About";
+                            clicked => {
+                                root.about-open = true;
+                            }
+                        }
+
+                        Btn {
+                            text: root.busy ? "Signing in…" : "Unlock and sign in";
+                            kind: "primary";
+                            enabled: !root.busy;
+                            clicked => {
+                                Logic.sign-in(pass.text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Signed in: navigation and the one generic screen --------------------------
+    if root.signed-in: HorizontalLayout {
+        Rectangle {
+            width: 212px;
+            background: Theme.bg-elev;
+            VerticalLayout {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 3px;
+                    Text {
+                        text: "Hestia";
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Theme.accent-glow;
+                    }
+
+                    Text {
+                        text: root.connection-text;
+                        wrap: word-wrap;
+                        font-size: 11px;
+                        color: Theme.fg-faint;
+                    }
+                }
+
+                ListView {
+                    vertical-stretch: 1;
+                    for entry in root.nav: NavRow {
+                        item: entry;
+                        picked => {
+                            Logic.select-screen(entry.screen);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: root.identity;
+                        font-size: 11px;
+                        color: Theme.fg-faint;
+                        overflow: elide;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Btn {
+                            text: "Sign out";
+                            clicked => {
+                                Logic.sign-out();
+                            }
+                        }
+
+                        Btn {
+                            text: "About";
+                            clicked => {
+                                root.about-open = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            width: 1px;
+            background: Theme.border;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                padding-top: 12px;
+                padding-bottom: 12px;
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.screen-title;
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.loading ? "reading…" : root.updated-text;
+                    horizontal-stretch: 1;
+                    font-size: 11px;
+                    color: Theme.fg-faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Btn {
+                    text: "Refresh";
+                    clicked => {
+                        Logic.refresh();
+                    }
+                }
+            }
+
+            // Decisions waiting on the operator: on every screen, never a tab away.
+            for a[i] in root.attention: Rectangle {
+                background: Theme.bg-elev;
+                HorizontalLayout {
+                    Rectangle {
+                        width: 4px;
+                        background: a.tone == "bad" ? Theme.failure : Theme.warning;
+                    }
+
+                    HorizontalLayout {
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        padding-left: 16px;
+                        padding-right: 20px;
+                        spacing: 12px;
+                        Text {
+                            text: a.text;
+                            horizontal-stretch: 1;
+                            color: Theme.fg;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Btn {
+                            text: "Review";
+                            kind: "primary";
+                            clicked => {
+                                Logic.attention(i);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // The answer to the last action, or the last error, in plain words.
+            if root.status-text != "": Rectangle {
+                background: Theme.bg-elev;
+                HorizontalLayout {
+                    Rectangle {
+                        width: 4px;
+                        background: root.status-tone == "ok" ? Theme.success
+                            : root.status-tone == "warn" ? Theme.warning
+                            : Theme.failure;
+                    }
+
+                    HorizontalLayout {
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        padding-left: 16px;
+                        padding-right: 20px;
+                        spacing: 12px;
+                        Text {
+                            text: root.status-text;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                            color: Theme.fg;
+                            vertical-alignment: center;
+                        }
+
+                        Btn {
+                            text: "Dismiss";
+                            clicked => {
+                                Logic.dismiss-status();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            ListView {
+                vertical-stretch: 1;
+                for entry in root.lines: LineView {
+                    line: entry;
+                    op(n) => {
+                        Logic.run-op(n);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- The action dialog: confirmation text, inputs, send ------------------------
+    if root.dialog-open: Rectangle {
+        background: #000000b0;
+        // Swallow clicks so nothing behind the dialog can be pressed.
+        TouchArea { }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 580px;
+                    background: Theme.bg-elev;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 10px;
+                        Text {
+                            text: root.dialog-title;
+                            font-size: 17px;
+                            font-weight: 600;
+                            color: Theme.fg;
+                        }
+
+                        if root.dialog-confirm != "": Text {
+                            text: root.dialog-confirm;
+                            wrap: word-wrap;
+                            color: Theme.fg;
+                        }
+
+                        for f[i] in root.dialog-fields: VerticalLayout {
+                            spacing: 3px;
+                            if f.kind != "bool": Text {
+                                text: f.required ? f.label + " (required)" : f.label;
+                                font-size: 12px;
+                                color: Theme.fg-dim;
+                            }
+
+                            if f.kind == "text": LineEdit {
+                                text: f.text;
+                                edited(t) => {
+                                    Logic.dialog-text(i, t);
+                                }
+                            }
+
+                            if f.kind == "secret": LineEdit {
+                                input-type: password;
+                                edited(t) => {
+                                    Logic.dialog-text(i, t);
+                                }
+                            }
+
+                            if f.kind == "map": TextEdit {
+                                text: f.text;
+                                height: 150px;
+                                edited(t) => {
+                                    Logic.dialog-text(i, t);
+                                }
+                            }
+
+                            if f.kind == "select": ComboBox {
+                                model: f.options;
+                                current-index: f.index;
+                                selected(v) => {
+                                    Logic.dialog-select(i, self.current-index);
+                                }
+                            }
+
+                            if f.kind == "bool": CheckBox {
+                                text: f.label;
+                                checked: f.checked;
+                                toggled => {
+                                    Logic.dialog-bool(i, self.checked);
+                                }
+                            }
+
+                            if f.help != "": Text {
+                                text: f.help;
+                                wrap: word-wrap;
+                                font-size: 11px;
+                                color: Theme.fg-faint;
+                            }
+                        }
+
+                        if root.dialog-error != "": Text {
+                            text: root.dialog-error;
+                            wrap: word-wrap;
+                            color: Theme.failure;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            Btn {
+                                text: "Cancel";
+                                enabled: !root.dialog-busy;
+                                clicked => {
+                                    Logic.dialog-cancel();
+                                }
+                            }
+
+                            Btn {
+                                text: root.dialog-busy ? root.dialog-wait : root.dialog-ok;
+                                kind: root.dialog-style;
+                                enabled: !root.dialog-busy;
+                                clicked => {
+                                    Logic.dialog-ok();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- About: what this is, and the toolkit's attribution ------------------------
+    if root.about-open: Rectangle {
+        background: #000000b0;
+        TouchArea { }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 460px;
+                    background: Theme.bg-elev;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 10px;
+                        Text {
+                            text: "Hestia app (no web engine)";
+                            font-size: 17px;
+                            font-weight: 600;
+                            color: Theme.fg;
+                        }
+
+                        Text {
+                            text: "Version " + root.app-version + ". Licensed AGPL-3.0-or-later. Source: github.com/dp-web4/hestia";
+                            wrap: word-wrap;
+                            color: Theme.fg-dim;
+                        }
+
+                        Text {
+                            text: "Every screen is described by the daemon; this app only draws it and sends the actions the daemon describes.";
+                            wrap: word-wrap;
+                            color: Theme.fg-dim;
+                        }
+
+                        AboutSlint { }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            Btn {
+                                text: "Close";
+                                clicked => {
+                                    root.about-open = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
