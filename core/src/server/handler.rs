@@ -19341,10 +19341,12 @@ mod tests {
         shared.lock().await.gate_wired_verified = vec!["codex".into(), "kimi-code".into()];
         let claimed = gate_claim_and_escalate(&shared, &json!({
             "plugin_id": "codex", "session_id": sessions["codex"], "tool_name": "Edit",
-            "marker": "pre_tool_use.py", "reason": "Edit -> a governance file",
+            "marker": "seat_gate_boundary_test.py", "reason": "Edit -> seat_gate_boundary_test.py",
         })).await.unwrap();
         let esc_id = claimed["escalation_id"].as_str().unwrap().to_string();
 
+        // The successful known-peer control needs a bar a peer can satisfy; the
+        // sovereign-plus-peer approval refusal is covered separately.
         // The lineage clause refuses the unprefixed fixture id first (unchanged behaviour).
         let err = tool_gate_arbitrate_escalation(&shared, &json!({
             "escalation_id": esc_id, "approve": true,
@@ -24987,14 +24989,17 @@ mod tests {
     async fn a_settled_escalation_cannot_newly_record_observed_no_response() {
         let (_dir, shared, esc_id, codex_sid) = opened_escalation_with_peer().await;
         let notice_id = invitation_notice(&shared, &esc_id).await;
+        // A peer denial is terminal even at sovereign-plus-peer. This arm tests late
+        // observation after a valid decision, not peer approval authority.
         let ruling = tool_gate_arbitrate_escalation(
             &shared,
-            &json!({"escalation_id": esc_id, "approve": true,
-                    "reason": "settle before the wake completes", "session_id": codex_sid}),
+            &json!({"escalation_id": esc_id, "approve": false,
+                    "reason": "peer denial settles before the wake completes", "session_id": codex_sid}),
         )
         .await
         .unwrap();
         assert!(ruling.get("_hestia_error").is_none(), "{ruling}");
+        assert_eq!(ruling["status"], "denied", "{ruling}");
         let err = tool_gate_escalation_presented(
             &shared,
             &json!({"escalation_id": esc_id, "notice_id": notice_id, "session_id": codex_sid}),
