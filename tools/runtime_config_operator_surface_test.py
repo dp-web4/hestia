@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""#944 phase 0 contract: the operator can VIEW and EDIT vault-authored seat config from both
-operator surfaces, over one API, and nothing on this surface can DELETE the authoritative
-document. Source-level, in the house idiom (dashboard_deployment_update_contract_test.py):
+"""#944 phase 0 contract: the operator can VIEW and EDIT vault-authored seat config from the
+dashboard (which is also what the app's window shows since #1833), and nothing on this surface
+can DELETE the authoritative document. Source-level, in the house idiom (dashboard_deployment_update_contract_test.py):
 each check names the construct it pins, so a refactor that drops one fails by name.
 
 Why a source contract and not only the Rust tests: the Rust tests prove the daemon's two
-GETs behave; they cannot see that the dashboard pane exists, that the app's commands are
-registered, or that nobody has since added `delete(config_...)` to the router — the
+GETs behave; they cannot see that the dashboard pane exists, or that nobody has since added `delete(config_...)` to the router — the
 "no DELETE in phase 0" rule is about what is ABSENT, and absence is what a unit test of
 present behaviour never checks.
 """
@@ -15,11 +14,6 @@ from pathlib import Path
 http = Path('core/src/server/http.rs').read_text(encoding='utf-8')
 auth = Path('core/src/server/operator_auth.rs').read_text(encoding='utf-8')
 ui = Path('core/src/server/dashboard/index.html').read_text(encoding='utf-8')
-app_cmds = Path('app/src-tauri/src/commands/config.rs').read_text(encoding='utf-8')
-app_lib = Path('app/src-tauri/src/lib.rs').read_text(encoding='utf-8')
-app_ts = Path('app/src/lib/tauri.ts').read_text(encoding='utf-8')
-app_ui = Path('app/src/components/RuntimeConfig.tsx').read_text(encoding='utf-8')
-vault_page = Path('app/src/pages/Vault.tsx').read_text(encoding='utf-8')
 
 gated = http[http.index('let operator_surface = axum::Router::new()'):http.index('operator_gate,\n        ))')]
 
@@ -47,7 +41,6 @@ checks = {
     'the worker still detects (verify before render)': 'render_and_verify_seat_configs_as(s, members, ConfigPass::Detect)' in Path('core/src/server/handler.rs').read_text(encoding='utf-8'),
     'list names shared keys apart, never values': '"shared": shared,' in http and '"inherited":' in http,
     'dashboard shows the shared row and inherited lines': 'data-member="_shared"' in ui and "id=\"cfg-inherited\"" in ui,
-    'app shows the shared row and inherited lines': 'open("_shared", shared.configured)' in app_ui and 'cfg-env-inherited' in app_ui,
     # --- stakes: above the read flood, below the credential tier
     'inspect stakes are high-reversible': 'path.starts_with("/api/config/seat/")' in auth and 'return Stakes::HighReversible;' in auth[auth.index('path.starts_with("/api/config/seat/")'):auth.index('path.starts_with("/api/config/seat/")') + 200],
     # --- no ambient exposure
@@ -59,13 +52,6 @@ checks = {
     'dashboard uses apiFetch for inspect': "apiFetch('/api/config/seat/' + encodeURIComponent(member))" in ui,
     'dashboard saves through the #921 PUT': "method: 'PUT', headers: { 'content-type': 'application/json' }" in ui[ui.index('async function cfgSave'):ui.index('function wireRuntimeConfig')],
     'dashboard has no delete for seat config': 'DELETE' not in ui[ui.index('RUNTIME CONFIG pane'):ui.index('function wireRuntimeConfig')],
-    # --- app: same three verbs over the authed daemon transport, registered, no delete
-    'app commands go through daemon::get/send': 'daemon::get(&state, "/api/config/seat")' in app_cmds and 'reqwest::Method::PUT' in app_cmds,
-    'app has no delete command': 'DELETE' not in app_cmds and 'config_seat_delete' not in app_lib,
-    'app commands are registered once each': all(app_lib.count(f'commands::config::{c},') == 1 for c in ('config_seat_list', 'config_seat_get', 'config_seat_put')),
-    'app ts wrappers exist': all(f in app_ts for f in ('configSeatList', 'configSeatGet', 'configSeatPut')),
-    'app Vault page mounts the section': '<RuntimeConfig />' in vault_page,
-    'app editor saves through PUT and re-inspects': 'configSeatPut(selected, env, note)' in app_ui and 'configSeatGet(selected)' in app_ui,
 }
 failed = [name for name, ok in checks.items() if not ok]
 for name, ok in checks.items():

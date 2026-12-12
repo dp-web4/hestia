@@ -61,11 +61,14 @@ For the governance comparison with AWS's agent-policy service, see [Hestia and A
 
 ### For humans
 
-**The app is the intended front door** — a Tauri 2 source implementation with
-dashboard, vault, witness chain, delegations, hubs, policy, fleet, and
-settings views. The only public app artifact today is an older Android APK; desktop bundles are
-not published, and compatibility with the current daemon is not continuously tested. The CLI and
-web dashboard are the currently exercised surfaces:
+**The app is the intended front door** — a Tauri 2 window onto the daemon's own dashboard,
+with no browser to run. You choose the daemon, unlock an encrypted identity vault with a
+passphrase, and the window shows the same dashboard the daemon serves, signed in from the vault
+(the key never reaches the page). See [app/README.md](app/README.md). Releases carry the app for
+Linux x86_64, macOS arm64 and Android; Linux arm64 bundles are built per pull request as workflow
+artifacts, not yet released. CI drives the built app end to end in a real window on both Linux
+architectures; nobody has used it by hand on a real desktop yet. The CLI and the web dashboard in
+a browser are the currently exercised surfaces:
 
 - `hestia init` → encrypted vault + Web4 LCT identity on your machine
 - `hestia vault add` → store API keys, tokens, secrets (ChaCha20-Poly1305 + Argon2id)
@@ -205,7 +208,7 @@ uptime.
 
 | Component | Status | What is untested |
 |-----------|--------|------------------|
-| **Cross-platform app (Tauri 2)** | Plumbed | Current source includes the principal UI and remote/operator paths. In practice the **web dashboard is what gets used**; live contract tests remain ignored, the public app is an older Android APK, and no desktop app bundle is released. |
+| **Cross-platform app (Tauri 2)** | Plumbed | A window onto the daemon's dashboard, with its own identity vault and sign-in (#1833). CI runs its sign-in and its dashboard bridge against a daemon built from the same commit, checks who may call the bridge, and drives the built app in a real window on Linux x86_64 and arm64 (connect, unlock, dashboard live, sign out). **Nobody has used it by hand on a real desktop yet**, macOS is built but not driven, and on Android it is unverified. In practice the web dashboard in a browser is what gets used. |
 | **Device constellation** | Plumbed | 1,183 lines, 21 unit tests, wired into the hub handshake as multi-device proof. **Zero constellation events in the live chain window** — the path has never been driven on a real second device. |
 | **Credential issuance (OID4VCI / SD-JWT-VC)** | Plumbed | Endpoints exist and are gated; no wallet has completed a round trip here. |
 | **Member↔member sealed channels + durable inbox** | Plumbed | Exercised in tests and in fleet mesh traffic; not under adversarial or multi-hub conditions. |
@@ -235,7 +238,7 @@ uptime.
 | **Claude Code plugin** | Working | PostToolUse witness hook, policy gating. Deployed on 4 machines. |
 | **CLI** | Working | vault, policy, delegation, constellation, serve, dashboard, info, init. |
 | **TUI dashboard** | Working | ratatui terminal UI against running daemon. |
-| **Cross-platform app** | Working | Tauri 2. Dashboard, Vault, Chain, Delegations, Hubs, Policy, Fleet, Settings — served by the daemon's REST API. This is the primary human interface. |
+| **Cross-platform app** | Plumbed | Tauri 2. Connect to a daemon, unlock the identity vault, then the daemon's own dashboard in the app window, with no browser. See the "untested" table above and [app/README.md](app/README.md). |
 | **Hub connection** | Working | Join a hub (member self-add), push member-tier profile, signed callbacks. |
 | **Member↔hub channel** | Working | End-to-end encrypted (sealed channel) with HTTP transport — queries and acts off plaintext. |
 | **Paired member↔member channels** | Working | Request/confirm a pair and exchange end-to-end-sealed messages through the hub (X25519 + ChaCha20-Poly1305); the peer's static channel key is resolved from the hub's pinned-pubkey endpoint. The hub relays ciphertext content-blind. |
@@ -278,7 +281,7 @@ hestia/
 │   ├── claude-code/      # Claude Code witness + policy hooks
 │   └── openclaw/         # OpenClaw integration
 ├── hardbound-pak/        # Enterprise trait contracts (TPM/YubiKey/SE)
-├── app/                  # Tauri 2 cross-platform app — the primary human interface
+├── app/                  # Tauri 2 app: the daemon's dashboard in a window, plus the identity vault
 ├── docs/                 # Architecture, plugin guide, ADRs
 │   └── DESIGN_DECISIONS/ # ADR-style decision records
 └── demo/                 # Worked examples (consumer + enterprise)
@@ -388,6 +391,8 @@ The desktop bundles carry provenance but no OS code signature yet, so the OS war
   `--appimage-extract-and-run`.
 - **Linux, deb:** `sudo apt install ./hestia-app-vX.Y.Z-x86_64-linux.deb`. The package and its
   binary are both `hestia-app` (`/usr/bin/hestia-app`); the name `hestia` is kept for the daemon.
+- **Linux, both forms:** built on Ubuntu 22.04, so they need glibc 2.35 or newer and WebKitGTK
+  4.1 (`libwebkit2gtk-4.1-0`).
 - **macOS:** `aarch64-macos` for Apple Silicon, `x86_64-macos` for Intel. Open the `.dmg` and
   drag Hestia to Applications. The app is ad-hoc signed but not notarized, so Gatekeeper blocks
   the first launch ("cannot be opened" or "damaged"). Either open it once and then use System

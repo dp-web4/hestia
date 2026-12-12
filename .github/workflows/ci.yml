@@ -306,6 +306,11 @@ jobs:
         working-directory: hestia/app/src-tauri
         run: cargo test --locked
 
+      # The app's one screen of its own (src/shell). The retired pages' tests are not run.
+      - name: Test frontend
+        working-directory: hestia/app
+        run: npm test
+
       - name: Build frontend
         working-directory: hestia/app
         run: npm run build

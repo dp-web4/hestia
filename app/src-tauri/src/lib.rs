@@ -1,10 +1,18 @@
+//! The Hestia app: a window onto the daemon's own dashboard (hestia #1833).
+//!
+//! The app keeps one screen of its own (daemon address, version check, identity vault) and
+//! then shows the dashboard the configured daemon serves. See [`shell`] for what the dashboard
+//! page may ask the app for, and who may ask.
+
 mod commands;
-mod daemon;
+pub mod daemon;
 pub mod handshake;
 pub mod identity;
 pub mod identity_vault;
 pub mod operator;
+pub mod shell;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -48,6 +56,20 @@ pub struct AppState {
     /// boundary into the webview. The token is only ever sent to that generation's daemon;
     /// the unlocked vault outlives a URL change and re-authenticates against the new one.
     operator: Mutex<Option<(u64, operator::OperatorSession)>>,
+    /// True from the moment a session is published until the dashboard page has been handed
+    /// its token. See `claim_operator_token`.
+    session_unclaimed: Mutex<bool>,
+    /// The address of the app's own page, learned the first time that page asks for status,
+    /// so the window can be sent back to it from the dashboard.
+    home: Mutex<Option<tauri::Url>>,
+    /// The dev-server address in a development build; `None` in a release build.
+    dev_url: Mutex<Option<tauri::Url>>,
+    /// Daemon origins already given the dashboard-bridge capability in this run.
+    granted_origins: Mutex<HashSet<String>>,
+    /// The selection (endpoint generation) for which the person accepted an unencrypted
+    /// connection to another machine, on the app's own screen. Never persisted, and a
+    /// different address needs a new answer.
+    plain_http_accepted: Mutex<Option<u64>>,
     /// The last `/api/version` handshake: (daemon url, when, result). Keyed by URL, so
     /// pointing the app at another daemon re-probes; see `daemon::ensure_compatible`.
     handshake: Mutex<Option<(String, Instant, handshake::Handshake)>>,
@@ -67,8 +89,45 @@ impl AppState {
             mode: Mutex::new("sovereign".to_string()),
             remotes: Mutex::new(Vec::new()),
             operator: Mutex::new(None),
+            session_unclaimed: Mutex::new(false),
+            home: Mutex::new(None),
+            dev_url: Mutex::new(None),
+            granted_origins: Mutex::new(HashSet::new()),
+            plain_http_accepted: Mutex::new(None),
             handshake: Mutex::new(None),
         }
+    }
+
+    // ---- the app's own page, and where the dashboard bridge has been granted ----
+
+    pub fn home(&self) -> Option<tauri::Url> {
+        self.home.lock().unwrap().clone()
+    }
+
+    pub fn set_home(&self, url: tauri::Url) {
+        *self.home.lock().unwrap() = Some(url);
+    }
+
+    pub fn dev_url(&self) -> Option<tauri::Url> {
+        self.dev_url.lock().unwrap().clone()
+    }
+
+    pub fn set_dev_url(&self, url: Option<tauri::Url>) {
+        *self.dev_url.lock().unwrap() = url;
+    }
+
+    /// The person accepted an unencrypted connection for `ep` (see `shell::require_transport`).
+    pub fn accept_plain_http(&self, ep: &Endpoint) {
+        *self.plain_http_accepted.lock().unwrap() = Some(ep.generation);
+    }
+
+    pub fn plain_http_accepted(&self, ep: &Endpoint) -> bool {
+        *self.plain_http_accepted.lock().unwrap() == Some(ep.generation)
+    }
+
+    /// Record that `origin` is being granted the bridge. False if it already was.
+    pub fn note_granted(&self, origin: &str) -> bool {
+        self.granted_origins.lock().unwrap().insert(origin.to_string())
     }
 
     pub fn daemon_url(&self) -> String {
@@ -131,11 +190,41 @@ impl AppState {
             return false;
         }
         *self.operator.lock().unwrap() = Some((ep.generation, session));
+        *self.session_unclaimed.lock().unwrap() = true;
         true
     }
 
     pub fn clear_operator(&self) {
         *self.operator.lock().unwrap() = None;
+        *self.session_unclaimed.lock().unwrap() = false;
+    }
+
+    /// Is the session for `ep` still waiting for its one handoff to the dashboard page?
+    /// A peek: it does not claim it. See `shell::session_for_page`.
+    pub fn has_unclaimed_session(&self, ep: &Endpoint) -> bool {
+        let guard = self.operator.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation == ep.generation)
+            && *self.session_unclaimed.lock().unwrap()
+    }
+
+    /// Hand the current session's token to the dashboard page, once. `None` if there is no
+    /// session for `ep`, or if this session's token was already handed over: a second request
+    /// means the page's copy stopped working, and the caller mints a new session instead.
+    pub fn claim_operator_token(&self, ep: &Endpoint) -> Option<String> {
+        let guard = self.operator.lock().unwrap();
+        let token = guard
+            .as_ref()
+            .filter(|(generation, _)| *generation == ep.generation)
+            .map(|(_, o)| o.token.clone())?;
+        let mut unclaimed = self.session_unclaimed.lock().unwrap();
+        if *unclaimed {
+            *unclaimed = false;
+            Some(token)
+        } else {
+            None
+        }
     }
 
     /// What the UI may know: signed-in-ness and the LCT. Never the token.
@@ -204,11 +293,11 @@ impl AppState {
     }
 }
 
-fn config_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+fn config_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("config.json"))
 }
 
-pub fn persist_config(app: &tauri::AppHandle, state: &AppState) {
+pub fn persist_config<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState) {
     let Some(path) = config_path(app) else { return };
     let cfg = PersistedConfig {
         daemon_url: Some(state.daemon_url()),
@@ -222,7 +311,7 @@ pub fn persist_config(app: &tauri::AppHandle, state: &AppState) {
     }
 }
 
-fn load_config(app: &tauri::AppHandle, state: &AppState) {
+fn load_config<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState) {
     let Some(path) = config_path(app) else { return };
     let Ok(raw) = std::fs::read_to_string(&path) else { return };
     let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&raw) else { return };
@@ -234,55 +323,51 @@ fn load_config(app: &tauri::AppHandle, state: &AppState) {
     }
 }
 
+/// The app's state and its commands, on any runtime. `run` uses it with the real window
+/// system; tests/shell_bridge.rs uses it with Tauri's mock runtime, so the access-control
+/// test exercises the same command list and the same capability files the app ships.
+///
+/// Seven commands, in two groups that the capability files keep apart:
+/// the app's own page may call the first five, the daemon's dashboard page the last two.
+pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder
+        .manage(AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            commands::shell::shell_status,
+            commands::settings::set_daemon_url,
+            commands::operator::operator_sign_in,
+            commands::operator::operator_sign_out,
+            commands::shell::open_dashboard,
+            commands::shell::dashboard_session,
+            commands::shell::dashboard_leave,
+        ])
+}
+
+/// Allow the dashboard page served by `daemon_url` to call the two bridge commands. `run`
+/// does this from `open_dashboard`; it is public so tests/shell_bridge.rs can take the same
+/// step without a daemon.
+pub fn grant_dashboard_bridge<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    daemon_url: &str,
+) -> Result<(), String> {
+    let daemon = shell::daemon_origin(daemon_url)?;
+    commands::shell::grant_bridge(app, &app.state::<AppState>(), &daemon)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
-        .manage(AppState::new())
+    configure(tauri::Builder::default())
         .setup(|app| {
             let state = app.state::<AppState>();
             load_config(app.handle(), &state);
+            if tauri::is_dev() {
+                state.set_dev_url(app.config().build.dev_url.clone());
+            }
+            commands::shell::create_main_window(app.handle())?;
+            #[cfg(desktop)]
+            commands::shell::install_menu(app.handle())?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::operator::operator_status,
-            commands::operator::operator_sign_in,
-            commands::operator::operator_sign_out,
-            commands::trust::get_derivation,
-            commands::dashboard::get_dashboard,
-            commands::decide::decide_gate_escalation,
-            commands::gates::gates_verify,
-            commands::gates::gates_ratify,
-            commands::gates::gates_forget,
-            commands::agents::agents_inventory,
-            commands::agents::agent_gate_bypass,
-            commands::agents::agent_gate_restore,
-            commands::scope::rule_scope_request,
-            commands::delegations::delegations_list,
-            commands::delegations::delegation_grant,
-            commands::delegations::delegation_revoke,
-            commands::grants::grant_reach,
-            commands::grants::revoke_reach,
-            commands::dashboard::get_failures,
-            commands::dashboard::get_daemon_status,
-            commands::vault::vault_list,
-            commands::vault::vault_set,
-            commands::vault::vault_delete,
-            commands::config::config_seat_list,
-            commands::config::config_seat_get,
-            commands::config::config_seat_put,
-            commands::policy::get_policy,
-            commands::policy::set_preset,
-            commands::chain::query_chain,
-            commands::chain::chain_stats,
-            commands::settings::get_config,
-            commands::settings::set_mode,
-            commands::settings::set_daemon_url,
-            commands::remote::add_remote,
-            commands::remote::remove_remote,
-            commands::remote::list_remotes,
-            commands::remote::get_remote_dashboard,
-        ])
         .run(tauri::generate_context!())
         .expect("error while running Hestia");
 }

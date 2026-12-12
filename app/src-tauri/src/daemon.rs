@@ -1,4 +1,11 @@
-//! The authed daemon transport.
+//! The version check every daemon operation goes through, and the authed daemon transport.
+//!
+//! SINCE hestia #1833 the app's window shows the daemon's own dashboard, and the app itself
+//! sends only the version probe and the sign-in. `ensure_compatible`, `current_handshake` and
+//! `still_selected` are what the app still uses (see `shell.rs`). The authed transport below
+//! (`get`, `send`, `send_checked`, `request_status`) served the app's own pages, which are
+//! retired; nothing calls it now, and it is kept with its tests only until those pages' files
+//! are deleted.
 //!
 //! Every `/api/*` route on the daemon sits behind `operator_gate` — an
 //! unauthenticated GET returns 401 (verified against the live CBP daemon
