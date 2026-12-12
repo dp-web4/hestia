@@ -429,7 +429,8 @@ jobs:
             # The menu entry and its icon. The entry is what puts the app in the applications
             # menu; an empty Categories= leaves it out of every menu section on some desktops.
             dpkg-deb -c "dist/${base}.deb" | grep -E ' (\./)?usr/share/icons/hicolor/256x256/apps/hestia-app\.png$'
-            entry="$(dpkg-deb --fsys-tarfile "dist/${base}.deb" | tar -xO ./usr/share/applications/hestia-app.desktop)"
+            # Member names are `usr/...` in Tauri's deb, `./usr/...` in others: match either.
+            entry="$(dpkg-deb --fsys-tarfile "dist/${base}.deb" | tar -xO --wildcards '*usr/share/applications/hestia-app.desktop')"
             printf '%s\n' "$entry"
             printf '%s\n' "$entry" | grep -qx 'Icon=hestia-app'
             printf '%s\n' "$entry" | grep -qE '^Categories=[A-Za-z]+;'
