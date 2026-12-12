@@ -3,8 +3,9 @@
 **Date**: 2026-05-23 · **Status reconciled**: 2026-08-08 at `9a6a5c2`
 **Author**: Legion (Opus 4.7); current-state reconciliation by Codex
 **Status**: the app is publicly released from v0.4.0 (2026-12-12) for Linux, macOS, Windows and
-Android, as a shell onto the daemon's own dashboard (#1834); no clean-device install by a person
-and no iOS release yet. Platform rows below updated 2026-12-12 from the v0.4.0 release notes.
+Android, as a shell onto the daemon's own dashboard (#1834); no clean-device install transcript
+on any platform and no iOS release yet. Platform rows below updated 2026-12-12 from the v0.4.0
+release notes.
 
 The original size and build-time figures were development measurements, not release guarantees.
 They are not repeated as current because the repository has no automated artifact-budget check.
@@ -19,9 +20,9 @@ The table below is the current authority; the sprint list is retained as histori
 |---|---|---|---|
 | React/Tauri app shell | since #1834 a shell: it chooses the daemon, holds the identity vault, signs in and shows the daemon's own dashboard; the old screens are no longer built (`app/README.md`) | `app-linux.yml` drives the built app in a real window on Linux x86_64 and arm64 per pull request | **released (v0.4.0), not yet used by hand** |
 | Android | generated target; `app-android.yml` called by `release.yml` | v0.4.0 publishes the shell's universal APK, release-key signed | **released; nobody has signed in from the shell's APK yet** |
-| Windows desktop app | Tauri bundle config targets desktop | v0.4.0 publishes a per-user NSIS installer (`-setup.exe`), not code-signed | **released, built by CI, not yet installed by a person** |
-| Linux desktop app | Tauri bundle config targets desktop | v0.4.0 publishes AppImage and deb for x86_64 and arm64 (built on Ubuntu 22.04) | **released; arm64 built by CI, not yet installed by a person** |
-| macOS desktop app | Tauri bundle config targets desktop | v0.4.0 publishes dmg and `.app.tar.gz` for Apple Silicon and Intel, ad-hoc signed, not notarized | **released; Intel built by CI, not yet installed by a person; not notarized until an Apple Developer account exists** |
+| Windows desktop app | Tauri bundle config targets desktop | v0.4.0 publishes a per-user NSIS installer (`-setup.exe`), not code-signed | **released; built by CI, no clean-device install recorded** |
+| Linux desktop app | Tauri bundle config targets desktop | v0.4.0 publishes AppImage and deb for x86_64 and arm64 (built on Ubuntu 22.04) | **released (x86_64 and arm64); built by CI, CI drives both in a real window, no clean-device install recorded** |
+| macOS desktop app | Tauri bundle config targets desktop | v0.4.0 publishes dmg and `.app.tar.gz` for Apple Silicon and Intel, ad-hoc signed, not notarized | **released (Apple Silicon and Intel); built by CI, not driven by any test, no clean-device install recorded; not notarized until an Apple Developer account exists** |
 | iOS | `app-ios.yml` compiles a simulator build and an unsigned device archive on every release run | workflow artifact only, never attached to a release | **compiled, not released** (needs an Apple Developer account to sign) |
 | daemon/app contract | `operator_live.rs` (handshake, sign-in, gated routes) and the dashboard bridge test | `ci.yml` (`app-daemon-contract`) runs them against a daemon built from the same commit; the app checks `/api/version` on connect | **enforced per commit in CI; no run recorded against a released pair** |
 | Sovereign mode | daemon/core and UI paths exist | no clean-device end-to-end artifact | **plumbed** |
@@ -38,8 +39,8 @@ A release may claim a platform only when all four are attached to the same relea
 4. a live client-contract run against the shipping pair.
 
 At v0.4.0 the artifact rung and the same-tag daemon rung are met for Linux, macOS, Windows and
-Android. Rung 3 is not: the new platform builds have not been installed by a person. Rung 4 runs
-per commit in CI on Linux, not against the released pair.
+Android. Rung 3 is met on no platform: no clean-device install/connect transcript is recorded for
+any of them. Rung 4 runs per commit in CI on Linux, not against the released pair.
 
 ## What we're building
 

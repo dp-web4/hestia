@@ -417,8 +417,8 @@ The desktop bundles carry provenance but no OS code signature yet, so the OS war
   if it is missing.
 - **Android:** the APK is signed with the project's release key (since v0.3.0-rc.3); from v0.4.0
   it is the same shell as the desktop app. It is not on an app store: allow "install unknown
-  apps" for your browser or file manager, then open it. A phone runs no daemon of its own: point the app at a daemon on another machine, such as its
-  tailnet address.
+  apps" for your browser or file manager, then open it. A phone runs no daemon of its own:
+  point the app at a daemon on another machine, such as its tailnet address.
 - **iOS:** not released. Without an Apple Developer account an iOS build cannot be installed on
   a device; CI compiles it on every release run to keep it building.
 
