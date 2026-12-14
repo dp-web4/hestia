@@ -4,6 +4,12 @@ The app is a window onto the daemon's own dashboard. It runs no browser and has 
 screens of its own: every screen after sign-in is the page the daemon serves at `/`, so the app
 always matches the daemon it is connected to. (Tracking issue: hestia #1833.)
 
+**Released in v0.4.0** for Linux x86_64 and arm64 (AppImage, deb), macOS Apple Silicon and Intel
+(dmg, `.app.tar.gz`; ad-hoc signed, not notarized), Windows x86_64 (per-user installer, not
+code-signed) and Android (APK, release-key signed). iOS is compiled on every release run but not
+released. Downloads and per-platform install steps: the root
+[README, "Installing the desktop app"](../README.md#installing-the-desktop-app).
+
 What the app itself does:
 
 1. **Chooses the daemon.** One address (`http://host:port`), remembered between runs. Default
@@ -77,9 +83,9 @@ works when the daemon has gone away and the page is an error.
   it, and that enrolment step is not designed.
 - **A raw chain browser.** The app's old Chain page went with the other pages; the dashboard
   has the governance ledger but no raw chain view.
-- **Android** shares the code, but this arrangement has not been built or tried there since
-  the change (no pull-request build exists for Android). **macOS** is built by the release
-  workflow and not driven by any test.
+- **Android** shares the code. The v0.4.0 release built and signed the shell's APK, but no
+  pull-request build exists for Android and nobody has signed in from it yet. **macOS** and
+  **Windows** are built by the release workflow and not driven by any test.
 - Links in the dashboard that open another site (the GitHub link) do nothing in the app.
 
 ## Layout

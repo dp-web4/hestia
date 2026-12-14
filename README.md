@@ -20,14 +20,17 @@ see [Hub membership](#hub-membership).
 **On the headline.** This README used to open *"Universal Web4 presence — for humans and
 AI."* That is the destination and the project is not there. What exists today and is
 exercised daily is the governance layer above; the human-presence half (Tauri source,
-credential issuance, device constellation) is **plumbed but thinly exercised**, only an
-older Android APK is publicly released, and federation is not started. The tables below separate *measured*, *plumbed but unexercised*
-and *not built*, because a status page that flattens those three is the same defect this
-codebase keeps finding in itself: a check that reports success while measuring nothing.
+credential issuance, device constellation) is **plumbed but thinly exercised**, the desktop
+and Android apps are released (v0.4.0) but not yet used by hand, and federation is not
+started. The tables below separate *measured*, *plumbed but unexercised* and *not built*,
+because a status page that flattens those three is the same defect this codebase keeps
+finding in itself: a check that reports success while measuring nothing.
 
-> **Status:** Phase 2 (connected presence), active development. The reference daemon is running
-> current source, but the public daemon and Android releases are older and there is no public
-> desktop app artifact. Hub, constellation, messaging, and credential-issuance source paths exist;
+> **Status:** Phase 2 (connected presence), active development. The current public release is
+> [v0.4.0](https://github.com/dp-web4/hestia/releases/tag/v0.4.0) (2026-12-12): the daemon, the
+> desktop app and the Android app from one tag, for Linux (x86_64, arm64), macOS (Apple Silicon,
+> Intel) and Windows x86_64. Its new platform builds come from CI and have not yet been installed
+> by a person. Hub, constellation, messaging, and credential-issuance source paths exist;
 > newcomer, second-device, wallet, and current-release-pair evidence remains incomplete. See
 > [Honest Status](#honest-status). The [2026-08-08 audit](docs/STATUS_AUDIT_2026-08-08.md) remains
 > the baseline artifact; gate-consolidation status below was refreshed on 2026-08-23 against the
@@ -64,11 +67,11 @@ For the governance comparison with AWS's agent-policy service, see [Hestia and A
 **The app is the intended front door** — a Tauri 2 window onto the daemon's own dashboard,
 with no browser to run. You choose the daemon, unlock an encrypted identity vault with a
 passphrase, and the window shows the same dashboard the daemon serves, signed in from the vault
-(the key never reaches the page). See [app/README.md](app/README.md). Releases carry the app for
-Linux x86_64, macOS arm64 and Android; Linux arm64 bundles are built per pull request as workflow
-artifacts, not yet released. CI drives the built app end to end in a real window on both Linux
-architectures; nobody has used it by hand on a real desktop yet. The CLI and the web dashboard in
-a browser are the currently exercised surfaces:
+(the key never reaches the page). See [app/README.md](app/README.md). Since v0.4.0 releases carry
+the app for Linux x86_64 and arm64, macOS Apple Silicon and Intel, Windows x86_64 and Android;
+iOS is compiled but not released. CI drives the built app end to end in a real window on both
+Linux architectures; nobody has used it by hand on a real desktop yet. The CLI and the web
+dashboard in a browser are the currently exercised surfaces:
 
 - `hestia init` → encrypted vault + Web4 LCT identity on your machine
 - `hestia vault add` → store API keys, tokens, secrets (ChaCha20-Poly1305 + Argon2id)
@@ -208,7 +211,7 @@ uptime.
 
 | Component | Status | What is untested |
 |-----------|--------|------------------|
-| **Cross-platform app (Tauri 2)** | Plumbed | A window onto the daemon's dashboard, with its own identity vault and sign-in (#1833). CI runs its sign-in and its dashboard bridge against a daemon built from the same commit, checks who may call the bridge, and drives the built app in a real window on Linux x86_64 and arm64 (connect, unlock, dashboard live, sign out). **Nobody has used it by hand on a real desktop yet**, macOS is built but not driven, and on Android it is unverified. In practice the web dashboard in a browser is what gets used. |
+| **Cross-platform app (Tauri 2)** | Plumbed | A window onto the daemon's dashboard, with its own identity vault and sign-in (#1833). CI runs its sign-in and its dashboard bridge against a daemon built from the same commit, checks who may call the bridge, and drives the built app in a real window on Linux x86_64 and arm64 (connect, unlock, dashboard live, sign out). **Nobody has used it by hand on a real desktop yet**; macOS and Windows are built and released (v0.4.0) but not driven, and nobody has signed in from the Android APK of the shell yet. In practice the web dashboard in a browser is what gets used. |
 | **Device constellation** | Plumbed | 1,183 lines, 21 unit tests, wired into the hub handshake as multi-device proof. **Zero constellation events in the live chain window** — the path has never been driven on a real second device. |
 | **Credential issuance (OID4VCI / SD-JWT-VC)** | Plumbed | Endpoints exist and are gated; no wallet has completed a round trip here. |
 | **Member↔member sealed channels + durable inbox** | Plumbed | Exercised in tests and in fleet mesh traffic; not under adversarial or multi-hub conditions. |
@@ -289,6 +292,9 @@ hestia/
 
 ## Versions and releases
 
+**Current release: [v0.4.0](https://github.com/dp-web4/hestia/releases/tag/v0.4.0)**
+(2026-12-12). Its release notes list what changed, the known limits and what is not done yet.
+
 Before an upgrade, check the [operator upgrade notes](docs/UPGRADE_NOTES.md) for audit-format
 changes and their verification steps. An item listed there applies only once a release includes it.
 
@@ -362,6 +368,11 @@ passphrase (mode 600) under `HESTIA_HOME` (default `~/.hestia`), installs a syst
 launchd agent, and checks that the daemon answering on the port is the release it installed.
 Re-running it upgrades the binary and keeps the vault and chain.
 
+**System mode.** Hestia can also run as a system service, with members under their own accounts
+(Linux with systemd only): see [deploy/system/README.md](deploy/system/README.md). It first
+shipped in v0.4.0-rc.1; v0.4.0 is the first release the installer serves with it. The installer
+above installs the per-user daemon.
+
 **Check it:**
 
 ```sh
@@ -397,16 +408,17 @@ The desktop bundles carry provenance but no OS code signature yet, so the OS war
   drag Hestia to Applications. The app is ad-hoc signed but not notarized, so Gatekeeper blocks
   the first launch ("cannot be opened" or "damaged"). Either open it once and then use System
   Settings → Privacy & Security → **Open Anyway**, or clear the quarantine flag:
-  `xattr -dr com.apple.quarantine /Applications/Hestia.app`.
+  `xattr -dr com.apple.quarantine /Applications/Hestia.app`. Signed and notarized Mac builds
+  are planned for a later release, once an Apple Developer account exists.
 - **Windows:** run `hestia-app-vX.Y.Z-x86_64-windows-setup.exe`. It installs for your account
   only, with no administrator prompt. The installer is not code-signed, so SmartScreen shows
   "Windows protected your PC": choose **More info** → **Run anyway**. The app needs Microsoft
   Edge WebView2, which Windows 11 and current Windows 10 already have; the installer downloads it
   if it is missing.
-- **Android:** the APK is signed with the project's release key (since v0.3.0-rc.3). It is not
-  on an app store: allow "install unknown apps" for your browser or file manager, then open it.
-  A phone runs no daemon of its own: point the app at a daemon on another machine, such as its
-  tailnet address.
+- **Android:** the APK is signed with the project's release key (since v0.3.0-rc.3); from v0.4.0
+  it is the same shell as the desktop app. It is not on an app store: allow "install unknown
+  apps" for your browser or file manager, then open it. A phone runs no daemon of its own:
+  point the app at a daemon on another machine, such as its tailnet address.
 - **iOS:** not released. Without an Apple Developer account an iOS build cannot be installed on
   a device; CI compiles it on every release run to keep it building.
 
