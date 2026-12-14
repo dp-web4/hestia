@@ -27,6 +27,7 @@ on:
       - 'core/src/server/dashboard/**'
       - 'web4.pin'
       - 'tools/app_shell_e2e.py'
+      - 'tools/linux_desktop_check.sh'
       - '.github/workflows/app-linux.yml'
   workflow_dispatch:
 
@@ -173,6 +174,38 @@ jobs:
           name: hestia-app-${{ matrix.platform }}
           path: dist/hestia-app-*
           if-no-files-found: error
+          retention-days: 14
+
+      # What installing the deb gives a person: a valid menu entry ("Hestia", in a menu section),
+      # the green-on-black icon under hicolor, and a window that opens from that entry with its
+      # icon and the WM_CLASS the entry names. Screenshots of the desktop and its taskbar.
+      - name: Desktop integration (install the deb, check the menu entry and icon, launch from it)
+        run: |
+          set -euo pipefail
+          hestia/tools/linux_desktop_check.sh dist/hestia-app-*.deb hestia-app hestia-app \
+            hestia/app/src-tauri/icons/256x256.png Hestia desktop-out
+
+      # The AppImage carries the same entry and icon, but nothing installs them: see README,
+      # "Installing the desktop app". This checks what it carries.
+      - name: AppImage carries the entry and icon
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp dist/hestia-app-*.AppImage "$work/app.AppImage"
+          (cd "$work" && ./app.AppImage --appimage-extract >/dev/null)
+          cat "$work/squashfs-root/hestia-app.desktop"
+          grep -qE '^Categories=[A-Za-z]+;' "$work/squashfs-root/hestia-app.desktop"
+          grep -qx 'Icon=hestia-app' "$work/squashfs-root/hestia-app.desktop"
+          find "$work/squashfs-root/usr/share/icons" -name 'hestia-app.png' | sort
+          cmp "$work/squashfs-root/usr/share/icons/hicolor/256x256/apps/hestia-app.png" hestia/app/src-tauri/icons/256x256.png
+
+      - name: Upload desktop integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-desktop-${{ matrix.platform }}
+          path: desktop-out/
+          if-no-files-found: ignore
           retention-days: 14
 
       # ── end to end, in a real window, against a daemon from the same commit ────────────────
