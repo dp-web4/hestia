@@ -64,9 +64,12 @@ A hand-written scan will not match Bash exactly, and **misses can remain after t
 say that no spelling gets through.** It says that the patch is never weaker than main, that it closes the
 spellings an agent would write in normal work, and that it fails closed where it knows it is unsure.
 
-Measured: in about 557,000 fuzzed programs built to confuse it (seeds 100 to 123), 1 write was missed, and
-that one stood outside any substitution, after an unbalanced quote (#485). The fuzz covers what its
-vocabulary covers. It missed subscripts until they were added to it.
+Measured: in about 557,000 fuzzed programs built to confuse it (seeds 100 to 123), 1 write was missed. It
+was of the #485 class, where the command's quotes are misread. That one stood outside a substitution,
+but **the class does not stop there: the same misread happens inside a substitution, on main and with this
+patch**, and a write hidden by it there is missed too. The fuzz covers what its vocabulary covers. It
+missed subscripts until they were added to it, and a vocabulary aimed at reserved words finds the class
+in #1860.
 
 The gate is there to catch ordinary mistakes and shortcuts. It does not contain a determined attacker,
 who can already split one act over two commands. So **after this cut a new miss goes to a follow-up
@@ -133,6 +136,9 @@ Both kinds are already refused on main when the same inner command is written wi
 - A read through a quoted substitution is still `none`, not `read`, as on main.
 - A heredoc operator spelled inside quotes, in a comment or after a backslash (#485, described in the
   #1577 thread). Main drops the lines after it, and a substituted command is judged the same way.
+- Two unbalanced quote characters, in comments for example, hide what stands between them (#485), also
+  inside a substitution.
+- The scan can be wrong about where Bash accepts a reserved word (#1860). Not weaker than main.
 - A `cd` that may not run (#1226); a function whose relative target depends on a later `cd` (#1839).
 - Paths that reach a write through a variable (#1092), or glued to `NAME=` in the scan (#829).
 - `env -S` / `--split-string` (#1735); wrappers matched by basename (#1847).
