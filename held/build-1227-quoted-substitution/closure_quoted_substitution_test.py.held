@@ -69,6 +69,9 @@ RUNS = [
     '[[ a == @(#|a) ]]; echo "$({I})"', '[[ a == !(#*) ]] && echo "$({I})"', 'shopt -s extglob\necho @(#a) "$({I})"',
     '[[ a =~ (#|a) && -z "$({I})" ]]', "[[ a =~ (#|a) ]] && echo 'x\n' \"$({I})\"",
     'declare -A m; m[ #x ]=y; echo "$({I})"', 'a=(x #y\n)#b; echo "$({I})"',
+    # A subscript is read whole, up to its own closing bracket (claude-code, review of #1858).
+    'echo "$(declare -A a; a=([)]=x); {I})"', 'echo "$(declare -A a; (a[)]=x); {I})"', 'echo "$(declare -A a; a[b[1])]=x; {I})"',
+    'declare -A a; a[b[1] #x ]=y; echo "$({I})"', 'declare -A a; a=([b[1] #x ]=y); echo "$({I})"', 'echo "$(declare -A a; a[(]=x; {I})" ")"',
     # A `case` Bash sees as a reserved word where a looser reading does not, and the reverse.
     'echo "$(function f case x in x) {I};; esac; f)"', 'echo "$(function f {{ case x in x) {I};; esac; }}; f)"',
     'echo "$(f() case x in x) {I};; esac; f)"', 'echo "$(time -p case x in x) {I};; esac)"',
@@ -144,6 +147,7 @@ ORDINARY = [
     'git log --oneline -5 -- {A}/{B}; echo "done $(date)"',
     # A substituted command that is undecidable but names everything itself.
     'echo "$(jq .x /tmp/f.json)"; cat {A}/{B}/x.py', 'N="$(gh api repos/o/r)"; grep -c def {A}/{B}/x.py',
+    '(ls foo[1]); echo "$(date) $( (ls [ab]*) )"; cat {A}/{B}/x.py',
     # Shapes the scan follows exactly, so a substitution beside them costs nothing.
     'for f in a b; do case "$f" in a) echo "$(date)";; *) :;; esac; done; echo "$(case x in x) date;; esac) {A}/{B}/x.py"',
     'echo "$(time -p date)" {A}/{B}/x.py', 'echo "$(date 2>&1)" >&2; cat {A}/{B}/x.py', 'x="$(date 2>&1)"; echo "$(date)"; cat {A}/{B}/x.py', 'echo "${{x:-$\'\\n\'}}" "$(date)"; cat {A}/{B}/x.py',
@@ -181,6 +185,11 @@ LIFTS = [
     ("cat <<A\n$(a)", "cat  <<< $@0@ \n", [["a"]]),
     ("cat <<< $(a)\nb", "cat <<< $@0@\nb", [["a"]]),
     ("((x<<2))\n$(a)", " : $@0@ \n$@1@", [[], ["a"]]),
+    # A subscript with nothing in it that Bash and this scan could read differently.
+    ("a=([0]=x [1]=y) $(a)", "a=([0]=x [1]=y) $@0@", [["a"]]),
+    ("$(a[b[1]]=x; b) $(a)", "$@0@ $@1@", [["a[b[1]]=x; b"], ["a"]]),
+    ("(ls a[1] [ab]*) # $(x)\n$(a)", "(ls a[1] [ab]*) \n$@0@", [["a"]]),
+    ("$(! (a); !(b)) $(c)", "$@0@ $@1@", [["! (a); !(b)"], ["c"]]),
     # A pattern is part of its word, and a comment after it is still a comment.
     ("[[ a =~ ^(#|a)$ ]] # $(x)\n$(a)", "[[ a =~ ^$@0@$ ]] \n$@1@", [[], ["a"]]),
     ("echo +(#|a) # $(x)\n$(a)", "echo +$@0@ \n$@1@", [[], ["a"]]),
@@ -290,7 +299,8 @@ def test_the_scan():
         got = attempt(lift, command)
         check(f"lift: {command!r}", got == (text.replace("@", "\x01"), marks), got)
     # Where the context of a skipped or closing character is not proven, the scan says so.
-    for command in ("shopt -s extglob\n!(#a) $(a)", "a[ #x ]=$(a)", "echo $(echo case x in x) $(a)", "echo $(a[ )", "cat <<E+(#) $(a)",
+    for command in ("shopt -s extglob\n!(#a) $(a)", "a[ #x ]=$(a)", "a[b[1] #x ]=$(a)", "a=([)]=x) $(a)", "a[(]=$(a)", "$(case x in x) a[;esac ]=y;; esac) $(a)",
+                    "a[; case x in ]=$(a)", "cat <<E; a[$(a)\nE\n]=x", "cat <<E; a=($(a)\nE\n)", "echo $(echo case x in x) $(a)", "echo $(a[ )", "cat <<E+(#) $(a)",
                     "cat <<$(a)", "echo $(a=(|)) $(b)", "a=(x; y) $(b)", "echo $((a #b) | (c)) $(d)\n))", "cat <<`a` $(b)", "echo $(cat <<E) $(a)", "echo $(( a['))'] )) $(a) \\'", 'cat <<E "x\ny" $(a)', "echo $(case x in x) a esac)",
                     'echo "$(a"', "echo `a", "echo \x01 $(a)", "echo " + "$(" * 9 + "a" + ")" * 9, "${ a; }"):
         check(f"unsure: {command!r}", "_OutOfGrammar" in str(attempt(lift, command)), attempt(lift, command))

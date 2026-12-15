@@ -306,11 +306,12 @@ class _SubstitutionLift:
         """(rewritten text, index) of command text: up to the end, or when `nested` up to the `)`
         that closes it. Comments and heredoc bodies are dropped from the rewritten text.
 
-        Two decisions here can hide text: skipping a comment, and taking a `)` as the end. Each is
-        made only where the context proves it, and raises otherwise (mcnugget-claude and
-        claude-code, review of #1858). A `#` or a `)` inside a pattern, a regex or a subscript is
-        neither; a `)` after a `case` pattern closes nothing, so every `case WORD in` must be one
-        this scan saw as a reserved word, and so must its `esac`."""
+        Two kinds of decision here can hide text: skipping some, and opening or closing a level.
+        `proven` is asked before every one of them, and raises where the context does not prove it
+        (mcnugget-claude and claude-code, review of #1858). A `#`, a parenthesis or a `case` inside
+        a pattern, a regex or a subscript is only a character; a `)` after a `case` pattern closes
+        nothing, so every `case WORD in` must be one this scan saw as a reserved word, and so must
+        its `esac`."""
         s, out, depth, pending = self.s, [], 0, []
         cases, arrays = [], []      # the depth of each open `case`, and of each `NAME=( … )`
         doubt = []                  # the depth of each `!( … )`: a pattern or a negated subshell
@@ -318,10 +319,12 @@ class _SubstitutionLift:
         head = True                 # Bash would recognise a reserved word here
         case = None                 # after `case`: [its WORD was read, it was a reserved word]
         want = None                 # after `for`, `select`, `function`: what comes next
-        cond = regex = subscript = False
+        cond = regex = False
+        brackets = 0                # open `[` of what may be a subscript, which Bash reads whole
 
-        def proven():
-            if subscript or regex or (doubt and doubt[-1] <= depth):
+        def proven(skipping=False):
+            # A `!( … )` balances its parentheses in both readings, so only a skip is in doubt.
+            if brackets or regex or (skipping and doubt and doubt[-1] <= depth):
                 raise _OutOfGrammar()
 
         while True:
@@ -337,6 +340,7 @@ class _SubstitutionLift:
                     want = "do"
                 elif case and case[0]:
                     if word == "in":
+                        proven()
                         if not case[1] or doubt:
                             raise _OutOfGrammar()
                         cases.append(depth)
@@ -347,6 +351,7 @@ class _SubstitutionLift:
                 elif word == "case":
                     case = [False, was]
                 elif word == "esac" and cases:
+                    proven()
                     if not was or cases[-1] != depth:
                         raise _OutOfGrammar()
                     cases.pop()
@@ -373,7 +378,7 @@ class _SubstitutionLift:
                 i += 2
                 continue
             if c == "#" and not word:
-                proven()
+                proven(skipping=True)
                 i = self.n if s.find("\n", i) < 0 else s.find("\n", i)
                 continue
             got = None
@@ -404,7 +409,7 @@ class _SubstitutionLift:
                     out.append("<<<")
                     i += 1
                     continue
-                proven()
+                proven(skipping=True)
                 strip = s.startswith("-", i)
                 name, literal, i = self.delimiter(i + strip)
                 pending.append((len(out), strip, name, literal))
@@ -426,10 +431,16 @@ class _SubstitutionLift:
             if c == "\n":
                 out.append(c)
                 i, head = i + 1, not (arrays or cond or want == "name")
+                if pending:
+                    proven(skipping=True)
+                    if arrays:
+                        raise _OutOfGrammar()
                 for at, strip, name, literal in pending:
                     out[at], i = self.heredoc(i, strip, name, literal, nested)
                 pending = []
                 continue
+            if c in "()":
+                proven()
             if c == "(" and s.startswith("(", self.peek(i + 1)) and (head or want == "name"):
                 since, end = len(self.marks), self.arithmetic(self.peek(i + 1) + 1)
                 if end is not None:
@@ -446,7 +457,6 @@ class _SubstitutionLift:
                 if cond and nested and not depth or cases and cases[-1] > depth:
                     raise _OutOfGrammar()
                 if nested and not depth:
-                    proven()
                     if pending:
                         raise _OutOfGrammar()
                     return "".join(out), i
@@ -463,10 +473,10 @@ class _SubstitutionLift:
                 head = not (arrays or cond)
                 case = None
             elif c not in " \t" or regex and c == "|":
-                if c == "[" and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word) or arrays and not word):
-                    subscript = True
-                elif c == "]":
-                    subscript = False
+                if c == "[" and (brackets or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word) or arrays and not word):
+                    brackets += 1
+                elif c == "]" and brackets:
+                    brackets -= 1
                 word += c
             out.append(c)
             i += 1

@@ -44,15 +44,23 @@ NOISE = [
     "echo `echo \\`echo a\\``", "echo `# c`", "echo \"`echo \\\"a\\\"`\"", "echo $(# c )\n)", "echo $(echo a # b\n)",
     "cat <<E\nit's (\nE", "cat <<'E' | cat\n$(x ' \nE", "cat <<-E\n\ta\n\tE", "cat <<\\E\n'\nE", "cat <<E <<'F'\n\"\nE\n'\nF", "cat <<<a", "cat <<<'#' #",
     "cat <<E\n`echo a`\nE", "cat <<E\n${x:-'}\nE", "cat <<\"E F\"\n'\nE F", "echo $(cat <<E\na)\nE\n)", "echo \"$(cat <<'E'\nit's\nE\n)\"",
-    "cat <(echo a) > >(cat)", "diff <(:) <(:) #", "echo {a,#b} {a,b}", "echo a\\\n#b", "echo a \\\n#b\n", "echo ?(a|#b)", ": a;: b&: c", "echo [#a]", "echo [ #a",
+    "cat <(echo a) > >(cat)", "diff <(:) <(:) #", "echo {a,#b} {a,b}", "echo a\\\n#b", "echo a \\\n#b\n", "echo ?(a|#b)",
+    # Subscripts, nested and not, where they are assignments and where they are only words.
+    "a[b[1]]=x", "declare -A a; a[b[1])]=x", "declare -A a; (a[)]=x)", "a=([)] y)", "a=([(] y)", "a=([ ) ]=y)", "a=(x[)] y)", "a=(x [1]+=y)",
+    "declare -A a; a[b #x ]=y", "declare -A a; a[b[ #x ] ]=y", "declare -A a; a[\")\"]=y", "declare -A a; a['[']=y", "declare -A a; a[\\[]=y",
+    "declare -A a; a[${x#[}]=y", "declare -A a; a[$(echo ])]=y", "declare -A a; a[`echo [`]=y", "declare -A a; a[;]=y", "declare -A a; a[|]+=y",
+    "declare -A a; a[<]=y", "declare -A a; a[case x in x)]=y", "declare -A a; a[\n)\n]=y", "echo a[)", "echo [)]", "[ a = b ]", "(ls a[1])", "echo x[a",
+    "unset 'a[)]'", "a[1]=(x)", "a[b]=[)]", "a=[)]", "declare a[)]=x", "declare -A a=([)]=x)", "x=1 a[)]=x", "a[1]=x b[)]=y", "a[1", "a]=x", "a[[]=x", "a[]]=x",
+    "a[[]]=x", "case a[ in a[) :;; esac", "case x in a[)]) :;; esac", "echo ${a[)]}", "echo ${a[}]}", "echo \"${a[\\\"]}\"", "echo $(( a[1] ))", "echo $(( a[b[1]] ))",
+    "((a[1]=2))", "echo $[ a[1] ]", "cat <<E; a[\nE\n]=x", "a=(<(echo a))", ": a;: b&: c", "echo [#a]", "echo [ #a",
 ]
 HOLDS = ['echo "$(@W)"', "echo $(@W)", "echo `@W`", 'echo "`@W`"', 'x="$(@W)"', 'echo "${x:-$(@W)}"', "cat <(@W)", "cat <<E\n$(@W)\nE",
          'echo "$(@N; @W)"', 'echo "$(@N\n@W)"', 'echo "$(@N @J echo "$(@W)")"', "echo `@N; @W`", 'echo "$( (@N); @W)"', "case x in x) echo \"$(@W)\";; esac",
          'echo "$(case x in x) @N; @W;; esac)"', 'f() { @N; echo "$(@W)"; }; f', 'a=(@Q "$(@W)")', '[[ -n "$(@W)" ]]', 'echo "$((1+$(@W;echo 1)))"',
          '[[ @Q =~ (#|@Q) && -z "$(@W)" ]]', 'echo @Q "$(@W)" @Q']
 JOIN = ["; ", "\n", " && ", " || ", " | ", " & ", " "]
-WORDS = ["a", "'#'", "#b", '"it\'s"', "a#b", "\\'", "case", "in", "esac", "$'\\''", "\\)", "')'", "@(a)", "{a,b}", "${x}"]
-SPLICE = ["#", " #", "'", '"', "(", ")", "|", " ", "\n", ";", "`", "\\", "\\\n", "$", "{", "}", "[", "]", "=", "!", "<<E", "\nE\n", " case x in ",
+WORDS = ["a", "'#'", "#b", '"it\'s"', "a#b", "\\'", "case", "in", "esac", "$'\\''", "\\)", "')'", "@(a)", "{a,b}", "${x}", "[)]", "a[)]", "a[1", "[", "]", "[#", "a[ #x ]"]
+SPLICE = ["[)", ")]", "[(", "a[", "]=", "([", "a=([", "a[b[", "]] ", "#", " #", "'", '"', "(", ")", "|", " ", "\n", ";", "`", "\\", "\\\n", "$", "{", "}", "[", "]", "=", "!", "<<E", "\nE\n", " case x in ",
           " esac ", " in ", "x) ", ";;", "@(", "$(", "${x:-", "$((", "))", "[[ ", " ]]", " =~ ", "a=(", "$'", ">&", "time ", "do "]
 
 

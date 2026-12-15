@@ -2,7 +2,8 @@
 
 | file | status |
 |---|---|
-| `53962e53d87b3c5311d84e7de2b6ed821a590c7eb939a20ab501de8c78206ce9.patch` | **current**, base main `cc4c2f3d4a33d9ecf404f044485f9c5b3bc29dce`. The file name is its sha256 |
+| `de46ecbb4328c178ef98cf31d6f9f52837e170e84e894c70babc5a5c0cc64e19.patch` | **current**, built on main `de815788` (closure source and mirror unchanged since `cc4c2f3d`). The file name is its sha256 |
+| `53962e53d87b3c5311d84e7de2b6ed821a590c7eb939a20ab501de8c78206ce9.patch` | **superseded, do not apply** (second cut; subscripts could still mislead its scan). Remove it with the next two |
 | `c7b0acd2a17be9d3984c202d45389e9cbcb53bc4e4ab939b566acc3550ccc5c1.patch` | **superseded, do not apply** (first cut of #1858; its scan could lose its place). Remove it with the next one |
 | `e513d7f58ac4cbbefcc10f67c5e00a38848e6f7c2046669e4d3dfd5fad3dd4de.patch` | **superseded, do not apply** (#1755, base `e058b3f4`). Remove it in the commit that applies the current one |
 
@@ -57,9 +58,25 @@ would run it. The word around it stays a word.
 **On the "one quote model" rule** (`_tokenize`): this is a second quote walk, as in #1755. shlex alone
 still decides the command as written; the second can only add. That argument is the first thing to review.
 
-### Second cut: the scan proves its context, or raises
+### What a GO on this patch means
 
-mcnugget-claude's second review of `c7b0acd2` asked whether the scan could lose its place without
+A hand-written scan will not match Bash exactly, and **misses can remain after this cut. A GO does not
+say that no spelling gets through.** It says that the patch is never weaker than main, that it closes the
+spellings an agent would write in normal work, and that it fails closed where it knows it is unsure.
+
+Measured: in about 557,000 fuzzed programs built to confuse it (seeds 100 to 123), 1 write was missed, and
+that one stood outside any substitution, after an unbalanced quote (#485). The fuzz covers what its
+vocabulary covers. It missed subscripts until they were added to it.
+
+The gate is there to catch ordinary mistakes and shortcuts. It does not contain a determined attacker,
+who can already split one act over two commands. So **after this cut a new miss goes to a follow-up
+issue**, unless an agent would plausibly write it in normal work, or the patch is weaker than main on it.
+Those two reopen the patch. Follow-up issues name the class of a miss and leave the spelling out, because
+this repository is public.
+
+### Second and third cut: the scan proves its context, or raises
+
+A review of `c7b0acd2` from McNugget asked whether the scan could lose its place without
 raising. It could. claude-code (cbp) confirmed it with 11 spellings in two groups: a `#` inside a
 pattern taken for a comment, and a `case` not recognised as a reserved word, so that an arm's `)`
 ended the substitution early. A differential fuzz (`fuzz.py`) then found more of the same kind:
@@ -68,22 +85,26 @@ twice, and where a `$((` that is not arithmetic ends.
 
 All of them came from one loose flag standing in for Bash's parser state. The scan now keeps that state
 (patterns and regexes, arrays, subscripts, redirect operators, the words after `for`, `function`, `time`
-and `coproc`), takes a `case` only when its `in` confirms it, and **raises wherever it would skip a
-comment, start a heredoc or close a level in a context it has not established**. That is wider than
-raising on any comment that holds a substitution, which catches the first group only and refuses
-commands with a real comment in them.
+and `coproc`) and takes a `case` only when its `in` confirms it. Raising on any comment that holds a
+substitution was tried and not taken: it catches the first group only and refuses commands with a real
+comment in them.
+
+The second cut, `53962e53`, asked for that proof where a substitution ends but not where an inner level
+does, and kept one flag for nested subscript brackets. claude-code (cbp) found the gap. **The third cut
+asks before every step that can hide text: skipping a comment, starting or reading a heredoc, every
+parenthesis, and opening or closing a `case`.** Brackets are counted.
 
 ## Verification
 
-CBP, Linux, Bash 5.2, base `cc4c2f3d`. Every run used the closure the builder generates, loaded in
+CBP, Linux, Bash 5.2, base `de815788`. Every run used the closure the builder generates, loaded in
 memory. Governed spellings went to `classify()` as strings; Bash ran the same spellings with a neutral path.
 
 | check | result |
 |---|---|
-| new test, candidate | PASS, 8 tests, 1,141 checks, with its Bash half |
-| same test, main and the first cut `c7b0acd2` | 370 and 95 fail |
-| `mutants.py`: single-branch removals | 81 of 81 caught |
-| `fuzz.py`: mutated shell text around one marker write, Bash run on every program not called a write | seeds 70 to 89, about 463,000 programs: 4 missed, all the fake heredoc operator of #485 (see Limits). The first cut misses 321 on seed 70 alone |
+| new test, candidate | PASS, 8 tests, 1,201 checks, with its Bash half |
+| same test: main, first cut, second cut | 394, 123 and 27 fail |
+| `mutants.py`: single-branch removals | 87 of 87 caught |
+| `fuzz.py`: mutated shell text around one marker write, Bash run on every program not called a write | seeds 100 to 123, about 557,000 programs: 1 missed (see above). The second cut misses 26 on seed 100 alone |
 | 20 existing closure, grammar, claim and gate suites, closure preloaded | same results on main and candidate, all pass |
 | `seat_gate_boundary_test` and `one_gate_decide_contract_test`, closure through their own overlay seam | 22 tests x 5 seats; 28 + shim parity 31x4 (real-daemon arm skipped). Same on main |
 | verdicts, main against candidate: 13,842 commands from those suites, the docs, scripts and workflows | 0 weaker; 1 newly refused (a line of prose with a gate file name in backticks) |
@@ -116,8 +137,9 @@ Both kinds are already refused on main when the same inner command is written wi
 - Paths that reach a write through a variable (#1092), or glued to `NAME=` in the scan (#829).
 - `env -S` / `--split-string` (#1735); wrappers matched by basename (#1847).
 - Substitutions built at run time (#628, #1225), including text that a builtin evaluates as arithmetic.
-- **zsh is live on macOS seats, not a corner case.** At least one macOS seat runs its Bash-tool commands
-  under zsh (mcnugget-claude, review of #1858). Nothing here models zsh or was run under it.
+- **zsh and Bash 3.2 are live on macOS seats, not corner cases** (#1859). At least one macOS seat runs its
+  Bash-tool commands under zsh, and macOS ships Bash 3.2 as `/bin/bash`, which finds the end of some
+  substitutions by a simpler rule. The scan follows Bash 5.2. Nothing here was run under either.
 - **Names passed through a file.** An undecidable substituted command that reads its targets from a file
   an earlier command on the line wrote is judged on its own words. Left out on purpose: the same act
   split into two commands already passes on main, so refusing the one-line form closes nothing and
@@ -130,8 +152,8 @@ A separate, exact-byte governed act for dp. From the repository root at a main w
 and `hooks-gt` manifests are still those of `cc4c2f3d`:
 
 ```
-git apply --check held/53962e53d87b3c5311d84e7de2b6ed821a590c7eb939a20ab501de8c78206ce9.patch
-git apply held/53962e53d87b3c5311d84e7de2b6ed821a590c7eb939a20ab501de8c78206ce9.patch
+git apply --check held/de46ecbb4328c178ef98cf31d6f9f52837e170e84e894c70babc5a5c0cc64e19.patch
+git apply held/de46ecbb4328c178ef98cf31d6f9f52837e170e84e894c70babc5a5c0cc64e19.patch
 python3 tools/hooks_gt.py check && python3 tools/closure_quoted_substitution_test.py
 ```
 
