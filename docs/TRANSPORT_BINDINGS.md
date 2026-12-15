@@ -52,9 +52,9 @@ Keep whatever `uids` and `law_askers` the file already has. It must be owned by 
 | anyone, when the file cannot be read safely | as above | refused, `hestia.egress_forwarders_unreadable` |
 | no session | refused | refused |
 
-`"mesh_forwarders": []` means nobody forwards. `egress_forwarded` rows record the `footing` the caller acted on: `own`, `designated` or `undesignated`.
+`"mesh_forwarders": []` means nobody forwards. `egress_forwarded` rows record the `footing` the caller acted on (`own`, `designated` or `undesignated`) and the `caller_basis` behind it: `peercred` is the kernel's word for the member's account, `peercred:daemon-uid` only that the caller runs as the daemon's own account, and `asserted` a claimed name.
 
-Over TCP a member is only a claimed name (#1773), so a name alone stops a member acting as itself, not one that claims to be the forwarder. Where the forwarder has its own account, bind it in `uids` as well and the kernel's word is required.
+**Binding the forwarder to an account in `uids` is what turns the designation into a check.** Without that, over TCP a member is only a claimed name (#1773): the list then stops a member acting as itself, not one that claims to be the forwarder.
 
 ## Runbook
 

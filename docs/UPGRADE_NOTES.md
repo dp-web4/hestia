@@ -10,9 +10,9 @@ Only a member named in `mesh_forwarders` may list or settle other members' outgo
 it.
 
 **Nothing stops on upgrade.** Until the operator writes the setting, the daemon keeps handing
-the queue to any attributed member, and says so: a `forwarder_warning` in each full listing, one
-log line per member per daemon run, and `"footing": "undesignated"` on each `egress_forwarded`
-row. **From v0.6.0 an undesignated machine refuses**, with
+the queue to any attributed member, and says so: a banner on the dashboard once something
+forwards, a `forwarder_warning` in each full listing, one log line per member per daemon run, and
+`"footing": "undesignated"` on each `egress_forwarded` row. **From v0.6.0 an undesignated machine refuses**, with
 `hestia.egress_forwarder_undesignated`. Mail then waits in the queue, up to its bound, until the
 setting is written.
 
@@ -22,12 +22,15 @@ because the file may hold a designation the daemon cannot see.
 
 To do, once per machine:
 
-1. Find the member that forwards. The warning names it; so does `forwarded_by` on recent
+1. Find the member that forwards. The banner names it; so does `forwarded_by` on recent
    `egress_forwarded` rows.
 2. Add it to `caller-uids.json` in hestia's home:
    `{"uids": {}, "mesh_forwarders": ["<member>"]}`, keeping any `uids` and `law_askers` already
    there. The file is owned by the daemon's account with mode 0600, the home 0700.
-3. Check that the next forward is recorded with `"footing": "designated"`. No restart is needed.
+3. If the forwarder has its own account and connects over the socket, bind it in `uids` too.
+   That is what makes the designation a check: without it, a member is only a claimed name.
+4. Check that the banner is gone and the next forward is recorded with `"footing": "designated"`.
+   No restart is needed.
 
 The full table is in [Transport bindings](TRANSPORT_BINDINGS.md#who-may-forward).
 

@@ -8627,19 +8627,6 @@ impl EgressFooting {
     }
 }
 
-/// What an undesignated machine is told on every full listing, and once per member in the log.
-fn undesignated_forwarder_warning(member: &str) -> String {
-    let (major, minor) = crate::server::peer_cred::UNDESIGNATED_FORWARDING_ENDS;
-    format!(
-        "no mesh forwarder is designated on this machine, so any attributed member may list and \
-         settle other members' outgoing mail. {member:?} just did. If that is this machine's \
-         forwarder, the operator adds it to \"mesh_forwarders\" in {}; from v{major}.{minor}.0 an \
-         undesignated machine refuses, and its mesh mail stops until that is done \
-         (docs/UPGRADE_NOTES.md).",
-        crate::server::peer_cred::CALLER_UID_MAP_FILE
-    )
-}
-
 /// May `who` act on mail that is not its own? `Err` is the refusal to return. Every refusal is
 /// an error envelope that names the setting: a drain that has lost its standing must not read it
 /// as an empty queue.
@@ -8678,16 +8665,6 @@ fn egress_forwarder_footing(
     match forwarders.check(&who.plugin_id, acquired) {
         ForwarderCheck::Designated => Ok(EgressFooting::Designated),
         ForwarderCheck::Undesignated if undesignated_forwarding_admitted(version) => {
-            // Once per member per daemon run: a drain polls, and a line per poll would bury it.
-            static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
-                std::sync::Mutex::new(std::collections::BTreeSet::new());
-            let first = WARNED
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(who.plugin_id.clone());
-            if first {
-                tracing::warn!("{}", undesignated_forwarder_warning(&who.plugin_id));
-            }
             Ok(EgressFooting::Undesignated)
         }
         ForwarderCheck::Undesignated => refuse(
@@ -8822,14 +8799,27 @@ async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
             .is_some_and(|r| r.from_plugin == who.plugin_id),
         None => list_own,
     };
+    let acquired = who
+        .session_uuid
+        .and_then(|id| s.sessions.get(&id))
+        .map(|sess| sess.acquired.get())
+        .unwrap_or(crate::server::peer_cred::Acquisition::Asserted);
+    let undesignated_notice = || {
+        crate::server::peer_cred::undesignated_forwarding_notice(
+            std::iter::once(who.plugin_id.as_str()),
+            env!("CARGO_PKG_VERSION"),
+        )
+    };
     let footing = if own {
         EgressFooting::Own
     } else {
-        let acquired = who
-            .session_uuid
-            .and_then(|id| s.sessions.get(&id))
-            .map(|sess| sess.acquired.get())
-            .unwrap_or(crate::server::peer_cred::Acquisition::Asserted);
+        // Remembered for the dashboard, admitted or refused. Logged once per member per daemon
+        // run: a drain polls, and a line per poll would bury it.
+        if matches!(&forwarders, Ok(f) if f.is_undesignated())
+            && s.undesignated_forwarders.insert(who.plugin_id.clone())
+        {
+            tracing::warn!("{}", undesignated_notice());
+        }
         match egress_forwarder_footing(&who, acquired, &forwarders, env!("CARGO_PKG_VERSION")) {
             Ok(footing) => footing,
             Err(refusal) => return Ok(refusal),
@@ -8893,6 +8883,9 @@ async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
             "row_id": id,
             "forwarded_by": who.plugin_id,
             "footing": footing.label(),
+            // What `footing` rests on: `peercred` is the kernel's word for the member's account,
+            // `asserted` only a claimed name.
+            "caller_basis": acquired.basis(),
             "role_lct": who.role_lct,
             "note": "row retired from the egress queue; this is the disposition that \
                      drops a packet from both admission counts",
@@ -9106,7 +9099,7 @@ async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
     });
     out["scope"] = json!(if list_own { "own" } else { "all" });
     if footing == EgressFooting::Undesignated {
-        out["forwarder_warning"] = json!(undesignated_forwarder_warning(&who.plugin_id));
+        out["forwarder_warning"] = json!(undesignated_notice());
     }
     if !transport_refused.is_empty() {
         out["transport_refused"] = json!(transport_refused);
@@ -45148,12 +45141,25 @@ mod egress_scope_tests {
         state.lock().await.inbox_store.egress_is_pending(id).unwrap()
     }
 
+    async fn operator_notice(state: &SharedState) -> Option<String> {
+        state.lock().await.dashboard_snapshot(10).mesh_forwarder_notice
+    }
+
     async fn forwarded_footings(state: &SharedState) -> Vec<Value> {
         let s = state.lock().await;
         s.recent_chain(200)
             .into_iter()
             .filter(|e| e.event_type == "egress_forwarded")
             .map(|e| e.event_data["footing"].clone())
+            .collect()
+    }
+
+    async fn forwarded_bases(state: &SharedState) -> Vec<Value> {
+        let s = state.lock().await;
+        s.recent_chain(200)
+            .into_iter()
+            .filter(|e| e.event_type == "egress_forwarded")
+            .map(|e| e.event_data["caller_basis"].clone())
             .collect()
     }
 
@@ -45229,6 +45235,7 @@ mod egress_scope_tests {
         let marked = egress(&state, json!({"session_id": router, "mark_forwarded": alices})).await;
         assert_eq!(marked["marked"], alices, "{marked}");
         assert_eq!(forwarded_footings(&state).await, vec![json!("designated")]);
+        assert_eq!(forwarded_bases(&state).await, vec![json!("asserted")], "named, not proven");
         let failed = egress(&state, json!({"session_id": router, "mark_failed": bobs, "reason": "x"})).await;
         assert_eq!(failed["recorded"], true, "{failed}");
     }
@@ -45258,6 +45265,8 @@ mod egress_scope_tests {
         let alices = queue(&state, "alice").await;
         let router = connect(&state, "router").await;
 
+        assert_eq!(operator_notice(&state).await, None, "nothing forwards here yet, so no nagging");
+
         // The file existing for other reasons is not a designation.
         for file in [None, Some(r#"{"uids": {}, "law_askers": ["git-manager"]}"#)] {
             if let Some(body) = file {
@@ -45272,6 +45281,12 @@ mod egress_scope_tests {
         }
         egress(&state, json!({"session_id": router, "mark_forwarded": alices})).await;
         assert_eq!(forwarded_footings(&state).await, vec![json!("undesignated")]);
+        let shown = operator_notice(&state).await.expect("the operator's dashboard says so");
+        for named in ["mesh_forwarders", "router", "v0.6.0"] {
+            assert!(shown.contains(named), "{named}: {shown}");
+        }
+        let stopped = crate::server::peer_cred::undesignated_forwarding_notice(["router"].into_iter(), "0.6.0");
+        assert!(stopped.contains("is stopped") && stopped.contains("mesh_forwarders"), "{stopped}");
 
         // After it, the same caller is refused, and the refusal names the setting.
         let who = CallerWho { session_uuid: None, plugin_id: "router".into(), role_lct: String::new() };
@@ -45291,6 +45306,7 @@ mod egress_scope_tests {
         operator_writes(&dir, r#"{"mesh_forwarders": []}"#);
         let out = egress(&state, json!({"session_id": router})).await;
         assert_eq!(out["_hestia_error"]["code"], "hestia.egress_not_forwarder", "{out}");
+        assert_eq!(operator_notice(&state).await, None, "the operator has decided");
     }
 
     /// A file that cannot be read may hold a designation, so it is not read as "undesignated".
@@ -45315,7 +45331,7 @@ mod egress_scope_tests {
         let (dir, state) = test_state();
         let uid = daemon_uid() + 1;
         operator_writes(&dir, &json!({"uids": {uid.to_string(): "router"}, "mesh_forwarders": ["router"]}).to_string());
-        queue(&state, "alice").await;
+        let alices = queue(&state, "alice").await;
 
         let claimed = connect(&state, "router").await;
         let out = egress(&state, json!({"session_id": claimed})).await;
@@ -45327,6 +45343,8 @@ mod egress_scope_tests {
             .unwrap();
         let out = egress(&state, json!({"session_id": proven["sessionId"]})).await;
         assert_eq!(out["total"], 1, "{out}");
+        egress(&state, json!({"session_id": proven["sessionId"], "mark_forwarded": alices})).await;
+        assert_eq!(forwarded_bases(&state).await, vec![json!("peercred")]);
     }
 }
 

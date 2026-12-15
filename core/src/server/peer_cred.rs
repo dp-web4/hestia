@@ -153,7 +153,39 @@ pub enum ForwarderCheck {
     Unproven,
 }
 
+/// What the operator is told while no forwarder is designated and `members` act as one: on the
+/// dashboard, in the daemon's log and in each full listing. A daemon of `version` either still
+/// admits them or has stopped.
+pub fn undesignated_forwarding_notice<'a>(
+    members: impl Iterator<Item = &'a str>,
+    version: &str,
+) -> String {
+    // Member ids are caller-chosen over TCP, so the list is cut.
+    let who = members.take(5).map(|m| format!("{m:?}")).collect::<Vec<_>>().join(", ");
+    let (major, minor) = UNDESIGNATED_FORWARDING_ENDS;
+    let (state, until) = if undesignated_forwarding_admitted(version) {
+        (
+            "No mesh forwarder is designated on this machine, so any member may list and settle \
+             other members' outgoing mail",
+            format!(" From v{major}.{minor}.0 this is refused, and mesh mail stops until it is done."),
+        )
+    } else {
+        (
+            "Outgoing mesh mail is stopped: no mesh forwarder is designated on this machine",
+            String::new(),
+        )
+    };
+    format!(
+        "{state}. Acting as forwarder: {who}. Name this machine's forwarder in \
+         \"mesh_forwarders\" in {CALLER_UID_MAP_FILE} (docs/UPGRADE_NOTES.md).{until}"
+    )
+}
+
 impl MeshForwarders {
+    pub fn is_undesignated(&self) -> bool {
+        self.named.is_none()
+    }
+
     /// Over TCP a member is only a claimed name, so where the operator HAS bound the forwarder to
     /// a uid the kernel's word is required. Where they have not (every seat under one uid), the
     /// name is all there is, the same as for a member's own inbox (#1773, #954).
