@@ -13,7 +13,9 @@ member may publish. What this pins, on the wire rather than against a fake:
      (`law_default`): allow needs a rule;
   3. a session over TCP cannot ask about another member at all;
   4. after the daemon restarts (every MCP transport session forgotten, answered HTTP 404), the same manager
-     re-initializes once and is answered again, without restarting itself.
+     re-initializes once and is answered again, without restarting itself;
+  5. a `git_read` rule on the member's branches allows a read there (M2.5), and neither a read of another branch
+     nor a push: a read is its own act.
 
 Usage: python3 tools/git_manager_law_smoke.py path/to/hestia
 """
@@ -146,6 +148,28 @@ def main(binary: str) -> int:
                 raise RuntimeError(f"after a restart the manager did not recover: {ok} {basis} {law._mcp!r}")
             print(f"PASS daemon restart -> the manager re-initialized ({stale[:8]}… -> {law._mcp[:8]}…) "
                   f"and the law answered again (verdict={ev['verdict']}, {basis})")
+
+            # 5. a read is its own act (M2.5): a rule naming git_read on the member's branches allows reading them
+            #    and nothing else: not another branch, and not a push. The rule is added as the operator adds it
+            #    (the CLI, with the daemon stopped: it holds the vault's writer lease, hestia #1841).
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            if sock.exists():
+                sock.unlink()
+            added = subprocess.run([binary, "policy", "add-rule", "--name", "git-read legion-being", "--decision",
+                                    "allow", "--tool", "git_read", "--target",
+                                    "github:dp-web4/SAGE:branch:legion-being/**", "--priority", "10"],
+                                   env=env, capture_output=True, text=True, timeout=60)
+            if added.returncode:
+                raise RuntimeError(f"add-rule failed: {added.stdout}\n{added.stderr}")
+            daemon, port = start(binary, home, sock, env)
+            asks = {("read", "legion-being/x"): True, ("read", "main"): False, ("push", "legion-being/x"): False}
+            for (verb, branch), want in asks.items():
+                ok, basis, ev = law.decide("legion-being", verb, f"github:dp-web4/SAGE:branch:{branch}")
+                if ok is not want or (want and basis != "custom-git-read-legion-being"):
+                    raise RuntimeError(f"{verb} {branch}: wanted {want}, got {ok} {basis} {ev}")
+            print("PASS a git_read rule allows reading legion-being/** (custom-git-read-legion-being), "
+                  "and neither main nor a push")
         finally:
             daemon.terminate()
             daemon.wait(timeout=10)

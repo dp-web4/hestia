@@ -798,6 +798,284 @@ def test_a_push_asks_hestia_about_the_requester_by_the_sources_name():
         h.close()
 
 
+# ── M2.5: reading is a governed act (dp 12-10) ──────────────────────────────────────────────────────────────
+class _ReadLaw:
+    """Allows a target matching one of `allow` (fnmatch), with that pattern as its rule; else the society default,
+    which the manager must read as a deny. Records every question, so a test can say what was asked, and when."""
+
+    def __init__(self, allow=(), ready=True, raises=None):
+        self.allow, self.asked, self._ready, self._raises = list(allow), [], ready, raises
+
+    def ready(self):
+        return self._ready
+
+    def decide(self, member, verb, target):
+        import fnmatch
+        if self._raises:
+            raise gm.LawUnavailable(self._raises)
+        self.asked.append((member, verb, target))
+        for pat in self.allow:
+            if fnmatch.fnmatchcase(target, pat):
+                return True, f"rule:{pat}", {"verdict": "allow"}
+        return False, "law_default", {"verdict": "allow", "law_rule": None}
+
+
+OWN = "repo:r:branch:tester/*"
+
+
+def _read(f, **kw):
+    return gm.request(f.sock, {"verb": "read", "repo": "r", **kw})
+
+
+def _branch(f, name, path="a.txt", text="a\n"):
+    """A commit on a new branch `name` from main, published to the origin directly (the fixture's forge)."""
+    sh(f.work, "checkout", "-q", "-B", name, "main")
+    sha = f.commit(path, text, f"work\n\nSeat: {f.member}")
+    sh(f.work, "push", "-q", "origin", f"+HEAD:{name}")          # the forge's own history; may replace a branch
+    sh(f.work, "checkout", "-q", "main")
+    return sha
+
+
+def test_a_read_asks_the_law_about_the_branch_before_the_copy_is_touched():
+    law = _ReadLaw([OWN])
+    f = Fixture(law=law)
+    try:
+        sha = _branch(f, "tester/x")
+        a = refused(_read(f, kind="blob", ref="main", path="README"), "law_denied")
+        assert a["detail"]["rule"] == "law_default" and a["detail"]["target"] == "repo:r:branch:main", a
+        assert "git_read" in a["to_satisfy"], a
+        # O: the denied read left no copy behind; the law spoke before anything was cloned or fetched
+        assert not (f.mgr.state / "mirrors" / "r.git").exists()
+        a = _read(f, kind="blob", ref="tester/x", path="a.txt")
+        assert a["ok"] and a["payload"]["content"] == {"text": "a\n"}, a
+        assert a["head"] == a["revision"] == sha, a
+        assert a["law"] == [{"target": "repo:r:branch:tester/x", "rule": f"rule:{OWN}"}], a
+        assert law.asked == [("tester", "read", "repo:r:branch:main"), ("tester", "read", "repo:r:branch:tester/x")]
+    finally:
+        f.close()
+
+
+def test_without_the_law_nothing_is_read_and_an_unavailable_law_is_never_a_deny():
+    f = Fixture()                                   # M1: no law configured
+    try:
+        _branch(f, "tester/x")
+        a = refused(_read(f, kind="refs", ref="tester/x"), "law_required")
+        assert a["predicate"] == "law" and "--hestia-socket" in a["to_satisfy"], a
+        assert "payload" not in a
+    finally:
+        f.close()
+    for law in (_ReadLaw(ready=False), _ReadLaw(raises="gate degraded")):
+        f = Fixture(law=law)
+        try:
+            refused(_read(f, kind="refs", ref="tester/x"), "law.unavailable")
+        finally:
+            f.close()
+
+
+def test_a_sha_is_read_only_from_within_an_allowed_branch():
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        first = _branch(f, "tester/x")
+        sh(f.work, "checkout", "-q", "tester/x")
+        second = f.commit("b.txt", "b\n", "more\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:tester/x")
+        sh(f.work, "checkout", "-q", "main")
+        elsewhere = f.commit("m.txt", "main only\n", "on main\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "main")
+        a = _read(f, kind="commit", ref="tester/x", revision=first[:12])
+        assert a["ok"] and a["revision"] == first and a["head"] == second, a
+        assert a["payload"]["parents"] and "Seat: tester" in a["payload"]["trailers"], a
+        a = refused(_read(f, kind="blob", ref="tester/x", revision=elsewhere, path="m.txt"), "not_within_ref")
+        assert "tester/x" in a["reason"], a
+        refused(_read(f, kind="commit", ref="tester/x", revision="HEAD~1"), "bad_request")   # hex only, no rev syntax
+        # a SHA in the place of the branch names a branch that does not exist, never the commit; and the law was
+        # asked about that (non-)branch, which no rule covers
+        refused(_read(f, kind="commit", ref=elsewhere), "law_denied")
+    finally:
+        f.close()
+
+
+def test_a_head_that_moved_is_revision_mismatch_and_a_stale_copy_is_ambiguous():
+    import shutil
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        old = _branch(f, "tester/x")
+        new = _branch(f, "tester/x", "a.txt", "changed\n")
+        a = refused(_read(f, kind="blob", ref="tester/x", path="a.txt", expect_head=old), "revision_mismatch")
+        assert a["detail"] == {"head": new}, a
+        refused(_read(f, kind="blob", ref="tester/x", path="a.txt", expect_head=old[:12]), "bad_request")
+        assert _read(f, kind="blob", ref="tester/x", path="a.txt", expect_head=new)["ok"]
+        shutil.move(str(f.origin), str(f.origin) + ".gone")      # the forge stops answering
+        a = refused(_read(f, kind="refs", ref="tester/x"), "ambiguous")
+        assert "payload" not in a and a["predicate"] == "fresh", a
+    finally:
+        f.close()
+
+
+def test_a_diff_asks_about_a_base_branch_too_and_pins_both_ends():
+    law = _ReadLaw([OWN])
+    f = Fixture(law=law)
+    try:
+        sha = _branch(f, "tester/x", "a.txt", "one\ntwo\n")
+        base = sh(f.work, "rev-parse", "main").stdout.strip()
+        a = refused(_read(f, kind="diff", ref="tester/x", base="main"), "law_denied")
+        assert a["detail"]["target"] == "repo:r:branch:main", a
+        a = _read(f, kind="diff", ref="tester/x", base=base, patch=True)     # a SHA within the branch: one question
+        assert a["ok"] and a["base"] == base and a["revision"] == sha, a
+        assert law.asked[-1] == ("tester", "read", "repo:r:branch:tester/x")
+        [row] = a["payload"]["files"]
+        assert (row["path"], row["status"], row["added"], row["deleted"]) == ("a.txt", "A", 2, 0), row
+        assert "+two" in a["payload"]["patch"]["text"], a
+        law.allow.append("repo:r:branch:main")
+        a = _read(f, kind="diff", ref="tester/x", base="main")
+        assert a["ok"] and [r["target"] for r in a["law"]] == ["repo:r:branch:tester/x", "repo:r:branch:main"], a
+        assert "patch" not in a["payload"], a
+    finally:
+        f.close()
+
+
+def test_listing_a_namespace_is_one_recursive_question():
+    law = _ReadLaw(["repo:r:branch:tester/**"])
+    f = Fixture(law=law)
+    try:
+        x, y = _branch(f, "tester/x"), _branch(f, "tester/y", "b.txt")
+        a = _read(f, kind="refs", prefix="tester/")
+        assert a["ok"] and a["payload"]["refs"] == {"tester/x": x, "tester/y": y}, a
+        assert law.asked == [("tester", "read", "repo:r:branch:tester/**")]
+        refused(_read(f, kind="refs", prefix="tester"), "bad_branch")              # a prefix ends in '/'
+        refused(_read(f, kind="refs", prefix="tester/", ref="tester/x"), "bad_request")
+    finally:
+        f.close()
+
+
+def test_a_read_is_recorded_by_its_fact_never_its_content():
+    import hashlib
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        _branch(f, "tester/x", "a.txt", "SENTINEL-CONTENT\n")
+        a = _read(f, kind="blob", ref="tester/x", path="a.txt")
+        body = json.dumps(a["payload"], sort_keys=True, separators=(",", ":")).encode()
+        assert a["payload_sha256"] == hashlib.sha256(body).hexdigest() and a["payload_bytes"] == len(body), a
+        assert "SENTINEL" not in f.mgr.journal.read_text()
+        e = [e for e in f.journal() if e.get("verb") == "read"][-1]
+        assert e["answer"]["payload_sha256"] == a["payload_sha256"] and e["answer"]["revision"] == a["revision"]
+        assert (e["kind"], e["ref"], e["path"]) == ("blob", "tester/x", "a.txt"), e
+    finally:
+        f.close()
+
+
+def test_content_is_bounded_exact_and_never_a_secret_shaped_name():
+    law = _ReadLaw([OWN])
+    f = Fixture(law=law)
+    try:
+        _branch(f, "tester/x", "big.txt", "x" * 4000)
+        sh(f.work, "checkout", "-q", "tester/x")
+        (f.work / "bin.dat").write_bytes(b"\xff\x00\xfe")
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "bin\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:tester/x")
+        sh(f.work, "checkout", "-q", "main")
+        f.mgr.read_max = 1000
+        a = refused(_read(f, kind="blob", ref="tester/x", path="big.txt"), "too_large")
+        assert a["detail"] == {"bytes": 4000}, a
+        f.mgr.read_max = gm.READ_MAX
+        import base64
+        a = _read(f, kind="blob", ref="tester/x", path="bin.dat")
+        assert base64.b64decode(a["payload"]["content"]["base64"]) == b"\xff\x00\xfe", a
+        asked = len(law.asked)
+        refused(_read(f, kind="blob", ref="tester/x", path=_secret_path()), "secret_path")
+        for bad in ("../etc/x", "/abs", "a//b", ""):
+            refused(_read(f, kind="blob", ref="tester/x", path=bad), "bad_path")
+        assert len(law.asked) == asked, "a malformed or secret-shaped read is refused before the law is asked"
+        refused(_read(f, kind="blob", ref="tester/x", path="nope.txt"), "no_such_path")
+        refused(_read(f, kind="blob", ref="tester/x", path="README/x"), "no_such_path")
+        t = _read(f, kind="tree", ref="tester/x")
+        names = {e["name"]: e["type"] for e in t["payload"]["entries"]}
+        assert names == {"README": "blob", "big.txt": "blob", "bin.dat": "blob"}, t
+        refused(_read(f, kind="tree", ref="tester/x", path="README"), "no_such_path")    # a blob, not a tree
+    finally:
+        f.close()
+
+
+def test_a_secret_shaped_file_is_served_by_no_kind_of_read():
+    """NOVA P1 / mcnugget on #1854: a diff's patch IS the content a blob read refuses, added lines and removed."""
+    secret, marker = _secret_path(), "SECRET-LINE-CONTENT"
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        sh(f.work, "checkout", "-q", "-B", "tester/x", "main")
+        (f.work / "ok.txt").write_text("fine\n")
+        p = f.work / secret
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{marker}\n")
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "adds it (pushed some other way)\n\nSeat: tester")
+        added = sh(f.work, "rev-parse", "HEAD").stdout.strip()
+        sh(f.work, "rm", "-q", secret)
+        sh(f.work, "commit", "-q", "-m", "removes it\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "+HEAD:tester/x")
+        sh(f.work, "checkout", "-q", "main")
+        base = sh(f.work, "rev-parse", "main").stdout.strip()
+        answers = [
+            refused(_read(f, kind="blob", ref="tester/x", revision=added, path=secret), "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=base, revision=added, path=secret, patch=True),
+                    "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=base, revision=added, path=secret), "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=base, revision=added, patch=True), "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=added, patch=True), "secret_path"),  # removed lines
+        ]
+        assert answers[3]["detail"] == {"paths": [secret]} and "without --patch" in answers[3]["next"], answers[3]
+        # names and counts are not content: the rows stay readable, and so is the patch of every other path
+        rows = _read(f, kind="diff", ref="tester/x", base=base, revision=added)
+        assert {r["path"] for r in rows["payload"]["files"]} == {"ok.txt", secret}, rows
+        other = _read(f, kind="diff", ref="tester/x", base=base, revision=added, path="ok.txt", patch=True)
+        assert "+fine" in other["payload"]["patch"]["text"], other
+        assert marker not in json.dumps([answers, rows, other]) and marker not in f.mgr.journal.read_text()
+    finally:
+        f.close()
+
+
+def test_the_cap_bounds_every_answer_not_only_a_file():
+    """NOVA P2 on #1854: a tree, a namespace, a commit message and a diff's rows outgrow a cap as surely as a file."""
+    f = Fixture(law=_ReadLaw(["repo:r:branch:tester/**"]))
+    try:
+        sh(f.work, "checkout", "-q", "-B", "tester/x", "main")
+        for i in range(60):
+            (f.work / f"file-with-a-long-enough-name-{i:03d}.txt").write_text(f"{i}\n")
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "many\n\n" + "a long message line. " * 200 + "\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "+HEAD:tester/x", *[f"HEAD:refs/heads/tester/b{i:02d}" for i in range(80)])
+        sh(f.work, "checkout", "-q", "main")
+        f.mgr.read_max = 3000
+        cases = {"tree": dict(kind="tree", ref="tester/x"), "commit": dict(kind="commit", ref="tester/x"),
+                 "diff": dict(kind="diff", ref="tester/x", base="main"), "refs": dict(kind="refs", prefix="tester/")}
+        f.mgr.law.allow.append("repo:r:branch:main")
+        for kind, req in cases.items():
+            a = refused(_read(f, **req), "too_large")
+            assert a["detail"]["bytes"] > 3000 and a["next"] == gm._Reader.NARROWER[kind], (kind, a)
+        assert _read(f, kind="refs", ref="tester/x")["ok"]                    # a small answer still passes
+    finally:
+        f.close()
+
+
+def test_a_kind_that_needs_the_forge_says_so_and_status_names_the_mode():
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        a = refused(_read(f, kind="proposal", ref="tester/x"), "kind_unavailable")
+        assert "M3" in a["to_satisfy"], a
+        refused(_read(f, kind="everything", ref="tester/x"), "unknown_kind")
+        refused(_read(f, kind="refs", ref="no such branch"), "bad_branch")
+        refused(_read(f, kind="refs", ref="tester/none"), "no_such_ref")
+        s = gm.request(f.sock, {"verb": "status"})
+        assert s["mode"].startswith("M2") and "read" in s["verbs"], s
+    finally:
+        f.close()
+    f = Fixture()
+    try:
+        assert gm.request(f.sock, {"verb": "status"})["mode"].startswith("M1")
+    finally:
+        f.close()
+
+
 # ── the record ──────────────────────────────────────────────────────────────────────────────────────────────
 def test_every_answer_is_journaled_refusals_included_and_status_shows_them():
     f = Fixture()
@@ -878,6 +1156,17 @@ TESTS = [
     test_a_daemon_that_forgot_the_session_is_asked_again_once,
     test_a_daemon_that_forgot_the_transport_session_is_initialized_afresh_once,
     test_a_push_asks_hestia_about_the_requester_by_the_sources_name,
+    test_a_read_asks_the_law_about_the_branch_before_the_copy_is_touched,
+    test_without_the_law_nothing_is_read_and_an_unavailable_law_is_never_a_deny,
+    test_a_sha_is_read_only_from_within_an_allowed_branch,
+    test_a_head_that_moved_is_revision_mismatch_and_a_stale_copy_is_ambiguous,
+    test_a_diff_asks_about_a_base_branch_too_and_pins_both_ends,
+    test_listing_a_namespace_is_one_recursive_question,
+    test_a_read_is_recorded_by_its_fact_never_its_content,
+    test_content_is_bounded_exact_and_never_a_secret_shaped_name,
+    test_a_secret_shaped_file_is_served_by_no_kind_of_read,
+    test_the_cap_bounds_every_answer_not_only_a_file,
+    test_a_kind_that_needs_the_forge_says_so_and_status_names_the_mode,
     test_every_answer_is_journaled_refusals_included_and_status_shows_them,
     test_an_unreachable_manager_says_so_and_nothing_else_happens,
     test_a_malformed_header_is_a_refusal_not_a_dropped_connection,
