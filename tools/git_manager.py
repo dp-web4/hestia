@@ -48,6 +48,11 @@ Usage:
     git_manager.py serve  --socket PATH --state DIR --members FILE --repo NAME=SOURCE [--repo ...]
     git_manager.py status --socket PATH [--repo NAME] [--as MEMBER]
     git_manager.py push   --socket PATH --repo NAME --branch BRANCH [--ref REF] [--base REF] [--as MEMBER] [--force]
+    git_manager.py read   --socket PATH --repo NAME --kind refs|commit|diff|blob|tree --ref BRANCH
+                          [--revision SHA] [--base SHA|BRANCH] [--path P] [--patch] [--expect-head SHA] [--as MEMBER]
+
+M2.5 READS (dp 12-10, "reading should be a governed act just like writing"): `read` asks the law `git_read` about the
+branch it names, then answers from the manager's refreshed copy, pinned to a SHA. See the reading section below.
 
 The members file:
     {"uids": {"3000": "legion-being"}, "asserting_uids": [1000], "assertable": ["legion-claude"],
@@ -76,7 +81,11 @@ from typing import Optional
 HEADER_MAX = 64 * 1024
 BUNDLE_MAX = 20 * 1024 * 1024     # under GitHub's ~25 MiB push cutoff (sprout, r2)
 BLOB_MAX = 10 * 1024 * 1024
-VERBS = ("status", "push")
+VERBS = ("status", "push", "read")
+READ_KINDS = ("refs", "commit", "diff", "blob", "tree", "proposal")
+READ_MAX = 1024 * 1024            # content bytes one read answers; more is a refusal that says how much
+SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 PROTECTED = ("main", "master")
 MEMBER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 TRAILER_RE = re.compile(r"^(Seat|Being):\s*(\S+)\s*$", re.M)
@@ -84,6 +93,14 @@ TRAILER_RE = re.compile(r"^(Seat|Being):\s*(\S+)\s*$", re.M)
 UNPUBLISHED = ("--not", "--exclude=refs/quarantine/*", "--all")
 ADVISORY = ("M1: nothing is published. The manager holds no GitHub credential yet; this is what it would "
             "publish once it does.")
+ADVISORY_M2 = ("M2: nothing is published, and hestia's law is asked about every push and read. The manager holds "
+               "no GitHub credential yet; a push answers what it would publish once it does. Reads answer from "
+               "the manager's own copy, refreshed for each one.")
+
+
+def mode(law) -> str:
+    """What the manager is: M1 without a law, M2 with one. Said from the law it holds, never from a constant."""
+    return ADVISORY if isinstance(law, NoLaw) else ADVISORY_M2
 
 # Token-shaped strings in ADDED lines (nomad, r2). Patterns, not a model; a hit is named by file and line only.
 TOKEN_SHAPES = (
@@ -220,6 +237,23 @@ def git(repo: Path, *args: str, timeout: float = 120, check: bool = False) -> su
     return r
 
 
+def git_bytes(repo: Path, *args: str, timeout: float = 120) -> subprocess.CompletedProcess:
+    """git's stdout as BYTES, for content a read hands back: a file is whatever bytes it is, not text."""
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=timeout,
+                       env={**os.environ, **GIT_ENV})
+    r.stderr = r.stderr.decode("utf-8", "surrogateescape")
+    return r
+
+
+def as_content(data: bytes) -> dict:
+    """Bytes as JSON can carry them exactly: text when they are UTF-8, else base64. Never a lossy decode."""
+    try:
+        return {"text": data.decode("utf-8")}
+    except UnicodeDecodeError:
+        import base64
+        return {"base64": base64.b64encode(data).decode("ascii")}
+
+
 # ── who is asking ───────────────────────────────────────────────────────────────────────────────────────────
 class Members:
     def __init__(self, uids: dict, asserting_uids=(), assertable=(), emails: Optional[dict] = None,
@@ -290,7 +324,9 @@ class NoLaw:
         return None
 
 
-LAW_VERB = {"push": "git_publish"}  # the PRD's category; a law rule names it in `tools`
+# The PRD's categories; a law rule names them in `tools`. A read is its own act, never a push's (dp 12-10:
+# "reading should be a governed act just like writing").
+LAW_VERB = {"push": "git_publish", "read": "git_read"}
 
 
 def law_resource(name: str, source: str) -> str:
@@ -456,9 +492,10 @@ def law_unavailable(why: str) -> Refusal:
 # ── the manager ─────────────────────────────────────────────────────────────────────────────────────────────
 class Manager:
     def __init__(self, state: Path, repos: dict, members: Members, bundle_max: int = BUNDLE_MAX,
-                 blob_max: int = BLOB_MAX, fetch: bool = True, mirror_filter: Optional[str] = None, law=None):
+                 blob_max: int = BLOB_MAX, fetch: bool = True, mirror_filter: Optional[str] = None, law=None,
+                 read_max: int = READ_MAX):
         self.state, self.repos, self.members = Path(state), dict(repos), members
-        self.bundle_max, self.blob_max, self.fetch = bundle_max, blob_max, fetch
+        self.bundle_max, self.blob_max, self.fetch, self.read_max = bundle_max, blob_max, fetch, read_max
         self.mirror_filter, self.law = mirror_filter, law or NoLaw()
         (self.state / "mirrors").mkdir(parents=True, exist_ok=True)
         (self.state / "incoming").mkdir(parents=True, exist_ok=True)
@@ -516,6 +553,10 @@ class Manager:
                 answer = self.status(member, proof, header)
             elif verb == "push":
                 answer = self.push(member, proof, header, bundle, checks)
+            elif verb == "read":
+                entry.update(kind=header.get("kind"), ref=header.get("ref") or header.get("prefix"),
+                             path=header.get("path"))
+                answer = self.read(member, proof, header, checks)
             else:
                 raise Refusal("unknown_verb", f"{verb!r} is not a verb this manager has.",
                               to_satisfy=f"one of: {', '.join(VERBS)}", next_="status")
@@ -525,9 +566,15 @@ class Manager:
             answer = Refusal("manager_fault", f"the manager failed: {type(e).__name__}: {e}",
                              next_="retry once; then tell the operator").answer()
         answer["request"] = rid
-        entry.update(checks=checks, answer=answer)
+        # A read is recorded by its FACT, never its content: what was asked, the SHA it pinned, how many bytes
+        # went back and their sha256. The journal must not become a second copy of what the law guards.
+        entry.update(checks=checks, answer={k: v for k, v in answer.items() if k != "payload"})
         self.record(entry)
         return answer
+
+    def read(self, member: str, proof: str, header: dict, checks: list) -> dict:
+        """A governed read (M2.5): the law asked about the branch, then content pinned to a SHA. See _Reader."""
+        return _Reader(self, member, proof, header, checks).answer()
 
     def status(self, member: str, proof: str, header: dict) -> dict:
         """What the manager knows. `recent` carries the caller's last answers, refusals included, so a producer
@@ -551,7 +598,7 @@ class Manager:
         except LawUnavailable as e:
             law = f"unavailable: {e}"
         return {"ok": True, "member": member, "proof": proof, "prefix": f"{member}/", "publishes": False,
-                "mode": ADVISORY, "law": law, "verbs": list(VERBS), "repos": repos, "recent": mine[-10:]}
+                "mode": mode(self.law), "law": law, "verbs": list(VERBS), "repos": repos, "recent": mine[-10:]}
 
     def push(self, member: str, proof: str, header: dict, bundle: Optional[Path], checks: list) -> dict:
         def passed(name, detail=None):
@@ -736,7 +783,7 @@ class Manager:
                            predicate="size", to_satisfy="keep large files out of the repository",
                            next_="rewrite the commits, then push", detail=big[:20]))
         passed("size")
-        answer = {"ok": True, "published": False, "mode": ADVISORY,
+        answer = {"ok": True, "published": False, "mode": mode(self.law),
                   "would": {"repo": name, "branch": branch, "head": head, "commits": len(new), "force": forced}}
         if note:
             answer["note"] = note
@@ -780,6 +827,304 @@ class Manager:
                     line = int(m.group(2))
                     new_left = int(m.group(3)) if m.group(3) is not None else 1
         return sorted(set(found))
+
+
+# ── reading (M2.5) ──────────────────────────────────────────────────────────────────────────────────────────
+# dp, 2026-12-10: "let's add read to gm. reading should be a governed act just like writing." An account with no
+# forge credential reads a repository through the manager, and every read is asked of the law first, answered with
+# a reason, and recorded. Shape: shared-context forum legion-to-hub-1055-read-correction-missed-and-gm-read-verb-
+# shape-2026-12-10.md.
+#
+# WHAT THE LAW IS ASKED ABOUT IS A BRANCH. A read names the branch it reads (`ref`), and the law is asked `git_read`
+# on `<repo>:branch:<ref>` — the same target form a push names, so one rule can say "legion-being reads and pushes
+# legion-being/**". A SHA is read only from WITHIN an allowed branch (`revision` must be reachable from the
+# branch's head): a bare SHA names no place the law could have ruled on. A diff's `base` is either a SHA within the
+# branch or a branch of its own, which the law is asked about too. `refs` over a prefix asks about the prefix as
+# one recursive target, `<repo>:branch:<prefix>**`: listing a namespace is a different act from reading one ref.
+#
+# NO LAW, NO READ. A push without the law still publishes nothing (M1). A read without the law would hand content
+# over with nobody asked, so a manager running without `--hestia-socket` refuses every read (`law_required`).
+#
+# A COPY THAT COULD NOT BE REFRESHED ANSWERS `ambiguous`, never a stale success: the caller asked what the forge
+# holds, and the manager does not know. `expect_head` that has moved answers `revision_mismatch` with the head.
+# `proposal` (a PR's state) lives on the forge, not in the repository, and needs the forge credential M3 brings.
+
+
+def _check_path(path: str) -> Optional[str]:
+    """Why a requested path is not one plain repository path, or None. Relative, no `..`, no empty part, no NUL."""
+    if not isinstance(path, str) or not path:
+        return "empty"
+    if "\0" in path or path.startswith("/"):
+        return "absolute or holds a NUL"
+    if any(part in ("", ".", "..") for part in path.rstrip("/").split("/")):
+        return "has an empty, '.' or '..' part"
+    return None
+
+
+def _valid_branch(name) -> bool:
+    return (isinstance(name, str) and bool(name) and not name.startswith("-") and
+            subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True).returncode == 0)
+
+
+class _Reader:
+    """One read: the request's shape checked, the law asked about every branch it names, then the copy refreshed
+    and the content resolved, pinned to a SHA. Built per request; `answer()` raises Refusal or returns the answer."""
+
+    def __init__(self, mgr: "Manager", member: str, proof: str, header: dict, checks: list):
+        self.mgr, self.member, self.proof, self.h, self.checks = mgr, member, proof, header, checks
+
+    def passed(self, name, detail=None):
+        self.checks.append({"predicate": name, "ok": True, **({"detail": detail} if detail else {})})
+
+    def failed(self, r: Refusal):
+        self.checks.append({"predicate": r.predicate, "ok": False, "code": r.code})
+        raise r
+
+    # -- the request, before anything is asked or read -----------------------------------------------------------
+    def shape(self) -> list:
+        """The branches the law must be asked about, as (label, law target suffix) pairs."""
+        h, name, kind = self.h, self.h.get("repo"), self.h.get("kind")
+        if name not in self.mgr.repos:
+            self.failed(Refusal("unknown_repo", f"{name!r} is not a repository this manager reads.",
+                                to_satisfy=f"one of: {', '.join(sorted(self.mgr.repos)) or '(none configured)'}",
+                                next_="status"))
+        self.passed("known_repo")
+        if kind not in READ_KINDS:
+            self.failed(Refusal("unknown_kind", f"{kind!r} is not a kind of read.", predicate="kind",
+                                to_satisfy=f"one of: {', '.join(READ_KINDS)}", next_="read --kind refs --ref BRANCH"))
+        if kind == "proposal":
+            self.failed(Refusal("kind_unavailable", "a proposal (a pull request's state) lives on the forge, not in "
+                                "the repository, and the manager holds no forge credential until M3.",
+                                predicate="kind", to_satisfy="M3 (the manager's forge credential)",
+                                next_="read --kind refs --ref <the proposal's branch>, then --kind commit"))
+        self.passed("kind", kind)
+        if kind == "refs" and h.get("prefix") is not None:
+            if h.get("ref") is not None:
+                self.failed(Refusal("bad_request", "a refs read names one ref or one prefix, not both.",
+                                    predicate="scope", to_satisfy="ref OR prefix", next_="read --kind refs --ref BRANCH"))
+            prefix = h["prefix"]
+            if not (isinstance(prefix, str) and prefix.endswith("/") and _valid_branch(prefix + "x")):
+                self.failed(Refusal("bad_branch", f"{prefix!r} is not a branch prefix (a valid name ending in '/').",
+                                    predicate="scope", to_satisfy="e.g. legion-being/",
+                                    next_=f"read --kind refs --prefix {self.member}/"))
+            self.passed("scope", f"prefix {prefix}")
+            return [(prefix, f"branch:{prefix}**")]
+        ref = h.get("ref")
+        if not _valid_branch(ref):
+            self.failed(Refusal("bad_branch", f"{ref!r} is not a branch name. A read names the branch it reads; a "
+                                "SHA is read from within one (revision).", predicate="scope",
+                                to_satisfy="ref: a branch name", next_=f"read --kind {kind} --ref BRANCH"))
+        targets = [(ref, f"branch:{ref}")]
+        for key in ("revision", "expect_head"):
+            v = h.get(key)
+            if v is not None and not (isinstance(v, str) and SHA_RE.match(v)):
+                self.failed(Refusal("bad_request", f"{key} {v!r} is not a hex SHA.", predicate="scope",
+                                    to_satisfy=f"{key}: a commit SHA", next_=f"read --kind refs --ref {ref}"))
+        if h.get("expect_head") is not None and not FULL_SHA_RE.match(h["expect_head"]):
+            self.failed(Refusal("bad_request", "expect_head must be a full SHA: an abbreviation can match a head "
+                                "it was not taken from.", predicate="scope", to_satisfy="expect_head: 40 or 64 hex",
+                                next_=f"read --kind refs --ref {ref}"))
+        if kind == "diff":
+            base = h.get("base")
+            if isinstance(base, str) and SHA_RE.match(base):
+                pass                                    # a SHA base must lie within ref; checked once resolved
+            elif _valid_branch(base):
+                targets.append((base, f"branch:{base}"))
+            else:
+                self.failed(Refusal("bad_request", f"a diff needs a base: a SHA within {ref}, or a branch; got "
+                                    f"{base!r}.", predicate="scope", to_satisfy="base: SHA or branch",
+                                    next_=f"read --kind diff --ref {ref} --base main"))
+        path = h.get("path")
+        if kind == "blob" or path is not None:
+            why = _check_path(path)
+            if why or (kind in ("refs", "commit")):
+                self.failed(Refusal("bad_path", f"path {path!r} " + (why or f"does not apply to a {kind} read") + ".",
+                                    predicate="scope", to_satisfy="one relative repository path",
+                                    next_=f"read --kind tree --ref {ref} (to list what is there)"))
+        if kind == "blob":
+            hit = secret_shaped(path)
+            if hit:
+                self.failed(Refusal("secret_path", f"{path} has a secret-shaped name ({hit}); the gate refuses to "
+                                    "read it, so the manager refuses to serve it.", predicate="no_secret_paths",
+                                    to_satisfy="a path the gate would read",
+                                    next_="none exists for the caller; ask the operator"))
+        self.passed("scope", ", ".join(t for t, _ in targets))
+        return targets
+
+    def ask_law(self, targets: list) -> list:
+        res = law_resource(self.h["repo"], self.mgr.repos.get(self.h["repo"], ""))
+        rules = []
+        try:
+            if not self.mgr.law.ready():
+                self.failed(law_unavailable("not ready"))
+            for _label, suffix in targets:
+                resource = f"{res}:{suffix}"
+                decision = self.mgr.law.decide(self.member, "read", resource)
+                if decision is None:
+                    self.failed(Refusal("law_required", "this manager runs without the law (M1), and a read is a "
+                                        "governed act: nobody would have been asked.", predicate="law",
+                                        to_satisfy="the operator runs the manager with --hestia-socket (M2)",
+                                        next_="none exists for the caller; ask the operator"))
+                if not decision[0]:
+                    evidence = decision[2] if len(decision) > 2 else {}
+                    why = ("no rule names this act, and allowing needs one" if decision[1] == "law_default"
+                           else f"rule {decision[1]} decides it")
+                    self.failed(Refusal("law_denied", f"the law does not let {self.member} read {resource}: {why}.",
+                                        predicate="law", to_satisfy=f"a law rule allowing git_read on {resource}",
+                                        next_="none exists for the caller; ask the operator",
+                                        detail={**evidence, "rule": decision[1], "target": resource}))
+                rules.append({"target": resource, "rule": decision[1]})
+        except LawUnavailable as e:
+            self.failed(law_unavailable(str(e)))
+        self.passed("law", "; ".join(f"{r['rule']} ({r['target']})" for r in rules))
+        return rules
+
+    # -- the copy -------------------------------------------------------------------------------------------------
+    def head_of(self, mirror: Path, branch: str) -> str:
+        sha = git(mirror, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}").stdout.strip()
+        if not sha:
+            self.failed(Refusal("no_such_ref", f"{branch} is not a branch of {self.h['repo']}.", predicate="resolve",
+                                to_satisfy="an existing branch", next_=f"read --kind refs --prefix {self.member}/"))
+        return sha
+
+    def within(self, mirror: Path, rev: str, head: str, what: str) -> str:
+        sha = git(mirror, "rev-parse", "-q", "--verify", f"{rev}^{{commit}}").stdout.strip()
+        if not sha or git(mirror, "merge-base", "--is-ancestor", sha, head).returncode != 0:
+            self.failed(Refusal("not_within_ref", f"{what} {rev} is not a commit reachable from {self.h['ref']} "
+                                f"({head[:12]}); the law ruled on the branch, not on any SHA.", predicate="resolve",
+                                to_satisfy=f"a commit in {self.h['ref']}'s history, or name its branch",
+                                next_=f"read --kind refs --ref {self.h['ref']}"))
+        return sha
+
+    def answer(self) -> dict:
+        targets = self.shape()
+        rules = self.ask_law(targets)                      # the law, before the copy is touched (O)
+        h, name, kind = self.h, self.h["repo"], self.h["kind"]
+        with self.mgr.lock(name):
+            mirror, note = self.mgr.mirror(name)
+            if note:
+                self.failed(Refusal("ambiguous", "the manager could not refresh its copy, so what the forge holds "
+                                    "now is unknown; an answer from the last copy could be stale.",
+                                    predicate="fresh", to_satisfy="the forge reachable from the manager",
+                                    next_="the same read, in minutes", detail=note))
+            self.passed("fresh")
+            if kind == "refs" and h.get("prefix") is not None:
+                out = git(mirror, "for-each-ref", "--format=%(objectname) %(refname)",
+                          f"refs/heads/{h['prefix']}", check=True).stdout
+                refs = {}
+                for ln in out.splitlines():
+                    sha, _, refname = ln.partition(" ")
+                    refs[refname[len("refs/heads/"):]] = sha
+                return self.done(rules, None, None, {"refs": refs})
+            head = self.head_of(mirror, h["ref"])
+            if h.get("expect_head") and h["expect_head"] != head:
+                self.failed(Refusal("revision_mismatch", f"{h['ref']} is at {head}, not the expected "
+                                    f"{h['expect_head']}.", predicate="expect_head",
+                                    to_satisfy="read again at the head it is now, or wait",
+                                    next_=f"read --kind {kind} --ref {h['ref']} --expect-head {head}",
+                                    detail={"head": head}))
+            rev = self.within(mirror, h["revision"], head, "revision") if h.get("revision") else head
+            self.passed("resolve", rev)
+            if kind == "refs":
+                return self.done(rules, head, rev, {"refs": {h["ref"]: head}})
+            if kind == "commit":
+                return self.done(rules, head, rev, self.commit(mirror, rev))
+            if kind == "diff":
+                base = h["base"]
+                base_sha = (self.within(mirror, base, head, "base") if SHA_RE.match(base)
+                            else self.head_of(mirror, base))
+                return self.done(rules, head, rev, self.diff(mirror, base_sha, rev), base=base_sha)
+            return self.done(rules, head, rev, self.blob(mirror, rev) if kind == "blob" else self.tree(mirror, rev))
+
+    # -- the kinds ------------------------------------------------------------------------------------------------
+    def commit(self, mirror: Path, sha: str) -> dict:
+        raw = git_bytes(mirror, "cat-file", "commit", sha).stdout
+        head, _, message = raw.partition(b"\n\n")
+        out: dict = {"parents": []}
+        for ln in head.decode("utf-8", "surrogateescape").split("\n"):
+            key, _, val = ln.partition(" ")
+            if key == "parent":
+                out["parents"].append(val)
+            elif key in ("tree", "author", "committer"):
+                out[key] = val
+        out["message"] = as_content(message)
+        out["trailers"] = git(mirror, "show", "-s", "--format=%(trailers:only,unfold)", sha).stdout.strip()
+        return out
+
+    def diff(self, mirror: Path, base: str, rev: str) -> dict:
+        tail = ["--", self.h["path"]] if self.h.get("path") else []
+        raw = git_bytes(mirror, "diff", "-z", "--raw", "--no-renames", "--no-abbrev", base, rev, *tail).stdout
+        files, meta = [], None
+        for tok in raw.split(b"\0"):
+            if meta is not None:
+                files.append({"status": meta[4], "old_mode": meta[0], "new_mode": meta[1], "old": meta[2],
+                              "new": meta[3], "path": tok.decode("utf-8", "surrogateescape")})
+                meta = None
+            elif tok.startswith(b":"):
+                meta = tok[1:].decode().split(" ")
+        num = git_bytes(mirror, "diff", "-z", "--numstat", "--no-renames", base, rev, *tail).stdout
+        counts = {}
+        for tok in num.split(b"\0"):
+            if tok.count(b"\t") >= 2:
+                a, d, p = tok.split(b"\t", 2)
+                counts[p.decode("utf-8", "surrogateescape")] = (a.decode(), d.decode())
+        for f in files:
+            a, d = counts.get(f["path"], ("-", "-"))
+            f["added"], f["deleted"] = (None if a == "-" else int(a)), (None if d == "-" else int(d))
+        out = {"files": files}
+        if self.h.get("patch"):
+            patch = git_bytes(mirror, "diff", "--no-renames", "--no-color", base, rev, *tail).stdout
+            self.bound(len(patch), "the patch", f"read --kind diff without --patch, then --path one file")
+            out["patch"] = as_content(patch)
+        return out
+
+    def object_at(self, mirror: Path, rev: str, path: Optional[str], want: str) -> str:
+        spec = f"{rev}:{path.rstrip('/')}" if path else f"{rev}^{{tree}}"
+        oid = git(mirror, "rev-parse", "-q", "--verify", spec).stdout.strip()
+        kind = git(mirror, "cat-file", "-t", oid).stdout.strip() if oid else ""
+        if kind != want:
+            self.failed(Refusal("no_such_path", f"{path or '/'} at {rev[:12]} is " +
+                                (f"a {kind}, not a {want}" if kind else "not in the tree") + ".", predicate="resolve",
+                                to_satisfy=f"a {want} path at that revision",
+                                next_=f"read --kind tree --ref {self.h['ref']}"))
+        return oid
+
+    def blob(self, mirror: Path, rev: str) -> dict:
+        oid = self.object_at(mirror, rev, self.h["path"], "blob")
+        size = int(git(mirror, "cat-file", "-s", oid, check=True).stdout.strip())
+        self.bound(size, self.h["path"], "none exists for a file this large; ask the operator")
+        return {"path": self.h["path"], "blob": oid, "size": size,
+                "content": as_content(git_bytes(mirror, "cat-file", "blob", oid).stdout)}
+
+    def tree(self, mirror: Path, rev: str) -> dict:
+        oid = self.object_at(mirror, rev, self.h.get("path"), "tree")
+        out = git_bytes(mirror, "ls-tree", "-z", "-l", oid).stdout
+        entries = []
+        for tok in out.split(b"\0"):
+            if not tok:
+                continue
+            meta, _, name = tok.partition(b"\t")
+            m, t, o, s = meta.decode().split()
+            entries.append({"name": name.decode("utf-8", "surrogateescape"), "mode": m, "type": t, "oid": o,
+                            "size": None if s == "-" else int(s)})
+        return {"path": self.h.get("path") or "", "tree": oid, "entries": entries}
+
+    def bound(self, n: int, what: str, next_: str):
+        if n > self.mgr.read_max:
+            self.failed(Refusal("too_large", f"{what} is {n} bytes; one read answers at most {self.mgr.read_max}.",
+                                predicate="size", to_satisfy=f"under {self.mgr.read_max} bytes", next_=next_,
+                                detail={"bytes": n}))
+
+    def done(self, rules, head, rev, payload, base=None) -> dict:
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        import hashlib
+        self.passed("served", f"{len(body)} bytes")
+        a = {"ok": True, "member": self.member, "proof": self.proof, "kind": self.h["kind"], "repo": self.h["repo"],
+             "ref": self.h.get("ref") or self.h.get("prefix"), "head": head, "revision": rev, "law": rules,
+             "payload_bytes": len(body), "payload_sha256": hashlib.sha256(body).hexdigest(), "payload": payload}
+        if base:
+            a["base"] = base
+        return a
 
 
 # ── the socket ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -927,6 +1272,18 @@ def main(argv=None) -> int:
             p.add_argument("--ref", default="HEAD")
             p.add_argument("--base")
             p.add_argument("--force", action="store_true")
+    rd = sub.add_parser("read")
+    rd.add_argument("--socket", required=True)
+    rd.add_argument("--repo", required=True)
+    rd.add_argument("--kind", required=True, choices=READ_KINDS)
+    rd.add_argument("--ref", help="the branch read (the law is asked about it)")
+    rd.add_argument("--prefix", help="refs only: every branch under this prefix, e.g. legion-being/")
+    rd.add_argument("--revision", help="a SHA within --ref's history (default: its head)")
+    rd.add_argument("--base", help="diff: a SHA within --ref, or a branch")
+    rd.add_argument("--path")
+    rd.add_argument("--patch", action="store_true", help="diff: include the patch (bounded)")
+    rd.add_argument("--expect-head", help="answer revision_mismatch if --ref is no longer at this SHA")
+    rd.add_argument("--as", dest="as_member")
     args = ap.parse_args(argv)
     if args.cmd == "serve":
         global GATE_CORE
@@ -938,12 +1295,22 @@ def main(argv=None) -> int:
         law = HestiaLaw(args.hestia_socket, args.hestia_member, members.roles) if args.hestia_socket else None
         mgr = Manager(Path(args.state), repos, members, mirror_filter=args.mirror_filter, law=law)
         srv = make_server(args.socket, mgr)
-        print(f"git-manager: {ADVISORY} Listening on {args.socket}; repos: {', '.join(sorted(repos)) or 'none'}",
+        print(f"git-manager: {mode(mgr.law)} Listening on {args.socket}; repos: {', '.join(sorted(repos)) or 'none'}",
               flush=True)
         srv.serve_forever()
         return 0
     if args.cmd == "status":
         header = {"verb": "status", "repo": args.repo}
+        if args.as_member:
+            header["asserted_member"] = args.as_member
+        answer = request(args.socket, header)
+    elif args.cmd == "read":
+        header = {"verb": "read", "repo": args.repo, "kind": args.kind}
+        for key in ("ref", "prefix", "revision", "base", "path", "expect_head"):
+            if getattr(args, key) is not None:
+                header[key] = getattr(args, key)
+        if args.patch:
+            header["patch"] = True
         if args.as_member:
             header["asserted_member"] = args.as_member
         answer = request(args.socket, header)
