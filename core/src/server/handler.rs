@@ -1094,7 +1094,7 @@ fn hestia_tools() -> Vec<Tool> {
         ),
         t(
             "hestia_egress_pending",
-            "Forwarding plane (r6-routing branch 2): list notices addressed `peer/member` awaiting hand-off to the fleet mesh (each row carries the dest_peer_lct to forward on, and the list carries the drain contract), then report the outcome — `mark_forwarded: <id>` if the mesh accepted it, or `mark_failed: <id>` with `reason: <text>` if it did not. Accepted-by-mesh is NOT read-by-recipient. A row carrying `transport` (#1030) must be signed by its stamped carrier_lct: report `carrier_lct` and `hub_receipt` with mark_forwarded, or `fault: \"carrier_unavailable\"` with mark_failed if you hold no key for that carrier. Leaving a failed row unreported is not neutral: the attempt bound never fires and the sender is never told its packet died",
+            "Forwarding plane (r6-routing branch 2), for the member the operator names in `mesh_forwarders`; any member may list its OWN outgoing notices with `scope: \"own\"` and settle them. List notices addressed `peer/member` awaiting hand-off to the fleet mesh (each row carries the dest_peer_lct to forward on, and the list carries the drain contract), then report the outcome — `mark_forwarded: <id>` if the mesh accepted it, or `mark_failed: <id>` with `reason: <text>` if it did not. Accepted-by-mesh is NOT read-by-recipient. A row carrying `transport` (#1030) must be signed by its stamped carrier_lct: report `carrier_lct` and `hub_receipt` with mark_forwarded, or `fault: \"carrier_unavailable\"` with mark_failed if you hold no key for that carrier. Leaving a failed row unreported is not neutral: the attempt bound never fires and the sender is never told its packet died",
         ),
         t(
             "hestia_transport_binding",
@@ -8606,7 +8606,125 @@ async fn tool_member_notify(state: &SharedState, args: &Value) -> ToolResult {
     Ok(out)
 }
 
+/// On what footing a caller acts on the forwarding plane. Recorded on `egress_forwarded`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EgressFooting {
+    /// The row, or the listing, is the caller's own outgoing mail.
+    Own,
+    /// The operator named the caller in `mesh_forwarders`.
+    Designated,
+    /// The operator has named nobody, and this release still admits that (with a warning).
+    Undesignated,
+}
+
+impl EgressFooting {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Own => "own",
+            Self::Designated => "designated",
+            Self::Undesignated => "undesignated",
+        }
+    }
+}
+
+/// What an undesignated machine is told on every full listing, and once per member in the log.
+fn undesignated_forwarder_warning(member: &str) -> String {
+    let (major, minor) = crate::server::peer_cred::UNDESIGNATED_FORWARDING_ENDS;
+    format!(
+        "no mesh forwarder is designated on this machine, so any attributed member may list and \
+         settle other members' outgoing mail. {member:?} just did. If that is this machine's \
+         forwarder, the operator adds it to \"mesh_forwarders\" in {}; from v{major}.{minor}.0 an \
+         undesignated machine refuses, and its mesh mail stops until that is done \
+         (docs/UPGRADE_NOTES.md).",
+        crate::server::peer_cred::CALLER_UID_MAP_FILE
+    )
+}
+
+/// May `who` act on mail that is not its own? `Err` is the refusal to return. Every refusal is
+/// an error envelope that names the setting: a drain that has lost its standing must not read it
+/// as an empty queue.
+fn egress_forwarder_footing(
+    who: &CallerWho,
+    acquired: crate::server::peer_cred::Acquisition,
+    forwarders: &anyhow::Result<crate::server::peer_cred::MeshForwarders>,
+    version: &str,
+) -> Result<EgressFooting, Value> {
+    use crate::server::peer_cred::{
+        undesignated_forwarding_admitted, ForwarderCheck, CALLER_UID_MAP_FILE,
+    };
+    let refuse = |code: &str, why: String| {
+        Err(hestia_error_envelope(
+            code,
+            &format!(
+                "{why} Nothing was listed or settled. Your own outgoing mail is always yours: \
+                 list it with scope:\"own\"."
+            ),
+            Some(json!({"caller": who.plugin_id, "setting": "mesh_forwarders",
+                        "file": CALLER_UID_MAP_FILE})),
+        ))
+    };
+    let forwarders = match forwarders {
+        Ok(f) => f,
+        Err(e) => {
+            return refuse(
+                "hestia.egress_forwarders_unreadable",
+                format!(
+                    "{CALLER_UID_MAP_FILE} says who may forward other members' mesh mail, and it \
+                     cannot be read safely, so nobody is taken as the forwarder: {e:#}."
+                ),
+            )
+        }
+    };
+    match forwarders.check(&who.plugin_id, acquired) {
+        ForwarderCheck::Designated => Ok(EgressFooting::Designated),
+        ForwarderCheck::Undesignated if undesignated_forwarding_admitted(version) => {
+            // Once per member per daemon run: a drain polls, and a line per poll would bury it.
+            static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+                std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let first = WARNED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(who.plugin_id.clone());
+            if first {
+                tracing::warn!("{}", undesignated_forwarder_warning(&who.plugin_id));
+            }
+            Ok(EgressFooting::Undesignated)
+        }
+        ForwarderCheck::Undesignated => refuse(
+            "hestia.egress_forwarder_undesignated",
+            format!(
+                "no mesh forwarder is designated on this machine, so nobody may list or settle \
+                 other members' outgoing mail. The operator names the forwarder in \
+                 \"mesh_forwarders\" in {CALLER_UID_MAP_FILE}."
+            ),
+        ),
+        ForwarderCheck::NotNamed => refuse(
+            "hestia.egress_not_forwarder",
+            format!(
+                "only a member the operator names in \"mesh_forwarders\" in {CALLER_UID_MAP_FILE} \
+                 may list or settle other members' outgoing mail, and {:?} is not named.",
+                who.plugin_id
+            ),
+        ),
+        ForwarderCheck::Unproven => refuse(
+            "hestia.egress_forwarder_unproven",
+            format!(
+                "{:?} is named in \"mesh_forwarders\" and {CALLER_UID_MAP_FILE} binds it to a \
+                 uid, but this session's basis is {:?}: connect over hestia's unix socket from \
+                 that account.",
+                who.plugin_id,
+                acquired.basis()
+            ),
+        ),
+    }
+}
+
 /// `hestia_egress_pending` — the forwarding plane's read side (r6-routing branch 2).
+///
+/// WHO MAY DO WHAT. A member may list its own outgoing rows (`scope: "own"`) and settle them.
+/// Listing everyone's, or settling a row someone else sent, takes a forwarder the operator named
+/// ([`egress_forwarder_footing`]). A full listing from anyone else is refused rather than narrowed
+/// to the caller's own rows: a drain that lost its designation would read that as an empty queue.
 ///
 /// Returns notices addressed `peer/member` that have not yet been handed to the fleet
 /// mesh, and (with `mark`) records that a given row was accepted by it. Deliberately a
@@ -8619,6 +8737,8 @@ async fn tool_member_notify(state: &SharedState, args: &Value) -> ToolResult {
 /// tool lets the drain be polled independently of the fire path until Thor's concurrency
 /// fix lands, at which point it can move into the watcher loop as originally proposed.
 async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
+    let home = state.lock().await.home.clone();
+    let forwarders = crate::server::peer_cred::load_mesh_forwarders(&home);
     let mut s = state.lock().await;
 
     // G4 — ATTRIBUTION IS NOT AUTHORIZATION (thor, PR #44 hop 2, measured live).
@@ -8676,6 +8796,46 @@ async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
         return Ok(denied);
     }
 
+    let list_own = match optional_string(args, "scope").as_deref() {
+        None | Some("all") => false,
+        Some("own") => true,
+        Some(other) => {
+            return Ok(hestia_error_envelope(
+                "hestia.egress_unknown_scope",
+                "scope is \"own\" (your outgoing mail) or \"all\" (every member's, the default)",
+                Some(json!({"scope": other})),
+            ));
+        }
+    };
+    // Same precedence as the arms below: mark_forwarded, then mark_failed, then the listing.
+    let settles = args
+        .get("mark_forwarded")
+        .and_then(|v| v.as_u64())
+        .or_else(|| args.get("mark_failed").and_then(|v| v.as_u64()));
+    let own = match settles {
+        // A row that does not exist is nobody's, so it takes the same path, and gets the same
+        // refusal, as someone else's: the answer must not say which ids are real.
+        Some(id) => s
+            .inbox_store
+            .egress_row(id)
+            .map_err(|e| anyhow::anyhow!("reading egress row {id}: {e}"))?
+            .is_some_and(|r| r.from_plugin == who.plugin_id),
+        None => list_own,
+    };
+    let footing = if own {
+        EgressFooting::Own
+    } else {
+        let acquired = who
+            .session_uuid
+            .and_then(|id| s.sessions.get(&id))
+            .map(|sess| sess.acquired.get())
+            .unwrap_or(crate::server::peer_cred::Acquisition::Asserted);
+        match egress_forwarder_footing(&who, acquired, &forwarders, env!("CARGO_PKG_VERSION")) {
+            Ok(footing) => footing,
+            Err(refusal) => return Ok(refusal),
+        }
+    };
+
     if let Some(id) = args.get("mark_forwarded").and_then(|v| v.as_u64()) {
         use crate::server::transport_binding::{judge_forward, ForwardVerdict};
         // #1030: the drainer says which hub identity signed and what the hub returned. Both
@@ -8732,6 +8892,7 @@ async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
         let mut record = json!({
             "row_id": id,
             "forwarded_by": who.plugin_id,
+            "footing": footing.label(),
             "role_lct": who.role_lct,
             "note": "row retired from the egress queue; this is the disposition that \
                      drops a packet from both admission counts",
@@ -8850,7 +9011,7 @@ async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
     let listed = s
         .inbox_store
-        .pending_egress(limit)
+        .pending_egress_from(limit, list_own.then_some(who.plugin_id.as_str()))
         .map_err(|e| anyhow::anyhow!("reading egress queue: {e}"))?;
     // #1030 falsifier 6, decided HERE because this is the last point before a drain sends
     // anything: a row whose sender's binding changed while it waited (including bound since
@@ -8943,6 +9104,10 @@ async fn tool_egress_pending(state: &SharedState, args: &Value) -> ToolResult {
             "max_attempts": crate::storage::inbox::MAX_EGRESS_ATTEMPTS,
         },
     });
+    out["scope"] = json!(if list_own { "own" } else { "all" });
+    if footing == EgressFooting::Undesignated {
+        out["forwarder_warning"] = json!(undesignated_forwarder_warning(&who.plugin_id));
+    }
     if !transport_refused.is_empty() {
         out["transport_refused"] = json!(transport_refused);
     }
@@ -44925,6 +45090,243 @@ mod history_witness_tool_tests {
         }
         assert!(reports_shared_state("hestia_witness_history_append"));
         assert!(reports_shared_state("hestia_history_witnesses"));
+    }
+}
+
+/// Who may act on the forwarding plane: a member on its own outgoing mail, and on everyone
+/// else's only the forwarder the operator named in `mesh_forwarders`.
+#[cfg(test)]
+mod egress_scope_tests {
+    use super::*;
+    use crate::server::peer_cred::{Acquisition, CALLER_UID_MAP_FILE};
+    use crate::vault::Vault;
+    use tempfile::TempDir;
+
+    /// A daemon state in a fresh `0700` home, where the operator's file is accepted.
+    fn test_state() -> (TempDir, SharedState) {
+        let dir = TempDir::new().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let vault = Vault::init(dir.path().join("v.enc"), "p".into()).unwrap();
+        let state = crate::server::build_state(vault, dir.path(), "p").unwrap();
+        (dir, state)
+    }
+
+    fn operator_writes(dir: &TempDir, body: &str) {
+        let path = dir.path().join(CALLER_UID_MAP_FILE);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    async fn connect(state: &SharedState, plugin: &str) -> String {
+        let c = tool_connect(state, &json!({"plugin_id": plugin, "host_agent": "t"}))
+            .await
+            .unwrap();
+        c["sessionId"].as_str().unwrap().to_string()
+    }
+
+    async fn queue(state: &SharedState, from: &str) -> u64 {
+        let s = state.lock().await;
+        s.inbox_store
+            .enqueue_egress("thor", "claude-code", from, "role:constellation:member",
+                            "coordination", Some(&format!("shared-context/from-{from}.md")), "hash")
+            .unwrap()
+    }
+
+    async fn egress(state: &SharedState, args: Value) -> Value {
+        tool_egress_pending(state, &args).await.unwrap()
+    }
+
+    async fn pending(state: &SharedState, id: u64) -> bool {
+        state.lock().await.inbox_store.egress_is_pending(id).unwrap()
+    }
+
+    async fn forwarded_footings(state: &SharedState) -> Vec<Value> {
+        let s = state.lock().await;
+        s.recent_chain(200)
+            .into_iter()
+            .filter(|e| e.event_type == "egress_forwarded")
+            .map(|e| e.event_data["footing"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_member_lists_and_settles_its_own_outgoing_mail() {
+        let (dir, state) = test_state();
+        operator_writes(&dir, r#"{"mesh_forwarders": ["router"]}"#);
+        let bobs = queue(&state, "bob").await; // queued first, so a post-LIMIT filter would hide alice's
+        let (sent, unsent) = (queue(&state, "alice").await, queue(&state, "alice").await);
+        let alice = connect(&state, "alice").await;
+
+        let listed = egress(&state, json!({"session_id": alice, "scope": "own", "limit": 1})).await;
+        assert_eq!(listed["scope"], "own", "{listed}");
+        assert_eq!(listed["pending"][0]["id"], sent, "{listed}");
+        let all = egress(&state, json!({"session_id": alice, "scope": "own"})).await;
+        assert_eq!(all["total"], 2, "{all}");
+        assert!(!all["pending"].to_string().contains("from-bob"), "{all}");
+        assert!(all["forwarder_warning"].is_null(), "{all}");
+
+        let marked = egress(&state, json!({"session_id": alice, "mark_forwarded": sent})).await;
+        assert_eq!(marked["marked"], sent, "{marked}");
+        assert_eq!(forwarded_footings(&state).await, vec![json!("own")]);
+        let failed = egress(&state, json!({"session_id": alice, "mark_failed": unsent, "reason": "x"})).await;
+        assert_eq!(failed["recorded"], true, "{failed}");
+        assert!(pending(&state, bobs).await);
+    }
+
+    #[tokio::test]
+    async fn another_members_outgoing_mail_is_refused_on_every_arm() {
+        let (dir, state) = test_state();
+        operator_writes(&dir, r#"{"mesh_forwarders": ["router"]}"#);
+        let alices = queue(&state, "alice").await;
+        let mallory = connect(&state, "mallory").await;
+        let nobodys = alices + 1000;
+
+        for args in [
+            json!({"session_id": mallory}),
+            json!({"session_id": mallory, "scope": "all"}),
+            json!({"session_id": mallory, "mark_forwarded": alices}),
+            json!({"session_id": mallory, "mark_failed": alices, "reason": "x"}),
+            json!({"session_id": mallory, "mark_failed": alices, "fault": "carrier_unavailable"}),
+            // `scope` narrows a listing. It does not make someone else's row yours.
+            json!({"session_id": mallory, "mark_forwarded": alices, "scope": "own"}),
+            // An id that does not exist answers the same, so ids cannot be probed.
+            json!({"session_id": mallory, "mark_forwarded": nobodys}),
+        ] {
+            let out = egress(&state, args.clone()).await;
+            assert_eq!(out["_hestia_error"]["code"], "hestia.egress_not_forwarder", "{args}: {out}");
+            assert!(out["_hestia_error"]["message"].as_str().unwrap().contains("mesh_forwarders"), "{out}");
+            assert!(!out.to_string().contains("from-alice"), "{args}: {out}");
+        }
+        let own = egress(&state, json!({"session_id": mallory, "scope": "own"})).await;
+        assert_eq!(own["total"], 0, "{own}");
+        let odd = egress(&state, json!({"session_id": mallory, "scope": "everything"})).await;
+        assert_eq!(odd["_hestia_error"]["code"], "hestia.egress_unknown_scope", "{odd}");
+
+        assert!(pending(&state, alices).await, "alice's mail is untouched");
+        assert!(forwarded_footings(&state).await.is_empty());
+        let s = state.lock().await;
+        assert_eq!(s.inbox_store.egress_row(alices).unwrap().unwrap().attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn the_designated_forwarder_lists_and_settles_everyones() {
+        let (dir, state) = test_state();
+        operator_writes(&dir, r#"{"mesh_forwarders": ["router"]}"#);
+        let (alices, bobs) = (queue(&state, "alice").await, queue(&state, "bob").await);
+        let router = connect(&state, "router").await;
+
+        let listed = egress(&state, json!({"session_id": router})).await;
+        assert_eq!((listed["total"].clone(), listed["scope"].clone()), (json!(2), json!("all")), "{listed}");
+        assert!(listed["forwarder_warning"].is_null(), "{listed}");
+        let marked = egress(&state, json!({"session_id": router, "mark_forwarded": alices})).await;
+        assert_eq!(marked["marked"], alices, "{marked}");
+        assert_eq!(forwarded_footings(&state).await, vec![json!("designated")]);
+        let failed = egress(&state, json!({"session_id": router, "mark_failed": bobs, "reason": "x"})).await;
+        assert_eq!(failed["recorded"], true, "{failed}");
+    }
+
+    #[tokio::test]
+    async fn an_unattributed_caller_is_refused_whatever_the_operator_wrote() {
+        let (dir, state) = test_state();
+        let alices = queue(&state, "alice").await;
+        let _live = connect(&state, "router").await; // a session it must not fall back to
+        for file in [None, Some(r#"{"mesh_forwarders": ["router"]}"#)] {
+            if let Some(body) = file {
+                operator_writes(&dir, body);
+            }
+            for args in [json!({}), json!({"scope": "own"}), json!({"mark_forwarded": alices})] {
+                let out = egress(&state, args).await;
+                assert_eq!(out["_hestia_error"]["code"], "hestia.egress_unattributed", "{out}");
+            }
+        }
+        assert!(pending(&state, alices).await);
+    }
+
+    /// An upgrade must not stop mail: a machine whose operator has written nothing keeps
+    /// forwarding and is told so, until the release that ends that.
+    #[tokio::test]
+    async fn an_undesignated_machine_forwards_with_a_warning_until_the_stated_release() {
+        let (dir, state) = test_state();
+        let alices = queue(&state, "alice").await;
+        let router = connect(&state, "router").await;
+
+        // The file existing for other reasons is not a designation.
+        for file in [None, Some(r#"{"uids": {}, "law_askers": ["git-manager"]}"#)] {
+            if let Some(body) = file {
+                operator_writes(&dir, body);
+            }
+            let listed = egress(&state, json!({"session_id": router})).await;
+            assert_eq!(listed["total"], 1, "{listed}");
+            let warning = listed["forwarder_warning"].as_str().unwrap();
+            for named in ["mesh_forwarders", "router", "v0.6.0"] {
+                assert!(warning.contains(named), "{named}: {warning}");
+            }
+        }
+        egress(&state, json!({"session_id": router, "mark_forwarded": alices})).await;
+        assert_eq!(forwarded_footings(&state).await, vec![json!("undesignated")]);
+
+        // After it, the same caller is refused, and the refusal names the setting.
+        let who = CallerWho { session_uuid: None, plugin_id: "router".into(), role_lct: String::new() };
+        let nothing_written = crate::server::peer_cred::load_mesh_forwarders(dir.path());
+        for (version, admitted) in
+            [("0.4.0", true), ("0.5.9", true), ("0.6.0-rc.1", false), ("0.6.0", false), ("1.0.0", false), ("?", false)]
+        {
+            let got = egress_forwarder_footing(&who, Acquisition::Asserted, &nothing_written, version);
+            assert_eq!(got.is_ok(), admitted, "{version}: {got:?}");
+            if let Err(refusal) = got {
+                assert_eq!(refusal["_hestia_error"]["code"], "hestia.egress_forwarder_undesignated");
+                assert!(refusal["_hestia_error"]["message"].as_str().unwrap().contains("mesh_forwarders"));
+            }
+        }
+
+        // An empty list is a decision: nobody forwards, now.
+        operator_writes(&dir, r#"{"mesh_forwarders": []}"#);
+        let out = egress(&state, json!({"session_id": router})).await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.egress_not_forwarder", "{out}");
+    }
+
+    /// A file that cannot be read may hold a designation, so it is not read as "undesignated".
+    #[tokio::test]
+    async fn an_unreadable_designation_refuses_and_says_why() {
+        let (dir, state) = test_state();
+        operator_writes(&dir, r#"{"mesh_forwarders": "router""#);
+        queue(&state, "router").await;
+        let router = connect(&state, "router").await;
+        let out = egress(&state, json!({"session_id": router})).await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.egress_forwarders_unreadable", "{out}");
+        assert!(out["_hestia_error"]["message"].as_str().unwrap().contains(CALLER_UID_MAP_FILE), "{out}");
+        let own = egress(&state, json!({"session_id": router, "scope": "own"})).await;
+        assert_eq!(own["total"], 1, "its own mail does not depend on the file: {own}");
+    }
+
+    /// Where the operator bound the forwarder to an account, claiming its name is not enough.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forwarder_bound_to_a_uid_must_come_over_the_socket_from_it() {
+        use crate::server::peer_cred::{daemon_uid, CallerCred, Transport};
+        let (dir, state) = test_state();
+        let uid = daemon_uid() + 1;
+        operator_writes(&dir, &json!({"uids": {uid.to_string(): "router"}, "mesh_forwarders": ["router"]}).to_string());
+        queue(&state, "alice").await;
+
+        let claimed = connect(&state, "router").await;
+        let out = egress(&state, json!({"session_id": claimed})).await;
+        assert_eq!(out["_hestia_error"]["code"], "hestia.egress_forwarder_unproven", "{out}");
+
+        let socket = Some(Transport::Unix(CallerCred { uid, gid: uid, pid: None }));
+        let proven = tool_connect_as(&state, &json!({"plugin_id": "router", "host_agent": "t"}), socket)
+            .await
+            .unwrap();
+        let out = egress(&state, json!({"session_id": proven["sessionId"]})).await;
+        assert_eq!(out["total"], 1, "{out}");
     }
 }
 

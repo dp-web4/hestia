@@ -73,6 +73,9 @@ pub fn mark_tcp(app: axum::Router) -> axum::Router {
 /// ANOTHER member (`hestia_gate_evaluate_member`). Attribution alone is not that permission: a
 /// mapped member may evaluate itself, but reading another member's verdicts (its role and
 /// instance overlays included) is a cross-member disclosure the operator grants by name.
+///
+/// Optional `"mesh_forwarders": ["cbp-being"]`: the members the operator lets forward OTHER
+/// members' outgoing mesh mail (`hestia_egress_pending`). See [`MeshForwarders`].
 pub const CALLER_UID_MAP_FILE: &str = "caller-uids.json";
 
 #[derive(Debug, Default, Deserialize)]
@@ -81,6 +84,10 @@ struct UidMapFile {
     uids: BTreeMap<String, String>,
     #[serde(default)]
     law_askers: std::collections::BTreeSet<String>,
+    /// `None` when the key is absent, which is not the same as an empty list: absent means the
+    /// operator has not decided, empty means nobody forwards.
+    #[serde(default)]
+    mesh_forwarders: Option<std::collections::BTreeSet<String>>,
 }
 
 /// Read and parse the map under the same strict-ownership rule as [`load_uid_map`]; `None` when
@@ -108,6 +115,72 @@ fn read_uid_map_file(home: &Path) -> Result<Option<(std::path::PathBuf, UidMapFi
 /// that cannot be read safely is an error, which the caller treats as "not declared" (closed).
 pub fn load_law_askers(home: &Path) -> Result<std::collections::BTreeSet<String>> {
     Ok(read_uid_map_file(home)?.map(|(_, f)| f.law_askers).unwrap_or_default())
+}
+
+/// The first `(major, minor)` release in which a machine whose operator has not written
+/// `mesh_forwarders` refuses to hand out or settle other members' outgoing mail. Until then it
+/// still does, and says so: refusing on the day of the upgrade would stop the fleet's mail.
+pub const UNDESIGNATED_FORWARDING_ENDS: (u64, u64) = (0, 6);
+
+/// Whether a daemon of `version` is still in the warn-first stage. A version that does not parse
+/// is treated as past it.
+pub fn undesignated_forwarding_admitted(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u64>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) < UNDESIGNATED_FORWARDING_ENDS,
+        _ => false,
+    }
+}
+
+/// Who the operator lets forward other members' outgoing mesh mail (`mesh_forwarders`), with the
+/// members the same file binds to a uid.
+#[derive(Debug, Default)]
+pub struct MeshForwarders {
+    named: Option<std::collections::BTreeSet<String>>,
+    uid_bound: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwarderCheck {
+    /// Named by the operator, and proven as far as this machine can prove it.
+    Designated,
+    /// The operator has not written `mesh_forwarders` at all.
+    Undesignated,
+    /// `mesh_forwarders` is written and does not name this member.
+    NotNamed,
+    /// Named, and bound to a uid in the same file, but this session was not opened over the
+    /// socket by that uid: it only claims the name.
+    Unproven,
+}
+
+impl MeshForwarders {
+    /// Over TCP a member is only a claimed name, so where the operator HAS bound the forwarder to
+    /// a uid the kernel's word is required. Where they have not (every seat under one uid), the
+    /// name is all there is, the same as for a member's own inbox (#1773, #954).
+    pub fn check(&self, member: &str, acquired: Acquisition) -> ForwarderCheck {
+        match &self.named {
+            None => ForwarderCheck::Undesignated,
+            Some(named) if !named.contains(member) => ForwarderCheck::NotNamed,
+            Some(_)
+                if self.uid_bound.contains(member)
+                    && !matches!(acquired, Acquisition::Peercred { .. }) =>
+            {
+                ForwarderCheck::Unproven
+            }
+            Some(_) => ForwarderCheck::Designated,
+        }
+    }
+}
+
+/// Read fresh on every call, like the rest of the file, so an edit needs no restart. An absent
+/// file is undesignated; one that cannot be read safely is an error, and the caller refuses.
+pub fn load_mesh_forwarders(home: &Path) -> Result<MeshForwarders> {
+    Ok(read_uid_map_file(home)?
+        .map(|(_, f)| MeshForwarders {
+            named: f.mesh_forwarders,
+            uid_bound: f.uids.into_values().collect(),
+        })
+        .unwrap_or_default())
 }
 
 /// The map exists but someone other than the daemon's uid could have written or replaced it, so

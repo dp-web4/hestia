@@ -35,6 +35,27 @@ Only the operator, through `POST /api/transport/binding` behind the operator gat
 
 Members can read their own binding with the MCP tool `hestia_transport_binding`. There is no member write path: a member that picks its own carrier picks whose name its acts travel under.
 
+## Who may forward
+
+Forwarding reads and settles every member's outgoing mail, so the operator names who does it, in `caller-uids.json` in hestia's home:
+
+    {"uids": {}, "mesh_forwarders": ["cbp-being"]}
+
+Keep whatever `uids` and `law_askers` the file already has. It must be owned by the daemon's account and writable by nobody else, in a home directory that nobody else can write (`chmod 600` the file, `chmod 700` the home). It is read on every call, so no restart is needed. Name every member that runs a drain here: the being whose heartbeat drains (SAGE `egress_drain.py`), and `egress-drain` if `plugins/member-mesh/egress-drain.sh` runs.
+
+| caller | its own outgoing mail | other members' |
+|---|---|---|
+| named in `mesh_forwarders` | list and settle | list and settle |
+| not named | list with `scope: "own"`, and settle | refused, `hestia.egress_not_forwarder` |
+| named, and `uids` binds it to an account, but the session did not come over the socket from that account | as above | refused, `hestia.egress_forwarder_unproven` |
+| anyone, when the file has no `mesh_forwarders` | as above | admitted with a warning until v0.6.0, then refused, `hestia.egress_forwarder_undesignated` |
+| anyone, when the file cannot be read safely | as above | refused, `hestia.egress_forwarders_unreadable` |
+| no session | refused | refused |
+
+`"mesh_forwarders": []` means nobody forwards. `egress_forwarded` rows record the `footing` the caller acted on: `own`, `designated` or `undesignated`.
+
+Over TCP a member is only a claimed name (#1773), so a name alone stops a member acting as itself, not one that claims to be the forwarder. Where the forwarder has its own account, bind it in `uids` as well and the kernel's word is required.
+
 ## Runbook
 
 ### 0. Deploy

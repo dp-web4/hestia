@@ -828,6 +828,12 @@ impl SqliteInboxStore {
     /// omission of detail. `attempts` ships for the same reason: a drainer that cannot
     /// see the count cannot tell the operator how close a row is to retirement.
     pub fn pending_egress(&self, limit: u32) -> Result<Vec<EgressRow>> {
+        self.pending_egress_from(limit, None)
+    }
+
+    /// [`Self::pending_egress`], narrowed to one sender when `from_plugin` is given. The filter is
+    /// in the query, so `limit` counts that sender's rows and not whoever queued first.
+    pub fn pending_egress_from(&self, limit: u32, from_plugin: Option<&str>) -> Result<Vec<EgressRow>> {
         let conn = self.conn.lock().unwrap();
         Self::ensure_member_schema(&conn)?;
         let mut stmt = conn.prepare(
@@ -835,9 +841,10 @@ impl SqliteInboxStore {
                     attempts, last_error, transport_stamp
                FROM member_notices
               WHERE dest_peer IS NOT NULL AND drained_at IS NULL
+                AND (?2 IS NULL OR from_plugin = ?2)
               ORDER BY id ASC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit], |r| {
+        let rows = stmt.query_map(params![limit, from_plugin], |r| {
             Ok(EgressRow {
                 id: r.get::<_, i64>(0)? as u64,
                 dest_peer: r.get(1)?,
