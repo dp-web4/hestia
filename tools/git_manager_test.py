@@ -966,17 +966,19 @@ def test_a_read_is_recorded_by_its_fact_never_its_content():
 
 def test_content_is_bounded_exact_and_never_a_secret_shaped_name():
     law = _ReadLaw([OWN])
-    f = Fixture(law=law, read_max=16)
+    f = Fixture(law=law)
     try:
-        _branch(f, "tester/x", "big.txt", "x" * 40)
+        _branch(f, "tester/x", "big.txt", "x" * 4000)
         sh(f.work, "checkout", "-q", "tester/x")
         (f.work / "bin.dat").write_bytes(b"\xff\x00\xfe")
         sh(f.work, "add", "-A")
         sh(f.work, "commit", "-q", "-m", "bin\n\nSeat: tester")
         sh(f.work, "push", "-q", "origin", "HEAD:tester/x")
         sh(f.work, "checkout", "-q", "main")
+        f.mgr.read_max = 1000
         a = refused(_read(f, kind="blob", ref="tester/x", path="big.txt"), "too_large")
-        assert a["detail"] == {"bytes": 40}, a
+        assert a["detail"] == {"bytes": 4000}, a
+        f.mgr.read_max = gm.READ_MAX
         import base64
         a = _read(f, kind="blob", ref="tester/x", path="bin.dat")
         assert base64.b64decode(a["payload"]["content"]["base64"]) == b"\xff\x00\xfe", a
@@ -991,6 +993,66 @@ def test_content_is_bounded_exact_and_never_a_secret_shaped_name():
         names = {e["name"]: e["type"] for e in t["payload"]["entries"]}
         assert names == {"README": "blob", "big.txt": "blob", "bin.dat": "blob"}, t
         refused(_read(f, kind="tree", ref="tester/x", path="README"), "no_such_path")    # a blob, not a tree
+    finally:
+        f.close()
+
+
+def test_a_secret_shaped_file_is_served_by_no_kind_of_read():
+    """NOVA P1 / mcnugget on #1854: a diff's patch IS the content a blob read refuses, added lines and removed."""
+    secret, marker = _secret_path(), "SECRET-LINE-CONTENT"
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        sh(f.work, "checkout", "-q", "-B", "tester/x", "main")
+        (f.work / "ok.txt").write_text("fine\n")
+        p = f.work / secret
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{marker}\n")
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "adds it (pushed some other way)\n\nSeat: tester")
+        added = sh(f.work, "rev-parse", "HEAD").stdout.strip()
+        sh(f.work, "rm", "-q", secret)
+        sh(f.work, "commit", "-q", "-m", "removes it\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "+HEAD:tester/x")
+        sh(f.work, "checkout", "-q", "main")
+        base = sh(f.work, "rev-parse", "main").stdout.strip()
+        answers = [
+            refused(_read(f, kind="blob", ref="tester/x", revision=added, path=secret), "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=base, revision=added, path=secret, patch=True),
+                    "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=base, revision=added, path=secret), "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=base, revision=added, patch=True), "secret_path"),
+            refused(_read(f, kind="diff", ref="tester/x", base=added, patch=True), "secret_path"),  # removed lines
+        ]
+        assert answers[3]["detail"] == {"paths": [secret]} and "without --patch" in answers[3]["next"], answers[3]
+        # names and counts are not content: the rows stay readable, and so is the patch of every other path
+        rows = _read(f, kind="diff", ref="tester/x", base=base, revision=added)
+        assert {r["path"] for r in rows["payload"]["files"]} == {"ok.txt", secret}, rows
+        other = _read(f, kind="diff", ref="tester/x", base=base, revision=added, path="ok.txt", patch=True)
+        assert "+fine" in other["payload"]["patch"]["text"], other
+        assert marker not in json.dumps([answers, rows, other]) and marker not in f.mgr.journal.read_text()
+    finally:
+        f.close()
+
+
+def test_the_cap_bounds_every_answer_not_only_a_file():
+    """NOVA P2 on #1854: a tree, a namespace, a commit message and a diff's rows outgrow a cap as surely as a file."""
+    f = Fixture(law=_ReadLaw(["repo:r:branch:tester/**"]))
+    try:
+        sh(f.work, "checkout", "-q", "-B", "tester/x", "main")
+        for i in range(60):
+            (f.work / f"file-with-a-long-enough-name-{i:03d}.txt").write_text(f"{i}\n")
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "many\n\n" + "a long message line. " * 200 + "\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "+HEAD:tester/x", *[f"HEAD:refs/heads/tester/b{i:02d}" for i in range(80)])
+        sh(f.work, "checkout", "-q", "main")
+        f.mgr.read_max = 3000
+        cases = {"tree": dict(kind="tree", ref="tester/x"), "commit": dict(kind="commit", ref="tester/x"),
+                 "diff": dict(kind="diff", ref="tester/x", base="main"), "refs": dict(kind="refs", prefix="tester/")}
+        f.mgr.law.allow.append("repo:r:branch:main")
+        for kind, req in cases.items():
+            a = refused(_read(f, **req), "too_large")
+            assert a["detail"]["bytes"] > 3000 and a["next"] == gm._Reader.NARROWER[kind], (kind, a)
+        assert _read(f, kind="refs", ref="tester/x")["ok"]                    # a small answer still passes
     finally:
         f.close()
 
@@ -1102,6 +1164,8 @@ TESTS = [
     test_listing_a_namespace_is_one_recursive_question,
     test_a_read_is_recorded_by_its_fact_never_its_content,
     test_content_is_bounded_exact_and_never_a_secret_shaped_name,
+    test_a_secret_shaped_file_is_served_by_no_kind_of_read,
+    test_the_cap_bounds_every_answer_not_only_a_file,
     test_a_kind_that_needs_the_forge_says_so_and_status_names_the_mode,
     test_every_answer_is_journaled_refusals_included_and_status_shows_them,
     test_an_unreachable_manager_says_so_and_nothing_else_happens,

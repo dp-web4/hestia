@@ -941,7 +941,9 @@ class _Reader:
                 self.failed(Refusal("bad_path", f"path {path!r} " + (why or f"does not apply to a {kind} read") + ".",
                                     predicate="scope", to_satisfy="one relative repository path",
                                     next_=f"read --kind tree --ref {ref} (to list what is there)"))
-        if kind == "blob":
+        if kind in ("blob", "diff") and path is not None:
+            # Every kind that can carry a file's CONTENT refuses a secret-shaped one: a blob, and a diff, whose
+            # patch is that content (NOVA P1 and mcnugget on #1854). Names and counts are not content.
             hit = secret_shaped(path)
             if hit:
                 self.failed(Refusal("secret_path", f"{path} has a secret-shaped name ({hit}); the gate refuses to "
@@ -1073,6 +1075,16 @@ class _Reader:
             f["added"], f["deleted"] = (None if a == "-" else int(a)), (None if d == "-" else int(d))
         out = {"files": files}
         if self.h.get("patch"):
+            # A whole-range patch carries every changed file's lines, added and removed: one secret-shaped path in
+            # the range and the patch would serve what a blob read refuses. Fail closed, naming the paths (their
+            # names are already in `files`); a patch per other path stays one --path read away.
+            secret = sorted({f["path"] for f in files if secret_shaped(f["path"])})
+            if secret:
+                self.failed(Refusal("secret_path", f"the range changes {len(secret)} secret-shaped path(s), so its "
+                                    "patch would carry their contents; the manager does not serve them.",
+                                    predicate="no_secret_paths", to_satisfy="a range or --path with none",
+                                    next_="read --kind diff without --patch (names and counts), then --patch "
+                                          "--path for each other file", detail={"paths": secret}))
             patch = git_bytes(mirror, "diff", "--no-renames", "--no-color", base, rev, *tail).stdout
             self.bound(len(patch), "the patch", f"read --kind diff without --patch, then --path one file")
             out["patch"] = as_content(patch)
@@ -1092,7 +1104,7 @@ class _Reader:
     def blob(self, mirror: Path, rev: str) -> dict:
         oid = self.object_at(mirror, rev, self.h["path"], "blob")
         size = int(git(mirror, "cat-file", "-s", oid, check=True).stdout.strip())
-        self.bound(size, self.h["path"], "none exists for a file this large; ask the operator")
+        self.bound(size, self.h["path"], self.NARROWER["blob"])     # before reading it; `done` bounds the answer
         return {"path": self.h["path"], "blob": oid, "size": size,
                 "content": as_content(git_bytes(mirror, "cat-file", "blob", oid).stdout)}
 
@@ -1115,8 +1127,17 @@ class _Reader:
                                 predicate="size", to_satisfy=f"under {self.mgr.read_max} bytes", next_=next_,
                                 detail={"bytes": n}))
 
+    # The cap is on the ANSWER, whatever the kind (NOVA P2 on #1854): a tree, a namespace, a commit message or a
+    # diff's rows can outgrow it as surely as a file. What each kind narrows to when it does:
+    NARROWER = {"refs": "read --kind refs with a narrower --prefix, or --ref one branch",
+                "tree": "read --kind tree --path one subdirectory",
+                "diff": "read --kind diff --path one file",
+                "commit": "none exists for a commit this large; ask the operator",
+                "blob": "none exists for a file this large; ask the operator"}
+
     def done(self, rules, head, rev, payload, base=None) -> dict:
         body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        self.bound(len(body), f"the {self.h['kind']} answer", self.NARROWER[self.h["kind"]])
         import hashlib
         self.passed("served", f"{len(body)} bytes")
         a = {"ok": True, "member": self.member, "proof": self.proof, "kind": self.h["kind"], "repo": self.h["repo"],
