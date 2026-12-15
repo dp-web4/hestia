@@ -63,6 +63,20 @@ RUNS = [
     'echo "$(case x in esac; {I})"', 'echo "$(({I}); echo hi)"', 'echo "$(({I}) | (cat))"',
     'echo "$(echo a # )\n{I})"', 'echo "$(cat <<\'E\'\nit\'s )\nE\n{I})"', 'echo "${{x:-"it\'s $({I})"}}"',
     'x=a; echo "${{x/\'"\'/}}" "$({I})"', 'echo "{BT}echo \\"$({I})\\"{BT}"', 'x=1; echo "$((x<<2))" "$({I})"',
+    # A `#` that opens no comment: inside a regex, a pattern, a subscript, or glued to a word
+    # (mcnugget-claude and claude-code, review of #1858).
+    '[[ a =~ (#|a) ]]; echo "$({I})"', '[[ a =~ ^(#|$) ]] || echo "$({I})"', '[[ a =~ ^$|#* ]]; echo "$({I})"',
+    '[[ a == @(#|a) ]]; echo "$({I})"', '[[ a == !(#*) ]] && echo "$({I})"', 'shopt -s extglob\necho @(#a) "$({I})"',
+    '[[ a =~ (#|a) && -z "$({I})" ]]', "[[ a =~ (#|a) ]] && echo 'x\n' \"$({I})\"",
+    'declare -A m; m[ #x ]=y; echo "$({I})"', 'a=(x #y\n)#b; echo "$({I})"',
+    # A `case` Bash sees as a reserved word where a looser reading does not, and the reverse.
+    'echo "$(function f case x in x) {I};; esac; f)"', 'echo "$(function f {{ case x in x) {I};; esac; }}; f)"',
+    'echo "$(f() case x in x) {I};; esac; f)"', 'echo "$(time -p case x in x) {I};; esac)"',
+    'echo "$(coproc case x in x) {I};; esac; wait)"', 'set -- 1; echo "$(for x do case x in x) {I};; esac; done)"',
+    'echo "$(for x in 1; do case x in x) {I};; esac; done)"', 'echo "$(for case in 1; do {I}; done)"',
+    'echo "$(a=(case x in); {I})"', 'echo "$(a=(case x in))" "it\'s $({I})"', 'echo "$(case x in x) {{ :; }} esac; {I})"',
+    # Quoted text that Bash expands once more.
+    "echo a >&'$({I})'", "echo a >&$(echo b)'$({I})'", "echo a >&'b{BT}{I}{BT}'", 'echo a >& "\\$({I})"', "echo \"${{x:-$'$'({I})}}\"",
     # Already resolved before this change.
     'echo $({I})', '{I}', '( {I} )', 'true && {I}',
 ]
@@ -76,6 +90,9 @@ LITERAL = [
     "cat <<'EOF'\n$({I})\nEOF", 'cat <<"EOF"\n{BT}{I}{BT}\nEOF', "echo \"$(date)\"; cat <<'EOF'\n$({I})\nEOF",
     'echo "a" \'"$({I})"\' "b"', "echo 'it'\\''s $({I})'",
     'echo "$(echo \'$({I})\')"', "echo \"$(cat <<'E'\n$({I})\nE\n)\"",
+    # A real comment inside parentheses, and beside the look-alikes above.
+    '(true) # "$({I})"', '( true # "$({I})"\n)', 'a=(1 # "$({I})"\n)', '[[ a =~ (a) ]] # "$({I})"',
+    '[[ a == @(a) ]]; true # "$({I})"', 'm[1]=y # "$({I})"', 'true 2>&1 # "$({I})"',
     # A heredoc DELIMITER word is not expanded (mcnugget-claude, review of #1755). Unterminated on
     # purpose: a terminator line would have to repeat the word unquoted, which is a real command.
     'cat <<"$({I})"\nx', "cat <<-\"a$({I})\"\nx", 'cat <<"{BT}{I}{BT}"\nx',
@@ -127,6 +144,9 @@ ORDINARY = [
     'git log --oneline -5 -- {A}/{B}; echo "done $(date)"',
     # A substituted command that is undecidable but names everything itself.
     'echo "$(jq .x /tmp/f.json)"; cat {A}/{B}/x.py', 'N="$(gh api repos/o/r)"; grep -c def {A}/{B}/x.py',
+    # Shapes the scan follows exactly, so a substitution beside them costs nothing.
+    'for f in a b; do case "$f" in a) echo "$(date)";; *) :;; esac; done; echo "$(case x in x) date;; esac) {A}/{B}/x.py"',
+    'echo "$(time -p date)" {A}/{B}/x.py', 'echo "$(date 2>&1)" >&2; cat {A}/{B}/x.py', 'x="$(date 2>&1)"; echo "$(date)"; cat {A}/{B}/x.py', 'echo "${{x:-$\'\\n\'}}" "$(date)"; cat {A}/{B}/x.py',
     # Reads of the governed file inside the substitution.
     'echo "$(cat {A}/{B}/x.py)"', 'X="$(wc -l < {A}/{B}/x.py)"', 'echo {BT}cat {A}/{B}/x.py{BT}',
     'diff <(cat {A}/{B}/x.py) <(cat {A}/{B}/y.py)', 'cat <<EOF\n$(cat {A}/{B}/x.py)\nEOF',
@@ -161,9 +181,20 @@ LIFTS = [
     ("cat <<A\n$(a)", "cat  <<< $@0@ \n", [["a"]]),
     ("cat <<< $(a)\nb", "cat <<< $@0@\nb", [["a"]]),
     ("((x<<2))\n$(a)", " : $@0@ \n$@1@", [[], ["a"]]),
+    # A pattern is part of its word, and a comment after it is still a comment.
+    ("[[ a =~ ^(#|a)$ ]] # $(x)\n$(a)", "[[ a =~ ^$@0@$ ]] \n$@1@", [[], ["a"]]),
+    ("echo +(#|a) # $(x)\n$(a)", "echo +$@0@ \n$@1@", [[], ["a"]]),
+    ("echo $[ 16#f ] $(a)", "echo $@0@ $@1@", [[], ["a"]]),
+    ("a=(x # $(b)\n)#c $(a)", "a=(x \n)#c $@0@", [["a"]]),
+    ("for ((i=0;i<<2;i++)); do $(a); done", "for  : $@0@ ; do $@1@; done", [[], ["a"]]),
     # Where a substitution ends: a `case` arm's `)` does not close it, the word `case` is no arm.
     ('echo "$(case x in x) a;; esac)" $(b)', 'echo "$@0@" $@1@', [["case x in x) a;; esac"], ["b"]]),
     ('echo "$(echo case)" $(b)', 'echo "$@0@" $@1@', [["echo case"], ["b"]]),
+    ("$(function f case x in x) a;; esac; f) $(b)", "$@0@ $@1@", [["function f case x in x) a;; esac; f"], ["b"]]),
+    ("$(for x do case x in x) a;; esac; done) $(b)", "$@0@ $@1@", [["for x do case x in x) a;; esac; done"], ["b"]]),
+    ("$(for case in in in; do a; done) $(b)", "$@0@ $@1@", [["for case in in in; do a; done"], ["b"]]),
+    ("$(time -p case x in x) a;; esac) $(b)", "$@0@ $@1@", [["time -p case x in x) a;; esac"], ["b"]]),
+    ("$(a >&2 &>f case; b) $(c)", "$@0@ $@1@", [["a >&2 &>f case; b"], ["c"]]),
     # Quotes that would leave the scan a quote out of step with Bash.
     ('echo "${x:-"}"}$(a)"', 'echo "$@0@$@1@"', [[], ["a"]]),
     ('echo "${x/\'"\'/}" $(a)', 'echo "$@0@" $@1@', [[], ["a"]]),
@@ -258,7 +289,10 @@ def test_the_scan():
     for command, text, marks in LIFTS:
         got = attempt(lift, command)
         check(f"lift: {command!r}", got == (text.replace("@", "\x01"), marks), got)
-    for command in ('echo "$(a"', "echo `a", "echo \x01 $(a)", "echo " + "$(" * 9 + "a" + ")" * 9, "${ a; }"):
+    # Where the context of a skipped or closing character is not proven, the scan says so.
+    for command in ("shopt -s extglob\n!(#a) $(a)", "a[ #x ]=$(a)", "echo $(echo case x in x) $(a)", "echo $(a[ )", "cat <<E+(#) $(a)",
+                    "cat <<$(a)", "echo $(a=(|)) $(b)", "a=(x; y) $(b)", "echo $((a #b) | (c)) $(d)\n))", "cat <<`a` $(b)", "echo $(cat <<E) $(a)", "echo $(( a['))'] )) $(a) \\'", 'cat <<E "x\ny" $(a)', "echo $(case x in x) a esac)",
+                    'echo "$(a"', "echo `a", "echo \x01 $(a)", "echo " + "$(" * 9 + "a" + ")" * 9, "${ a; }"):
         check(f"unsure: {command!r}", "_OutOfGrammar" in str(attempt(lift, command)), attempt(lift, command))
 
 

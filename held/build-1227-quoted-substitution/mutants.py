@@ -1,6 +1,6 @@
 """Does the held test notice each branch of the change being removed?
 
-argv: <patched closure source, e.g. the builder's closure_rev.py> <scratch dir>
+argv: <patched closure source, e.g. the builder's closure_rev.py> <scratch dir> [text in the names to run]
 Each mutant edits one branch of the patched source, is written to the scratch dir, and the held test
 is run against it. A mutant the test does not fail is printed as SURVIVED (exit 1).
 """
@@ -40,27 +40,54 @@ MUTANTS = [
     ("backtick escapes", "if s[i] == \"\\\\\" and s[i + 1:i + 2] in escapes:", "if False:"),
     ("the double-quoted backtick escape", "if quoted == '\"' else (\"`\", \"\\\\\", \"$\")", "if False else (\"`\", \"\\\\\", \"$\")"),
     ("arithmetic", "                if end is not None:\n                    return self.mark(since), end\n            end =", "            end ="),
-    ("a command that opens with a subshell", "                    break\n                i += 1\n        except", "                    return i + 1\n                i += 1\n        except"),
     ("parameter expansions", '        if s.startswith("{", j):\n            return self.parameter(j + 1, quoted)\n', ""),
     ("quotes nested in a parameter expansion", "            elif c == '\"':\n                i = self.quoted(i + 1)[1]\n            elif c == \"'\" and not plain", "            elif c == \"'\" and not plain"),
     ("quotes in a parameter pattern", "plain = quoted and op not in tuple(\"#%/^,@\")", "plain = quoted"),
     ("the in-shell substitution", '        if s[i:i + 1] in tuple(" \\t\\n|"):\n            raise _OutOfGrammar()', "        if False:\n            raise _OutOfGrammar()"),
     ("$'…'", "        if s.startswith(\"'\", j) and not quoted:\n            return self.mark(len(self.marks)), self.ansi_c(j + 1)\n", ""),
-    ("process substitutions", 'if got is None and c in "<>" and s.startswith("(", self.peek(i + 1)):', "if False:"),
     ("the /dev/fd spelling", '[self.s[j:end]], "/dev/fd/")', "[self.s[j:end]])"),
-    ("comments", 'if c == "#" and not word:', "if False:"),
-    ("comments only at a word start", 'if c == "#" and not word:', 'if c == "#":'),
-    ("single quotes", "            if c == \"'\":\n                k = self.past(i + 1, \"'\")\n                out", "            if False:\n                k = self.past(i + 1, \"'\")\n                out"),
-    ("case arms", "elif c == \")\" and not (cases and cases[-1] == depth):", 'elif c == ")":'),
-    ("esac", 'elif head and word == "esac" and cases and cases[-1] == depth:', "elif False:"),
-    ("case only as a command word", 'elif head and word == "case":', 'elif word == "case":'),
+    ("a command that opens with a subshell", "end = j + 1 if s.startswith(\")\", j) else None", "end = j + 1 if s.startswith(\")\", j) else i + 1"),
+    ("a quote inside arithmetic", "            if \"'\" in s[start:end]:\n                raise _OutOfGrammar()", "            if False:\n                raise _OutOfGrammar()"),
+    ("several heredocs on a line", "                for at, strip, name, literal in pending:", "                for at, strip, name, literal in pending[:1]:"),
+    ("process substitutions", "            elif c in \"<>\" and s.startswith(\"(\", self.peek(i + 1)):\n                got = self.process(i)\n            elif grouped", "            elif grouped"),
+    ("single quotes", "                i = self.past(i + 1, \"'\")\n                got = s[start:i], i", "                got = \"'\", i + 1"),
+    ("comments", "            if c == \"#\" and not word:", "            if False:"),
+    ("comments only at a word start", "            if c == \"#\" and not word:", "            if c == \"#\":"),
+    ("proof before a comment is skipped", "            if c == \"#\" and not word:\n                proven()", "            if c == \"#\" and not word:"),
+    ("proof before a substitution closes", "                if nested and not depth:\n                    proven()", "                if nested and not depth:"),
+    ("doubt about a negated group", "                    doubt.append(depth)", "                    pass"),
+    ("doubt about a subscript", "                    subscript = True", "                    subscript = False"),
+    ("regex groups", "grouped = c == \"(\" and (regex or (", "grouped = c == \"(\" and (False or ("),
+    ("the bar of a regex", "\" \\t\\n;&<>\" if regex else", "\" \\t\\n;|&()<>\" if regex else"),
+    ("extended globs", "(word[-1:] in tuple(\"?*+@!\") and (word != \"!\" or not head))", "False"),
+    ("$[ … ]", "        if s.startswith(\"[\", j):\n            return self.group(j + 1, \"[\", \"]\")\n", ""),
+    ("arrays hold no reserved word", "                    arrays.append(depth)", "                    pass"),
+    ("two readings of where $(( ends", "            if s.startswith(\"(\", k) and self.group(j + 1)[1] != end + 1:", "            if False:"),
+    ("an operator inside an array", "            if arrays and c in \";|&<>(\":", "            if False:"),
+    ("text glued to an array", "word, i, head = \"\\0\", i + 1, False", "word, i, head = \"\", i + 1, False"),
+    ("case arms", "            elif c == \")\" and not (cases and cases[-1] == depth):", "            elif c == \")\":"),
+    ("a case is confirmed by its `in`", "                    case = [False, was]", "                    case, _ = None, cases.append(depth)"),
+    ("a `case` this scan did not recognise", "                        if not case[1] or doubt:\n                            raise _OutOfGrammar()", "                        if not case[1]:\n                            continue"),
+    ("a misplaced esac", "                    if not was or cases[-1] != depth:\n                        raise _OutOfGrammar()\n", ""),
+    ("esac", "                elif word == \"esac\" and cases:", "                elif False:"),
+    ("the name after function", "                    want, head = None, True\n                elif want == \"name\"", "                    want, head = None, False\n                elif want == \"name\""),
+    ("the name after for", "                elif want == \"name\":\n                    want = \"do\"\n", "                elif False:\n                    want = \"do\"\n"),
+    ("the do after a bare for name", "want, head = None, word == \"do\"", "want, head = None, False"),
+    ("time -p", " or last == \"time\" and word in (\"-p\", \"--\")", ""),
+    ("an operand expanded twice", "                if operand and (s.startswith", "                if False and (s.startswith"),
+    ("an ANSI-C quote decoded in a parameter", "            elif plain and c == \"$\" and s.startswith(\"'\", self.peek(i + 1)):", "            elif False:"),
+    ("the ampersand of a redirect", "op + s[i] in (\">>\", \">&\", ", "op + s[i] in (\">>\", "),
+    ("a newline inside a word before a heredoc body", "                if pending and \"\\n\" in s[start:got[1]]:", "                if False:"),
+    ("expansions in a heredoc delimiter", "            elif c == \"`\" or s.startswith((\"$(\", \"${\"), i):\n                raise _OutOfGrammar()\n", ""),
+    ("a heredoc delimiter cut by a parenthesis", " or s.startswith(\"(\", i):\n            raise _OutOfGrammar()\n        return word", ":\n            raise _OutOfGrammar()\n        return word"),
+    ("arithmetic commands", "and (head or want == \"name\"):", "and False:"),
+    ("arithmetic for", "and (head or want == \"name\"):", "and head:"),
+    ("a heredoc pending at the close", "                    if pending:\n                        raise _OutOfGrammar()\n                    return", "                    return"),
     ("expanding heredoc bodies", "        body.quoted(0, None)\n", ""),
     ("quoted heredoc delimiters", "        if literal:\n            return \" <<< _ \", k + 1\n", ""),
-    ("several heredocs on a line", "                for at, strip, name, literal in pending:", "                for at, strip, name, literal in pending[:1]:"),
     ("tab-stripped terminators", '(line.lstrip("\\t") if strip else line) == word', "line == word"),
     ("unterminated heredocs", "            i = k = self.n          # Bash warns", "            return \" <<< _ \", self.n\n            i = k = self.n          # Bash warns"),
     ("here-strings", '                if s.startswith("<", i):\n                    out.append("<<<")\n                    i += 1\n                    continue\n', ""),
-    ("arithmetic commands", 'if c == "(" and head and s.startswith("(", self.peek(i + 1)):', "if False:"),
     ("line continuations in an opener", '        while self.s.startswith("\\\\\\n", i):\n            i += 2\n        return i', "        return i"),
     ("the mark byte in a command", '    if "\\x01" in command:\n        raise _OutOfGrammar()\n', ""),
     ("the depth bound", "if self.depth >= _MAX_SUBST_DEPTH:", "if False:"),
@@ -74,21 +101,28 @@ def main():
     scratch = pathlib.Path(sys.argv[2])
     scratch.mkdir(parents=True, exist_ok=True)
     survived = 0
-    for k, (name, old, new) in enumerate(MUTANTS):
-        if source.count(old) != 1:
+    for k, (name, old, new) in enumerate([("nothing (the test must pass)", "", "")] + MUTANTS):
+        if old and len(sys.argv) > 3 and sys.argv[3] not in name:
+            continue
+        if old and source.count(old) != 1:
             raise SystemExit(f"mutant {name!r}: anchor count {source.count(old)} != 1")
         path = scratch / f"mutant_{k:02}.py"
-        path.write_text(source.replace(old, new), encoding="utf-8")
+        path.write_text(source.replace(old, new) if old else source, encoding="utf-8")
         compile(path.read_text(encoding="utf-8"), str(path), "exec")
         try:
-            run = subprocess.run([sys.executable, "-B", str(TEST)], capture_output=True, text=True, timeout=600,
+            run = subprocess.run([sys.executable, "-B", str(TEST)], capture_output=True, text=True, timeout=120,
                                  env={**os.environ, "CLOSURE_MODULE": str(path), "CLOSURE_SKIP_BASH": "1"})
             failed, last = run.returncode != 0, (run.stdout.splitlines() or [run.stderr[-200:]])[-1]
         except subprocess.TimeoutExpired:
             failed, last = True, "timed out"
+        if not old:
+            if failed:
+                raise SystemExit(f"the unmutated source fails: {last}")
+            continue
         survived += not failed
         print(f"{'killed  ' if failed else 'SURVIVED'} {name}: {last}", flush=True)
-    print(f"{len(MUTANTS) - survived} of {len(MUTANTS)} mutants killed")
+    ran = sum(len(sys.argv) < 4 or sys.argv[3] in m[0] for m in MUTANTS)
+    print(f"{ran - survived} of {ran} mutants killed")
     sys.exit(1 if survived else 0)
 
 

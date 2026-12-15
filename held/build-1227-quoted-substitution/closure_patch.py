@@ -19,11 +19,15 @@ LIFT = r'''# ── Command substitutions (#1227) ──────────
 # is tokenized and walked by shlex alone, exactly as before, and what this walk finds is only ADDED
 # to that (`_bash_write_targets`). Where this walk is wrong it can add a refusal or miss what was
 # missed already; it cannot remove anything. Where it is unsure it raises: out of grammar.
-_SUBST_OPEN = re.compile(r"`|\$\(|[<>]\(|\$\{[\s|]")
+_SUBST_OPEN = re.compile(r"`|\$\(|[<>]\(|\$\{[\s|]|\$\{[^{}]*\$'[^']*(?:\$|\\[0-7xuUc])")
+#: What an ANSI-C quote can hold that matters once it is decoded inside `"${ … }"`.
+_ANSI_C_LIVE = re.compile(r"""[$`}"]|\\[0-7xuUc"]""")
 _SUBST_MARK = re.compile("\x01([0-9]+)\x01")
 _PARAM_NAME = re.compile(r"[!#]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])?(?:\[[^\]]*\])?")
-#: Reserved words after which Bash still looks for a command word (so `case` is the keyword).
-_BEFORE_COMMAND = _CONTROL_FLOW_BODY | _CONTROL_FLOW_COND | {"{", "!", "time", "for"}
+#: One word as the text spells it, after any blanks.
+_WORD = re.compile(r"""[ \t]*(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^\s;|&<>()'"\\])*""", re.S)
+#: Reserved words after which Bash still looks for a reserved word (so `case` is the keyword).
+_BEFORE_COMMAND = _CONTROL_FLOW_BODY | _CONTROL_FLOW_COND | {"{", "}", "!", "time", "coproc", "fi", "done"}
 #: Deeper nesting than this is unsure. It bounds the work: each level is scanned again as a
 #: command of its own, and a gate that is slow enough to time out has not answered.
 _MAX_SUBST_DEPTH = 6
@@ -90,12 +94,48 @@ class _SubstitutionLift:
                 if end is not None:
                     return self.mark(since), end
             end = self.command_end(j + 1)
+            if s.startswith("(", k) and self.group(j + 1)[1] != end + 1:
+                raise _OutOfGrammar()       # after `$((` Bash finds the end by parentheses alone
+            del self.marks[since:]
             return self.mark(since, [s[j + 1:end]]), end + 1
         if s.startswith("{", j):
             return self.parameter(j + 1, quoted)
+        if s.startswith("[", j):
+            return self.group(j + 1, "[", "]")
         if s.startswith("'", j) and not quoted:
             return self.mark(len(self.marks)), self.ansi_c(j + 1)
         return None
+
+    def group(self, i, opener="(", closer=")"):
+        """(opaque word, index past its closer) of text Bash reads as part of one word up to the
+        matching closer: an extended glob, a regex group, `$[ … ]`. It holds no comment, reserved
+        word or heredoc, only quotes and expansions."""
+        s, depth, since = self.s, 0, len(self.marks)
+        while i < self.n:
+            c = s[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                i = self.past(i + 1, "'")
+                continue
+            if c == '"':
+                i = self.quoted(i + 1)[1]
+                continue
+            got = self.expansion(i, "") if c in "$`" else None
+            if got is None and c in "<>" and s.startswith("(", self.peek(i + 1)):
+                got = self.process(i)
+            if got:
+                i = got[1]
+                continue
+            if c == opener:
+                depth += 1
+            elif c == closer and not depth:
+                return self.mark(since), i + 1
+            elif c == closer:
+                depth -= 1
+            i += 1
+        raise _OutOfGrammar()
 
     def backtick(self, i, quoted):
         s, body = self.s, []
@@ -113,6 +153,7 @@ class _SubstitutionLift:
         """`$(( … ))` from past its second `(`: the index past `))`, or None when the parentheses
         say this is a command that starts with a subshell, `$(( … ); … )`."""
         s, depth, since, start, level = self.s, 0, len(self.marks), i, self.depth
+        end = None
         try:
             while i < self.n:
                 c = s[i]
@@ -132,12 +173,15 @@ class _SubstitutionLift:
                     depth -= 1
                 elif c == ")":
                     j = self.peek(i + 1)
-                    if s.startswith(")", j):
-                        return j + 1
+                    end = j + 1 if s.startswith(")", j) else None
                     break
                 i += 1
         except _OutOfGrammar:
             self.depth = level
+        if end is not None:
+            if "'" in s[start:end]:
+                raise _OutOfGrammar()   # a quote here may hold the parentheses that were counted
+            return end
         del self.marks[since:]
         # The caller reads the same text again as a command, so bound what that can add up to.
         self.rescanned += i - start
@@ -170,6 +214,11 @@ class _SubstitutionLift:
                 i = self.past(i + 1, "'")
             elif c in "<>" and not quoted and s.startswith("(", self.peek(i + 1)):
                 i = self.process(i)[1]
+            elif plain and c == "$" and s.startswith("'", self.peek(i + 1)):
+                j = self.ansi_c(self.peek(i + 1) + 1)
+                if _ANSI_C_LIVE.search(s[i + 1:j]):
+                    raise _OutOfGrammar()   # Bash decodes the quote here, then expands the result
+                i = j
             else:
                 got = self.expansion(i, quoted if plain else "") if c in "$`" else None
                 i = got[1] if got else i + 1
@@ -220,10 +269,14 @@ class _SubstitutionLift:
                 i += 1
             elif c in "'\"":
                 k = self.past(i + 1, c)
+                if "\\" in s[i:k]:
+                    raise _OutOfGrammar()
                 word, literal, i = word + s[i + 1:k - 1], True, k
+            elif c == "`" or s.startswith(("$(", "${"), i):
+                raise _OutOfGrammar()
             else:
                 word, i = word + c, i + 1
-        if not word and not literal:
+        if not word and not literal or s.startswith("(", i):
             raise _OutOfGrammar()
         return word, literal, i
 
@@ -251,24 +304,66 @@ class _SubstitutionLift:
 
     def code(self, i, nested=False):
         """(rewritten text, index) of command text: up to the end, or when `nested` up to the `)`
-        that closes it. Comments and heredoc bodies are dropped from the rewritten text."""
+        that closes it. Comments and heredoc bodies are dropped from the rewritten text.
+
+        Two decisions here can hide text: skipping a comment, and taking a `)` as the end. Each is
+        made only where the context proves it, and raises otherwise (mcnugget-claude and
+        claude-code, review of #1858). A `#` or a `)` inside a pattern, a regex or a subscript is
+        neither; a `)` after a `case` pattern closes nothing, so every `case WORD in` must be one
+        this scan saw as a reserved word, and so must its `esac`."""
         s, out, depth, pending = self.s, [], 0, []
-        cases = []                  # the depth of each open `case`, whose arms hold a bare `)`
-        word, head, wants_in = "", True, False
+        cases, arrays = [], []      # the depth of each open `case`, and of each `NAME=( … )`
+        doubt = []                  # the depth of each `!( … )`: a pattern or a negated subshell
+        word, last = "", ""         # the word being read, and the one before it
+        head = True                 # Bash would recognise a reserved word here
+        case = None                 # after `case`: [its WORD was read, it was a reserved word]
+        want = None                 # after `for`, `select`, `function`: what comes next
+        cond = regex = subscript = False
+
+        def proven():
+            if subscript or regex or (doubt and doubt[-1] <= depth):
+                raise _OutOfGrammar()
+
         while True:
-            c = s[i:i + 1]
-            if word and (not c or c in " \t\n;|&()<>"):
-                if word == "in" and wants_in:
-                    head, wants_in = True, False
-                elif head and word == "case":
-                    cases.append(depth)
-                    head, wants_in = False, True
-                elif head and word == "esac" and cases and cases[-1] == depth:
+            c, start = s[i:i + 1], i
+            grouped = c == "(" and (regex or (word[-1:] in tuple("?*+@!") and (word != "!" or not head)))
+            if word and not grouped and (not c or c in (" \t\n;&<>" if regex else " \t\n;|&()<>")):
+                was, head = head, False
+                if arrays:
+                    pass
+                elif want == "function":
+                    want, head = None, True
+                elif want == "name":
+                    want = "do"
+                elif case and case[0]:
+                    if word == "in":
+                        if not case[1] or doubt:
+                            raise _OutOfGrammar()
+                        cases.append(depth)
+                        head = True         # `esac` may follow at once
+                    case = None
+                elif case:
+                    case[0] = True
+                elif word == "case":
+                    case = [False, was]
+                elif word == "esac" and cases:
+                    if not was or cases[-1] != depth:
+                        raise _OutOfGrammar()
                     cases.pop()
-                    head = False
+                    head = True
+                elif want == "do":
+                    want, head = None, word == "do"
+                elif cond:
+                    cond = word != "]]"
+                    head = not cond
+                elif was and word in ("for", "select", "function"):
+                    want = "function" if word == "function" else "name"
+                elif was and word == "[[":
+                    cond = True
                 else:
-                    head = head and word in _BEFORE_COMMAND
-                word = ""
+                    head = was and (word in _BEFORE_COMMAND or last == "time" and word in ("-p", "--"))
+                regex = word == "=~"
+                word, last = "", word
             if not c:
                 break
             if c == "\\":
@@ -278,60 +373,100 @@ class _SubstitutionLift:
                 i += 2
                 continue
             if c == "#" and not word:
+                proven()
                 i = self.n if s.find("\n", i) < 0 else s.find("\n", i)
                 continue
+            got = None
             if c == "'":
-                k = self.past(i + 1, "'")
-                out.append(s[i:k])
-                word, i = word + "\0", k
-                continue
-            if c == '"':
+                i = self.past(i + 1, "'")
+                got = s[start:i], i
+            elif c == '"':
                 text, i = self.quoted(i + 1)
-                out.append('"' + text + '"')
-                word += "\0"
-                continue
-            got = self.expansion(i, "") if c in "$`" else None
-            if got is None and c in "<>" and s.startswith("(", self.peek(i + 1)):
+                got = '"' + text + '"', i
+            elif c in "$`":
+                got = self.expansion(i, "")
+            elif c in "<>" and s.startswith("(", self.peek(i + 1)):
                 got = self.process(i)
+            elif grouped:
+                got = self.group(i + 1)
             if got:
+                if pending and "\n" in s[start:got[1]]:
+                    raise _OutOfGrammar()       # whose heredoc body starts at that newline?
                 out.append(got[0])
                 word, i = word + "\0", got[1]
                 continue
+            if arrays and c in ";|&<>(":
+                raise _OutOfGrammar()       # no operator belongs in `NAME=( … )`
             if c == "<" and s.startswith("<", self.peek(i + 1)):
+                head = False
                 i = self.peek(self.peek(i + 1) + 1)
                 if s.startswith("<", i):
                     out.append("<<<")
                     i += 1
                     continue
+                proven()
                 strip = s.startswith("-", i)
                 name, literal, i = self.delimiter(i + strip)
                 pending.append((len(out), strip, name, literal))
                 out.append(" <<< _ ")
                 continue
+            if c in "<>":
+                # The whole operator: the `&` and `|` in `>&` and `>|` start no command.
+                i = self.peek(i + 1)
+                op = c
+                while s[i:i + 1] in tuple("<>&|") and op + s[i] in (">>", ">&", ">|", "<&", "<>"):
+                    op, i = op + s[i], self.peek(i + 1)
+                out.append(op)
+                head = False
+                operand = _WORD.match(s, i) if op == ">&" else None
+                if operand and (s.startswith("(", operand.end()) or _SUBST_OPEN.search(operand.group())
+                                and re.search(r"[\"'\\]", operand.group())):
+                    raise _OutOfGrammar()       # Bash expands this operand twice, quotes or not
+                continue
             if c == "\n":
                 out.append(c)
-                i, head = i + 1, True
+                i, head = i + 1, not (arrays or cond or want == "name")
                 for at, strip, name, literal in pending:
                     out[at], i = self.heredoc(i, strip, name, literal, nested)
                 pending = []
                 continue
-            if c == "(" and head and s.startswith("(", self.peek(i + 1)):
+            if c == "(" and s.startswith("(", self.peek(i + 1)) and (head or want == "name"):
                 since, end = len(self.marks), self.arithmetic(self.peek(i + 1) + 1)
                 if end is not None:
                     out.append(" : " + self.mark(since) + " ")
-                    i, head = end, False
+                    i, head, want = end, True, "do" if want else None
                     continue
             if c == "(":
                 depth += 1
+                if last[-1:] == "=" and s[i - 1] == "=":
+                    arrays.append(depth)
+                elif last == "!" and s[i - 1] == "!":
+                    doubt.append(depth)
             elif c == ")" and not (cases and cases[-1] == depth):
+                if cond and nested and not depth or cases and cases[-1] > depth:
+                    raise _OutOfGrammar()
                 if nested and not depth:
+                    proven()
                     if pending:
                         raise _OutOfGrammar()
                     return "".join(out), i
+                if doubt and doubt[-1] == depth:
+                    doubt.pop()
+                if arrays and arrays[-1] == depth:
+                    arrays.pop()
+                    depth -= 1
+                    out.append(c)
+                    word, i, head = "\0", i + 1, False     # `NAME=( … )` is still one word
+                    continue
                 depth -= 1 if depth else 0
-            if c in ";|&()":
-                head = True
-            elif c not in " \t<>":
+            if c in ";|&()" and not regex:
+                head = not (arrays or cond)
+                case = None
+            elif c not in " \t" or regex and c == "|":
+                if c == "[" and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word) or arrays and not word):
+                    subscript = True
+                elif c == "]":
+                    subscript = False
                 word += c
             out.append(c)
             i += 1
