@@ -1077,6 +1077,178 @@ def test_a_kind_that_needs_the_forge_says_so_and_status_names_the_mode():
 
 
 # ── the record ──────────────────────────────────────────────────────────────────────────────────────────────
+# ── checkout: a branch out, as a bundle ─────────────────────────────────────────────────────────────────────
+def _caller(f):
+    """The caller's own repository: a clone holding main only, never the branch it will check out."""
+    dest = Path(f.td.name) / f"caller{len(list(Path(f.td.name).glob('caller*')))}"
+    subprocess.run(["git", "clone", "-q", "--single-branch", "-b", "main", str(f.origin), str(dest)], check=True,
+                   env=ENV, capture_output=True)
+    return dest
+
+
+def _checkout(f, into, ref, have=(), expect_head=None):
+    import types
+    return gm.client_checkout(types.SimpleNamespace(socket=f.sock, repo="r", ref=ref, into=str(into),
+                                                    have=list(have), expect_head=expect_head, as_member=None))
+
+
+def _co(f, ref, haves=(), **kw):
+    """The bare protocol: the answer, and the bundle bytes that followed it (b"" when none did)."""
+    out = Path(f.td.name) / "raw.bundle"
+    out.unlink(missing_ok=True)
+    a = gm.request(f.sock, {"verb": "checkout", "repo": "r", "ref": ref,
+                                "haves": haves if isinstance(haves, str) else list(haves), **kw}, out=out)
+    return a, (out.read_bytes() if out.exists() else b"")
+
+
+def _left_behind(f):
+    return sorted(p.name for p in (f.mgr.state / "incoming").iterdir())
+
+
+def test_a_checkout_asks_the_law_first_and_lands_in_a_ref_never_the_tree():
+    law = _ReadLaw([OWN])
+    f = Fixture(law=law)
+    try:
+        sha = _branch(f, "tester/x")
+        main = sh(f.origin, "rev-parse", "main").stdout.strip()
+        caller = _caller(f)
+        a = refused(_checkout(f, caller, "main"), "law_denied")
+        assert "git_checkout" in a["to_satisfy"] and a["detail"]["target"] == "repo:r:branch:main", a
+        assert not (f.mgr.state / "mirrors" / "r.git").exists()      # O: refused before the copy was touched
+        a = _checkout(f, caller, "tester/x")
+        assert a["ok"] and a["into"] == "refs/remotes/git-manager/tester/x" and a["head"] == sha, a
+        assert a["commits"] == 1 and a["prerequisites"] == [main], a           # the caller held main: not resent
+        assert a["law"] == [{"target": "repo:r:branch:tester/x", "rule": f"rule:{OWN}"}], a
+        assert sh(caller, "rev-parse", a["into"]).stdout.strip() == sha
+        # the caller's working tree and branch are its own: nothing checked out, nothing changed
+        assert sh(caller, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+        assert sh(caller, "status", "--porcelain").stdout == ""
+        assert [v for _m, v, _t in law.asked] == ["checkout", "checkout"], law.asked
+        assert _left_behind(f) == [], _left_behind(f)
+    finally:
+        f.close()
+
+
+def test_without_the_law_nothing_is_checked_out_and_an_unavailable_law_is_never_a_deny():
+    f = Fixture()
+    try:
+        _branch(f, "tester/x")
+        a, data = _co(f, "tester/x")
+        refused(a, "law_required")
+        assert "checkout is a governed act" in a["reason"] and data == b"", a
+    finally:
+        f.close()
+    for law in (_ReadLaw(ready=False), _ReadLaw(raises="gate degraded")):
+        f = Fixture(law=law)
+        try:
+            refused(_co(f, "tester/x")[0], "law.unavailable")
+        finally:
+            f.close()
+
+
+def test_a_checkout_carries_only_what_the_caller_lacks_and_is_journaled_by_its_fact():
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        first = _branch(f, "tester/x")
+        caller = _caller(f)
+        assert _checkout(f, caller, "tester/x")["ok"]
+        sh(caller, "branch", "-q", "mine", "refs/remotes/git-manager/tester/x")      # the caller now holds it
+        sh(f.work, "checkout", "-q", "tester/x")
+        second = f.commit("b.txt", "b\n", "more\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "HEAD:tester/x")
+        sh(f.work, "checkout", "-q", "main")
+        a = refused(_checkout(f, caller, "tester/x", expect_head=first), "revision_mismatch")
+        assert a["detail"] == {"head": second}, a
+        a = _checkout(f, caller, "tester/x", expect_head=second)
+        assert a["ok"] and a["commits"] == 1 and a["prerequisites"] == [first], a
+        assert sh(caller, "rev-parse", a["into"]).stdout.strip() == second
+        a = _checkout(f, caller, "tester/x")                  # it holds the head now: nothing to carry
+        assert a["ok"] and a["up_to_date"] and a["bundle_bytes"] == 0 and a["commits"] == 0, a
+        rows = [e for e in f.journal() if e.get("verb") == "checkout"]
+        served = [r for r in rows if r["answer"].get("bundle_bytes")]
+        assert len(served) == 2 and all(len(r["answer"]["bundle_sha256"]) == 64 for r in served), served
+        assert not any("_bundle" in r["answer"] for r in rows) and all(r["ref"] == "tester/x" for r in rows), rows
+        assert _left_behind(f) == []
+    finally:
+        f.close()
+
+
+def test_a_have_the_copy_does_not_know_or_that_is_off_the_branch_carries_nothing_of_it():
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        head = _branch(f, "tester/x")
+        start = sh(f.origin, "rev-parse", "main").stdout.strip()
+        elsewhere = f.commit("m.txt", "main only\n", "on main\n\nSeat: tester")   # main moves past the branch point
+        sh(f.work, "push", "-q", "origin", "main")
+        a, data = _co(f, "tester/x", ["f" * 40, elsewhere])
+        # the unknown SHA is dropped; the off-branch one bounds the bundle only at what it shares with the branch
+        assert a["ok"] and a["commits"] == 1 and a["prerequisites"] == [start], a
+        assert len(data) == a["bundle_bytes"] and data.startswith(b"# v2 git bundle"), a
+        assert elsewhere not in json.dumps(a)
+        for p in a["prerequisites"]:
+            sh(f.origin, "merge-base", "--is-ancestor", p, head)                # every prerequisite is the branch's
+        a, data = _co(f, "tester/x", ["f" * 40])                                 # knows nothing: the whole branch
+        assert a["ok"] and a["commits"] == 2 and a["prerequisites"] == [] and data, a
+        refused(_co(f, "tester/x", [head[:12]])[0], "bad_request")              # an abbreviation is not a have
+        refused(_co(f, "tester/x", ["a" * 40] * (gm.HAVES_MAX + 1))[0], "bad_request")
+        refused(_co(f, "tester/x", "notalist")[0], "bad_request")
+        refused(_co(f, "tester/x", expect_head=head[:12])[0], "bad_request")
+        import shutil
+        shutil.move(str(f.origin), str(f.origin) + ".gone")      # the forge stops answering: no stale bundle
+        a, data = _co(f, "tester/x")
+        refused(a, "ambiguous")
+        assert a["predicate"] == "fresh" and data == b"" and _left_behind(f) == [], a
+    finally:
+        f.close()
+
+
+def test_a_checkout_whose_commits_write_a_secret_shaped_file_is_refused_unless_the_caller_holds_them():
+    secret, marker = _secret_path(), "SECRET-LINE-CONTENT"
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        sh(f.work, "checkout", "-q", "-B", "tester/x", "main")
+        p = f.work / secret
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{marker}\n")
+        sh(f.work, "add", "-A")
+        sh(f.work, "commit", "-q", "-m", "adds it (pushed some other way)\n\nSeat: tester")
+        added = sh(f.work, "rev-parse", "HEAD").stdout.strip()
+        sh(f.work, "rm", "-q", secret)
+        sh(f.work, "commit", "-q", "-m", "removes it\n\nSeat: tester")
+        removed = sh(f.work, "rev-parse", "HEAD").stdout.strip()
+        after = f.commit("ok.txt", "fine\n", "later\n\nSeat: tester")
+        sh(f.work, "push", "-q", "origin", "+HEAD:tester/x")
+        sh(f.work, "checkout", "-q", "main")
+        main = sh(f.origin, "rev-parse", "main").stdout.strip()
+        # removed at the head, it is still in the history a bundle from main would carry
+        a, data = _co(f, "tester/x", [main])
+        refused(a, "secret_path")
+        assert a["detail"] == {"paths": [secret]} and "--have" in a["next"] and data == b"", a
+        # a caller holding the commit that wrote it is sent only what came after: a deletion writes nothing
+        a, data = _co(f, "tester/x", [added])
+        assert a["ok"] and a["commits"] == 2 and a["prerequisites"] == [added], a
+        a, data = _co(f, "tester/x", [removed])
+        assert a["ok"] and a["commits"] == 1 and a["head"] == after, a
+        assert marker not in f.mgr.journal.read_text() and _left_behind(f) == []
+    finally:
+        f.close()
+
+
+def test_a_bundle_over_the_cap_is_refused_and_nothing_is_left_behind():
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        _branch(f, "tester/x", "big.txt", os.urandom(4000).hex())
+        f.mgr.bundle_max = 1000
+        a, data = _co(f, "tester/x")
+        refused(a, "too_large")
+        assert a["detail"]["bytes"] > 1000 and "--have" in a["next"] and data == b"", a
+        assert _left_behind(f) == []
+        f.mgr.bundle_max = gm.BUNDLE_MAX
+        assert _co(f, "tester/x")[0]["ok"]
+    finally:
+        f.close()
+
+
 def test_every_answer_is_journaled_refusals_included_and_status_shows_them():
     f = Fixture()
     try:
@@ -1167,6 +1339,12 @@ TESTS = [
     test_a_secret_shaped_file_is_served_by_no_kind_of_read,
     test_the_cap_bounds_every_answer_not_only_a_file,
     test_a_kind_that_needs_the_forge_says_so_and_status_names_the_mode,
+    test_a_checkout_asks_the_law_first_and_lands_in_a_ref_never_the_tree,
+    test_without_the_law_nothing_is_checked_out_and_an_unavailable_law_is_never_a_deny,
+    test_a_checkout_carries_only_what_the_caller_lacks_and_is_journaled_by_its_fact,
+    test_a_have_the_copy_does_not_know_or_that_is_off_the_branch_carries_nothing_of_it,
+    test_a_checkout_whose_commits_write_a_secret_shaped_file_is_refused_unless_the_caller_holds_them,
+    test_a_bundle_over_the_cap_is_refused_and_nothing_is_left_behind,
     test_every_answer_is_journaled_refusals_included_and_status_shows_them,
     test_an_unreachable_manager_says_so_and_nothing_else_happens,
     test_a_malformed_header_is_a_refusal_not_a_dropped_connection,
