@@ -12,9 +12,11 @@ import importlib.util
 import os
 import pathlib
 import random
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 spec = importlib.util.spec_from_file_location("closure_fuzz", sys.argv[1])
 g = importlib.util.module_from_spec(spec)
@@ -81,15 +83,122 @@ def program(r):
     return text
 
 
+#: Generated programs loop and fork. On 2026-12-15 a runner that killed only its direct child left ten
+#: spinning Bash processes on one machine for hours. So: a session for each program, its whole group
+#: killed on every way out, a CPU limit, and a run that fails when anything survived.
+WALL_SECS, CPU_SECS, GRACE_SECS = 5, 3, 0.5
+#: Process groups this run started and has not seen the end of. One that is gone is forgotten at once,
+#: because its number can come back as somebody else's.
+GROUPS = set()
+
+
+def _ps(*columns):
+    """Rows of `ps` for every process: no reading of other processes' files."""
+    out = subprocess.run(["ps", "-axo", ",".join(c + "=" for c in columns)], capture_output=True, text=True).stdout
+    return [row.split() for row in out.splitlines()]
+
+
+def _task_limit():
+    """RLIMIT_NPROC counts every task of this user, not of this run. Well above today's number it stops a
+    fork bomb; near it, it would make Bash's own forks fail and hide misses."""
+    mine = sum(row[0] == str(os.getuid()) for row in _ps("uid"))
+    return f"ulimit -u {3 * mine + 2000} 2>/dev/null; "      # threads count too: hence the factor
+
+
+# Set by a first Bash that then becomes the one under test: no preexec_fn, which is unsafe with threads.
+LIMITS = f'ulimit -t {CPU_SECS}; ulimit -c 0; {_task_limit()}exec bash "$@"'
+
+
+def _alive(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _kill(group):
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _kill_pid(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_bash(text, cwd, flags=(), env=None):
+    """Run `text` with `bash -c`; returns when it, and all it started, is gone."""
+    child = subprocess.Popen(["bash", "-c", LIMITS, "bash", *flags, "-c", text], cwd=cwd, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    GROUPS.add(child.pid)
+    try:
+        child.wait(timeout=WALL_SECS)
+        # A background job may still be about to write: killed at once, it would hide a miss.
+        until = time.monotonic() + GRACE_SECS
+        while _alive(child.pid) and time.monotonic() < until:
+            time.sleep(0.01)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        _kill(child.pid)            # also after a normal exit: a background job outlives its shell
+        child.wait()
+        until = time.monotonic() + 1
+        while _alive(child.pid) and time.monotonic() < until:
+            time.sleep(0.01)
+        if not _alive(child.pid):
+            GROUPS.discard(child.pid)
+
+
+def left_behind():
+    """Pids of processes this run started that still exist."""
+    return [int(pid) for pid, group, stat in _ps("pid", "pgid", "stat") if int(group) in GROUPS and not stat.startswith("Z")]
+
+
+def finish():
+    """Call at the end. Anything left is killed, and the run fails."""
+    left = left_behind()
+    for _ in range(20):
+        if not left:
+            return
+        time.sleep(0.1)
+        left = left_behind()
+    for pid in left:
+        _kill_pid(pid)
+    print(f"LEFT BEHIND: {len(left)} process(es) of this run were still alive and have been killed: {left}", flush=True)
+    os._exit(3)
+
+
+def _stopped(number, frame):
+    """`timeout`, Ctrl-C or a closed terminal: take the running programs along."""
+    for group in list(GROUPS):
+        _kill(group)
+    os._exit(128 + number)
+
+
+def start():
+    """Call first. Proves on a program that spins in the background that the clean-up works here."""
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, _stopped)
+    run_bash("while :; do :; done & (until false; do :; done) & exit 0", "/")
+    time.sleep(0.2)
+    if left_behind():
+        for group in GROUPS:
+            _kill(group)
+        sys.exit("the clean-up does not work on this machine: a background loop survived. Nothing was run.")
+
+
 def bash_wrote(text):
     with tempfile.TemporaryDirectory(prefix="closure-fuzz-", ignore_cleanup_errors=True) as raw:
         note = pathlib.Path(raw, "area", "zone", "note.txt")
         note.parent.mkdir(parents=True)
-        try:
-            subprocess.run(["bash", "-c", text.replace("@W", W).replace("@A", "area").replace("@B", "zone")], cwd=raw, timeout=5,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
-        except subprocess.TimeoutExpired:
-            pass
+        run_bash(text.replace("@W", W).replace("@A", "area").replace("@B", "zone"), raw, env={"PATH": os.environ["PATH"]})
         return note.exists()
 
 
@@ -109,4 +218,9 @@ def main():
     sys.exit(1 if misses else 0)
 
 
-main()
+if __name__ == "__main__":
+    start()
+    try:
+        main()
+    finally:
+        finish()
