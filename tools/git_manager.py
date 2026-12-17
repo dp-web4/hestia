@@ -199,10 +199,12 @@ def git_unquote(s: str) -> str:
 
 def changed_paths(mirror: Path, diff_filter: str, *rev: str) -> list:
     """Every path a new commit changes against each of its parents, as git stores it: NUL-separated (`-z`), so no
-    name is ever quoted, and `--no-renames`, so a rename is a delete plus an add."""
+    name is ever quoted, and `--no-renames`, so a rename is a delete plus an add. `--root` because a ROOT commit's
+    files are shown only by default: with `log.showRoot=false` in the account's or the copy's config, a file a root
+    commit adds was in no list at all (mcnugget, #1862)."""
     # Each commit's record is a lone \x01 header, then exactly ONE \n before its first path. Strip that one byte and
     # nothing else: a path may itself begin with a newline (Nova, #1812 P3), and lstrip would rename it.
-    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=%x01", "--name-only",
+    out = git(mirror, "log", "--root", "-m", "-z", "--no-renames", "--format=%x01", "--name-only",
               f"--diff-filter={diff_filter}", *rev, check=True).stdout
     paths, after_header = [], False
     for tok in out.split("\0"):
@@ -219,8 +221,9 @@ def changed_paths(mirror: Path, diff_filter: str, *rev: str) -> list:
 
 def blob_paths(mirror: Path, *rev: str) -> dict:
     """{blob id: a path it was written at} for the new commits, from NUL-framed `--raw` records
-    (`:<mode> <mode> <old> <new> <status>` NUL `<path>` NUL), so no name is quoted or split."""
-    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=%x01", "--raw", "--no-abbrev", *rev,
+    (`:<mode> <mode> <old> <new> <status>` NUL `<path>` NUL), so no name is quoted or split. `--root`, as in
+    changed_paths: a root commit's blobs must not depend on log.showRoot."""
+    out = git(mirror, "log", "--root", "-m", "-z", "--no-renames", "--format=%x01", "--raw", "--no-abbrev", *rev,
               check=True).stdout
     where, meta = {}, None
     for tok in out.split("\0"):
@@ -806,8 +809,9 @@ class Manager:
     @staticmethod
     def _token_shapes(mirror: Path, quarantine: str) -> list:
         """`path:line (shape)` for each added line that matches a token shape. Never the text itself."""
-        diff = git(mirror, "log", "-m", "-p", "--unified=0", "--no-color", "--format=", quarantine, *UNPUBLISHED,
-                   check=True).stdout
+        # --root: a root commit's added lines must not depend on log.showRoot (mcnugget, #1862)
+        diff = git(mirror, "log", "--root", "-m", "-p", "--unified=0", "--no-color", "--format=", quarantine,
+                   *UNPUBLISHED, check=True).stdout
         # A hunk header says how many old and new lines follow; until they are used up, EVERY line is content. An
         # added line reading `++ /dev/null` prints as `+++ /dev/null` and was taken for a file header, which switched
         # the scan off for the rest of the file (Nova, #1812). Headers are only read between hunks.

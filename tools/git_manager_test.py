@@ -1234,6 +1234,41 @@ def test_a_checkout_whose_commits_write_a_secret_shaped_file_is_refused_unless_t
         f.close()
 
 
+def _orphan(f, name, path, text):
+    """A ROOT commit on a new branch `name`, holding only `path`."""
+    sh(f.work, "checkout", "-q", "--orphan", name)
+    sh(f.work, "rm", "-rfq", ".")
+    return f.commit(path, text, f"a root of its own\n\nSeat: {f.member}")
+
+
+def test_a_root_commits_files_are_checked_whatever_log_showroot_says():
+    """mcnugget, #1862: `git log` shows a root commit's files only by default. With log.showRoot=false in the
+    manager's own or its copy's config, a secret or token a ROOT commit adds was in no list, so a first checkout,
+    and a push of a new root, carried it unchecked. Every check that reads commits now passes --root."""
+    secret, token = _secret_path(), "gh" + "p_" + "A1b2C3d4" * 5
+    f = Fixture(law=_ReadLaw([OWN]))
+    try:
+        mirror, _ = f.mgr.mirror("r")
+        sh(mirror, "config", "log.showRoot", "false")
+        _orphan(f, "tester/root", secret, "root secret\n")
+        sh(f.work, "push", "-q", "origin", "+HEAD:tester/root")
+        a, data = _co(f, "tester/root")
+        refused(a, "secret_path")
+        assert a["detail"] == {"paths": [secret]} and data == b"", a
+        _orphan(f, "tester/b", secret, "another root secret\n")
+        a = refused(f.push("tester/b"), "secret_shaped_path")
+        assert a["detail"] == [secret], a
+        _orphan(f, "tester/c", "notes.md", f"see {token} here\n")
+        a = refused(f.push("tester/c"), "token_shaped_content")
+        assert a["detail"] == ["notes.md:1 (github-token)"], a
+        f.mgr.blob_max = 1000                              # and a root's large file is named, not left as an id
+        _orphan(f, "tester/d", "big.txt", "x" * 5000)
+        a = refused(f.push("tester/d"), "file_too_large")
+        assert a["detail"] == ["big.txt (5000 bytes)"], a
+    finally:
+        f.close()
+
+
 def test_a_bundle_over_the_cap_is_refused_and_nothing_is_left_behind():
     f = Fixture(law=_ReadLaw([OWN]))
     try:
@@ -1344,6 +1379,7 @@ TESTS = [
     test_a_checkout_carries_only_what_the_caller_lacks_and_is_journaled_by_its_fact,
     test_a_have_the_copy_does_not_know_or_that_is_off_the_branch_carries_nothing_of_it,
     test_a_checkout_whose_commits_write_a_secret_shaped_file_is_refused_unless_the_caller_holds_them,
+    test_a_root_commits_files_are_checked_whatever_log_showroot_says,
     test_a_bundle_over_the_cap_is_refused_and_nothing_is_left_behind,
     test_every_answer_is_journaled_refusals_included_and_status_shows_them,
     test_an_unreachable_manager_says_so_and_nothing_else_happens,
