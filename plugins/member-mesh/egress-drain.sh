@@ -139,6 +139,14 @@ except Exception: raise SystemExit(0)
 n=d.get("unresolved_note")
 if n: print(str(n).replace("\n"," ")[:500])' "$pending")"
   [ -n "$note" ] && say "UNRESOLVED $note"
+  # The daemon admits this drain only because no forwarder is designated yet, and a later
+  # release will refuse it. The log is where the operator can still act on that in time.
+  note="$(python3 -c 'import json,sys
+try: d=json.loads(sys.argv[1])
+except Exception: raise SystemExit(0)
+n=d.get("forwarder_warning")
+if n: print(str(n).replace("\n"," ")[:600])' "$pending")"
+  [ -n "$note" ] && say "UNDESIGNATED $note"
 
   python3 - "$pending" <<'PY' | while IFS=$'\t' read -r id addr is_lct peer kind ptr; do
 import json, sys

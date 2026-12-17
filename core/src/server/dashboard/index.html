@@ -1190,6 +1190,14 @@
       <button class="esc-banner-btn" id="gate-integrity-banner-btn">Gates</button>
     </div>
 
+    <!-- MESH FORWARDER (#1856): mail is being forwarded, or refused, with no forwarder
+         designated. The daemon writes the text; there is no button because the fix is an edit
+         to the operator's own file. -->
+    <div class="esc-banner" id="mesh-forwarder-banner" hidden>
+      <span class="esc-dot"></span>
+      <span id="mesh-forwarder-banner-text">…</span>
+    </div>
+
     <!-- TWO TOP-LEVEL VIEWS (dp, 2026-08-11). Everything from here to the end of .live-grid
          is the AGENTS view — local orchestrators + trust/histogram/witness-chain, i.e.
          governance of the agents on this box. The HUBS view (the outward community surface)
@@ -3588,6 +3596,7 @@
     renderStats(s, data.society, selectedOrch);
     renderEscalations(data);
     renderScopeRequests(data);
+    renderMeshForwarder(data);
     updateGovernBadge(data);
     renderGrants(data);
     // Devices renders from the snapshot, so it must be re-rendered ON THE TICK and not only
@@ -4018,6 +4027,12 @@
   // only to GRANT. So the map protects a shorter piece of typing — not none.
   const scopeDrafts = new Map();
   let scopeRenderedSig = null;
+
+  function renderMeshForwarder(data) {
+    const notice = data?.mesh_forwarder_notice || '';
+    $('mesh-forwarder-banner').hidden = !notice;
+    $('mesh-forwarder-banner-text').textContent = notice;
+  }
 
   function renderScopeRequests(data) {
     const pend = data?.pending_scope_requests ?? [];
