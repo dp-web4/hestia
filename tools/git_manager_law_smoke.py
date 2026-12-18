@@ -15,7 +15,8 @@ member may publish. What this pins, on the wire rather than against a fake:
   4. after the daemon restarts (every MCP transport session forgotten, answered HTTP 404), the same manager
      re-initializes once and is answered again, without restarting itself;
   5. a `git_read` rule on the member's branches allows a read there (M2.5), and neither a read of another branch
-     nor a push: a read is its own act.
+     nor a push, nor a checkout: a read is its own act;
+  6. a `git_checkout` rule allows a checkout of the member's branches, and not of main.
 
 Usage: python3 tools/git_manager_law_smoke.py path/to/hestia
 """
@@ -163,13 +164,35 @@ def main(binary: str) -> int:
             if added.returncode:
                 raise RuntimeError(f"add-rule failed: {added.stdout}\n{added.stderr}")
             daemon, port = start(binary, home, sock, env)
-            asks = {("read", "legion-being/x"): True, ("read", "main"): False, ("push", "legion-being/x"): False}
+            asks = {("read", "legion-being/x"): True, ("read", "main"): False, ("push", "legion-being/x"): False,
+                    ("checkout", "legion-being/x"): False}
             for (verb, branch), want in asks.items():
                 ok, basis, ev = law.decide("legion-being", verb, f"github:dp-web4/SAGE:branch:{branch}")
                 if ok is not want or (want and basis != "custom-git-read-legion-being"):
                     raise RuntimeError(f"{verb} {branch}: wanted {want}, got {ok} {basis} {ev}")
             print("PASS a git_read rule allows reading legion-being/** (custom-git-read-legion-being), "
-                  "and neither main nor a push")
+                  "and neither main, nor a push, nor a checkout")
+
+            # 6. a checkout is its own act too: git_checkout, allowed only by a rule that names it
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            if sock.exists():
+                sock.unlink()
+            added = subprocess.run([binary, "policy", "add-rule", "--name", "git-checkout legion-being",
+                                    "--decision", "allow", "--tool", "git_checkout", "--target",
+                                    "github:dp-web4/SAGE:branch:legion-being/**", "--priority", "10"],
+                                   env=env, capture_output=True, text=True, timeout=60)
+            if added.returncode:
+                raise RuntimeError(f"add-rule failed: {added.stdout}\n{added.stderr}")
+            daemon, port = start(binary, home, sock, env)
+            asks = {("checkout", "legion-being/x"): "custom-git-checkout-legion-being",
+                    ("checkout", "main"): None, ("read", "legion-being/x"): "custom-git-read-legion-being"}
+            for (verb, branch), want in asks.items():
+                ok, basis, ev = law.decide("legion-being", verb, f"github:dp-web4/SAGE:branch:{branch}")
+                if ok is not bool(want) or (want and basis != want):
+                    raise RuntimeError(f"{verb} {branch}: wanted {want}, got {ok} {basis} {ev}")
+            print("PASS a git_checkout rule allows checking out legion-being/** (custom-git-checkout-legion-being), "
+                  "not main")
         finally:
             daemon.terminate()
             daemon.wait(timeout=10)

@@ -31,7 +31,7 @@ The peer uid is only true when the manager runs as a SYSTEM unit with no user na
 with `PrivateUsers=`, other accounts read as the overflow uid 65534 (hestia #1784).
 
 One request per connection: a JSON header line, then `bundle_bytes` bytes of git bundle (for `push`), then one
-JSON answer line. Commits travel as a bundle so the manager never reads a caller's tree and no caller writes
+JSON answer line (for `checkout`, followed by the answer's `bundle_bytes` bytes of bundle). Commits travel as a bundle so the manager never reads a caller's tree and no caller writes
 the manager's: no shared directory, no new ACL. The manager refreshes its copy BEFORE verifying a bundle, so a
 missing prerequisite is real, not stale.
 
@@ -50,6 +50,14 @@ Usage:
     git_manager.py push   --socket PATH --repo NAME --branch BRANCH [--ref REF] [--base REF] [--as MEMBER] [--force]
     git_manager.py read   --socket PATH --repo NAME --kind refs|commit|diff|blob|tree --ref BRANCH
                           [--revision SHA] [--base SHA|BRANCH] [--path P] [--patch] [--expect-head SHA] [--as MEMBER]
+    git_manager.py checkout --socket PATH --repo NAME --ref BRANCH [--into REPO] [--have SHA ...]
+                          [--expect-head SHA] [--as MEMBER]
+
+CHECKOUT (dp 12-12: the being may "read, check out, and push prs on its own branch"): `checkout` asks the law
+`git_checkout` about the branch, then answers with a git bundle of its commits the caller does not already hold,
+streamed after the answer line (`bundle_bytes`, `bundle_sha256`). The client fetches it into
+`refs/remotes/git-manager/<ref>` of the caller's own repository. A range that writes a secret-shaped path is
+refused, as a read of that file is. See class _Checkout.
 
 M2.5 READS (dp 12-10, "reading should be a governed act just like writing"): `read` asks the law `git_read` about the
 branch it names, then answers from the manager's refreshed copy, pinned to a SHA. See the reading section below.
@@ -81,7 +89,8 @@ from typing import Optional
 HEADER_MAX = 64 * 1024
 BUNDLE_MAX = 20 * 1024 * 1024     # under GitHub's ~25 MiB push cutoff (sprout, r2)
 BLOB_MAX = 10 * 1024 * 1024
-VERBS = ("status", "push", "read")
+VERBS = ("status", "push", "read", "checkout")
+HAVES_MAX = 256                   # commits a checkout may say it holds; the bundle leaves out their history
 READ_KINDS = ("refs", "commit", "diff", "blob", "tree", "proposal")
 READ_MAX = 1024 * 1024            # content bytes one read answers; more is a refusal that says how much
 SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
@@ -190,10 +199,12 @@ def git_unquote(s: str) -> str:
 
 def changed_paths(mirror: Path, diff_filter: str, *rev: str) -> list:
     """Every path a new commit changes against each of its parents, as git stores it: NUL-separated (`-z`), so no
-    name is ever quoted, and `--no-renames`, so a rename is a delete plus an add."""
+    name is ever quoted, and `--no-renames`, so a rename is a delete plus an add. `--root` because a ROOT commit's
+    files are shown only by default: with `log.showRoot=false` in the account's or the copy's config, a file a root
+    commit adds was in no list at all (mcnugget, #1862)."""
     # Each commit's record is a lone \x01 header, then exactly ONE \n before its first path. Strip that one byte and
     # nothing else: a path may itself begin with a newline (Nova, #1812 P3), and lstrip would rename it.
-    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=%x01", "--name-only",
+    out = git(mirror, "log", "--root", "-m", "-z", "--no-renames", "--format=%x01", "--name-only",
               f"--diff-filter={diff_filter}", *rev, check=True).stdout
     paths, after_header = [], False
     for tok in out.split("\0"):
@@ -210,8 +221,9 @@ def changed_paths(mirror: Path, diff_filter: str, *rev: str) -> list:
 
 def blob_paths(mirror: Path, *rev: str) -> dict:
     """{blob id: a path it was written at} for the new commits, from NUL-framed `--raw` records
-    (`:<mode> <mode> <old> <new> <status>` NUL `<path>` NUL), so no name is quoted or split."""
-    out = git(mirror, "log", "-m", "-z", "--no-renames", "--format=%x01", "--raw", "--no-abbrev", *rev,
+    (`:<mode> <mode> <old> <new> <status>` NUL `<path>` NUL), so no name is quoted or split. `--root`, as in
+    changed_paths: a root commit's blobs must not depend on log.showRoot."""
+    out = git(mirror, "log", "--root", "-m", "-z", "--no-renames", "--format=%x01", "--raw", "--no-abbrev", *rev,
               check=True).stdout
     where, meta = {}, None
     for tok in out.split("\0"):
@@ -326,7 +338,7 @@ class NoLaw:
 
 # The PRD's categories; a law rule names them in `tools`. A read is its own act, never a push's (dp 12-10:
 # "reading should be a governed act just like writing").
-LAW_VERB = {"push": "git_publish", "read": "git_read"}
+LAW_VERB = {"push": "git_publish", "read": "git_read", "checkout": "git_checkout"}
 
 
 def law_resource(name: str, source: str) -> str:
@@ -557,6 +569,9 @@ class Manager:
                 entry.update(kind=header.get("kind"), ref=header.get("ref") or header.get("prefix"),
                              path=header.get("path"))
                 answer = self.read(member, proof, header, checks)
+            elif verb == "checkout":
+                entry.update(ref=header.get("ref"))
+                answer = _Checkout(self, member, proof, header, checks).answer()
             else:
                 raise Refusal("unknown_verb", f"{verb!r} is not a verb this manager has.",
                               to_satisfy=f"one of: {', '.join(VERBS)}", next_="status")
@@ -567,8 +582,10 @@ class Manager:
                              next_="retry once; then tell the operator").answer()
         answer["request"] = rid
         # A read is recorded by its FACT, never its content: what was asked, the SHA it pinned, how many bytes
-        # went back and their sha256. The journal must not become a second copy of what the law guards.
-        entry.update(checks=checks, answer={k: v for k, v in answer.items() if k != "payload"})
+        # went back and their sha256. The journal must not become a second copy of what the law guards. A
+        # checkout's bundle is a file the socket handler streams and deletes (`_bundle`); its bytes and sha256 stay.
+        entry.update(checks=checks, answer={k: v for k, v in answer.items()
+                                            if k != "payload" and not k.startswith("_")})
         self.record(entry)
         return answer
 
@@ -792,8 +809,9 @@ class Manager:
     @staticmethod
     def _token_shapes(mirror: Path, quarantine: str) -> list:
         """`path:line (shape)` for each added line that matches a token shape. Never the text itself."""
-        diff = git(mirror, "log", "-m", "-p", "--unified=0", "--no-color", "--format=", quarantine, *UNPUBLISHED,
-                   check=True).stdout
+        # --root: a root commit's added lines must not depend on log.showRoot (mcnugget, #1862)
+        diff = git(mirror, "log", "--root", "-m", "-p", "--unified=0", "--no-color", "--format=", quarantine,
+                   *UNPUBLISHED, check=True).stdout
         # A hunk header says how many old and new lines follow; until they are used up, EVERY line is content. An
         # added line reading `++ /dev/null` prints as `+++ /dev/null` and was taken for a file header, which switched
         # the scan off for the rest of the file (Nova, #1812). Headers are only read between hunks.
@@ -953,26 +971,30 @@ class _Reader:
         self.passed("scope", ", ".join(t for t, _ in targets))
         return targets
 
+    VERB = "read"
+    WORD = "read"
+
     def ask_law(self, targets: list) -> list:
         res = law_resource(self.h["repo"], self.mgr.repos.get(self.h["repo"], ""))
-        rules = []
+        verb, word, rules = self.VERB, self.WORD, []
         try:
             if not self.mgr.law.ready():
                 self.failed(law_unavailable("not ready"))
             for _label, suffix in targets:
                 resource = f"{res}:{suffix}"
-                decision = self.mgr.law.decide(self.member, "read", resource)
+                decision = self.mgr.law.decide(self.member, verb, resource)
                 if decision is None:
-                    self.failed(Refusal("law_required", "this manager runs without the law (M1), and a read is a "
-                                        "governed act: nobody would have been asked.", predicate="law",
+                    self.failed(Refusal("law_required", f"this manager runs without the law (M1), and a {verb} is "
+                                        "a governed act: nobody would have been asked.", predicate="law",
                                         to_satisfy="the operator runs the manager with --hestia-socket (M2)",
                                         next_="none exists for the caller; ask the operator"))
                 if not decision[0]:
                     evidence = decision[2] if len(decision) > 2 else {}
                     why = ("no rule names this act, and allowing needs one" if decision[1] == "law_default"
                            else f"rule {decision[1]} decides it")
-                    self.failed(Refusal("law_denied", f"the law does not let {self.member} read {resource}: {why}.",
-                                        predicate="law", to_satisfy=f"a law rule allowing git_read on {resource}",
+                    self.failed(Refusal("law_denied", f"the law does not let {self.member} {word} {resource}: "
+                                        f"{why}.", predicate="law",
+                                        to_satisfy=f"a law rule allowing {LAW_VERB[verb]} on {resource}",
                                         next_="none exists for the caller; ask the operator",
                                         detail={**evidence, "rule": decision[1], "target": resource}))
                 rules.append({"target": resource, "rule": decision[1]})
@@ -1148,6 +1170,121 @@ class _Reader:
         return a
 
 
+class _Checkout(_Reader):
+    """A branch's commits, out, as a git bundle (dp 12-12: the being may "read, check out, and push prs on its own
+    branch"). The law is asked `git_checkout` about the branch before the copy is touched, as a read is. The caller
+    names commits it already HOLDS (`haves`); the bundle is `refs/heads/<ref> --not <the haves the copy knows>`, so
+    every commit in it is in the branch's history and its prerequisites are the branch's own commits. The manager
+    never writes the caller's tree: the client fetches the bundle into a ref of the caller's own repository.
+
+    A bundle carries every file its commits write. Read against each parent (merges included), a commit in the
+    range that writes a secret-shaped path refuses the whole checkout (`secret_path`), as a read of that file
+    would be refused. A DELETION writes nothing: the removed blob is reachable from the parent, which is held, so
+    it is not in the bundle. Measured on SAGE main 12-16: 2 such paths in 10,476 commits, so a checkout from
+    nothing is refused there and a caller holding that history is not. The bundle is bounded like a push's."""
+
+    VERB = "checkout"
+    WORD = "check out"
+
+    def shape(self) -> list:
+        h, name = self.h, self.h.get("repo")
+        if name not in self.mgr.repos:
+            self.failed(Refusal("unknown_repo", f"{name!r} is not a repository this manager serves.",
+                                to_satisfy=f"one of: {', '.join(sorted(self.mgr.repos)) or '(none configured)'}",
+                                next_="status"))
+        self.passed("known_repo")
+        ref = h.get("ref")
+        if not _valid_branch(ref):
+            self.failed(Refusal("bad_branch", f"{ref!r} is not a branch name; a checkout names the branch it takes.",
+                                predicate="scope", to_satisfy="ref: a branch name",
+                                next_=f"read --kind refs --prefix {self.member}/"))
+        haves = h.get("haves", [])
+        if not isinstance(haves, list) or len(haves) > HAVES_MAX or not all(
+                isinstance(x, str) and FULL_SHA_RE.match(x) for x in haves):
+            self.failed(Refusal("bad_request", f"haves must be a list of at most {HAVES_MAX} full commit SHAs: an "
+                                "abbreviation could name a commit the caller does not hold.", predicate="scope",
+                                to_satisfy=f"haves: up to {HAVES_MAX} SHAs of 40 or 64 hex",
+                                next_=f"checkout --ref {ref} (the client sends its own heads)"))
+        v = h.get("expect_head")
+        if v is not None and not (isinstance(v, str) and FULL_SHA_RE.match(v)):
+            self.failed(Refusal("bad_request", "expect_head must be a full SHA: an abbreviation can match a head it "
+                                "was not taken from.", predicate="scope", to_satisfy="expect_head: 40 or 64 hex",
+                                next_=f"read --kind refs --ref {ref}"))
+        self.passed("scope", ref)
+        return [(ref, f"branch:{ref}")]
+
+    def answer(self) -> dict:
+        rules = self.ask_law(self.shape())                 # the law, before the copy is touched (O)
+        h, name, ref = self.h, self.h["repo"], self.h["ref"]
+        with self.mgr.lock(name):
+            mirror, note = self.mgr.mirror(name)
+            if note:
+                self.failed(Refusal("ambiguous", "the manager could not refresh its copy, so what the forge holds "
+                                    "now is unknown; a bundle from the last copy could be stale.",
+                                    predicate="fresh", to_satisfy="the forge reachable from the manager",
+                                    next_="the same checkout, in minutes", detail=note))
+            self.passed("fresh")
+            head = self.head_of(mirror, ref)
+            if h.get("expect_head") and h["expect_head"] != head:
+                self.failed(Refusal("revision_mismatch", f"{ref} is at {head}, not the expected "
+                                    f"{h['expect_head']}.", predicate="expect_head",
+                                    to_satisfy="check out the head it is now, or wait",
+                                    next_=f"checkout --ref {ref} --expect-head {head}", detail={"head": head}))
+            self.passed("resolve", head)
+            # Only haves the copy knows can bound the bundle; an unknown one is dropped, never an error, so the
+            # answer is the same whether a SHA the caller sent is unknown or merely unrelated.
+            held = list(dict.fromkeys(x for x in h.get("haves", [])
+                                      if git(mirror, "cat-file", "-e", f"{x}^{{commit}}").returncode == 0))
+            base = {"ok": True, "member": self.member, "proof": self.proof, "verb": "checkout", "repo": name,
+                    "ref": ref, "head": head, "law": rules}
+            if any(git(mirror, "merge-base", "--is-ancestor", head, x).returncode == 0 for x in held):
+                self.passed("served", "up to date")
+                return {**base, "up_to_date": True, "commits": 0, "bundle_bytes": 0}
+            rng = [f"refs/heads/{ref}", "--not", *held]
+            secret = sorted({p for p in changed_paths(mirror, "ACMRTUXB", *rng) if secret_shaped(p)})
+            if secret:
+                self.failed(Refusal("secret_path", f"the commits this checkout would carry write {len(secret)} "
+                                    "secret-shaped path(s); a bundle carries every file its commits write, and the "
+                                    "manager does not serve them.", predicate="no_secret_paths",
+                                    to_satisfy="haves that already hold the commits writing them",
+                                    next_=f"checkout --ref {ref} --have <a commit you hold that already contains "
+                                          "those commits>; or read the branch with `read`",
+                                    detail={"paths": secret}))
+            self.passed("no_secret_paths")
+            return self.bundle(mirror, rng, base)
+
+    def bundle(self, mirror: Path, rng: list, base: dict) -> dict:
+        fd, name = tempfile.mkstemp(dir=self.mgr.state / "incoming", suffix=".out.bundle")
+        os.close(fd)
+        out = Path(name)
+        try:
+            r = git(mirror, "bundle", "create", "-q", str(out), *rng, timeout=600)
+            if r.returncode != 0:
+                self.failed(Refusal("bundle_failed", f"git could not make the bundle: {r.stderr.strip()[-300:]}",
+                                    predicate="bundle", to_satisfy="a bundle git can make",
+                                    next_="retry once; then tell the operator"))
+            size = out.stat().st_size
+            if size > self.mgr.bundle_max:
+                self.failed(Refusal("too_large", f"the bundle is {size} bytes; one checkout carries at most "
+                                    f"{self.mgr.bundle_max}.", predicate="size",
+                                    to_satisfy=f"under {self.mgr.bundle_max} bytes",
+                                    next_=f"checkout --ref {self.h['ref']} --have <a commit nearer its head>",
+                                    detail={"bytes": size}))
+            import hashlib
+            digest = hashlib.sha256()
+            with open(out, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    digest.update(chunk)
+            walk = git(mirror, "rev-list", "--boundary", *rng, check=True).stdout.split()
+            prereq = sorted(x[1:] for x in walk if x.startswith("-"))
+            self.passed("served", f"{size} bytes")
+            return {**base, "up_to_date": False, "commits": len(walk) - len(prereq), "prerequisites": prereq,
+                    "bundle_bytes": size, "bundle_sha256": digest.hexdigest(), "_bundle": str(out)}
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+
+
 # ── the socket ──────────────────────────────────────────────────────────────────────────────────────────────
 def peer_uid(sock: socket.socket) -> int:
     _pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
@@ -1196,11 +1333,20 @@ class Handler(socketserver.StreamRequestHandler):
                 self._early(mgr, uid, Refusal("bad_request", f"the connection closed {left} bytes short of the "
                                               "bundle.", next_="push again").answer())
                 return
+        out = None
         try:
-            self._reply(mgr.handle(uid, header, bundle))
+            answer = mgr.handle(uid, header, bundle)
+            out = answer.pop("_bundle", None)
+            self._reply(answer)
+            if out:                                        # a checkout: `bundle_bytes` bytes follow the answer line
+                with open(out, "rb") as f:
+                    while chunk := f.read(1 << 20):
+                        self.wfile.write(chunk)
         finally:
             if bundle:
                 bundle.unlink(missing_ok=True)
+            if out:
+                Path(out).unlink(missing_ok=True)
 
     def _early(self, mgr: Manager, uid: int, answer: dict):
         mgr.record({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "uid": uid, "answer": answer})
@@ -1225,7 +1371,8 @@ def make_server(path: str, manager: Manager) -> Server:
 
 
 # ── the client ──────────────────────────────────────────────────────────────────────────────────────────────
-def request(sock_path: str, header: dict, bundle: Optional[Path] = None, timeout: float = 600) -> dict:
+def request(sock_path: str, header: dict, bundle: Optional[Path] = None, timeout: float = 600,
+            out: Optional[Path] = None) -> dict:
     header = dict(header, bundle_bytes=bundle.stat().st_size if bundle else 0)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
@@ -1244,13 +1391,24 @@ def request(sock_path: str, header: dict, bundle: Optional[Path] = None, timeout
             s.shutdown(socket.SHUT_WR)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the manager answered early (a refusal before the bundle, e.g. over the cap): read it
-        data = b""
         try:
-            while chunk := s.recv(65536):
-                data += chunk
+            rf = s.makefile("rb")
+            line = rf.readline()
+            answer = json.loads(line.decode() or '{"ok": false, "code": "no_answer"}')
+            n = int(answer.get("bundle_bytes") or 0) if (out and answer.get("ok")) else 0
+            if n:                                          # a checkout's bundle follows its answer line
+                with open(out, "wb") as f:
+                    left = n
+                    while left and (chunk := rf.read(min(left, 1 << 20))):
+                        f.write(chunk)
+                        left -= len(chunk)
+                if left:
+                    return {"ok": False, "code": "short_bundle", "reason": f"the connection closed {left} bytes "
+                            "short of the bundle.", "next": "the same checkout again", "answer": answer}
         except ConnectionResetError:
-            pass
-    return json.loads(data.decode() or '{"ok": false, "code": "no_answer"}')
+            return {"ok": False, "code": "no_answer", "reason": "the manager closed the connection unanswered.",
+                    "next": "status"}
+    return answer
 
 
 def client_push(args) -> dict:
@@ -1269,6 +1427,48 @@ def client_push(args) -> dict:
         if args.as_member:
             header["asserted_member"] = args.as_member
         return request(args.socket, header, bundle)
+
+
+def client_checkout(args) -> dict:
+    """Ask for a branch as a bundle and fetch it into `refs/remotes/git-manager/<ref>` of the caller's own
+    repository (--into, default the working directory). The caller's working tree is never touched: checking
+    the ref out, or adding a worktree on it, stays the caller's local git."""
+    into = Path(args.into or Path.cwd())
+    if git(into, "rev-parse", "--git-dir").returncode != 0:
+        return {"ok": False, "code": "not_a_repository", "reason": f"{into} is not a git repository.",
+                "next": "checkout --into <a clone of the repository>; nothing was asked"}
+    haves = args.have
+    if not haves:      # what the caller holds: its own HEAD and newest refs, so the bundle skips their history
+        out = git(into, "for-each-ref", "--sort=-committerdate", f"--count={HAVES_MAX}",
+                  "--format=%(objectname) %(objecttype)", "refs/heads", "refs/remotes").stdout.split("\n")
+        head = git(into, "rev-parse", "-q", "--verify", "HEAD^{commit}").stdout.strip()
+        haves = [head] if head else []
+        haves += [ln.split()[0] for ln in out if ln.endswith(" commit")]
+    haves = list(dict.fromkeys(haves))[:HAVES_MAX]
+    header = {"verb": "checkout", "repo": args.repo, "ref": args.ref, "haves": haves}
+    if args.expect_head:
+        header["expect_head"] = args.expect_head
+    if args.as_member:
+        header["asserted_member"] = args.as_member
+    dest = f"refs/remotes/git-manager/{args.ref}"
+    with tempfile.TemporaryDirectory() as td:
+        bundle = Path(td) / "checkout.bundle"
+        answer = request(args.socket, header, out=bundle)
+        if not answer.get("ok"):
+            return answer
+        if answer.get("up_to_date"):
+            git(into, "update-ref", dest, answer["head"], check=True)
+            return {**answer, "into": dest}
+        import hashlib
+        if hashlib.sha256(bundle.read_bytes()).hexdigest() != answer.get("bundle_sha256"):
+            return {"ok": False, "code": "bundle_corrupt", "reason": "the bundle's sha256 is not the one the "
+                    "manager answered.", "next": "the same checkout again", "answer": answer}
+        r = git(into, "-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", str(bundle),
+                f"+refs/heads/{args.ref}:{dest}", timeout=600)
+        if r.returncode != 0:
+            return {"ok": False, "code": "fetch_failed", "reason": r.stderr.strip()[-400:],
+                    "next": "checkout with --have of commits this repository holds", "answer": answer}
+    return {**answer, "into": dest}
 
 
 def main(argv=None) -> int:
@@ -1305,6 +1505,15 @@ def main(argv=None) -> int:
     rd.add_argument("--patch", action="store_true", help="diff: include the patch (bounded)")
     rd.add_argument("--expect-head", help="answer revision_mismatch if --ref is no longer at this SHA")
     rd.add_argument("--as", dest="as_member")
+    co = sub.add_parser("checkout")
+    co.add_argument("--socket", required=True)
+    co.add_argument("--repo", required=True)
+    co.add_argument("--ref", required=True, help="the branch taken (the law is asked about it)")
+    co.add_argument("--into", help="the repository it is fetched into (default: the working directory)")
+    co.add_argument("--have", action="append", default=[], help="a full SHA this repository holds (default: its "
+                    "HEAD and newest refs)")
+    co.add_argument("--expect-head", help="answer revision_mismatch if --ref is no longer at this SHA")
+    co.add_argument("--as", dest="as_member")
     args = ap.parse_args(argv)
     if args.cmd == "serve":
         global GATE_CORE
@@ -1335,6 +1544,8 @@ def main(argv=None) -> int:
         if args.as_member:
             header["asserted_member"] = args.as_member
         answer = request(args.socket, header)
+    elif args.cmd == "checkout":
+        answer = client_checkout(args)
     else:
         answer = client_push(args)
     print(json.dumps(answer, indent=2))
