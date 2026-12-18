@@ -11,9 +11,14 @@
   was `io.hestia.tools` until 2026-09-28: a seat installed from it was one hestia-deploy could
   not restart without HESTIA_LAUNCHD_LABEL set by hand.
 
-  The passphrase file lives at $HOME/.hestia/.passphrase (mode 600).
-  This is the consumer-tier security boundary; Hardbound replaces it
-  with Secure Enclave unsealing.
+  The passphrase file lives at __HESTIA_HOME__/.passphrase (mode 600). The daemon reads it
+  in-process (hestia #581), so the secret never enters its environment and there is no shell
+  wrapper here. This is the consumer-tier security boundary; Hardbound replaces it with
+  Secure Enclave unsealing.
+
+  launchd does not expand variables: substitute __HOME__ and __HESTIA_HOME__ with absolute
+  paths before installing. The binary must be a build that contains the in-process reader
+  (after v0.3.0); an older one exits at start with "reading passphrase".
 -->
 <plist version="1.0">
 <dict>
@@ -22,9 +27,10 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>HESTIA_PASSPHRASE="$(cat $HOME/.hestia/.passphrase)" exec $HOME/.local/bin/hestia serve --bind 127.0.0.1:7711</string>
+    <string>__HOME__/.local/bin/hestia</string>
+    <string>serve</string>
+    <string>--bind</string>
+    <string>127.0.0.1:7711</string>
   </array>
 
   <key>EnvironmentVariables</key>
