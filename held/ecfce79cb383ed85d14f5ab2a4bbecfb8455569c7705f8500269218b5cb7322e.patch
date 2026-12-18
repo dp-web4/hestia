@@ -1,0 +1,496 @@
+diff --git a/plugins/_shared/hestia_witness_core.py b/plugins/_shared/hestia_witness_core.py
+--- a/plugins/_shared/hestia_witness_core.py
++++ b/plugins/_shared/hestia_witness_core.py
+@@ -52,6 +52,7 @@
+ import http.client
+ import json
+ import os
++import re
+ import socket
+ import sys
+ import time
+@@ -412,15 +413,70 @@
+     return None
+ 
+ 
++_EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
++
++
++def _exit_status(value) -> Optional[int]:
++    """A numeric process status, never a boolean or arbitrary output text."""
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, int):
++        return value
++    if isinstance(value, str):
++        text = value.strip()
++        if re.fullmatch(r"[+-]?[0-9]+", text):
++            try:
++                return int(text)
++            except (TypeError, ValueError, OverflowError):
++                return None
++    return None
++
++
++_SHELL_RESULT_TOOLS = frozenset({"Bash", "Shell", "run_shell_command", "shell", "exec_command", "bash"})
++_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: ([+-]?[0-9]+)\s*$", re.MULTILINE | re.ASCII)
++
++
++def _rendered_exit_status(tool_name, response) -> Optional[int]:
++    """Read a native shell tool's labeled exit status, never an arbitrary number.
++
++    The last label wins; for Gemini that is the documented footer after command output.
++    """
++    if tool_name not in _SHELL_RESULT_TOOLS:
++        return None
++    candidates = [response] if isinstance(response, str) else [
++        response.get(key) for key in ("llmContent", "returnDisplay")
++    ] if isinstance(response, dict) else []
++    for text in candidates:
++        if not isinstance(text, str):
++            continue
++        matches = _SHELL_EXIT_RE.findall(text)
++        if matches:
++            return _exit_status(matches[-1])
++    return None
++
++
+ def derive_success(event: dict) -> tuple[bool, Optional[str]]:
+-    """Best-effort success flag across the harnesses' outcome shapes."""
++    """Best-effort success flag across the harnesses' outcome shapes.
++
++    An explicit nonzero process status is a failed act even when the tool envelope itself was
++    well formed. Missing status evidence keeps the legacy best-effort answer. Only labeled Exit
++    Code lines in native shell results are parsed; arbitrary unlabeled numbers are ignored.
++    """
+     forced = OUTCOME_EVENTS.get(event.get("hook_event_name"))
+-    if forced is False:  # PostToolUseFailure: the event IS the failure
++    if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
+         err = event.get("error")
+         if isinstance(err, dict):
+             err = err.get("message") or json.dumps(err)
+         return False, str(err or "tool error")[:500]
+     resp = event.get("tool_response")
++    if isinstance(resp, str):
++        try:
++            decoded = json.loads(resp)
++        except (TypeError, ValueError):
++            decoded = None
++        if isinstance(decoded, dict):
++            resp = decoded
++    statuses = []
+     if isinstance(resp, dict):
+         if resp.get("is_error") or resp.get("isError"):
+             err = resp.get("error") or resp.get("message") or "tool error"
+@@ -430,6 +486,27 @@
+             if isinstance(err, dict):
+                 err = err.get("message") or json.dumps(err)
+             return False, str(err)[:500]
++        for key in _EXIT_CODE_KEYS:
++            status = _exit_status(resp.get(key))
++            if status is None:
++                continue
++            statuses.append(status)
++        if any(status != 0 for status in statuses):
++            status = next(status for status in statuses if status != 0)
++            err = resp.get("stderr") or resp.get("message")
++            if isinstance(err, dict):
++                err = err.get("message") or json.dumps(err)
++            detail = f": {err}" if err else ""
++            return False, f"exit status {status}{detail}"[:500]
++        if statuses:
++            return True, None
++        if resp.get("interrupted") is True:
++            return False, "tool interrupted"
++    rendered = _rendered_exit_status(event.get("tool_name"), resp)
++    if rendered:
++        return False, f"exit status {rendered}"
++    if rendered == 0 or 0 in statuses:
++        return True, None
+     return True, None
+ 
+ 
+diff --git a/hooks-gt/_shared/hestia_witness_core.py b/hooks-gt/_shared/hestia_witness_core.py
+--- a/hooks-gt/_shared/hestia_witness_core.py
++++ b/hooks-gt/_shared/hestia_witness_core.py
+@@ -1,4 +1,4 @@
+-# hestia-gt-sha256: c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e  (published ground truth; manifest: hooks-gt)
++# hestia-gt-sha256: aa1288e1a2b81fea2f56519bc0d57d269b6064c35dcd2ac7aceab6ee97faf499  (published ground truth; manifest: hooks-gt)
+ """The outcome witness — ONE implementation for every harness; the shims only say who they are.
+ 
+ WHY THIS EXISTS (findings/per-harness-witness-drift-2026-09-28.md; dp agreed all five
+@@ -53,6 +53,7 @@
+ import http.client
+ import json
+ import os
++import re
+ import socket
+ import sys
+ import time
+@@ -413,15 +414,70 @@
+     return None
+ 
+ 
++_EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
++
++
++def _exit_status(value) -> Optional[int]:
++    """A numeric process status, never a boolean or arbitrary output text."""
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, int):
++        return value
++    if isinstance(value, str):
++        text = value.strip()
++        if re.fullmatch(r"[+-]?[0-9]+", text):
++            try:
++                return int(text)
++            except (TypeError, ValueError, OverflowError):
++                return None
++    return None
++
++
++_SHELL_RESULT_TOOLS = frozenset({"Bash", "Shell", "run_shell_command", "shell", "exec_command", "bash"})
++_SHELL_EXIT_RE = re.compile(r"^Exit [Cc]ode: ([+-]?[0-9]+)\s*$", re.MULTILINE | re.ASCII)
++
++
++def _rendered_exit_status(tool_name, response) -> Optional[int]:
++    """Read a native shell tool's labeled exit status, never an arbitrary number.
++
++    The last label wins; for Gemini that is the documented footer after command output.
++    """
++    if tool_name not in _SHELL_RESULT_TOOLS:
++        return None
++    candidates = [response] if isinstance(response, str) else [
++        response.get(key) for key in ("llmContent", "returnDisplay")
++    ] if isinstance(response, dict) else []
++    for text in candidates:
++        if not isinstance(text, str):
++            continue
++        matches = _SHELL_EXIT_RE.findall(text)
++        if matches:
++            return _exit_status(matches[-1])
++    return None
++
++
+ def derive_success(event: dict) -> tuple[bool, Optional[str]]:
+-    """Best-effort success flag across the harnesses' outcome shapes."""
++    """Best-effort success flag across the harnesses' outcome shapes.
++
++    An explicit nonzero process status is a failed act even when the tool envelope itself was
++    well formed. Missing status evidence keeps the legacy best-effort answer. Only labeled Exit
++    Code lines in native shell results are parsed; arbitrary unlabeled numbers are ignored.
++    """
+     forced = OUTCOME_EVENTS.get(event.get("hook_event_name"))
+-    if forced is False:  # PostToolUseFailure: the event IS the failure
++    if forced is False:  # kimi's PostToolUseFailure: the event IS the failure
+         err = event.get("error")
+         if isinstance(err, dict):
+             err = err.get("message") or json.dumps(err)
+         return False, str(err or "tool error")[:500]
+     resp = event.get("tool_response")
++    if isinstance(resp, str):
++        try:
++            decoded = json.loads(resp)
++        except (TypeError, ValueError):
++            decoded = None
++        if isinstance(decoded, dict):
++            resp = decoded
++    statuses = []
+     if isinstance(resp, dict):
+         if resp.get("is_error") or resp.get("isError"):
+             err = resp.get("error") or resp.get("message") or "tool error"
+@@ -431,6 +487,27 @@
+             if isinstance(err, dict):
+                 err = err.get("message") or json.dumps(err)
+             return False, str(err)[:500]
++        for key in _EXIT_CODE_KEYS:
++            status = _exit_status(resp.get(key))
++            if status is None:
++                continue
++            statuses.append(status)
++        if any(status != 0 for status in statuses):
++            status = next(status for status in statuses if status != 0)
++            err = resp.get("stderr") or resp.get("message")
++            if isinstance(err, dict):
++                err = err.get("message") or json.dumps(err)
++            detail = f": {err}" if err else ""
++            return False, f"exit status {status}{detail}"[:500]
++        if statuses:
++            return True, None
++        if resp.get("interrupted") is True:
++            return False, "tool interrupted"
++    rendered = _rendered_exit_status(event.get("tool_name"), resp)
++    if rendered:
++        return False, f"exit status {rendered}"
++    if rendered == 0 or 0 in statuses:
++        return True, None
+     return True, None
+ 
+ 
+diff --git a/hooks-gt/_shared/manifest.json b/hooks-gt/_shared/manifest.json
+--- a/hooks-gt/_shared/manifest.json
++++ b/hooks-gt/_shared/manifest.json
+@@ -32,11 +32,11 @@
+     },
+     {
+       "path": "hestia_witness_core.py",
+-      "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e",
++      "sha256": "aa1288e1a2b81fea2f56519bc0d57d269b6064c35dcd2ac7aceab6ee97faf499",
+       "source": "plugins/_shared/hestia_witness_core.py"
+     }
+   ],
+   "engine": null,
+   "requires": [],
+-  "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58"
++  "gt_version": "64b2519582e2582b734926ce1a289018e277610fe898e1a108b7d2e9d0986017"
+ }
+diff --git a/hooks-gt/antigravity/manifest.json b/hooks-gt/antigravity/manifest.json
+--- a/hooks-gt/antigravity/manifest.json
++++ b/hooks-gt/antigravity/manifest.json
+@@ -23,7 +23,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "64b2519582e2582b734926ce1a289018e277610fe898e1a108b7d2e9d0986017",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -47,10 +47,10 @@
+       },
+       {
+         "path": "hestia_witness_core.py",
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "aa1288e1a2b81fea2f56519bc0d57d269b6064c35dcd2ac7aceab6ee97faf499"
+       }
+     ]
+   },
+   "requires": [],
+-  "gt_version": "38932572b7d50903f33d70173d2caefee2bee0f0413b7846cd0d89492aee6395"
++  "gt_version": "36cb9455e5fde2369a72dc229227feefaa11baf4735812cdf4f51d39f29c5638"
+ }
+diff --git a/hooks-gt/claude-code/manifest.json b/hooks-gt/claude-code/manifest.json
+--- a/hooks-gt/claude-code/manifest.json
++++ b/hooks-gt/claude-code/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "64b2519582e2582b734926ce1a289018e277610fe898e1a108b7d2e9d0986017",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -57,7 +57,7 @@
+       },
+       {
+         "path": "hestia_witness_core.py",
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "aa1288e1a2b81fea2f56519bc0d57d269b6064c35dcd2ac7aceab6ee97faf499"
+       }
+     ]
+   },
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "9283af73dea9e4cf914fd4f93b3ca37ca043534e97b4ae1c91f8487a97cc53df"
++  "gt_version": "1e0edddd6aeb6c645af017a47293b88a2d405edd1e2732009447d4da6b8cbd38"
+ }
+diff --git a/hooks-gt/codex/manifest.json b/hooks-gt/codex/manifest.json
+--- a/hooks-gt/codex/manifest.json
++++ b/hooks-gt/codex/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "64b2519582e2582b734926ce1a289018e277610fe898e1a108b7d2e9d0986017",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -57,7 +57,7 @@
+       },
+       {
+         "path": "hestia_witness_core.py",
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "aa1288e1a2b81fea2f56519bc0d57d269b6064c35dcd2ac7aceab6ee97faf499"
+       }
+     ]
+   },
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "c24c30c98cda4dc040a7c14a1a1a0472527b8fbac277883d71b6bd0b17ed4a01"
++  "gt_version": "bb57313ece7f704b30078c224916ebd771a5587478eca1834beafd540a9589ca"
+ }
+diff --git a/hooks-gt/gemini/manifest.json b/hooks-gt/gemini/manifest.json
+--- a/hooks-gt/gemini/manifest.json
++++ b/hooks-gt/gemini/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "64b2519582e2582b734926ce1a289018e277610fe898e1a108b7d2e9d0986017",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -57,10 +57,10 @@
+       },
+       {
+         "path": "hestia_witness_core.py",
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "aa1288e1a2b81fea2f56519bc0d57d269b6064c35dcd2ac7aceab6ee97faf499"
+       }
+     ]
+   },
+   "requires": [],
+-  "gt_version": "52d040b4051e9985c60e0f7c31cf35dc4f8fe60674c0eab3d92596142e63161c"
++  "gt_version": "2846c7bcbf8775f59cdc5c83f8549a4c4fc0da1d7a1ed93ab3dd24e990c87552"
+ }
+diff --git a/hooks-gt/kimi/manifest.json b/hooks-gt/kimi/manifest.json
+--- a/hooks-gt/kimi/manifest.json
++++ b/hooks-gt/kimi/manifest.json
+@@ -33,7 +33,7 @@
+   ],
+   "engine": {
+     "unit": "_shared",
+-    "gt_version": "613ee39a5ca79eb40f03f5fee60f65d9ff0de06619020c9925d0b2c427b39b58",
++    "gt_version": "64b2519582e2582b734926ce1a289018e277610fe898e1a108b7d2e9d0986017",
+     "files": [
+       {
+         "path": "hestia_gate_core.py",
+@@ -57,7 +57,7 @@
+       },
+       {
+         "path": "hestia_witness_core.py",
+-        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
++        "sha256": "aa1288e1a2b81fea2f56519bc0d57d269b6064c35dcd2ac7aceab6ee97faf499"
+       }
+     ]
+   },
+@@ -78,5 +78,5 @@
+       "sha256": "8eae8260507188bc1d2179df0718da4a1687a759a252fc6d8363f2c37b792205"
+     }
+   ],
+-  "gt_version": "6aa99e7e04ec7baba83ace203510d4e27f5f7f69b5c3b75152528221c4932799"
++  "gt_version": "c8e1e67e695a5dfc1c90c9861feb51d5118751c3f7fe274a4ad6d31b4fcd518b"
+ }
+diff --git a/plugins/_shared/hestia_witness_core_test.py b/plugins/_shared/hestia_witness_core_test.py
+--- a/plugins/_shared/hestia_witness_core_test.py
++++ b/plugins/_shared/hestia_witness_core_test.py
+@@ -170,6 +170,80 @@
+     bad_g = core.intent_from({**g_post, "tool_response": {"error": {"message": "EACCES"}}})
+     check("B gemini AfterTool with an error is a failure",
+           bad_g and bad_g["success"] is False and "EACCES" in bad_g["error"], json.dumps(bad_g))
++    for name, response, status in (
++            ("snake-case", {"exit_code": 1, "stderr": "deliberate failure"}, 1),
++            ("camel-case", {"exitCode": 124, "stderr": "deliberate failure"}, 124),
++            ("numeric-string", {"returncode": "127", "stderr": "deliberate failure"}, 127),
++            ("json-response", json.dumps({"return_code": 2, "stderr": "deliberate failure"}), 2)):
++        failed = core.intent_from({**P["claude-code"][1], "tool_response": response})
++        check(f"B explicit nonzero status is failure: {name}",
++              failed and failed["success"] is False
++              and failed["error"] == f"exit status {status}: deliberate failure", json.dumps(failed))
++    for name, event, response in (
++            ("gemini-content", P["gemini"][1],
++             {"llmContent": "Command: false\nExit Code: 1\nSignal: (none)"}),
++            ("gemini-display", P["gemini"][1], {"returnDisplay": "Exit Code: 1"}),
++            ("codex-string", P["codex"][1], "Exit Code: 1")):
++        rendered = core.intent_from({**event, "tool_response": response})
++        check(f"B documented shell footer is failure: {name}",
++              rendered and rendered["success"] is False
++              and rendered["error"] == "exit status 1", json.dumps(rendered))
++    final_zero = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: 1\nExit Code: 0"})
++    check("B the final shell footer controls, not command output",
++          final_zero and final_zero["success"] is True, json.dumps(final_zero))
++    unlabelled = core.intent_from({**P["codex"][1], "tool_response": "exit status 1"})
++    check("B arbitrary output is not parsed for a status",
++          unlabelled and unlabelled["success"] is True, json.dumps(unlabelled))
++    zero = core.intent_from({**P["claude-code"][1],
++                             "tool_response": {"exit_code": 0, "stderr": "warning only"}})
++    check("B zero status with stderr is still success",
++          zero and zero["success"] is True and zero["error"] is None, json.dumps(zero))
++    structured_zero = core.intent_from({**P["claude-code"][1],
++        "tool_response": {"exit_code": 0, "llmContent": "Exit Code: 1"}})
++    check("B structured zero decides before a rendered nonzero",
++          structured_zero and structured_zero["success"] is True, json.dumps(structured_zero))
++    structured_nonzero = core.intent_from({**P["claude-code"][1],
++        "tool_response": {"exit_code": 2, "llmContent": "Exit Code: 0"}})
++    check("B structured nonzero decides before a rendered zero",
++          structured_nonzero and structured_nonzero["success"] is False
++          and structured_nonzero["error"] == "exit status 2", json.dumps(structured_nonzero))
++    negative = core.intent_from({**P["claude-code"][1], "tool_response": {"exit_code": -9}})
++    check("B a signed negative status is failure",
++          negative and negative["success"] is False and negative["error"] == "exit status -9",
++          json.dumps(negative))
++    signed = core.intent_from({**P["claude-code"][1], "tool_response": {"returncode": "+9"}})
++    check("B a signed string status is failure",
++          signed and signed["success"] is False and signed["error"] == "exit status 9",
++          json.dumps(signed))
++    for malformed in ("--1", "²"):
++        fallback = core.intent_from({**P["claude-code"][1], "tool_response": {"returncode": malformed}})
++        check("B malformed status keeps the legacy fallback rather than raising",
++              fallback and fallback["success"] is True and fallback["error"] is None,
++              json.dumps(fallback))
++    negative_footer = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: -9"})
++    check("B a signed negative rendered footer is failure",
++          negative_footer and negative_footer["success"] is False
++          and negative_footer["error"] == "exit status -9", json.dumps(negative_footer))
++    unicode_footer = core.intent_from({**P["codex"][1], "tool_response": "Exit Code: ²"})
++    check("B a non-ASCII footer is not parsed as a process status",
++          unicode_footer and unicode_footer["success"] is True, json.dumps(unicode_footer))
++    for name, event, response in (
++            ("string", P["codex"][1], "Exit Code: " + "9" * 5000),
++            ("llm-content", P["gemini"][1], {"llmContent": "Exit Code: " + "9" * 5000})):
++        oversized = core.intent_from({**event, "tool_response": response})
++        check(f"B an oversized rendered status keeps the legacy fallback: {name}",
++              oversized and oversized["success"] is True and oversized["error"] is None,
++              json.dumps(oversized))
++    boolean = core.intent_from({**P["claude-code"][1], "tool_response": {"exit_code": False}})
++    check("B a boolean is not a process status",
++          boolean and boolean["success"] is True, json.dumps(boolean))
++    interrupted = core.intent_from({**P["claude-code"][1], "tool_response": {"interrupted": True}})
++    check("B an interrupted act is failure",
++          interrupted and interrupted["success"] is False
++          and interrupted["error"] == "tool interrupted", json.dumps(interrupted))
++    legacy = core.intent_from(P["claude-code"][1])
++    check("B missing status evidence keeps the legacy answer",
++          legacy and legacy["success"] is True and legacy["error"] is None, json.dumps(legacy))
+     check("B a non-outcome event is not witnessed", core.intent_from({"hook_event_name": "SessionStart"}) is None)
+     check("B gemini's absolute_path is the target", core.extract_target({"absolute_path": "/x/y"}) == "/x/y")
+ 
+@@ -203,6 +277,30 @@
+                   [c.get("plugin_id") for c in daemon.named("hestia_connect")] == [member],
+                   json.dumps(daemon.named("hestia_connect")))
+ 
++        print("C2. a top-level nonzero exit reaches the outcome record on every harness")
++        for member, (pre, post) in P.items():
++            daemon.calls.clear()
++            core.configure(plugin_id=member)
++            verdict = mech.query_society_safety(
++                pre, plugin_id=member, host_agent=member, host_session_id=pre.get("session_id"),
++                correlation_key=mech.correlation_key(pre))
++            gated = verdict.action_id
++            failed = {**post, "tool_response": {"exit_code": 1, "stderr": "deliberate failure"}}
++            if member == "kimi-code":
++                failed["hook_event_name"] = "PostToolUse"
++                failed.pop("error", None)
++            if member == "gemini":
++                failed["tool_response"] = {"llmContent": "Command: false\nExit Code: 1"}
++            want_error = "exit status 1" if member == "gemini" else "exit status 1: deliberate failure"
++            daemon.calls.clear()
++            core.run(failed)
++            recs = daemon.named("hestia_record_outcome")
++            check(f"C2 {member}: exit 1 closes the gate's action as a failure",
++                  len(recs) == 1 and recs[0].get("action_id") == gated
++                  and recs[0].get("success") is False
++                  and recs[0].get("error") == want_error,
++                  json.dumps(daemon.calls))
++
+         print("D. control: without the key the gate caches nothing and the witness goes cold")
+         pre, post = P["kimi-code"]
+         daemon.calls.clear()
