@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hestia (native)
+GenericName=Hestia app without a web engine
+Comment=Signs in to your Hestia daemon and draws its screens, for machines where memory is scarce
+Exec=hestia-app-slint
+Icon=hestia-app-slint
+Terminal=false
+Categories=Utility;
+Keywords=hestia;web4;identity;agents;
+StartupWMClass=hestia-app-slint

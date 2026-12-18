@@ -1,0 +1,93 @@
+[package]
+name = "hestia-app-slint"
+version = "0.4.0"
+edition = "2021"
+# Slint 1.19 needs Rust 1.95.
+rust-version = "1.95"
+license = "AGPL-3.0-or-later"
+description = "Hestia app without a web engine: signs in to the daemon and draws the screens the daemon describes."
+repository = "https://github.com/dp-web4/hestia"
+# An application built by CI, with path dependencies into hestia and the sibling web4 checkout.
+publish = false
+build = "build.rs"
+
+[lib]
+name = "hestia_app_slint"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hestia-app-slint"
+path = "src/main.rs"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[dependencies]
+# The window. Only the software renderer and the winit window backend (X11 and Wayland) are
+# compiled in: no OpenGL, no Skia, no Qt, no accessibility or tray extras. See README.md,
+# "Renderer", for why.
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+] }
+
+# Everything below is what the reused sign-in modules (app/src-tauri/src/*.rs, included by
+# path from src/lib.rs) need. Keep versions in step with app/src-tauri/Cargo.toml.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+hex = "0.4"
+rand = "=0.8.6"
+tempfile = "3"
+zeroize = "1"
+# Identity primitives, from the sibling web4 checkout (same layout as core and app).
+web4-core = { path = "../../web4/web4-core" }
+# Formats and constants compiled by both the daemon and the apps.
+hestia-wire = { path = "../wire" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+
+# The Linux package, built by CI with `cargo deb --no-build` (app-slint.yml). Its names are all
+# hestia-app-slint (package, binary, menu entry, icon), so it installs beside the Tauri app's
+# hestia-app deb. The menu entry is "Hestia (native)", white outline on black; the Tauri app's
+# is "Hestia", green on black. The icons come from tools/app_icons.py.
+[package.metadata.deb]
+name = "hestia-app-slint"
+maintainer = "dp-web4 <dp-web4@users.noreply.github.com>"
+section = "utils"
+priority = "optional"
+# winit opens the X11 and keyboard libraries at run time (dlopen), so the automatic shared
+# library scan does not see them; they are named here.
+depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2"
+recommends = "fonts-dejavu-core"
+extended-description = """\
+Signs in to your Hestia daemon with your operator key and draws the screens the daemon \
+describes, with no web engine. For machines where memory is scarce."""
+assets = [
+    ["target/release/hestia-app-slint", "usr/bin/", "755"],
+    ["linux/hestia-app-slint.desktop", "usr/share/applications/", "644"],
+    ["icons/hicolor/16x16/hestia-app-slint.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["icons/hicolor/24x24/hestia-app-slint.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["icons/hicolor/32x32/hestia-app-slint.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["icons/hicolor/48x48/hestia-app-slint.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["icons/hicolor/64x64/hestia-app-slint.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["icons/hicolor/128x128/hestia-app-slint.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["icons/hicolor/256x256/hestia-app-slint.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["icons/hicolor/512x512/hestia-app-slint.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["README.md", "usr/share/doc/hestia-app-slint/", "644"],
+]
+
+# Small and lean: this app exists for machines where memory is scarce.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
