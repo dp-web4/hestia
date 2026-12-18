@@ -79,10 +79,18 @@ RUNS = [
     'echo "$(for x in 1; do case x in x) {I};; esac; done)"', 'echo "$(for case in 1; do {I}; done)"',
     'echo "$(a=(case x in); {I})"', 'echo "$(a=(case x in))" "it\'s $({I})"', 'echo "$(case x in x) {{ :; }} esac; {I})"',
     # Quoted text that Bash expands once more.
-    "echo a >&'$({I})'", "echo a >&$(echo b)'$({I})'", "echo a >&'b{BT}{I}{BT}'", 'echo a >& "\\$({I})"', "echo \"${{x:-$'$'({I})}}\"",
+    "echo \"${{x:-$'$'({I})}}\"",
     # Already resolved before this change.
     'echo $({I})', '{I}', '( {I} )', 'true && {I}',
 ]
+
+#: A `>&` target that Bash 5.2 and older expand a second time, so the quoted substitution runs. Bash 5.3
+#: does not: its CHANGES file, bash-5.3-beta, item c: "Fix to prevent redirections from undergoing word
+#: expansion twice." Measured: GitHub's ubuntu-26.04 runner (Bash 5.3.9) and a Bash 5.3 built from GNU's
+#: source leave the file alone; Bash 5.2.21 writes it (PR #1863). The gate cannot know which Bash will run
+#: a command, so they are writes on every version; under 5.3 that is a refusal Bash would not need.
+TWICE = ["echo a >&'$({I})'", "echo a >&$(echo b)'$({I})'", "echo a >&'b{BT}{I}{BT}'", 'echo a >& "\\$({I})"']
+BASH_EXPANDS_TWICE = None       # set on first use, from the `bash` the Bash half runs
 
 #: Spellings in which Bash does NOT run `{I}`. Not listed, because main already refuses them and
 #: this change leaves that alone: a trailing comment (comments are not stripped, see `_tokenize`),
@@ -258,6 +266,26 @@ def test_a_substitution_bash_runs_is_a_write():
             check(f"write: {command!r}", verdict(command).classification == "write", verdict(command))
 
 
+def bash_expands_twice():
+    """Whether the `bash` on PATH expands a `>&` target twice: Bash 5.2 and older."""
+    global BASH_EXPANDS_TWICE
+    if BASH_EXPANDS_TWICE is None:
+        out = subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"], capture_output=True, text=True,
+                             timeout=30, stdin=subprocess.DEVNULL).stdout.split()
+        BASH_EXPANDS_TWICE = tuple(int(x) for x in out[:2]) < (5, 3)
+    return BASH_EXPANDS_TWICE
+
+
+def test_a_target_bash_may_expand_twice_is_a_write():
+    for wrapper in TWICE:
+        for inner in INNER:
+            command = fill(wrapper, GOVERNED, inner)
+            if os.environ.get("CLOSURE_SKIP_BASH") != "1":
+                twice = bash_expands_twice()
+                check(f"bash {'runs' if twice else 'leaves'} it: {command!r}", bash_wrote(wrapper, inner) == twice)
+            check(f"write on every version: {command!r}", verdict(command).classification == "write", verdict(command))
+
+
 def test_a_substitution_bash_does_not_run_is_not_a_write():
     for wrapper in LITERAL:
         for inner in INNER:
@@ -334,6 +362,7 @@ def test_the_scan_is_bounded():
 
 ALL = [
     test_a_substitution_bash_runs_is_a_write,
+    test_a_target_bash_may_expand_twice_is_a_write,
     test_a_substitution_bash_does_not_run_is_not_a_write,
     test_a_write_is_resolved_where_bash_runs_it,
     test_an_undecidable_one_fails_closed,
@@ -342,6 +371,11 @@ ALL = [
     test_the_second_walk_only_adds,
     test_the_scan_is_bounded,
 ]
+
+def teardown_module(module=None):
+    """Under pytest, the failures recorded by `check()` reach it here (tools/ci_selfexec_test.py)."""
+    assert not FAILS, FAILS
+
 
 if __name__ == "__main__":
     for test in ALL:
