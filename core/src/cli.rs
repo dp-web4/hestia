@@ -192,9 +192,10 @@ enum Command {
 
         /// Operator credential file (JSON `{lct_id, secret_key_hex}`) whose public
         /// half is law-listed in `operator_access`. Read, never printed; supplied
-        /// here or via HESTIA_OPERATOR_KEY, never guessed.
+        /// here or via HESTIA_OPERATOR_KEY, never guessed. Required, but checked by
+        /// the handler: clap refuses a global argument that is also required (#1797).
         #[arg(long, global = true, env = "HESTIA_OPERATOR_KEY")]
-        key: PathBuf,
+        key: Option<PathBuf>,
     },
 
     /// Chain signing on a LEGACY (unsigned) witness chain (#339, #1322): `status` reports what
@@ -226,8 +227,9 @@ enum Command {
         endpoint: String,
 
         /// Operator credential file (JSON `{lct_id, secret_key_hex}`), as for `member`.
+        /// Required, but checked by the handler (#1797).
         #[arg(long, global = true, env = "HESTIA_OPERATOR_KEY")]
-        key: PathBuf,
+        key: Option<PathBuf>,
     },
 
     /// The member-mesh CLI, carried in this binary (#1503): `peek`, `drain`, `send`, `unanswered`,
@@ -1354,6 +1356,17 @@ enum VaultCmd {
     },
 }
 
+/// `member` and `channel` take `--key` as a global argument, so it may come before or
+/// after the subcommand. clap refuses an argument that is both global and required
+/// (a debug-build panic, #1797), so the requirement is enforced here instead.
+fn required_operator_key(key: Option<PathBuf>) -> AnyResult<PathBuf> {
+    key.ok_or_else(|| {
+        anyhow::anyhow!(
+            "an operator credential file is required: pass --key <file> or set HESTIA_OPERATOR_KEY"
+        )
+    })
+}
+
 pub fn run() -> AnyResult<()> {
     let cli = Cli::parse();
     let home = resolve_home(&cli)?;
@@ -1461,22 +1474,28 @@ pub fn run() -> AnyResult<()> {
                 Ok(())
             }
         },
-        Command::Channel { cmd, endpoint, key } => match cmd {
+        Command::Channel { cmd, endpoint, key } => {
+            let key = required_operator_key(key)?;
+            match cmd {
             ChannelCmd::Answer { outbox_id } => hestia::member_cli::channel_answer(&endpoint, &key, outbox_id),
             ChannelCmd::Bind { member, channel_id, recipient_class, address, adapter, reason } => {
                 hestia::member_cli::channel_bind(&endpoint, &key, &member, &channel_id, &recipient_class,
                                                  &adapter, &address, &reason)
             }
             ChannelCmd::Outbox { limit } => hestia::member_cli::channel_outbox(&endpoint, &key, limit),
-        },
-        Command::Member { cmd, endpoint, key } => match cmd {
+            }
+        }
+        Command::Member { cmd, endpoint, key } => {
+            let key = required_operator_key(key)?;
+            match cmd {
             MemberCmd::Retire { plugin_id, reason, r#ref, confirm_active } => {
                 hestia::member_cli::retire(&endpoint, &key, &plugin_id, &reason, &r#ref, confirm_active)
             }
             MemberCmd::Reinstate { plugin_id, reason } => {
                 hestia::member_cli::reinstate(&endpoint, &key, &plugin_id, &reason)
             }
-        },
+            }
+        }
         Command::Vault(v) => match v {
             VaultCmd::List => cmd_vault_list(&home),
             VaultCmd::Get { name } => cmd_vault_get(&home, &name),
@@ -7008,5 +7027,44 @@ mod gate_help_tests {
         let about = gate.get_about().map(|s| s.to_string()).unwrap_or_default();
         assert!(!about.contains("every gate deny"), "{about}");
         assert!(about.contains("escalate"), "{about}");
+    }
+}
+
+#[cfg(test)]
+mod operator_key_tests {
+    use super::{required_operator_key, Cli, Command};
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    // #1797: `--key` was global AND required, which clap rejects with a debug
+    // assertion. Parsing in a debug test build runs those assertions.
+    fn key_of(args: &[&str]) -> Option<PathBuf> {
+        match Cli::try_parse_from(args).expect("parses").command {
+            Command::Member { key, .. } | Command::Channel { key, .. } => key,
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn member_key_parses_before_and_after_the_subcommand() {
+        let before = ["hestia", "member", "--key", "/k.json", "reinstate", "x", "--reason", "r"];
+        let after = ["hestia", "member", "reinstate", "x", "--reason", "r", "--key", "/k.json"];
+        assert_eq!(key_of(&before), Some(PathBuf::from("/k.json")));
+        assert_eq!(key_of(&after), Some(PathBuf::from("/k.json")));
+    }
+
+    #[test]
+    fn channel_key_parses_before_and_after_the_subcommand() {
+        let before = ["hestia", "channel", "--key", "/k.json", "outbox"];
+        let after = ["hestia", "channel", "outbox", "--key", "/k.json"];
+        assert_eq!(key_of(&before), Some(PathBuf::from("/k.json")));
+        assert_eq!(key_of(&after), Some(PathBuf::from("/k.json")));
+    }
+
+    #[test]
+    fn a_missing_key_is_refused_with_a_way_forward() {
+        let err = required_operator_key(None).unwrap_err().to_string();
+        assert!(err.contains("--key") && err.contains("HESTIA_OPERATOR_KEY"), "{err}");
+        assert_eq!(required_operator_key(Some(PathBuf::from("/k"))).unwrap(), PathBuf::from("/k"));
     }
 }
