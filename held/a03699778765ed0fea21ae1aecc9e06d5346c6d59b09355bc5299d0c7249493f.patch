@@ -1,0 +1,99 @@
+--- a/plugins/_shared/hestia_shell_classifier.py
++++ b/plugins/_shared/hestia_shell_classifier.py
+@@ -182,7 +182,22 @@
+             i += 1
+     return True
+ 
+-def _treats_content_as_data(seg: list) -> bool:
++# Port of policy::shell::NAME_SHADOWING_HEADS / GhContext (NOVA HOLD on #1547):
++# the head is a normalised basename, so the name alone does not prove the
++# program. `gh` is vouched only when spelled exactly `gh` (unquoted, no `/`)
++# and nothing in the same command can rebind the name: no assignment, no
++# function definition, none of these heads. Unknown means scanned.
++_NAME_SHADOWING_HEADS = frozenset({
++    "function", "alias", "unalias", "hash", "enable", "shopt", "source", ".",
++    "eval", "export", "declare", "typeset", "readonly", "local", "builtin",
++    "set", "trap",
++})
++
++def _gh_context_clean(segs: list) -> bool:
++    return all(not s[3].get("assigns") and not s[3].get("defines_fn")
++               and s[0] not in _NAME_SHADOWING_HEADS for s in segs)
++
++def _treats_content_as_data(seg: list, gh_clean: bool = False) -> bool:
+     """Condition 2: does this segment's command treat its arguments and stdin
+     as data? `git` and `gh` are matched BEFORE the list, so a list entry for
+     either would be unreachable."""
+@@ -190,7 +205,8 @@
+     if head == "git":
+         return _git_stdin_is_data(seg[2])
+     if head == "gh":
+-        return _gh_args_are_data(seg[2])
++        return (gh_clean and bool(seg[3].get("exact"))
++                and _gh_args_are_data(seg[2]))
+     return head in _INERT_CONTENT_HEADS
+ 
+ def _blank_inert_heredoc_bodies(cmd: str) -> Optional[str]:
+@@ -225,7 +241,7 @@
+     # (head, sep, args) per segment; sep is 'pipe', 'break' or 'end'; args is
+     # the argv after the head (no assignment prefixes, no redirection targets),
+     # collected because condition 2 is not always answerable from the head alone.
+-    segs: list = [[None, "end", []]]
++    segs: list = [[None, "end", [], {}]]
+     inert_spans: list = []  # (seg_idx, start, end) of candidate bodies
+     pending: list = []      # heredocs opened on this line: dicts
+     seg = 0
+@@ -245,8 +261,9 @@
+             expect_redir_target = False
+         elif not head_done:
+             if not word_quoted and _is_shell_assignment(w):
+-                pass  # `FOO=bar cmd …` — keep looking for the head
++                segs[seg][3]["assigns"] = True  # `FOO=bar cmd …` — keep looking
+             else:
++                segs[seg][3]["exact"] = not word_quoted and "/" not in w
+                 segs[seg][0] = w.rsplit("/", 1)[-1]
+                 head_done = True
+         else:
+@@ -373,9 +390,11 @@
+                 i += 1
+                 continue
+             flush_word()
++            if c == "(" and segs[seg][0] is not None and not segs[seg][2]:
++                segs[seg][3]["defines_fn"] = True  # `name() { … }`
+             is_pipe = c == "|" and not (i + 1 < n and cmd[i + 1] == "|")
+             segs[seg][1] = "pipe" if is_pipe else "break"
+-            segs.append([None, "end", []])
++            segs.append([None, "end", [], {}])
+             seg += 1
+             head_done = False
+             expect_redir_target = False
+@@ -390,7 +409,7 @@
+             else:
+                 flush_word()
+                 segs[seg][1] = "break"
+-                segs.append([None, "end", []])
++                segs.append([None, "end", [], {}])
+                 seg += 1
+                 head_done = False
+                 expect_redir_target = False
+@@ -407,7 +426,7 @@
+                     inert_spans.append((hd["seg"], body_start, body_end))
+             pending.clear()
+             segs[seg][1] = "break"
+-            segs.append([None, "end", []])
++            segs.append([None, "end", [], {}])
+             seg += 1
+             head_done = False
+             expect_redir_target = False
+@@ -426,9 +445,10 @@
+ 
+     # Conditions 2 + 3 together, walking backwards so a segment is inert only
+     # if the segment it pipes into is inert too.
++    gh_clean = _gh_context_clean(segs)
+     inert_seg = [False] * len(segs)
+     for k in range(len(segs) - 1, -1, -1):
+-        head_ok = _treats_content_as_data(segs[k])
++        head_ok = _treats_content_as_data(segs[k], gh_clean)
+         if segs[k][1] == "pipe":
+             inert_seg[k] = head_ok and (inert_seg[k + 1] if k + 1 < len(segs) else False)
+         else:

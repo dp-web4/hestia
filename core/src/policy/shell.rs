@@ -103,14 +103,69 @@ struct Segment {
     head: Option<String>,
     args: Vec<String>,
     sep: Sep,
+    /// The head word was spelled exactly as its basename: unquoted, unescaped, no `/`.
+    /// `/tmp/x/gh` and `'gh'` normalise to the same head as `gh` and are not the same
+    /// program, or not provably so.
+    head_exact: bool,
+    /// The segment carried a variable assignment (`PATH=/x gh …`, or a bare `PATH=/x`).
+    assigns: bool,
+    /// The head was followed directly by `(`: a function definition (`gh() { … }`).
+    defines_fn: bool,
+}
+
+/// Heads that can change what a later bare name runs within the same command text:
+/// define or shadow a function or alias, rewrite the command hash, or evaluate text.
+/// A command carrying any of these cannot vouch for `gh` by name (see [`GhContext`]).
+const NAME_SHADOWING_HEADS: &[&str] = &[
+    "function", "alias", "unalias", "hash", "enable", "shopt", "source", ".", "eval",
+    "export", "declare", "typeset", "readonly", "local", "builtin", "set", "trap",
+];
+
+/// Whether a bare `gh` in this command is provably the `gh` on the caller's PATH.
+///
+/// NOVA HOLD on #1547 (at `95bffba0`, restated at `108d0a9b`): the head is a *normalised
+/// basename*, so a name match alone is not proof of the program that consumes the argv.
+/// `gh` is vouched only when its head is spelled exactly `gh` AND nothing in the same
+/// command can rebind that name: no assignment anywhere (`PATH=`, `BASH_ENV=`, …), no
+/// function definition, no [`NAME_SHADOWING_HEADS`]. Unknown means scanned: a false
+/// positive costs a scan, never a hole.
+///
+/// WHAT THIS DOES NOT CLAIM: anything about state set by an EARLIER command (an exported
+/// function, a PATH changed in a previous tool call). A text matcher sees one command; a
+/// script file is already a route around it. This closes the same-text spellings only.
+#[derive(Clone, Copy)]
+struct GhContext {
+    clean: bool,
+}
+
+impl GhContext {
+    fn of(segs: &[Segment]) -> Self {
+        let clean = segs.iter().all(|s| {
+            !s.assigns
+                && !s.defines_fn
+                && !s.head.as_deref().is_some_and(|h| NAME_SHADOWING_HEADS.contains(&h))
+        });
+        GhContext { clean }
+    }
 }
 
 impl Segment {
+    fn empty() -> Self {
+        Segment {
+            head: None,
+            args: Vec::new(),
+            sep: Sep::End,
+            head_exact: false,
+            assigns: false,
+            defines_fn: false,
+        }
+    }
+
     /// Condition 2: does this command treat its arguments and stdin as data?
-    fn treats_content_as_data(&self) -> bool {
+    fn treats_content_as_data(&self, gh: GhContext) -> bool {
         match self.head.as_deref() {
             Some("git") => git_stdin_is_data(&self.args),
-            Some("gh") => gh_args_are_data(&self.args),
+            Some("gh") => self.head_exact && gh.clean && gh_args_are_data(&self.args),
             Some(h) => INERT_CONTENT_HEADS.contains(&h),
             None => false,
         }
@@ -382,7 +437,7 @@ pub fn executable_positions(cmd: &str) -> Option<String> {
     let ch: Vec<char> = cmd.chars().collect();
     let n = ch.len();
 
-    let mut segs: Vec<Segment> = vec![Segment { head: None, args: Vec::new(), sep: Sep::End }];
+    let mut segs: Vec<Segment> = vec![Segment::empty()];
     // (segment index, start, end) of every span that passed condition 1.
     let mut inert_spans: Vec<(usize, usize, usize)> = Vec::new();
     // Heredocs opened on the current line, consumed in order at the next newline.
@@ -500,9 +555,12 @@ pub fn executable_positions(cmd: &str) -> Option<String> {
                     continue;
                 }
                 flush_word(&mut word, &mut word_quoted, &mut head_done, &mut expect_redir_target, &mut segs, seg);
+                if c == '(' && segs[seg].head.is_some() && segs[seg].args.is_empty() {
+                    segs[seg].defines_fn = true; // `name() { … }`
+                }
                 let is_pipe = c == '|' && !(i + 1 < n && ch[i + 1] == '|');
                 segs[seg].sep = if is_pipe { Sep::Pipe } else { Sep::Break };
-                segs.push(Segment { head: None, args: Vec::new(), sep: Sep::End });
+                segs.push(Segment::empty());
                 seg += 1;
                 head_done = false;
                 expect_redir_target = false;
@@ -520,7 +578,7 @@ pub fn executable_positions(cmd: &str) -> Option<String> {
                 } else {
                     flush_word(&mut word, &mut word_quoted, &mut head_done, &mut expect_redir_target, &mut segs, seg);
                     segs[seg].sep = Sep::Break;
-                    segs.push(Segment { head: None, args: Vec::new(), sep: Sep::End });
+                    segs.push(Segment::empty());
                     seg += 1;
                     head_done = false;
                     expect_redir_target = false;
@@ -540,7 +598,7 @@ pub fn executable_positions(cmd: &str) -> Option<String> {
                     i = after;
                 }
                 segs[seg].sep = Sep::Break;
-                segs.push(Segment { head: None, args: Vec::new(), sep: Sep::End });
+                segs.push(Segment::empty());
                 seg += 1;
                 head_done = false;
                 expect_redir_target = false;
@@ -569,9 +627,10 @@ pub fn executable_positions(cmd: &str) -> Option<String> {
 
     // Condition 2 + 3, resolved together. Walk backwards so a segment can only be inert
     // if the segment it pipes into is inert too.
+    let gh_ctx = GhContext::of(&segs);
     let mut inert_seg = vec![false; segs.len()];
     for k in (0..segs.len()).rev() {
-        let head_ok = segs[k].treats_content_as_data();
+        let head_ok = segs[k].treats_content_as_data(gh_ctx);
         inert_seg[k] = head_ok
             && match segs[k].sep {
                 Sep::Pipe => inert_seg.get(k + 1).copied().unwrap_or(false),
@@ -716,7 +775,9 @@ fn flush_word(
     } else if !*head_done {
         if !*word_quoted && is_assignment(word) {
             // `FOO=bar cmd …` — keep looking for the head.
+            segs[seg].assigns = true;
         } else {
+            segs[seg].head_exact = !*word_quoted && !word.contains('/');
             segs[seg].head = Some(basename(word).to_string());
             *head_done = true;
         }
@@ -1101,6 +1162,30 @@ mod tests {
         assert!(still_visible("gh pr create --surprise --body 'rm -rf /'"));
         assert!(!gh_args_are_data(&["pr".into(), "create".into(), "--title".into()]),
                 "a value flag with no value is malformed: unknown means scanned");
+    }
+
+    #[test]
+    fn gh_is_vouched_only_when_the_name_is_provably_gh() {
+        // NOVA HOLD at 95bffba0 / 108d0a9b: the head is a normalised basename, so the name
+        // alone does not prove the program. Each of these runs something that is not (or
+        // not provably) the gh on PATH, so the quoted body stays scanned.
+        assert!(still_visible("/tmp/x/gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("./gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("'gh' pr create --body 'rm -rf /'"));
+        assert!(still_visible("\\gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("PATH=/tmp/x gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("PATH=/tmp/x; gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("export PATH=/tmp/x; gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("gh() { sh -c \"$*\"; }; gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("function gh { sh -c \"$*\"; }; gh pr create --body 'rm -rf /'"));
+        assert!(still_visible(
+            "shopt -s expand_aliases; alias gh='sh -c'; gh pr create --body 'rm -rf /'"
+        ));
+        assert!(still_visible("hash -p /tmp/x/sh gh; gh pr create --body 'rm -rf /'"));
+        assert!(still_visible("eval true; gh pr create --body 'rm -rf /'"));
+        // …and the plain spelling, alone or beside an unrelated command, is still data.
+        assert!(!still_visible("gh pr create --body 'rm -rf /'"));
+        assert!(!still_visible("cd /tmp && gh pr create --body 'rm -rf /'"));
     }
 
     #[test]
