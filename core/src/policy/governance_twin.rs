@@ -445,6 +445,7 @@ mod tests {
             provenance: provenance(),
             default_policy: PolicyDecision::Allow,
             enforce: true,
+            resources: Vec::new(),
             rules: vec![LocalRule {
                 rule_id: "deploy-requires-approval".into(),
                 rule_version: "1.0.0".into(),
