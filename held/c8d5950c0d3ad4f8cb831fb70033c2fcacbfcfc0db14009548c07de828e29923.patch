@@ -39,7 +39,7 @@ diff --git a/plugins/pi/hooks/index.ts b/plugins/pi/hooks/index.ts
 new file mode 100644
 --- /dev/null
 +++ b/plugins/pi/hooks/index.ts
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,288 @@
 +/**
 + * Hestia bridge for the Pi coding agent (earendil-works/pi): the registration reader and hook runner.
 + *
@@ -80,6 +80,7 @@ new file mode 100644
 + * swallowed. The witness shim itself spools what it cannot deliver.
 + */
 +import { spawn } from "node:child_process";
++import { randomUUID } from "node:crypto";
 +import { existsSync, readFileSync } from "node:fs";
 +import { dirname, join } from "node:path";
 +import { fileURLToPath } from "node:url";
@@ -183,6 +184,13 @@ new file mode 100644
 +			} catch {
 +				child.kill("SIGKILL");
 +			}
++			// Settle HERE, not on `close`: a descendant that left the group (setsid) and still holds
++			// stdout keeps `close` from ever firing, and waiting on it would hang the call forever.
++			// Drop our ends of the pipes and stop the child holding the event loop.
++			child.stdout?.destroy();
++			child.stderr?.destroy();
++			child.unref();
++			finish({ code: null, signal: "SIGKILL", stdout, stderr, timedOut: true });
 +		}, timeoutSeconds * 1000);
 +		child.stdout?.on("data", (chunk: Buffer) => {
 +			if (stdout.length < MAX_CAPTURE) stdout += chunk.toString("utf8");
@@ -226,11 +234,18 @@ new file mode 100644
 +	for (const key of Object.keys(value)) deepFreeze((value as Record<string, unknown>)[key]);
 +}
 +
++/**
++ * The join key's session half when Pi reports none. Provider tool-call ids are not unique across
++ * sessions, so a shared constant would let the witness join one session's outcome to another
++ * session's decision; one random id per process keeps every key this process emits its own.
++ */
++const NO_SESSION_ID = `no-session-${randomUUID()}`;
++
 +function sessionIdOf(ctx: ExtensionContext): string {
 +	try {
-+		return ctx.sessionManager.getSessionId() || "no-session";
++		return ctx.sessionManager.getSessionId() || NO_SESSION_ID;
 +	} catch {
-+		return "no-session";
++		return NO_SESSION_ID;
 +	}
 +}
 +
