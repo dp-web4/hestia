@@ -1,0 +1,1046 @@
+diff --git a/plugins/pi/hooks/hooks.json b/plugins/pi/hooks/hooks.json
+new file mode 100644
+--- /dev/null
++++ b/plugins/pi/hooks/hooks.json
+@@ -0,0 +1,32 @@
++{
++  "_comment": "Installation template for the Pi coding agent (earendil-works/pi). Pi has no command-hook engine: hooks/index.ts, a Pi extension installed beside this file at ~/.pi/agent/extensions/hestia/, reads THIS file (rendered) and runs its commands on Pi's tool_call and tool_result events. deploy/register-members.py renders it into ~/.pi/agent/extensions/hestia/hooks.json.",
++  "_paths_note": "Replace @HESTIA_HOME@ (the deploying environment's HESTIA_HOME, absolute; deploy/register-members.py refuses when it is unset), @HESTIA_DEFAULT_ROLE@ (install.default_role, inside a HESTIA_ROLE pass-through; dropped when undeclared), @HESTIA_WORKSPACE@ and @HESTIA_PLUGIN_ROOT@ before installation, then verify every command target exists.",
++  "_engine_note": "The bridge is fail-closed by construction: a PreToolUse command lets the call run ONLY when it exits 0 with one stdout JSON object whose decision is allow. A non-zero exit, a kill at the timeout, unparseable stdout, a missing or unreadable hooks.json, an entry with no timeout, or no PreToolUse entry at all blocks the call. There is no || printf backstop here because none is needed: exit 2 already blocks.",
++  "_timeout_contract": "One-gate stage C. The PreToolUse gate READS its timeout from this registration (SECONDS; the bridge has no default and refuses an entry without one) and decides inside start + timeout - 1.5 s. Pi itself never times a tool_call handler out; the bridge's kill timer is the only harness clock, and its expiry blocks. 15 s absorbs a cold member connect (measured 4.6-5.1 s on gemini).",
++  "hooks": {
++    "PreToolUse": [
++      {
++        "matcher": "*",
++        "hooks": [
++          {
++            "type": "command",
++            "command": "HESTIA_HOME=@HESTIA_HOME@ HESTIA_ROLE=\"${HESTIA_ROLE:-@HESTIA_DEFAULT_ROLE@}\" HESTIA_WORKSPACE=@HESTIA_WORKSPACE@ python3 @HESTIA_PLUGIN_ROOT@/pi/hooks/pre_tool_use.py",
++            "timeout": 15
++          }
++        ]
++      }
++    ],
++    "PostToolUse": [
++      {
++        "matcher": "*",
++        "hooks": [
++          {
++            "type": "command",
++            "command": "HESTIA_HOME=@HESTIA_HOME@ HESTIA_ROLE=\"${HESTIA_ROLE:-@HESTIA_DEFAULT_ROLE@}\" python3 @HESTIA_PLUGIN_ROOT@/pi/hooks/witness.py",
++            "timeout": 10
++          }
++        ]
++      }
++    ]
++  }
++}
+diff --git a/plugins/pi/hooks/index.ts b/plugins/pi/hooks/index.ts
+new file mode 100644
+--- /dev/null
++++ b/plugins/pi/hooks/index.ts
+@@ -0,0 +1,273 @@
++/**
++ * Hestia bridge for the Pi coding agent (earendil-works/pi): the registration reader and hook runner.
++ *
++ * WHY THIS FILE EXISTS. Every other governed harness ships a command-hook engine: it reads a hook
++ * registration, runs the registered command with the tool call on stdin, and reads a verdict back.
++ * Pi has none. Its only interception point is an in-process extension handler, `pi.on("tool_call")`,
++ * which may return `{ block: true, reason }` (packages/coding-agent/src/core/extensions/types.ts,
++ * ToolCallEventResult). This extension IS that missing engine and nothing more: it reads the
++ * registration `hooks.json` beside it (the nested `hooks.<Event>[].hooks[].command` layout the
++ * common gate's `harness_bound`, deploy/register-members.py and the agent inventory already read),
++ * runs the PreToolUse commands on `tool_call` and the PostToolUse commands on `tool_result`.
++ *
++ * IT DECIDES NOTHING. The verdict is the certified shim's (hooks/pre_tool_use.py), which asks the
++ * common gate. Every line below is one of the harness peculiarities GATE_ARCHITECTURE.md §2 allows:
++ *   - REGISTRATION: where Pi's hook commands are recorded (this file's own directory) and how the
++ *     file is read.
++ *   - EVENT SHAPE: Pi's `tool_call` / `tool_result` event, rendered as one JSON object on the
++ *     command's stdin, in Pi's own vocabulary (translation into the law's is the shim's `to_event`).
++ *   - REFUSAL CHANNEL: Pi is told no by returning `{ block: true, reason }`.
++ *   - REACHABILITY TIMING: the registered `timeout` (seconds) is this harness's clock; Pi itself
++ *     never times a handler out, so the kill timer here is the only one.
++ *
++ * FAIL-CLOSED BY CONSTRUCTION (GATE_PROFILE.md §3 rules 1-5, which a client of a fail-open engine
++ * must meet; here the engine is ours, so it is built to them). The call runs ONLY when every
++ * applicable PreToolUse command exits 0 with one stdout JSON object whose `decision` is "allow".
++ * Every other path blocks: a non-zero exit (the template's emergency exit 2 included), a kill at
++ * the timeout, unparseable or extra stdout, a spawn failure, a missing or unreadable registration,
++ * an entry with no timeout, or no applicable PreToolUse entry at all. Pi adds its own floor: a
++ * tool_call handler that throws blocks the call (agent-loop.ts `prepareToolCall`).
++ *
++ * PI PECULIARITY, MUTABLE INPUT: `event.input` is the object the tool executes with, and a LATER
++ * extension's tool_call handler may mutate it after this one returned (extensions.md "Handler
++ * Composition"; Pi does not re-validate). An allowed input is therefore deep-frozen, so a later
++ * in-place mutation throws, and Pi blocks a call whose handler throws: the act that runs is the
++ * act that was judged, or nothing runs. An EARLIER handler's mutation is already in what is judged.
++ *
++ * The witness (PostToolUse) never affects the call: its outcome is ignored and its failure is
++ * swallowed. The witness shim itself spools what it cannot deliver.
++ */
++import { spawn } from "node:child_process";
++import { existsSync, readFileSync } from "node:fs";
++import { dirname, join } from "node:path";
++import { fileURLToPath } from "node:url";
++import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
++
++/** The registration, beside this file: `<agent dir>/extensions/hestia/hooks.json`. */
++const HOOKS_FILE = join(dirname(fileURLToPath(import.meta.url)), "hooks.json");
++/** A verdict is one small JSON object; anything bigger is not one. Caps memory, not meaning. */
++const MAX_CAPTURE = 1 << 20;
++/** The tool output handed to the witness: enough to read success, never the whole transcript. */
++const MAX_RESULT_TEXT = 4000;
++
++interface HookEntry {
++	command: string;
++	timeoutSeconds: number | undefined;
++}
++
++interface RunOutcome {
++	code: number | null;
++	signal: NodeJS.Signals | null;
++	stdout: string;
++	stderr: string;
++	timedOut: boolean;
++	spawnError?: string;
++}
++
++/** The registered hooks on `event` that apply to `toolName`, or the reason none can be read. */
++function registeredHooks(event: string, toolName: string): { hooks: HookEntry[] } | { problem: string } {
++	if (!existsSync(HOOKS_FILE)) return { problem: `no hook registration at ${HOOKS_FILE}` };
++	let doc: unknown;
++	try {
++		doc = JSON.parse(readFileSync(HOOKS_FILE, "utf8"));
++	} catch (error) {
++		return { problem: `the hook registration ${HOOKS_FILE} is unreadable (${String(error)})` };
++	}
++	const groups = (doc as { hooks?: Record<string, unknown> } | null)?.hooks?.[event];
++	if (groups === undefined) return { hooks: [] };
++	if (!Array.isArray(groups)) return { problem: `hooks.${event} in ${HOOKS_FILE} is not a list` };
++	const out: HookEntry[] = [];
++	for (const group of groups) {
++		const matcher = (group as { matcher?: unknown })?.matcher;
++		if (matcher !== undefined && matcher !== "" && matcher !== "*") {
++			if (typeof matcher !== "string") return { problem: `a hooks.${event} matcher is not a string` };
++			let re: RegExp;
++			try {
++				re = new RegExp(`^(?:${matcher})$`);
++			} catch {
++				return { problem: `the hooks.${event} matcher ${JSON.stringify(matcher)} is not a valid pattern` };
++			}
++			if (!re.test(toolName)) continue;
++		}
++		const hooks = (group as { hooks?: unknown })?.hooks;
++		if (!Array.isArray(hooks)) return { problem: `a hooks.${event} group carries no hooks list` };
++		for (const hook of hooks) {
++			const command = (hook as { command?: unknown })?.command;
++			if (typeof command !== "string" || !command.trim()) {
++				return { problem: `a hooks.${event} entry carries no command` };
++			}
++			const timeout = (hook as { timeout?: unknown })?.timeout;
++			out.push({
++				command,
++				timeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : undefined,
++			});
++		}
++	}
++	return { hooks: out };
++}
++
++/** Run one registered command with `payload` on stdin; kill its process group at the timeout. */
++function runHook(hook: HookEntry, payload: string, cwd: string, timeoutSeconds: number): Promise<RunOutcome> {
++	return new Promise((resolve) => {
++		let stdout = "";
++		let stderr = "";
++		let timedOut = false;
++		let settled = false;
++		const finish = (outcome: RunOutcome) => {
++			if (settled) return;
++			settled = true;
++			clearTimeout(timer);
++			resolve(outcome);
++		};
++		let child: ReturnType<typeof spawn>;
++		try {
++			child = spawn("/bin/sh", ["-c", hook.command], {
++				cwd: existsSync(cwd) ? cwd : undefined,
++				// The invoker declares the clock it enforces (the common gate's HESTIA_HOOK_TIMEOUT_S
++				// contract for a non-harness invoker); the gate takes the smaller of it and the
++				// registration it reads, so this can only shorten the bound.
++				env: { ...process.env, HESTIA_HOOK_TIMEOUT_S: String(timeoutSeconds) },
++				stdio: ["pipe", "pipe", "pipe"],
++				detached: true,
++			});
++		} catch (error) {
++			resolve({ code: null, signal: null, stdout: "", stderr: "", timedOut: false, spawnError: String(error) });
++			return;
++		}
++		const timer = setTimeout(() => {
++			timedOut = true;
++			try {
++				if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
++			} catch {
++				child.kill("SIGKILL");
++			}
++		}, timeoutSeconds * 1000);
++		child.stdout?.on("data", (chunk: Buffer) => {
++			if (stdout.length < MAX_CAPTURE) stdout += chunk.toString("utf8");
++		});
++		child.stderr?.on("data", (chunk: Buffer) => {
++			if (stderr.length < MAX_CAPTURE) stderr += chunk.toString("utf8");
++		});
++		child.on("error", (error) =>
++			finish({ code: null, signal: null, stdout, stderr, timedOut, spawnError: String(error) }),
++		);
++		child.on("close", (code, signal) => finish({ code, signal, stdout, stderr, timedOut }));
++		child.stdin?.on("error", () => {});
++		child.stdin?.end(payload);
++	});
++}
++
++/** `{decision, reason}` when stdout is exactly one JSON object, else undefined. */
++function verdictOf(stdout: string): { decision?: unknown; reason?: unknown } | undefined {
++	try {
++		const parsed = JSON.parse(stdout);
++		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
++	} catch {
++		return undefined;
++	}
++}
++
++/** What happened to a hook that did not allow, in transport terms; the gate's own words win. */
++function whyBlocked(outcome: RunOutcome, timeoutSeconds: number): string {
++	const verdict = verdictOf(outcome.stdout.trim());
++	if (typeof verdict?.reason === "string" && verdict.reason.trim()) return verdict.reason.trim();
++	const stderr = outcome.stderr.trim();
++	if (stderr && !outcome.timedOut) return stderr.slice(0, 4000);
++	if (outcome.spawnError) return `hestia bridge: the PreToolUse hook could not be started (${outcome.spawnError})`;
++	if (outcome.timedOut) return `hestia bridge: the PreToolUse hook did not answer within its registered ${timeoutSeconds}s and was killed`;
++	return `hestia bridge: the PreToolUse hook exited ${outcome.code ?? outcome.signal} without an allow verdict`;
++}
++
++function deepFreeze(value: unknown): void {
++	if (value === null || typeof value !== "object" || Object.isFrozen(value)) return;
++	Object.freeze(value);
++	for (const key of Object.keys(value)) deepFreeze((value as Record<string, unknown>)[key]);
++}
++
++function sessionIdOf(ctx: ExtensionContext): string {
++	try {
++		return ctx.sessionManager.getSessionId() || "no-session";
++	} catch {
++		return "no-session";
++	}
++}
++
++function resultText(content: unknown): string {
++	if (!Array.isArray(content)) return "";
++	const text = content
++		.filter((part): part is { type: "text"; text: string } => part?.type === "text" && typeof part.text === "string")
++		.map((part) => part.text)
++		.join("\n");
++	return text.length > MAX_RESULT_TEXT ? `${text.slice(0, MAX_RESULT_TEXT)}...` : text;
++}
++
++export default function hestiaBridge(pi: ExtensionAPI) {
++	pi.on("tool_call", async (event, ctx) => {
++		const found = registeredHooks("PreToolUse", event.toolName);
++		if ("problem" in found) {
++			return { block: true, reason: `hestia bridge: ${found.problem}; the call is blocked (fail closed)` };
++		}
++		if (found.hooks.length === 0) {
++			return {
++				block: true,
++				reason: `hestia bridge: no PreToolUse hook is registered in ${HOOKS_FILE} for ${event.toolName}; the call is blocked (fail closed)`,
++			};
++		}
++		const sessionId = sessionIdOf(ctx);
++		const payload = JSON.stringify({
++			hook_event_name: "PreToolUse",
++			session_id: sessionId,
++			cwd: ctx.cwd,
++			tool_name: event.toolName,
++			tool_input: event.input,
++			tool_call_id: event.toolCallId,
++			...(event.parentToolCallId ? { parent_tool_call_id: event.parentToolCallId } : {}),
++			tool_use_id: `pi:${sessionId}:${event.toolCallId}`,
++		});
++		const warnings: string[] = [];
++		for (const hook of found.hooks) {
++			if (hook.timeoutSeconds === undefined) {
++				return {
++					block: true,
++					reason: `hestia bridge: a PreToolUse entry in ${HOOKS_FILE} declares no timeout, and Pi has none to fall back on; the call is blocked (fail closed)`,
++				};
++			}
++			const outcome = await runHook(hook, payload, ctx.cwd, hook.timeoutSeconds);
++			const verdict = outcome.code === 0 && !outcome.timedOut ? verdictOf(outcome.stdout.trim()) : undefined;
++			if (verdict?.decision !== "allow") {
++				return { block: true, reason: whyBlocked(outcome, hook.timeoutSeconds) };
++			}
++			if (typeof verdict.reason === "string" && verdict.reason.trim()) warnings.push(verdict.reason.trim());
++		}
++		deepFreeze(event.input);
++		if (warnings.length > 0 && ctx.hasUI) ctx.ui.notify(warnings.join("\n"), "warning");
++		return undefined;
++	});
++
++	pi.on("tool_result", async (event, ctx) => {
++		try {
++			const found = registeredHooks("PostToolUse", event.toolName);
++			if ("problem" in found || found.hooks.length === 0) return undefined;
++			const sessionId = sessionIdOf(ctx);
++			const text = resultText(event.content);
++			const payload = JSON.stringify({
++				hook_event_name: event.isError ? "PostToolUseFailure" : "PostToolUse",
++				session_id: sessionId,
++				cwd: ctx.cwd,
++				tool_name: event.toolName,
++				tool_input: event.input,
++				tool_call_id: event.toolCallId,
++				...(event.parentToolCallId ? { parent_tool_call_id: event.parentToolCallId } : {}),
++				tool_use_id: `pi:${sessionId}:${event.toolCallId}`,
++				tool_response: { is_error: event.isError === true, content: text },
++				...(event.isError ? { error: text || "tool error" } : {}),
++			});
++			for (const hook of found.hooks) {
++				await runHook(hook, payload, ctx.cwd, hook.timeoutSeconds ?? 10);
++			}
++		} catch {
++			// The witness never fails the tool call.
++		}
++		return undefined;
++	});
++}
+diff --git a/plugins/pi/hooks/pre_tool_use.py b/plugins/pi/hooks/pre_tool_use.py
+new file mode 100755
+--- /dev/null
++++ b/plugins/pi/hooks/pre_tool_use.py
+@@ -0,0 +1,371 @@
++#!/usr/bin/env python3
++"""Hestia PreToolUse gate for Pi (earendil-works/pi coding agent): the certified shim.
++
++This file is `plugins/_template/shim_template.py` with this harness's data and adapters. It
++translates the PreToolUse event the Pi bridge extension (`hooks/index.ts`) hands it into a
++GateEvent in the lineage vocabulary the law is written in, asks the common gate
++(`$HESTIA_HOME/shared/hestia_single_gate.py`) to decide inside the deadline this harness's real
++registration allows, and renders the verdict. Every law-bearing step is the common gate's.
++
++HARNESS FACTS (data below, not code), read from Pi's source at earendil-works/pi a187d38
++(packages/coding-agent/src/core/agent-session.ts `_beforeToolCall`, core/extensions/runner.ts
++`emitToolCall`, packages/agent/src/agent-loop.ts `prepareToolCall`, core/tools/*.ts schemas):
++  - Pi has NO command-hook engine. Its interception point is an in-process extension handler,
++    `pi.on("tool_call")`, which may return `{block: true, reason}`. A handler that throws blocks
++    the call too (agent-loop.ts turns the error into the tool's error result; the tool never
++    runs). So Pi itself is fail-CLOSED at the extension boundary.
++  - `hooks/index.ts` is that extension. It is the only Pi-side code: it reads the registration
++    `hooks.json` beside it (the nested `hooks.<Event>[].hooks[].command` layout every other JSON
++    harness uses, so `harness_bound` and the deploy readers read it unchanged), runs each
++    PreToolUse command with this event on stdin, kills it at the registered timeout, and lets the
++    call run ONLY on exit 0 with a stdout `{"decision": "allow"}`. Anything else blocks.
++  - the event is the bridge's rendering of Pi's: `tool_name` (Pi's own: bash, read, write, edit,
++    ls, find, grep, mcp__<server>__<tool>, an extension's tool), `tool_input` (Pi's arguments,
++    after Pi's schema validation), `cwd` (the session's ctx.cwd, where every built-in resolves a
++    relative path and runs bash), `session_id`, `tool_call_id`, `parent_tool_call_id` (set for a
++    call another tool made, e.g. a codemode script) and `tool_use_id` (`pi:<session>:<call>`; a
++    provider's call id alone is not unique across sessions).
++  - built-in argument keys (core/tools/*.ts): read/write/edit `path` (+ `content`; edit
++    `edits[{oldText,newText}]`), bash `command`, ls/find/grep `path` OPTIONAL with the session cwd
++    as the default, find `pattern` a glob RELATIVE TO `path`, grep `pattern` a regex over contents
++    and `glob` a name filter inside `path`. Every path goes through Pi's `normalizePath`, which
++    expands `~` and accepts a `file://` URL as a local path.
++
++HARNESS-DIFFERENCE: read_harness_event - fd 1 is the verdict channel the bridge parses, so sys.stdout is rebound to stderr before anything else runs; then one JSON object on stdin.
++HARNESS-DIFFERENCE: to_event - Pi's tool vocabulary (bash, read, write, edit, ls, find, grep) becomes the lineage vocabulary; read/write/edit `path` is `file_path`, edit's `edits[{oldText,newText}]` is spelled `old_string`/`new_string`; an omitted ls/find/grep `path` is written out as Pi's own default, the session cwd; find's `pattern` is joined to its `path`, the directory Pi walks it from; a `file://` path is the local path Pi's normalizePath makes of it; MCP and extension tools keep their names.
++HARNESS-DIFFERENCE: emit - EVERY verdict is exit 0 with one stdout JSON object carrying `decision` (allow included); the bridge treats any other exit or output as a block, so exit 2 (the template's emergency channel) blocks here too.
++"""
++from __future__ import annotations
++
++import time
++
++_START = time.monotonic()   # the harness's clock started when it spawned this process
++
++import importlib.util  # noqa: E402
++import json  # noqa: E402
++import os  # noqa: E402
++import sys  # noqa: E402
++
++SHIM_CERTIFICATION_SCHEMA = "hestia-shim-cert/v1"
++CERTIFICATION_CRITERIA = "PRD_SHIM_CERTIFICATION.md@2026-10-04"
++REQUIRED_GATE_API = "decide/2"
++
++
++# 0. CONFIGURATION BOOTSTRAP. Copy byte-for-byte.
++# The projection `$HESTIA_HOME/seats/<member>.env` is this seat's ONLY configuration source
++# (PRD_CONFIG_FROM_VAULT; #944). HESTIA_HOME is the one launcher-supplied locator and has no
++# default anywhere. Every projected key is exported over the launcher's environment except
++# HESTIA_ROLE (launch context, never config) and HESTIA_ROLE_PERMITTED (its bound, kept aside
++# unjudged for the common gate, which owns the verdict: #1084). Import never fails; `main`
++# refuses on the recorded outcome before it reads the harness event.
++def _load_projection(member: str):
++    global _ROLE_PERMITTED
++    # THE ROLLOUT IS THE VAULT'S (C5: no enforcement posture selectable by the environment a seat
++    # runs in). A launcher-supplied HESTIA_GATE_MODE is dropped; only this seat's projection
++    # (`<SEAT_TOKEN>__HESTIA_GATE_MODE`) may set it, and with none the gate enforces.
++    os.environ.pop("HESTIA_GATE_MODE", None)
++    home = os.environ.get("HESTIA_HOME")
++    if not home:
++        return ("config.unbacked", "HESTIA_HOME is not set; the launcher must supply the "
++                "bootstrap locator (there is no default, by design)")
++    path = os.path.join(home, "seats", member + ".env")
++    try:
++        with open(path, "rb") as fh:
++            raw = fh.read()
++    except OSError as exc:
++        return ("config.unbacked", f"no rendered projection for {member} at {path} ({exc}); "
++                "populate this seat's config in the vault (Govern -> Runtime config)")
++    import hashlib
++    import re as _re
++    pairs = []
++    for line in raw.decode("utf-8", "replace").split("\n"):
++        if not line or line.startswith("#") or "=" not in line:
++            continue
++        key, value = line.split("=", 1)
++        if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
++            return ("config.unbacked", f"projection {path} carries an unusable key {key!r}")
++        pairs.append((key, value))
++    # OWNERSHIP RIDES ON EVERY LINE (design A). A per-seat line is `TOKEN__KEY`; shared lines
++    # are plain. This seat strips ITS token and exports the bare key; a line carrying any other
++    # seat's token is a miswire, not a value -- it cannot be consumed here, whatever it says.
++    token = "".join(ch.upper() if ch.isalnum() else "_" for ch in member)
++    projected = {}
++    for key, value in pairs:
++        if "__" in key:
++            prefix, bare = key.split("__", 1)
++            if prefix != token:
++                return ("config.miswired", f"projection {path} carries a line for seat token "
++                        f"{prefix!r}, but this seat is {token!r} ({member}); a line cannot be "
++                        "consumed by a seat it was not rendered for")
++            key = bare
++        projected[key] = value
++    if "HESTIA_HOME" in projected and os.path.realpath(projected["HESTIA_HOME"]) != os.path.realpath(home):
++        return ("config.miswired", f"the launcher supplied HESTIA_HOME={home!r} but the vault "
++                f"projection says {projected['HESTIA_HOME']!r}; this seat is running against a "
++                "home the authority does not name")
++    if projected.get("HESTIA_PLUGIN_ID", member) != member:
++        return ("config.miswired", f"projection {path} says HESTIA_PLUGIN_ID="
++                f"{projected['HESTIA_PLUGIN_ID']!r} but this seat is {member!r}")
++    _ROLE_PERMITTED = projected.get("HESTIA_ROLE_PERMITTED", "")
++    for key, value in projected.items():
++        if key in ("HESTIA_ROLE", "HESTIA_ROLE_PERMITTED"):
++            continue
++        os.environ[key] = value
++    os.environ["HESTIA_PROJECTION_SHA256"] = hashlib.sha256(raw).hexdigest()
++    os.environ["HESTIA_PROJECTION_PATH"] = path
++    return None
++
++
++MEMBER_ID = "pi"
++_ROLE_PERMITTED = ""
++_PROJECTION_ERROR = _load_projection(MEMBER_ID)
++
++
++# 1. AUTHORITY BOOTSTRAP. Copy byte-for-byte.
++# The installed engine only: an explicit HESTIA_SHARED_DIR (the projection renders it; tests and
++# the deploy preflight name the tree under test), else $HESTIA_HOME/shared. Never a checkout.
++def _authority_dir() -> str:
++    explicit = os.environ.get("HESTIA_SHARED_DIR")
++    if explicit:
++        return os.path.realpath(explicit)
++    home = os.environ.get("HESTIA_HOME")
++    if not home:
++        raise ImportError("HESTIA_HOME is not set; no shared authority can be located")
++    return os.path.realpath(os.path.join(home, "shared"))
++
++
++def _load_gate():
++    name = "hestia_single_gate"
++    shared = _authority_dir()
++    required = os.path.realpath(os.path.join(shared, name + ".py"))
++    if not os.path.isfile(required):
++        raise ImportError(f"installed common gate unavailable at {required!r}")
++    selected_key = os.path.normcase(shared)
++    retained = []
++    for entry in sys.path:
++        try:
++            key = os.path.normcase(os.path.realpath(os.fspath(entry) or os.getcwd()))
++        except (TypeError, ValueError, OSError):
++            retained.append(entry)
++            continue
++        if key != selected_key:
++            retained.append(entry)
++    sys.path[:] = [shared, *retained]
++    # A same-named module an earlier import left in sys.modules beats sys.path, so the gate's
++    # bare sibling imports would bind it (#747). Evict every hestia_* module not loaded from
++    # the selected authority.
++    prefix = selected_key + os.sep
++    for cached_name in [n for n in list(sys.modules) if n.startswith("hestia_")]:
++        origin = getattr(sys.modules.get(cached_name), "__file__", None)
++        try:
++            inside = bool(origin) and os.path.normcase(os.path.realpath(origin)).startswith(prefix)
++        except (TypeError, ValueError, OSError):
++            inside = False
++        if not inside:
++            sys.modules.pop(cached_name, None)
++    cached = sys.modules.get(name)
++    if cached is not None:
++        loaded = getattr(cached, "__file__", None)
++        if loaded and os.path.realpath(loaded) == required:
++            return cached
++        sys.modules.pop(name, None)
++    spec = importlib.util.spec_from_file_location(name, required)
++    if spec is None or spec.loader is None:
++        raise ImportError(f"cannot construct loader for {required!r}")
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    try:
++        spec.loader.exec_module(module)
++    except BaseException as exc:
++        sys.modules.pop(name, None)
++        raise ImportError("installed common gate failed to initialize") from exc
++    loaded = getattr(module, "__file__", None)
++    if not loaded or os.path.realpath(loaded) != required:
++        sys.modules.pop(name, None)
++        raise ImportError(
++            f"common gate authority miswire: loaded {loaded!r}, expected {required!r}")
++    if getattr(module, "GATE_API_VERSION", None) != REQUIRED_GATE_API:
++        sys.modules.pop(name, None)
++        raise ImportError(
++            f"common gate API mismatch: got {getattr(module, 'GATE_API_VERSION', None)!r}, "
++            f"expected {REQUIRED_GATE_API!r}")
++    return module
++
++
++# Exit 2 with text on stderr blocks on every supported harness (Claude Code, Codex and Kimi
++# block on exit 2; Gemini denies any exit-2 output). This path runs only when the common gate
++# itself is unavailable, so it leaves a local artifact instead of a witnessed record (C7b).
++def _emergency_block(reason: str, rule: str = "gate.bootstrap_unavailable") -> int:
++    home = os.environ.get("HESTIA_HOME")
++    if home:
++        try:
++            row = {
++                "ts": int(time.time()),
++                "member": PROFILE.get("member_id", "unknown"),
++                "tool": "unknown",
++                "cause": "unknown",
++                "decision": "deny",
++                "rule": rule,
++                "verdict_available": False,
++                "detail": str(reason)[:200],
++                "kind": "gate_unavailable",
++            }
++            path = os.path.join(home, "telemetry", "gate-unavailable.jsonl")
++            os.makedirs(os.path.dirname(path), exist_ok=True)
++            with open(path, "a", encoding="utf-8") as fh:
++                fh.write(json.dumps(row, sort_keys=True) + "\n")
++        except BaseException:
++            pass
++    sys.stderr.write("hestia: deny [" + rule + "] - " + reason + "\n")
++    return 2
++
++
++# 2. PROFILE AND HARNESS DATA. Replace values, never add policy. Every path is READ from the
++# projected environment (`os.environ.get("<KEY>")`, no default): the vault authored it, the
++# launcher supplied only the locator, and a default here would be the #943 class.
++PROFILE = {
++    "member_id": "pi",
++    "identity_path": os.environ.get("HESTIA_PI_IDENTITY"),
++    "home_markers": (os.environ.get("HESTIA_HARNESS_HOME"),),
++    "host_agent": "pi",
++    "client_name": "hestia-pi-gate",
++    "gate_path": os.path.abspath(__file__),
++    "observe_dir": os.environ.get("HESTIA_OBSERVE_DIR"),
++    "launch_cwd_env": "",
++    # Pi does not hold the review door (no corroborate effector is wired), so it declares none.
++    "declares_review_door": False,
++}
++HARNESS = {
++    "name": "pi",
++    "event": "PreToolUse",
++    "registrations": (
++        # The registration the bridge extension reads, beside it in Pi's global extension dir.
++        # PI_CODING_AGENT_DIR (pi --agent-dir) moves Pi's agent dir, and the bridge with it.
++        {"reader": "json-hook-commands", "layout": "nested",
++         "path": "${PI_CODING_AGENT_DIR:-~/.pi/agent}/extensions/hestia/hooks.json"},
++    ),
++    "timeout_unit_seconds": 1,
++    # The bridge refuses an entry without a timeout (it has no default to fall back on).
++    "default_timeout_seconds": None,
++    "on_timeout": ("fail-closed: the bridge extension kills the hook at the registered timeout "
++                   "and returns {block: true}; Pi itself blocks a call whose handler throws"),
++    "margin_seconds": 1.5,
++}
++
++
++# 3. HARNESS SYNTAX ADAPTERS. Pure translation/rendering only.
++def to_event(gate, raw):
++    name = raw.get("hook_event_name")
++    if name is not None and name != HARNESS["event"]:
++        return None
++    args = raw.get("tool_input")
++    if args is None:
++        args = {}
++    if not isinstance(args, dict):
++        raise ValueError(f"tool_input is a {type(args).__name__}, not an object")
++    tool = raw.get("tool_name")
++    tool = tool if isinstance(tool, str) and tool else "?"
++    cwd = raw.get("cwd") if isinstance(raw.get("cwd"), str) and raw.get("cwd") else None
++
++    def local(value):
++        # Pi's normalizePath reads `file://...` as the local path fileURLToPath makes of it; the
++        # law reads paths, so the URL is spelled as that path. A URL Node could not place locally
++        # (a host, a query) is refused rather than guessed.
++        if not (isinstance(value, str) and value.startswith("file://")):
++            return value
++        from urllib.parse import unquote as _unquote, urlparse as _urlparse
++        parsed = _urlparse(value)
++        if parsed.netloc not in ("", "localhost") or parsed.query or parsed.fragment:
++            raise ValueError(f"{tool} carries a file URL Pi cannot place locally: {value!r}")
++        if "%2f" in parsed.path.lower() or "%00" in parsed.path:
++            raise ValueError(f"{tool} carries a file URL with an encoded separator: {value!r}")
++        return _unquote(parsed.path)
++
++    ti = dict(args)
++    lineage = {"bash": "Bash", "read": "Read", "write": "Write", "edit": "Edit", "ls": "LS",
++               "find": "Glob", "grep": "Grep"}.get(tool)
++    if lineage in ("Read", "Write", "Edit") and "path" in ti:
++        ti["file_path"] = local(ti.pop("path"))
++    if lineage == "Edit" and isinstance(ti.get("edits"), list):
++        ti["edits"] = [{("old_string" if k == "oldText" else "new_string" if k == "newText" else k): v
++                        for k, v in e.items()} if isinstance(e, dict) else e for e in ti["edits"]]
++        if len(ti["edits"]) == 1 and isinstance(ti["edits"][0], dict):
++            ti.update({k: ti["edits"][0][k] for k in ("old_string", "new_string")
++                       if k in ti["edits"][0]})
++    if lineage in ("LS", "Glob", "Grep"):
++        # Pi's default for an omitted path is the session cwd; written out, the law judges it.
++        path = ti.get("path")
++        ti["path"] = local(path) if isinstance(path, str) and path else (cwd or ".")
++        if lineage == "Glob" and isinstance(ti.get("pattern"), str) and ti["pattern"] \
++                and not os.path.isabs(ti["pattern"]):
++            # find walks `pattern` from `path`, so that is where the glob lands.
++            ti["pattern"] = os.path.join(ti["path"], ti["pattern"])
++    # The bridge always sends ctx.cwd. An event without one (a probe, a hand-run hook) that needs
++    # a directory -- a relative path, a shell line -- carries that translation fact to the common
++    # gate, which owns the refusal (#1756); an absolute path needs none.
++    relative = any(isinstance(ti.get(k), str) and ti[k] and not os.path.isabs(ti[k])
++                   for k in ("file_path", "path"))
++    session = raw.get("session_id")
++    tool_use_id = raw.get("tool_use_id")
++    return gate.GateEvent(tool=lineage or tool, tool_input=ti, cwd=cwd,
++                          session_id=session if isinstance(session, str) else None,
++                          tool_use_id=tool_use_id if isinstance(tool_use_id, str) else None,
++                          raw=raw, cwd_unresolved=cwd is None and (relative or lineage == "Bash"))
++
++
++def emit(gate, decision) -> int:
++    text = gate.render(decision)
++    verdict = {"decision": "deny" if decision.blocks else "allow"}
++    if text:
++        verdict["reason"] = text
++        sys.stderr.write(text + "\n")
++    # The ONLY bytes on fd 1, in a full-write loop: the bridge parses fd 1 whole, and a partial
++    # or mixed write there is a block, never an allow.
++    blob = json.dumps(verdict, ensure_ascii=True).encode("ascii")
++    written = 0
++    while written < len(blob):
++        written += os.write(1, blob[written:])
++    return 0
++
++
++def read_harness_event():
++    sys.stdout = sys.stderr
++    data = sys.stdin.read()
++    if not data.strip():
++        raise ValueError("empty hook event")
++    event = json.loads(data)
++    if not isinstance(event, dict):
++        raise ValueError("the hook event is not a JSON object")
++    return event
++
++
++# 4. MAIN. Copy byte-for-byte.
++def main() -> int:
++    if _PROJECTION_ERROR is not None:
++        return _emergency_block(_PROJECTION_ERROR[1], rule=_PROJECTION_ERROR[0])
++    try:
++        raw = read_harness_event()
++    except BaseException as exc:
++        return _emergency_block(
++            f"the harness event could not be read ({type(exc).__name__}: {exc})",
++            rule="gate.event_unreadable")
++    try:
++        gate = _load_gate()
++    except BaseException as exc:
++        return _emergency_block(
++            f"common gate could not be loaded ({type(exc).__name__}: {exc})")
++    try:
++        event = to_event(gate, raw)
++        if event is None:
++            return 0
++        bound = gate.harness_bound(HARNESS, os.path.abspath(__file__), _START, cwd=event.cwd)
++        decision = gate.decide(event, gate.GateProfile(**PROFILE), bound=bound,
++                               permitted_roles=_ROLE_PERMITTED)
++        return emit(gate, decision)
++    except BaseException as exc:
++        return _emergency_block(
++            f"shim could not translate/emit the event ({type(exc).__name__}: {exc})")
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/plugins/pi/hooks/witness.py b/plugins/pi/hooks/witness.py
+new file mode 100755
+--- /dev/null
++++ b/plugins/pi/hooks/witness.py
+@@ -0,0 +1,231 @@
++#!/usr/bin/env python3
++"""Hestia outcome witness — the Pi coding agent shim. Stdlib only.
++
++Registered on the harness's post-tool event(s): PostToolUse. It says WHO is witnessing and hands
++the event to the shared core, `hestia_witness_core` (installed at $HESTIA_HOME/shared with the
++rest of the engine). Everything else — the gate<->outcome correlation (#977), the spool (#696),
++the cold-path typing, the harness event shapes — lives in the core, once.
++
++WHY A SHIM (findings/per-harness-witness-drift-2026-09-28.md). Each harness used to carry its own
++witness, and a fix landed in one copy of four: claude-code 1985 of 1986 warned acts closed by a
++same-id outcome, kimi 0 of 37, codex 0 of 1, gemini's outcomes never reached the daemon. This
++file is byte-identical across harnesses except the two identity lines below; a shim that needs
++more than that has started to fork — extend the core instead.
++
++DEBUG
++  HESTIA_HOOK_DEBUG=1         log to the seat's state dir (hook.log)
++  HESTIA_ENDPOINT=URL         override endpoint discovery
++  HESTIA_WITNESS_TIMEOUT_S    per-call budget (default 2.0; tests)
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++import time
++
++DEFAULT_PLUGIN_ID = "pi"
++HOST_AGENT_VERSION = "pi"
++
++PLUGIN_ID = os.environ.get("HESTIA_PLUGIN_ID", DEFAULT_PLUGIN_ID)
++HOOK_VERSION = "1.0.0"
++
++
++# ---------------------------------------------------------------------------
++# THE PROJECTION IS THE ONLY SOURCE OF THIS SEAT'S CONFIGURATION (PRD_CONFIG_FROM_VAULT; #944)
++# ---------------------------------------------------------------------------
++# One bootstrap locator, launcher-supplied, no default: HESTIA_HOME. Everything else — the shared
++# runtime dir, the endpoint, the state dir — comes from `$HESTIA_HOME/seats/<plugin_id>.env`.
++# Loaded at IMPORT (the shared dir is resolved from it). Import never fails: the outcome is
++# recorded in `_PROJECTION_ERROR` and run() returns on it. Bootstrap wiring, not law.
++PROJECTION_DIR = "seats"
++
++
++def _load_projection(plugin_id):
++    """Export the seat's rendered projection into the environment. Returns None, or the
++    reason the seat is not configured — never raises."""
++    home = os.environ.get("HESTIA_HOME")
++    if not home:
++        return ("config.unbacked", "HESTIA_HOME is not set; the launcher must supply the "
++                "bootstrap locator (there is no default, by design)")
++    path = os.path.join(home, PROJECTION_DIR, plugin_id + ".env")
++    try:
++        with open(path, "rb") as f:
++            raw = f.read()
++    except OSError as e:
++        return ("config.unbacked", f"no rendered projection for {plugin_id} at {path} ({e}); "
++                "populate this seat's config in the vault (Govern -> Runtime config)")
++    import hashlib
++    import re
++    digest = hashlib.sha256(raw).hexdigest()
++    pairs = []
++    for ln in raw.decode("utf-8", "replace").split("\n"):
++        if not ln or ln.startswith("#") or "=" not in ln:
++            continue
++        k, v = ln.split("=", 1)
++        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
++            return ("config.unbacked", f"projection {path} carries an unusable key {k!r}")
++        pairs.append((k, v))
++    # OWNERSHIP RIDES ON EVERY LINE (design A): `TOKEN__KEY` lines belong to one seat.
++    token = "".join(ch.upper() if ch.isalnum() else "_" for ch in plugin_id)
++    projected = {}
++    for k, v in pairs:
++        if "__" in k:
++            prefix, bare = k.split("__", 1)
++            if prefix != token:
++                return ("config.miswired", f"projection {path} carries a line for seat token "
++                        f"{prefix!r}, but this seat is {token!r} ({plugin_id}); a line cannot be "
++                        "consumed by a seat it was not rendered for")
++            k = bare
++        projected[k] = v
++    if "HESTIA_HOME" in projected and os.path.realpath(projected["HESTIA_HOME"]) != os.path.realpath(home):
++        return ("config.miswired", f"the launcher supplied HESTIA_HOME={home!r} but the vault "
++                f"projection says {projected['HESTIA_HOME']!r}; this seat is running against a "
++                "home the authority does not name")
++    if projected.get("HESTIA_PLUGIN_ID", plugin_id) != plugin_id:
++        return ("config.miswired", f"projection {path} says HESTIA_PLUGIN_ID="
++                f"{projected['HESTIA_PLUGIN_ID']!r} but this seat is {plugin_id!r}")
++    for k, v in projected.items():
++        if k == "HESTIA_ROLE":
++            continue   # launch context, never config
++        os.environ[k] = v
++    os.environ["HESTIA_PROJECTION_SHA256"] = digest
++    os.environ["HESTIA_PROJECTION_PATH"] = path
++    return None
++
++
++_PROJECTION_ERROR = _load_projection(PLUGIN_ID)
++
++# Resolved AFTER the projection: the vault may name it (projection_consumer_test pins this). No
++# default is spelled here -- once the core loads, its STATE_DIR (one rule, in the engine) is used.
++STATE_DIR = os.environ.get("HESTIA_STATE_DIR")
++
++
++# ---------------------------------------------------------------------------
++# The core is loaded ONLY from the installed authority directory — the gates' loader, verbatim in
++# behaviour: never a checkout fallback (#742/#747).
++# ---------------------------------------------------------------------------
++def _shared_runtime_dir():
++    explicit = os.environ.get("HESTIA_SHARED_DIR")
++    if explicit:
++        return explicit
++    home = os.environ.get("HESTIA_HOME")
++    return os.path.join(home, "shared") if home else ""
++
++
++def _load_shared_module(name):
++    """Load the named module only from the selected installed authority directory."""
++    import importlib.util
++
++    shared = _shared_runtime_dir()
++    required = os.path.realpath(os.path.join(shared, name + ".py"))
++    if not os.path.isfile(required):
++        raise ImportError(f"installed Hestia shared module {name!r} is unavailable at {required!r}; "
++                          "run deploy/install-members.sh")
++    selected_dir = os.path.dirname(required)
++    selected_key = os.path.normcase(selected_dir)
++    retained = []
++    for entry in sys.path:
++        try:
++            entry_key = os.path.normcase(os.path.realpath(os.fspath(entry) or os.getcwd()))
++        except (TypeError, ValueError, OSError):
++            retained.append(entry)
++            continue
++        if entry_key != selected_key:
++            retained.append(entry)
++    sys.path[:] = [selected_dir, *retained]
++    cached = sys.modules.get(name)
++    if cached is not None:
++        cached_file = getattr(cached, "__file__", None)
++        if cached_file and os.path.realpath(cached_file) == required:
++            return cached
++        sys.modules.pop(name, None)
++    spec = importlib.util.spec_from_file_location(name, required)
++    if spec is None or spec.loader is None:
++        raise ImportError(f"cannot construct a loader for installed module {required!r}")
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    try:
++        spec.loader.exec_module(module)
++    except BaseException as exc:
++        sys.modules.pop(name, None)
++        raise ImportError(f"installed Hestia shared module {name!r} failed to initialize") from exc
++    return module
++
++
++core = None
++_CORE_ERROR = None
++if _PROJECTION_ERROR is None:
++    try:
++        core = _load_shared_module("hestia_witness_core")
++        core.configure(plugin_id=PLUGIN_ID, host_agent_version=HOST_AGENT_VERSION,
++                       hook_version=HOOK_VERSION)
++        STATE_DIR = str(core.STATE_DIR)
++    except Exception as e:  # noqa: BLE001 — recorded below, never raised into the harness
++        core, _CORE_ERROR = None, f"{type(e).__name__}: {e}"
++
++
++def _note_unwitnessed(why: str) -> None:
++    """The core could not run, so this act reaches no chain. Say so where an operator looks —
++    a silent skip is how four witness copies drifted for two months without anyone seeing."""
++    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {PLUGIN_ID} unwitnessed: {why}\n"
++    where = STATE_DIR or os.environ.get("HESTIA_HOME")
++    try:
++        if not where:
++            raise OSError("no state dir and no HESTIA_HOME")
++        os.makedirs(where, exist_ok=True)
++        with open(os.path.join(where, "witness-unwitnessed.log"), "a") as f:
++            f.write(line)
++    except OSError:
++        sys.stderr.write("hestia: " + line)
++
++
++def run() -> int:
++    raw = sys.stdin.read()
++    if not raw.strip():
++        return 0
++    if _PROJECTION_ERROR is not None:
++        # No projection, no authority to witness as. Infrastructure, not conduct.
++        _note_unwitnessed(f"projection {_PROJECTION_ERROR[0]}: {_PROJECTION_ERROR[1]}")
++        return 0
++    if core is None:
++        _note_unwitnessed(f"witness core unavailable: {_CORE_ERROR}")
++        return 0
++    try:
++        event = json.loads(raw)
++    except json.JSONDecodeError as e:
++        core._debug_log(f"bad json: {e}")
++        return 0
++    return core.run(event)
++
++
++BACKGROUND_MARKER = "--hestia-bg"
++
++
++def fire_and_forget() -> None:
++    """Relaunch self detached so the harness doesn't block on the round-trip."""
++    raw = sys.stdin.buffer.read()
++    kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
++    if os.name == "nt":
++        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | NEW_PROCESS_GROUP
++    else:
++        kwargs["start_new_session"] = True
++    try:
++        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), BACKGROUND_MARKER], **kwargs)
++        if proc.stdin is not None:
++            proc.stdin.write(raw)
++            proc.stdin.close()
++    except OSError:
++        pass
++
++
++if __name__ == "__main__":
++    try:
++        if BACKGROUND_MARKER in sys.argv:
++            sys.exit(run())
++        fire_and_forget()
++        sys.exit(0)
++    except Exception:  # noqa: BLE001 — the witness never fails the tool call
++        sys.exit(0)
+diff --git a/plugins/_shared/SHIM_LEDGER.md b/plugins/_shared/SHIM_LEDGER.md
+--- a/plugins/_shared/SHIM_LEDGER.md
++++ b/plugins/_shared/SHIM_LEDGER.md
+@@ -94,3 +94,20 @@
+ | `emit` | refusal-channel | 787b48ea | Antigravity's protocol: EVERY verdict, allow included, is exit 0 with one stdout JSON object carrying the required `decision` (`allow` hands on to the next hook or the default policy, `deny` hard-blocks), written as the only bytes on fd 1 in a full-write loop; the rendered text rides as `reason` and on stderr. There is no second channel to choose: a non-zero exit carries no verdict on this harness. The words are the gate's renderer (C6). |
+ | `read_harness_event` | event-shape | 1c5f5e1c | Rebinds sys.stdout to stderr first (fd 1 is antigravity's only verdict channel, and a stray byte there would corrupt the decision object), then reads one JSON object from stdin. Identical to gemini's. |
+ | `main` | wiring | 111a36c5 | Byte-identical to the template: the translate, bound, decide, render spine; no governance of its own. |
++
++## pi
++
++`plugins/pi/hooks/pre_tool_use.py`
++
++Pi has no command-hook engine; `plugins/pi/hooks/index.ts` (a Pi extension, not a Python module, so outside this ledger's grain and the meter's) reads the registration and runs this file on Pi's `tool_call`. It lets a call run only on exit 0 with one stdout `{"decision": "allow"}`; everything else blocks. Its own lines are justified in its header, each against a GATE_ARCHITECTURE section 2 peculiarity (registration, event shape, refusal channel, reachability timing).
++
++| function | class | src | justification |
++|---|---|---|---|
++| `_load_projection` | wiring | cca6c6ca | Byte-identical to the template (see the claude-code row): exports the seat's projection, drops a launcher rollout, keeps the launch-role bound aside for the gate, records a miswire for `main`. |
++| `_authority_dir` | wiring | 92b53007 | Byte-identical to the template: the projection's HESTIA_SHARED_DIR or $HESTIA_HOME/shared, never a checkout (#742, C1). |
++| `_load_gate` | wiring | 2226ad10 | Byte-identical to the template: the installed-only loader for the common gate with stale-sibling eviction (#747) and file and API-version verification (C1). |
++| `_emergency_block` | refusal-channel | 29e2591c | Byte-identical to the template: exit 2 with stderr text plus a local availability row (C7b). The Pi bridge blocks on any non-zero exit, so this blocks on Pi with no registration backstop. |
++| `to_event` | event-shape | 0b5f3e76 | Pi's vocabulary (core/tools/*.ts at a187d38: bash, read, write, edit, ls, find, grep) becomes the lineage vocabulary the law is written in: read/write/edit `path` is `file_path`; edit's `edits[{oldText,newText}]` is respelled `old_string`/`new_string` (and lifted to the top level for a single edit); an omitted ls/find/grep `path` is written out as Pi's own default, the session cwd; find's `pattern`, which Pi walks from `path`, is joined to it; a `file://` path is the local path Pi's normalizePath makes of it (a URL Node could not place locally is refused, never guessed). The event's cwd is Pi's ctx.cwd; an event with none that needs one is reported to the gate as unresolved (#1756). MCP and extension tools keep their names. Pure translation: one table and Pi's own path spelling. |
++| `emit` | refusal-channel | 2e8d59ae | The bridge's protocol: EVERY verdict, allow included, is exit 0 with one stdout JSON object carrying `decision`, written as the only bytes on fd 1 in a full-write loop; the rendered text rides as `reason` and on stderr. The bridge treats anything else on fd 1 as a block. The words are the gate's renderer (C6). |
++| `read_harness_event` | event-shape | 1c5f5e1c | Rebinds sys.stdout to stderr first (fd 1 is the verdict channel the bridge parses, and a stray byte there would corrupt the decision object), then reads one JSON object from stdin. Identical to antigravity's and gemini's. |
++| `main` | wiring | 111a36c5 | Byte-identical to the template: the translate, bound, decide, render spine; no governance of its own. |
+diff --git a/plugins/_shared/hestia_governance_closure.py b/plugins/_shared/hestia_governance_closure.py
+--- a/plugins/_shared/hestia_governance_closure.py
++++ b/plugins/_shared/hestia_governance_closure.py
+@@ -334,6 +334,12 @@
+         # the operator's flag from a member's. Creating, changing or removing anything in/under it is a closure
+         # write (Nova's release gate on #1374: "a file's mere presence should not convey operator authority").
+         ("mesh-fire.d",),
++        # Pi's extension dirs, global (<agent dir>/extensions, where hestia's bridge and its
++        # registration live) and per project (<repo>/.pi/extensions). Pi loads EVERY .ts/.js there
++        # into its own process at start, with the agent's permissions and no tool_call between: a
++        # file dropped there is code that runs ungoverned, and the bridge is what enforces.
++        (".pi", "agent", "extensions"),
++        (".pi", "extensions"),
+     ),
+     files_anywhere=(
+         "hestia_gate_core.py",
+@@ -375,6 +381,10 @@
+         (".gemini", "settings.json"),
+         # Antigravity's global hook registration (#1746): beside gemini's, in the same tree.
+         (".gemini", "config", "hooks.json"),
++        # Pi's settings, global and per project: each can add extension paths and packages, and
++        # Pi loads an extension into its own process with no tool_call in between.
++        (".pi", "agent", "settings.json"),
++        (".pi", "settings.json"),
+     ),
+     source="floor",
+ )
+@@ -465,6 +475,8 @@
+                "entry": "hooks/before_tool.py", "registration": [".gemini", "settings.json"]},
+     "kimi": {"member": "kimi-code", "dest": "~/.kimi-code/hooks", "entry": "hooks/pre_tool_use.py",
+              "registration": [".kimi-code", "config.toml"]},
++    "pi": {"member": "pi", "dest": "~/.pi/agent/extensions/hestia/hooks", "entry": "hooks/pre_tool_use.py",
++           "registration": [".pi", "agent", "extensions", "hestia", "hooks.json"]},
+ }
+ 
+ 
+diff --git a/plugins/_shared/seat_gate_boundary_test.py b/plugins/_shared/seat_gate_boundary_test.py
+--- a/plugins/_shared/seat_gate_boundary_test.py
++++ b/plugins/_shared/seat_gate_boundary_test.py
+@@ -72,10 +72,12 @@
+                "identity": "HESTIA_GEMINI_IDENTITY"},
+     "antigravity": {"member": "antigravity", "hook": ("antigravity", HOOK), "home": ".gemini",
+                     "identity": "HESTIA_ANTIGRAVITY_IDENTITY"},
++    "pi": {"member": "pi", "hook": ("pi", HOOK), "home": ".pi", "identity": "HESTIA_PI_IDENTITY"},
+ }
+ #: The channel a deny the gate DECIDED but could not judge (an anomaly: daemon down) arrives on.
+ #: antigravity has one channel for every verdict: a non-zero exit is ignored by that harness.
+-ANOMALY_CHANNEL = {"antigravity": "policy-json"}
++#: pi's bridge reads one stdout JSON object for every verdict too (plugins/pi/hooks/index.ts).
++ANOMALY_CHANNEL = {"antigravity": "policy-json", "pi": "policy-json"}
+ 
+ 
+ def check(name, cond, detail=""):
+@@ -255,6 +257,18 @@
+         if cwd:
+             event["cwd"] = cwd
+         return event
++    if seat == "pi":
++        # The bridge's rendering of Pi's tool_call (plugins/pi/hooks/index.ts): Pi's own tool names,
++        # `path` and `edits[{oldText,newText}]`, a per-session call id, and the session cwd, which
++        # `run` fills with the launch directory when a case names none (Pi always sends ctx.cwd).
++        ptool = {"Read": "read", "Write": "write", "Edit": "edit", "Bash": "bash"}.get(tool, tool)
++        args = dict(ti)
++        if "file_path" in args:
++            args["path"] = args.pop("file_path")
++        if "old_string" in args or "new_string" in args:
++            args["edits"] = [{"oldText": args.pop("old_string", ""), "newText": args.pop("new_string", "")}]
++        return {"hook_event_name": "PreToolUse", "session_id": sid, "cwd": cwd or "", "tool_name": ptool,
++                "tool_input": args, "tool_call_id": f"call_sb{n}", "tool_use_id": f"pi:{sid}:call_sb{n}"}
+     if cwd:
+         return {**native(seat, tool, ti, n=n), "cwd": cwd}
+     if seat == "codex":
+@@ -304,6 +318,10 @@
+         if call.get("name") == "run_command" and args is not None and not args.get("Cwd") \
+                 and len(event.get("workspacePaths") or []) != 1:
+             event = {**event, "toolCall": {**call, "args": {**args, "Cwd": cwd}}}
++    if seat == "pi" and not raw and isinstance(event, dict) and not event.get("cwd"):
++        # Pi's bridge always sends the session cwd; a case that names none runs where the fixture
++        # launches it, as the other seats' acts are.
++        event = {**event, "cwd": cwd}
+     p = subprocess.run([sys.executable, shim_path or shim(seat)], input=stdin if stdin is not None else json.dumps(event),
+                        capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+     if seat == "antigravity" and p.returncode != 0:
+diff --git a/plugins/_shared/shim_structure_test.py b/plugins/_shared/shim_structure_test.py
+--- a/plugins/_shared/shim_structure_test.py
++++ b/plugins/_shared/shim_structure_test.py
+@@ -40,7 +40,7 @@
+ _GEM = "before_" + "tool.py"
+ SHIMS = {"claude-code": ("claude-code", _HOOK, "claude-code"), "codex": ("codex", _HOOK, "codex"),
+          "kimi": ("kimi", _HOOK, "kimi-code"), "gemini": ("gemini", _GEM, "gemini"),
+-         "antigravity": ("antigravity", _HOOK, "antigravity")}
++         "antigravity": ("antigravity", _HOOK, "antigravity"), "pi": ("pi", _HOOK, "pi")}
+ 
+ # Anything here in a shim is a second decision path or an authority knob (C2). Substrings,
+ # matched against the SOURCE (comments included: a shim has no business narrating them either).

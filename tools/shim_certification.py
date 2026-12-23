@@ -98,6 +98,7 @@ REPO_SHIMS = {
     "kimi": ("kimi", "hooks", _HOOK),
     "gemini": ("gemini", "hooks", _GEM),
     "antigravity": ("antigravity", "hooks", _HOOK),
+    "pi": ("pi", "hooks", _HOOK),
 }
 DEPLOYED_SHIMS = {
     "claude-code": ("~", ".claude", "hooks", "hestia", _HOOK),
@@ -105,6 +106,7 @@ DEPLOYED_SHIMS = {
     "kimi": ("~", ".kimi-code", "hooks", _HOOK),
     "gemini": ("~", ".gemini", "hestia-plugins", "gemini", "hooks", _GEM),
     "antigravity": ("~", ".gemini", "hestia-plugins", "antigravity", "hooks", _HOOK),
+    "pi": ("~", ".pi", "agent", "extensions", "hestia", "hooks", _HOOK),
 }
 
 
