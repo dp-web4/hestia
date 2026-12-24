@@ -46,7 +46,10 @@ V = os.environ.get("HESTIA_GATETEST_DIR", os.path.expanduser("~/.cache/hestia-pi
 shutil.rmtree(V, ignore_errors=True)
 C = os.path.join(V, "ws", "web4")
 P = os.path.join(V, "ws", "private-context")
-AGENT = os.path.join(V, "pi-agent")
+# Pi's default agent dir layout (<home>/.pi/agent), so the closure's literal floor markers apply.
+# A relocated agent dir (--agent-dir / PI_CODING_AGENT_DIR outside .pi/agent) is NOT covered by
+# the floor: see the README's coverage limitations.
+AGENT = os.path.join(V, "home", ".pi", "agent")
 EXT = os.path.join(AGENT, "extensions", "hestia")
 for d in (C, P, os.path.join(EXT, "hooks")):
     os.makedirs(d)

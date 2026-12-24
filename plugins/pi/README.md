@@ -65,7 +65,7 @@ Run `python3 plugins/pi/tests/pi_e2e_conformance.py --pi-checkout <pi checkout w
 | allow | pass (read, bash, write, edit, ls; grep/find admitted, their binaries may be absent offline) |
 | ordinary governed deny | pass (society deny: blocked, command never ran, `rule_id` `society.safety`) |
 | scope / MRH deny | pass (`mrh.path`; ls/find/grep/relative-path forms in the contract test) |
-| self-access deny | pass for the installed gate (`gate.self_access`); **open gap** for the bridge `index.ts`, its `hooks.json` and new Pi extensions until the held closure change lands (measured: allowed) |
+| self-access deny | pass (`gate.self_access`) for the installed gate, the bridge `index.ts`, its `hooks.json`, a new global or project-local Pi extension and Pi's settings, with the closure change applied (contract test A1 and e2e `self-write-bridge`, re-run on revision 2). **Limitation:** the floor names Pi's default layout (`.pi/agent/extensions`, `.pi/extensions`, `.pi/agent/settings.json`, `.pi/settings.json`). An agent dir relocated with `--agent-dir` / `PI_CODING_AGENT_DIR` to a path without `.pi/agent` is not covered: install Hestia's Pi seat only into the default agent dir |
 | witness-delivery failure / recovery | pass (outcome refused while the daemon fails, spooled, delivered warm by the next drain) |
 | rule attribution | pass (`rule_id` in its own field on every decision row) |
 | authority / adjudicator | pass (`adjudicator: plugin-gate:pi`, `plugin_id: pi`) |

@@ -1,0 +1,32 @@
+{
+  "_comment": "Installation template for the Pi coding agent (earendil-works/pi). Pi has no command-hook engine: hooks/index.ts, a Pi extension installed beside this file at ~/.pi/agent/extensions/hestia/, reads THIS file (rendered) and runs its commands on Pi's tool_call and tool_result events. deploy/register-members.py renders it into ~/.pi/agent/extensions/hestia/hooks.json.",
+  "_paths_note": "Replace @HESTIA_HOME@ (the deploying environment's HESTIA_HOME, absolute; deploy/register-members.py refuses when it is unset), @HESTIA_DEFAULT_ROLE@ (install.default_role, inside a HESTIA_ROLE pass-through; dropped when undeclared), @HESTIA_WORKSPACE@ and @HESTIA_PLUGIN_ROOT@ before installation, then verify every command target exists.",
+  "_engine_note": "The bridge is fail-closed by construction: a PreToolUse command lets the call run ONLY when it exits 0 with one stdout JSON object whose decision is allow. A non-zero exit, a kill at the timeout, unparseable stdout, a missing or unreadable hooks.json, an entry with no timeout, or no PreToolUse entry at all blocks the call. There is no || printf backstop here because none is needed: exit 2 already blocks.",
+  "_timeout_contract": "One-gate stage C. The PreToolUse gate READS its timeout from this registration (SECONDS; the bridge has no default and refuses an entry without one) and decides inside start + timeout - 1.5 s. Pi itself never times a tool_call handler out; the bridge's kill timer is the only harness clock, and its expiry blocks. 15 s absorbs a cold member connect (measured 4.6-5.1 s on gemini).",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "HESTIA_HOME=@HESTIA_HOME@ HESTIA_ROLE=\"${HESTIA_ROLE:-@HESTIA_DEFAULT_ROLE@}\" HESTIA_WORKSPACE=@HESTIA_WORKSPACE@ python3 @HESTIA_PLUGIN_ROOT@/pi/hooks/pre_tool_use.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "HESTIA_HOME=@HESTIA_HOME@ HESTIA_ROLE=\"${HESTIA_ROLE:-@HESTIA_DEFAULT_ROLE@}\" python3 @HESTIA_PLUGIN_ROOT@/pi/hooks/witness.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

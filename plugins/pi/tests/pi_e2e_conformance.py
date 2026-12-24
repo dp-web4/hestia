@@ -217,7 +217,10 @@ def main():
     ws = os.path.join(root, "ws")
     repo = os.path.join(ws, "hestia")
     private = os.path.join(ws, "private-context")
-    agent_dir = os.path.join(repo, ".pi-agent")
+    # Pi's default layout (<home>/.pi/agent), kept inside the workspace so a refused self-write
+    # is the closure's refusal and not merely out of scope. A relocated agent dir outside
+    # .pi/agent is not covered by the floor (README, coverage limitations).
+    agent_dir = os.path.join(repo, "home", ".pi", "agent")
     ext = os.path.join(agent_dir, "extensions", "hestia")
     dest = os.path.join(ext, "hooks")
     tmp = os.path.join(repo, ".tmp")

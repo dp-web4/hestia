@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: de2fbaa7c91aacf06507d32be7f6ae8232291c8d7ad0d89ee4d2022862db8cd8  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: ab58694490be6a0682ff07e53adfbab7f387d0ff45718a34f2f94289a5dc19c8  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -335,6 +335,12 @@ LITERAL_FLOOR = Closure(
         # the operator's flag from a member's. Creating, changing or removing anything in/under it is a closure
         # write (Nova's release gate on #1374: "a file's mere presence should not convey operator authority").
         ("mesh-fire.d",),
+        # Pi's extension dirs, global (<agent dir>/extensions, where hestia's bridge and its
+        # registration live) and per project (<repo>/.pi/extensions). Pi loads EVERY .ts/.js there
+        # into its own process at start, with the agent's permissions and no tool_call between: a
+        # file dropped there is code that runs ungoverned, and the bridge is what enforces.
+        (".pi", "agent", "extensions"),
+        (".pi", "extensions"),
     ),
     files_anywhere=(
         "hestia_gate_core.py",
@@ -376,6 +382,10 @@ LITERAL_FLOOR = Closure(
         (".gemini", "settings.json"),
         # Antigravity's global hook registration (#1746): beside gemini's, in the same tree.
         (".gemini", "config", "hooks.json"),
+        # Pi's settings, global and per project: each can add extension paths and packages, and
+        # Pi loads an extension into its own process with no tool_call in between.
+        (".pi", "agent", "settings.json"),
+        (".pi", "settings.json"),
     ),
     source="floor",
 )
@@ -466,6 +476,8 @@ MEMBER_INSTALL_DECLARATIONS = {
                "entry": "hooks/before_tool.py", "registration": [".gemini", "settings.json"]},
     "kimi": {"member": "kimi-code", "dest": "~/.kimi-code/hooks", "entry": "hooks/pre_tool_use.py",
              "registration": [".kimi-code", "config.toml"]},
+    "pi": {"member": "pi", "dest": "~/.pi/agent/extensions/hestia/hooks", "entry": "hooks/pre_tool_use.py",
+           "registration": [".pi", "agent", "extensions", "hestia", "hooks.json"]},
 }
 
 

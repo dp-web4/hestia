@@ -1,0 +1,56 @@
+{
+  "unit": "pi",
+  "member": "pi",
+  "digest_rule": "sha256 over the file bytes with the 64-hex value on its `hestia-gt-sha256:` header line replaced by 64 zeros; files without a header (JSON) are plain sha256",
+  "registration": "hooks/hooks.json",
+  "registration_note": null,
+  "files": [
+    {
+      "path": "hooks/hooks.json",
+      "sha256": "5610ec924acd5e9f465c40fcfa96edebde83c76ea0f21d8965aa862128b9198a",
+      "source": "plugins/pi/hooks/hooks.json"
+    },
+    {
+      "path": "hooks/pre_tool_use.py",
+      "sha256": "10af317054cae3f26a127174d0bb7a1409dc244a817d0b3fd5b91b3208344fd3",
+      "source": "plugins/pi/hooks/pre_tool_use.py"
+    },
+    {
+      "path": "hooks/witness.py",
+      "sha256": "95898736ae70cddc98be0f40e604652e1f201df093ec27d7d10b7aa8a559dd7d",
+      "source": "plugins/pi/hooks/witness.py"
+    }
+  ],
+  "engine": {
+    "unit": "_shared",
+    "gt_version": "e8c9f98cee5461aa37aaa314a425b7c1267b2624cf1e6cc81600c76fbdc70a47",
+    "files": [
+      {
+        "path": "hestia_gate_core.py",
+        "sha256": "87f4d01ec54989c49fb229294ec4698ebaa7c077b318bdc0ff5241928ba79d7c"
+      },
+      {
+        "path": "hestia_gate_mechanism.py",
+        "sha256": "09567ba8b91d9a3f0f64af9eed56360e36940a1c705712cd656c8dc8e3763eb9"
+      },
+      {
+        "path": "hestia_governance_closure.py",
+        "sha256": "ab58694490be6a0682ff07e53adfbab7f387d0ff45718a34f2f94289a5dc19c8"
+      },
+      {
+        "path": "hestia_shell_classifier.py",
+        "sha256": "b3f508899069c0b894c792838d9d43925121ec4605cc7e30df22c7d7b425bce2"
+      },
+      {
+        "path": "hestia_single_gate.py",
+        "sha256": "770a7516b025ad1717eaec27cc2b829351682e9e0c45585b2aeb2d370607b354"
+      },
+      {
+        "path": "hestia_witness_core.py",
+        "sha256": "c659cbaecea37aae636d68b27b7e54d49a833331bbac9e1575febccce9dd691e"
+      }
+    ]
+  },
+  "requires": [],
+  "gt_version": "1cb49dee178fe55ac56fca55a061056f9793cf0dc7a7ee1bcddb02bdf06d0a88"
+}
