@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: de2fbaa7c91aacf06507d32be7f6ae8232291c8d7ad0d89ee4d2022862db8cd8  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: cae75fd010109de4c62d952a24b5cf92e042330b37e1314df19b81f290a58b7d  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -335,6 +335,13 @@ LITERAL_FLOOR = Closure(
         # the operator's flag from a member's. Creating, changing or removing anything in/under it is a closure
         # write (Nova's release gate on #1374: "a file's mere presence should not convey operator authority").
         ("mesh-fire.d",),
+        # Every member's DECLARATION (#1874). expects.json says where a harness's gate installs and which
+        # config wires it, and since #1874 its `retired` block takes a harness out of the install and
+        # unwires it on every host at the next deploy. Retiring a gate is the operator's act, or an
+        # agent's on the operator's verifiable behalf (dp, 2026-12-23), so writing the declaration is
+        # a closure write, the same as writing plugins/<member>/hooks. Reading it stays a read. A NEW
+        # member is unaffected in kind: its hooks dir already needed the operator.
+        ("plugins", "*", "expects.json"),
     ),
     files_anywhere=(
         "hestia_gate_core.py",
