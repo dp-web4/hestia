@@ -1075,6 +1075,7 @@ ALL = [
     test_463_pins_do_not_refuse_benign_forms,
     test_control_flow_read_is_read_fp12,
     test_control_flow_strip_matches_classifier,
+    test_member_declaration_is_closure_1874,
 ]
 
 if __name__ == "__main__":
