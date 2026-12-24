@@ -16481,6 +16481,14 @@ mod operator_vault_tests {
         let registrar = operator_home.join("deploy/register-members.py");
         std::fs::create_dir_all(registrar.parent().unwrap()).unwrap();
         std::fs::copy(repo.join("deploy/register-members.py"), &registrar).unwrap();
+        // The registrar reads retirement through the repo's one resolver (#1874), found beside it at
+        // <checkout>/tools/registration_resolver.py; a real registrar always runs from a checkout.
+        std::fs::create_dir_all(operator_home.join("tools")).unwrap();
+        std::fs::copy(
+            repo.join("tools/registration_resolver.py"),
+            operator_home.join("tools/registration_resolver.py"),
+        )
+        .unwrap();
         let dest = operator_home.join(".claude/hooks/hestia");
         let pre = dest.join("pre_tool_use.py");
         let witness = dest.join("witness.py");
