@@ -505,11 +505,82 @@ def resolve_registration(
     )
 
 
+# ---- retirement (#1874) ---------------------------------------------------------------------
+# A retired member's expects.json carries `retired: {date, reason, ref, replaced_by?, binary?}`.
+# This is THE reader: deploy/register-members.py imports it and deploy/install-members.sh runs it
+# through `--retired`, so the installer and the registrar can never disagree about a member.
+_RETIRED_FIELDS = ("date", "reason", "ref")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_BINARY = re.compile(r"^[A-Za-z0-9._+-]+$")
+
+# `--retired` exit codes. They are deliberately NOT 1: an uncaught exception exits 1, and a crash
+# must never read as "retired" (a retired member is skipped, so that misreading would silently
+# stop installing every member). The installer treats any other code as fatal.
+RETIRED_RC_ACTIVE = 0
+RETIRED_RC_RETIRED = 10
+RETIRED_RC_MALFORMED = 11
+
+
+def retirement_of(doc, plugins: str, member: str):
+    """-> (retired, refusal). (None, None): not retired. (dict, None): retired and well formed.
+    (None, str): the block is malformed, and the member must be refused, not guessed at."""
+    if not isinstance(doc, dict) or "retired" not in doc:
+        return None, None
+    r = doc.get("retired")
+    if not isinstance(r, dict):
+        return None, "`retired` is not an object {date, replaced_by, reason, ref}"
+    for k in _RETIRED_FIELDS:
+        if not isinstance(r.get(k), str) or not r[k].strip():
+            return None, f"`retired.{k}` is missing or empty"
+    if not _DATE.match(r["date"]):
+        return None, f"`retired.date` {r['date']!r} is not YYYY-MM-DD"
+    rb = r.get("replaced_by")
+    if rb is not None:
+        if not isinstance(rb, str) or not _BINARY.match(rb) or rb.startswith(".") or rb == member:
+            return None, f"`retired.replaced_by` {rb!r} does not name another member"
+        try:
+            with open(os.path.join(plugins, rb, "expects.json"), encoding="utf-8") as fh:
+                other = json.load(fh)
+        except (OSError, ValueError):
+            return None, f"`retired.replaced_by` names {rb!r}, which has no readable plugins/{rb}/expects.json"
+        if isinstance(other, dict) and "retired" in other:
+            return None, f"`retired.replaced_by` names {rb!r}, which is itself retired"
+    b = r.get("binary")
+    if b is not None and (not isinstance(b, str) or not _BINARY.match(b)):
+        return None, f"`retired.binary` {b!r} is not a bare executable name"
+    return r, None
+
+
+def retired_cli(expects: str) -> int:
+    """`--retired <expects.json>`: print one line and exit RETIRED_RC_*. An unreadable or
+    unparseable file is ACTIVE here on purpose: the resolver's own run refuses it right after."""
+    path = os.path.abspath(expects)
+    member = os.path.basename(os.path.dirname(path))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return RETIRED_RC_ACTIVE
+    retired, bad = retirement_of(doc, os.path.dirname(os.path.dirname(path)), member)
+    if bad:
+        print(bad)
+        return RETIRED_RC_MALFORMED
+    if retired:
+        rb = retired.get("replaced_by")
+        print(f"retired {retired['date']} ({retired['ref']})" + (f", replaced by {rb}" if rb else ""))
+        return RETIRED_RC_RETIRED
+    return RETIRED_RC_ACTIVE
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("expects", help="member plugins/<member>/expects.json")
     ap.add_argument("--home", help="override HOME for registration resolution / tests")
+    ap.add_argument("--retired", action="store_true",
+                    help="only report the member's retirement: exit 0 active, 10 retired, 11 malformed")
     ns = ap.parse_args(argv)
+    if ns.retired:
+        return retired_cli(ns.expects)
     result = resolve_registration(ns.expects, ns.home)
     print(json.dumps(result, indent=2, sort_keys=True))
     return _STATE_RC[result["state"]]

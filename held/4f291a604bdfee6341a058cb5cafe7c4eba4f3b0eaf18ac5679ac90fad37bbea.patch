@@ -1,0 +1,51 @@
+--- a/deploy/install-members.sh
++++ b/deploy/install-members.sh
+@@ -411,39 +411,23 @@
+ for expects in "$REPO_ROOT"/plugins/*/expects.json; do
+   [ -e "$expects" ] || continue
+   member="$(basename "$(dirname "$expects")")"
+   # A RETIRED MEMBER IS NEVER INSTALLED (#1874). Its expects.json carries `retired`; the decision is
+   # reviewed data on main, and this host acts on it: no file of it is installed or refreshed here, and
+   # the REGISTER step (deploy/register-members.py) unwires any line of it still registered, warns when
+   # its binary is still on PATH or its replacement is not wired, and retires the id locally or prints
+-  # the command. The registrar's own reader decides, so the two can never disagree; a malformed
+-  # block stops the run here, before any write.
++  # the command. One reader decides for both (tools/registration_resolver.py retirement_of, which the
++  # registrar imports), so the two can never disagree; a malformed block stops the run here, before
++  # any write. Its codes are 0 active, 10 retired, 11 malformed. Anything else is fatal: a crash exits
++  # 1, and a reader that cannot run must never read as "retired" (that would skip every member).
+   retired_rc=0
+-  retired_line="$(python3 - "$REPO_ROOT/deploy/register-members.py" "$expects" "$member" <<'PY'
+-import importlib.util, json, os, sys
+-spec = importlib.util.spec_from_file_location("register_members", sys.argv[1])
+-rm = importlib.util.module_from_spec(spec)
+-spec.loader.exec_module(rm)
+-try:
+-    doc = json.load(open(sys.argv[2], encoding="utf-8"))
+-except (OSError, ValueError):
+-    raise SystemExit(0)          # unreadable: the resolver below refuses it, as before
+-retired, bad = rm.retirement_of(doc, os.path.dirname(os.path.dirname(sys.argv[2])), sys.argv[3])
+-if bad:
+-    print(bad)
+-    raise SystemExit(2)
+-if retired:
+-    rb = retired.get("replaced_by")
+-    print(f"retired {retired['date']} ({retired['ref']})" + (f", replaced by {rb}" if rb else ""))
+-    raise SystemExit(1)
+-PY
+-)" || retired_rc=$?
++  retired_line="$(python3 "$REPO_ROOT/tools/registration_resolver.py" --retired "$expects" 2>&1)" || retired_rc=$?
+   case "$retired_rc" in
+     0) ;;
+-    1) log "RETIRED $member — $retired_line; not installed (the REGISTER step unwires it where it is still wired)"
+-       continue ;;
+-    2) die "$member: malformed retirement in expects.json: $retired_line" ;;
+-    *) die "$member: could not read its retirement state (rc=$retired_rc)" ;;
++    10) log "RETIRED $member — $retired_line; not installed (the REGISTER step unwires it where it is still wired)"
++        continue ;;
++    11) die "$member: malformed retirement in expects.json: $retired_line" ;;
++    *)  die "$member canonical registration resolver failed (rc=$retired_rc) reading its retirement; refusing to guess: $retired_line" ;;
+   esac
+   reg_rc=0
+   reg_out="$(python3 "$REPO_ROOT/tools/registration_resolver.py" "$expects")" || reg_rc=$?
+   case "$reg_rc" in

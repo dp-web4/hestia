@@ -1,0 +1,42 @@
+--- a/plugins/_shared/hestia_governance_closure.py
++++ b/plugins/_shared/hestia_governance_closure.py
+@@ -334,6 +334,13 @@
+         # the operator's flag from a member's. Creating, changing or removing anything in/under it is a closure
+         # write (Nova's release gate on #1374: "a file's mere presence should not convey operator authority").
+         ("mesh-fire.d",),
++        # Every member's DECLARATION (#1874). expects.json says where a harness's gate installs and which
++        # config wires it, and since #1874 its `retired` block takes a harness out of the install and
++        # unwires it on every host at the next deploy. Retiring a gate is the operator's act, or an
++        # agent's on the operator's verifiable behalf (dp, 2026-12-23), so writing the declaration is
++        # a closure write, the same as writing plugins/<member>/hooks. Reading it stays a read. A NEW
++        # member is unaffected in kind: its hooks dir already needed the operator.
++        ("plugins", "*", "expects.json"),
+     ),
+     files_anywhere=(
+         "hestia_gate_core.py",
+--- a/plugins/_shared/hestia_governance_closure_test.py
++++ b/plugins/_shared/hestia_governance_closure_test.py
+@@ -459,6 +459,23 @@
+     check("ls_shared_not_write", v3.classification != "write", str(v3))
+
+
++def test_member_declaration_is_closure_1874():
++    # A `retired` block in plugins/<member>/expects.json unwires that harness fleet-wide at the next
++    # deploy, so the declaration is governed: dp, 2026-12-23, "the operator retires a gate, or agent
++    # on operator's behalf (verifiably)". Writing it, by any route, is a closure write; reading it is not.
++    tgt = "/tmp/wt-x/plugins/gemini/expects.json"
++    for tool, ti in (("Write", {"file_path": tgt, "content": "{}"}),
++                     ("Edit", {"file_path": tgt, "old_string": "a", "new_string": "b"}),
++                     ("Bash", {"command": f"cp /tmp/draft.json {tgt}"}),
++                     ("Bash", {"command": f"echo x > {tgt}"})):
++        v = cls(tool, ti)
++        check(f"declaration_{tool}_write", v.classification == "write", str(v))
++    v = cls("Bash", {"command": f"cat {tgt}"})
++    check("declaration_cat_not_write", v.classification != "write", str(v))
++    # only the declaration file: a sibling under the member is not swept in by this marker
++    v = cls("Write", {"file_path": "/tmp/wt-x/plugins/gemini/README.md", "content": "x"})
++    check("member_readme_not_write", v.classification != "write", str(v))
++
+
+ def test_hub_deploy_closure_is_write():
+     # PR #415 / web4 #709 hand-off: the hub deploy closure joins the floor. Refusing the

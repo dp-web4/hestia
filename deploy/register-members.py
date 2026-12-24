@@ -1708,39 +1708,27 @@ def unregister_member(member: str, spec: dict, template: dict, home: str, dry: b
 #     retirement stays per-seat and reversible (core/src/server/retirement.rs).
 # A malformed `retired` block REFUSES the member (exit 7): neither registered nor unwired.
 # Removing the block reinstates the member at the next deploy; plugins/<member> is never deleted.
-_RETIRED_FIELDS = ("date", "reason", "ref")
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_BINARY = re.compile(r"^[A-Za-z0-9._+-]+$")
+# The reader itself lives in tools/registration_resolver.py, which deploy/install-members.sh also
+# runs (`--retired`), so the installer and this registrar share one definition of "retired".
+_resolver = None
+
+
+def _registration_resolver():
+    global _resolver
+    if _resolver is None:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "tools", "registration_resolver.py")
+        spec = importlib.util.spec_from_file_location("hestia_registration_resolver", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)   # missing or broken: raises, and the deploy stops loudly
+        _resolver = mod
+    return _resolver
 
 
 def retirement_of(doc, plugins: str, member: str):
-    """-> (retired, refusal). (None, None): not retired. (dict, None): retired and well formed.
-    (None, str): the block is malformed, and the member must be refused, not guessed at."""
-    if not isinstance(doc, dict) or "retired" not in doc:
-        return None, None
-    r = doc.get("retired")
-    if not isinstance(r, dict):
-        return None, "`retired` is not an object {date, replaced_by, reason, ref}"
-    for k in _RETIRED_FIELDS:
-        if not isinstance(r.get(k), str) or not r[k].strip():
-            return None, f"`retired.{k}` is missing or empty"
-    if not _DATE.match(r["date"]):
-        return None, f"`retired.date` {r['date']!r} is not YYYY-MM-DD"
-    rb = r.get("replaced_by")
-    if rb is not None:
-        if not isinstance(rb, str) or not _BINARY.match(rb) or rb.startswith(".") or rb == member:
-            return None, f"`retired.replaced_by` {rb!r} does not name another member"
-        try:
-            with open(os.path.join(plugins, rb, "expects.json"), encoding="utf-8") as fh:
-                other = json.load(fh)
-        except (OSError, ValueError):
-            return None, f"`retired.replaced_by` names {rb!r}, which has no readable plugins/{rb}/expects.json"
-        if isinstance(other, dict) and "retired" in other:
-            return None, f"`retired.replaced_by` names {rb!r}, which is itself retired"
-    b = r.get("binary")
-    if b is not None and (not isinstance(b, str) or not _BINARY.match(b)):
-        return None, f"`retired.binary` {b!r} is not a bare executable name"
-    return r, None
+    """-> (retired, refusal); see tools/registration_resolver.py retirement_of."""
+    return _registration_resolver().retirement_of(doc, plugins, member)
 
 
 def retired_binary(member: str, retired: dict, env=None):
