@@ -411,6 +411,39 @@ declare -A resolved_registrations=()
 for expects in "$REPO_ROOT"/plugins/*/expects.json; do
   [ -e "$expects" ] || continue
   member="$(basename "$(dirname "$expects")")"
+  # A RETIRED MEMBER IS NEVER INSTALLED (#1874). Its expects.json carries `retired`; the decision is
+  # reviewed data on main, and this host acts on it: no file of it is installed or refreshed here, and
+  # the REGISTER step (deploy/register-members.py) unwires any line of it still registered, warns when
+  # its binary is still on PATH or its replacement is not wired, and retires the id locally or prints
+  # the command. The registrar's own reader decides, so the two can never disagree; a malformed
+  # block stops the run here, before any write.
+  retired_rc=0
+  retired_line="$(python3 - "$REPO_ROOT/deploy/register-members.py" "$expects" "$member" <<'PY'
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("register_members", sys.argv[1])
+rm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rm)
+try:
+    doc = json.load(open(sys.argv[2], encoding="utf-8"))
+except (OSError, ValueError):
+    raise SystemExit(0)          # unreadable: the resolver below refuses it, as before
+retired, bad = rm.retirement_of(doc, os.path.dirname(os.path.dirname(sys.argv[2])), sys.argv[3])
+if bad:
+    print(bad)
+    raise SystemExit(2)
+if retired:
+    rb = retired.get("replaced_by")
+    print(f"retired {retired['date']} ({retired['ref']})" + (f", replaced by {rb}" if rb else ""))
+    raise SystemExit(1)
+PY
+)" || retired_rc=$?
+  case "$retired_rc" in
+    0) ;;
+    1) log "RETIRED $member — $retired_line; not installed (the REGISTER step unwires it where it is still wired)"
+       continue ;;
+    2) die "$member: malformed retirement in expects.json: $retired_line" ;;
+    *) die "$member: could not read its retirement state (rc=$retired_rc)" ;;
+  esac
   reg_rc=0
   reg_out="$(python3 "$REPO_ROOT/tools/registration_resolver.py" "$expects")" || reg_rc=$?
   case "$reg_rc" in
@@ -864,8 +897,20 @@ log ""
 if [ "${HESTIA_SKIP_REGISTER:-0}" != "1" ]; then
   log "REGISTER (deploy/register-members.py)"
   reg_rc=0
-  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$CLIENT_HOME" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
+  # The operator key, where this host keeps one (the seat-document step's convention), reaches the
+  # registrar as HESTIA_OPERATOR_KEY, the hestia CLI's own variable: the run that unwires a retired
+  # member retires its id locally with it, and without it prints the command (#1874). An explicit
+  # HESTIA_OPERATOR_KEY in the environment wins.
+  op_key="${HESTIA_OPERATOR_KEY:-}"
+  [ -z "$op_key" ] && [ -f "$HESTIA_HOME/operator.key" ] && op_key="$HESTIA_HOME/operator.key"
+  reg_log="$(DRY_RUN="$DRY_RUN" HESTIA_HOME="$CLIENT_HOME" HESTIA_OPERATOR_KEY="$op_key" python3 "$REPO_ROOT/deploy/register-members.py" 2>&1)" || reg_rc=$?
   printf '%s\n' "$reg_log" | sed 's/^/  /'
+  # A retired harness left running ungoverned, or a replacement missing, is said on stderr too.
+  while IFS= read -r ret_line; do
+    case "$ret_line" in
+      *"UNGOVERNED "*|*"NOT-WIRED "*|*"RETIRE-ID "*) warn "${ret_line#"${ret_line%%[! ]*}"}" ;;
+    esac
+  done <<< "$reg_log"
   case "$reg_rc" in
     0) ;;
     8) warn "a hook hestia does not own is registered under a matcher narrower than its template's (NARROW above) — not widened, not counted as registered"; any_skipped=1 ;;

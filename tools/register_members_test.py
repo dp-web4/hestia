@@ -1294,7 +1294,7 @@ def _e2e_root(tmp: Path):
     root = tmp / "repo"
     (root / "deploy").mkdir(parents=True)
     for f in ("install-members.sh", "register-members.py"):
-        shutil.copy(REPO / "deploy" / f, root / "deploy" / f)
+        shutil.copy(INSTALL_MEMBERS if f == "install-members.sh" else REPO / "deploy" / f, root / "deploy" / f)
     (root / "tools").mkdir()
     shutil.copy(REPO / "tools" / "registration_resolver.py", root / "tools" / "registration_resolver.py")
     shutil.copytree(REPO / "plugins" / "_shared", root / "plugins" / "_shared")
@@ -3211,7 +3211,88 @@ def test_the_preflight_reads_a_retired_member_as_absent():
         assert st == "ok" and cmds, (st, cmds)
 
 
+#: The installer the end-to-end tests run (the governed half of #1874 lands in it).
+INSTALL_MEMBERS = REPO / "deploy" / "install-members.sh"
+
+
+def test_install_members_never_installs_a_retired_member_and_unwires_it():
+    """#1874 end to end, one HOME holding both harnesses in ~/.gemini: gemini still wired from
+    before its retirement, antigravity's config dir present. The installer names gemini RETIRED and
+    installs nothing of it, installs and registers antigravity, the REGISTER step unwires gemini and
+    leaves no gemini row in the authority file, and the warnings (binary still on PATH, the retire
+    command for want of an operator key) reach stderr. A second run changes nothing."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        root = tmp / "repo"
+        (root / "deploy").mkdir(parents=True)
+        shutil.copy(INSTALL_MEMBERS, root / "deploy" / "install-members.sh")
+        shutil.copy(SCRIPT, root / "deploy" / "register-members.py")
+        (root / "tools").mkdir()
+        shutil.copy(REPO / "tools" / "registration_resolver.py", root / "tools" / "registration_resolver.py")
+        shutil.copytree(REPO / "plugins" / "_shared", root / "plugins" / "_shared")
+        shutil.copytree(REPO / "plugins" / "member-mesh", root / "plugins" / "member-mesh",
+                        ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        for m in ("gemini", "antigravity"):
+            shutil.copytree(REPO / "plugins" / m, root / "plugins" / m,
+                            ignore=shutil.ignore_patterns("__pycache__", "test_*.py", "tests"))
+        assert "retired" in json.loads((root / "plugins" / "gemini" / "expects.json").read_text())
+        home = tmp / "home"
+        (home / ".gemini" / "config").mkdir(parents=True)
+        settings = home / ".gemini" / "settings.json"
+        settings.write_text(json.dumps({"hooksConfig": {"enabled": True}}, indent=2) + "\n")
+        # gemini, wired the way the deploy wired it while it was a live member
+        pre = tmp / "pre-plugins"
+        _copy_member(pre, "gemini")
+        gdest = home / ".gemini" / "hestia-plugins" / "gemini" / "hooks"
+        gdest.mkdir(parents=True)
+        for f in _GEMINI_FILES:
+            (gdest / f).write_text(f"# installed gemini/{f}\n")
+        r = _run(home, pre, "--member", "gemini", env={"HESTIA_HOME": str(tmp / "hestia-home")})
+        assert r.returncode == 0 and len(_owned_gemini(settings, home)) == 5, r.stdout + settings.read_text()
+        stub = tmp / "bin"
+        stub.mkdir()
+        _stub(stub, "gemini")
+        env = {k: v for k, v in os.environ.items() if k not in _SESSION_KEYS + ("HESTIA_OPERATOR_KEY",)}
+        env.update(HOME=str(home), HESTIA_HOME=str(tmp / "hestia-home"), PATH=f"{stub}:{env.get('PATH', '')}")
+        p = subprocess.run(["bash", str(root / "deploy" / "install-members.sh")], capture_output=True, text=True, env=env)
+        out, err = p.stdout, p.stderr
+        assert p.returncode == 0 and "FATAL" not in out + err, (out + err)[-4000:]
+        assert "RETIRED gemini — retired 2026-12-23 (#1874, #1746), replaced by antigravity; not installed" in out, out[-3000:]
+        assert "MEMBER gemini" not in out and "plan  gemini" not in out, out[-3000:]
+        assert "MEMBER antigravity" in out and "REGISTERED antigravity" in out, out[-3000:]
+        assert "UNWIRED gemini — retired 2026-12-23" in out, out[-3000:]
+        assert _owned_gemini(settings, home) == [], settings.read_text()
+        agy = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
+        assert "hestia-plugins/antigravity/hooks/pre_tool_use.py" in json.dumps(agy), agy
+        assert "WARN: UNGOVERNED gemini: the retired harness's binary is still on PATH" in err, err[-3000:]
+        assert "WARN: RETIRE-ID gemini: not retired locally: no operator key" in err, err[-3000:]
+        assert "NOT-WIRED" not in out + err, (out + err)[-3000:]
+        auth = json.loads((tmp / "hestia-home" / "current-build.json").read_text())
+        assert sorted(m["member"] for m in auth["members"]) == ["antigravity"], auth["members"]
+        snap = (settings.read_bytes(), (home / ".gemini" / "config" / "hooks.json").read_bytes())
+        p2 = subprocess.run(["bash", str(root / "deploy" / "install-members.sh")], capture_output=True, text=True, env=env)
+        assert p2.returncode == 0, (p2.stdout + p2.stderr)[-3000:]
+        assert "nothing to unwire" in p2.stdout and "RETIRE-ID" not in p2.stdout + p2.stderr, p2.stdout[-3000:]
+        assert snap == (settings.read_bytes(), (home / ".gemini" / "config" / "hooks.json").read_bytes())
+
+
+def test_install_members_refuses_a_malformed_retirement_before_any_write():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        root, home, env = _e2e_root(tmp)
+        exp =root / "plugins" / "claude-code" / "expects.json"
+        doc = json.loads(exp.read_text())
+        doc["retired"] = {"date": "someday", "reason": "x", "ref": "y"}
+        exp.write_text(json.dumps(doc))
+        p = subprocess.run(["bash", str(root / "deploy" / "install-members.sh")], capture_output=True, text=True, env=env)
+        assert p.returncode != 0, (p.stdout + p.stderr)[-2000:]
+        assert "FATAL: claude-code: malformed retirement in expects.json: `retired.date`" in p.stderr, p.stderr[-2000:]
+        assert not (home / ".claude" / "hooks").exists() and not (home / ".claude" / "settings.json").exists()
+
+
 TESTS = [
+    test_install_members_never_installs_a_retired_member_and_unwires_it,
+    test_install_members_refuses_a_malformed_retirement_before_any_write,
     test_gemini_declares_its_retirement_in_favour_of_antigravity,
     test_retired_and_wired_is_unwired_and_the_shared_tree_neighbour_is_byte_identical,
     test_explicit_remove_of_gemini_leaves_antigravity_hooks_json_byte_identical,
