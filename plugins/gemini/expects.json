@@ -1,4 +1,11 @@
 {
+  "retired": {
+    "date": "2026-12-23",
+    "replaced_by": "antigravity",
+    "reason": "Gemini CLI is deprecated and replaced by Antigravity (agy), which hestia governs as the antigravity member",
+    "ref": "#1874, #1746",
+    "binary": "gemini"
+  },
   "gate": [
     "BeforeTool"
   ],

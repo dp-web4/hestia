@@ -106,6 +106,13 @@ registrar outcome must be reconciled from a fresh inventory and config bytes. A 
 unique `.hestia-unregister.*` backup of the exact bytes this run read, never the older
 `.pre-register.bak`. `--json` returns the outcome for the daemon's witnessed ungovern act.
 
+RETIREMENT (#1874). A member whose expects.json carries `"retired": {date, replaced_by, reason, ref}`
+is never planned or registered; a reconcile run UNWIRES any line of it still registered (the
+`--remove` path: owned lines, lock, re-read, backup), reports UNGOVERNED when its binary is still on
+PATH and NOT-WIRED when `replaced_by` is not wired, and on the run that unwired it retires the id
+locally (HESTIA_OPERATOR_KEY set) or prints the exact `hestia member retire` command. See the
+retirement section below.
+
 Exit: 0 clean; 6 a write failed validation and was restored; 7 refused (an unrendered placeholder,
 HESTIA_HOME unset, or a config that cannot be verified; that member skipped, others proceed);
 8 a FOREIGN registration is narrower than the template; 9 pending; 10 a FOREIGN registration's
@@ -119,6 +126,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -1438,9 +1446,16 @@ def reconciled_commands(member_dir: str, home: str, env=None) -> tuple[str, list
     tpl = os.path.join(member_dir, "hooks", "hooks.json")
     try:
         with open(expects, encoding="utf-8") as fh:
-            spec = json.load(fh).get("install") or {}
-    except (OSError, ValueError) as e:
+            doc = json.load(fh)
+        spec = doc.get("install") or {}
+    except (OSError, ValueError, AttributeError) as e:
         return "refused", [], f"expects.json unreadable ({type(e).__name__})"
+    retired, bad = retirement_of(doc, os.path.dirname(os.path.normpath(member_dir)), member)
+    if bad:
+        return "refused", [], f"malformed retirement: {bad}"
+    if retired:
+        # The install unwires a retired member (#1874): there is no gate of it to probe.
+        return "absent", [], f"retired {retired['date']} ({retired['ref']}); the install unwires it"
     if not os.path.isfile(tpl):
         return "absent", [], "ships no hooks/hooks.json template"
     try:
@@ -1677,8 +1692,176 @@ def unregister_member(member: str, spec: dict, template: dict, home: str, dry: b
     return _commit_unregistration(got, dry, shell=shell)
 
 
+# ---------------------------------------------------------------- retirement (#1874) -----
+# A HARNESS IS RETIRED FLEET-WIDE BY REVIEWED DATA, NOT BY ONE SEAT'S ACT. `plugins/<member>/
+# expects.json` may carry `"retired": {"date", "replaced_by", "reason", "ref"}` (and optionally
+# `"binary"`, the harness's executable name; default the plugin directory name). The decision lands
+# through review on main; every seat's deploy then acts on it for its own host only:
+#   * a retired member is never planned, installed or registered;
+#   * where its lines are still registered they are UNWIRED through the same removal `--remove`
+#     uses (owned lines only, the config lock, the re-read, a `.hestia-unregister.*` backup);
+#   * UNGOVERNED is reported when its binary is still on PATH: unwired, it runs with no gate;
+#   * NOT-WIRED is reported when `replaced_by` is not wired here (only on a host where the retired
+#     harness left a trace, so a host that never ran either is not nagged every cycle);
+#   * the first deploy that unwires it retires the member id locally (`hestia member retire`)
+#     when HESTIA_OPERATOR_KEY names a key file, and otherwise prints the exact command. Local
+#     retirement stays per-seat and reversible (core/src/server/retirement.rs).
+# A malformed `retired` block REFUSES the member (exit 7): neither registered nor unwired.
+# Removing the block reinstates the member at the next deploy; plugins/<member> is never deleted.
+_RETIRED_FIELDS = ("date", "reason", "ref")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_BINARY = re.compile(r"^[A-Za-z0-9._+-]+$")
+
+
+def retirement_of(doc, plugins: str, member: str):
+    """-> (retired, refusal). (None, None): not retired. (dict, None): retired and well formed.
+    (None, str): the block is malformed, and the member must be refused, not guessed at."""
+    if not isinstance(doc, dict) or "retired" not in doc:
+        return None, None
+    r = doc.get("retired")
+    if not isinstance(r, dict):
+        return None, "`retired` is not an object {date, replaced_by, reason, ref}"
+    for k in _RETIRED_FIELDS:
+        if not isinstance(r.get(k), str) or not r[k].strip():
+            return None, f"`retired.{k}` is missing or empty"
+    if not _DATE.match(r["date"]):
+        return None, f"`retired.date` {r['date']!r} is not YYYY-MM-DD"
+    rb = r.get("replaced_by")
+    if rb is not None:
+        if not isinstance(rb, str) or not _BINARY.match(rb) or rb.startswith(".") or rb == member:
+            return None, f"`retired.replaced_by` {rb!r} does not name another member"
+        try:
+            with open(os.path.join(plugins, rb, "expects.json"), encoding="utf-8") as fh:
+                other = json.load(fh)
+        except (OSError, ValueError):
+            return None, f"`retired.replaced_by` names {rb!r}, which has no readable plugins/{rb}/expects.json"
+        if isinstance(other, dict) and "retired" in other:
+            return None, f"`retired.replaced_by` names {rb!r}, which is itself retired"
+    b = r.get("binary")
+    if b is not None and (not isinstance(b, str) or not _BINARY.match(b)):
+        return None, f"`retired.binary` {b!r} is not a bare executable name"
+    return r, None
+
+
+def retired_binary(member: str, retired: dict, env=None):
+    """The retired harness's executable on PATH, or None. shutil.which finds files only, never a
+    shell builtin (agent-inventory rule 1)."""
+    env = ENV if env is None else env
+    return shutil.which(retired.get("binary") or member, path=env.get("PATH"))
+
+
+def member_wired(member: str, plugins: str, home: str, env=None) -> tuple[bool, str]:
+    """Is `member`'s gate registered here, at a target hestia owns, with the file on disk?
+    -> (wired, the target or why not)."""
+    d = os.path.join(plugins, member)
+    try:
+        with open(os.path.join(d, "expects.json"), encoding="utf-8") as fh:
+            spec = json.load(fh).get("install") or {}
+        with open(os.path.join(d, "hooks", "hooks.json"), encoding="utf-8") as fh:
+            template = json.load(fh)
+    except (OSError, ValueError, AttributeError) as e:
+        return False, f"its manifest or template is unreadable ({type(e).__name__})"
+    got = _load(member, spec, template, home, env, source=d, for_removal=True)
+    if not isinstance(got, Loaded):
+        return False, "; ".join(got[1])
+    owned = set().union(*[owned_paths(x) for x in got.desired if x.target]) if got.desired else set()
+    entry = os.path.basename(((spec.get("gate_probe") or {}).get("entry")) or "")
+    for r in index_hooks(got.hooks, got.layout == "flat"):
+        if r.target and os.path.normpath(r.target) in owned and (not entry or r.base == entry):
+            if os.path.isfile(r.target):
+                return True, r.target
+            return False, f"its gate is registered at {r.target}, which is not on disk"
+    return False, f"no hestia gate ({entry or 'owned hook'}) is registered in {got.cfg}"
+
+
+def retire_command(member_id: str, retired: dict, key: str = "<operator key>") -> list[str]:
+    """The local retirement, as argv. `hestia member` takes --key on the parent AND the subcommand
+    (measured on nomad 2026-12-23), so it is given on both."""
+    return ["hestia", "member", "--key", key, "retire", "--key", key,
+            "--reason", f"harness retired fleet-wide {retired['date']}: {retired['reason']}",
+            "--ref", retired["ref"], member_id]
+
+
+def retire_locally(member_id: str, retired: dict, env=None) -> list[str]:
+    """Retire the member id in THIS seat's daemon, once, on the deploy that unwired it. Only with an
+    operator key the environment already names (HESTIA_OPERATOR_KEY, the CLI's own variable) and a
+    `hestia` on PATH; otherwise the exact command is printed. Never fails the deploy."""
+    env = ENV if env is None else env
+    key = env.get("HESTIA_OPERATOR_KEY") or ""
+    exe = shutil.which("hestia", path=env.get("PATH"))
+    if not key or not os.path.isfile(key) or not exe:
+        why = ("no operator key (HESTIA_OPERATOR_KEY unset or not a file)" if not key or not os.path.isfile(key)
+               else "no `hestia` on PATH")
+        return [f"RETIRE-ID {member_id}: not retired locally: {why}. As the operator, run: "
+                + " ".join(shlex.quote(a) for a in retire_command(member_id, retired))]
+    argv = retire_command(member_id, retired, key)
+    argv[0] = exe
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=dict(env))
+        ok, said = p.returncode == 0, (p.stdout + p.stderr).strip().replace("\n", " ")[:400]
+    except (OSError, ValueError) as e:
+        ok, said = False, f"{type(e).__name__}: {e}"
+    except Exception as e:  # noqa: BLE001 -- a timeout or anything else must not fail the deploy
+        ok, said = False, f"{type(e).__name__}: {e}"
+    if ok:
+        return [f"RETIRED-ID {member_id}: retired locally ({said})"]
+    shown = " ".join(shlex.quote(a) for a in retire_command(member_id, retired))
+    return [f"RETIRE-ID {member_id}: the local retirement did not go through ({said}). As the "
+            f"operator, run: {shown} (add --confirm-active if the daemon names recent acts)"]
+
+
+def handle_retired(member: str, retired: dict, spec: dict, template, home: str, dry: bool,
+                   plugins: str, env=None) -> tuple[int, list[str]]:
+    """The deploy's whole act for one retired member. -> (rc, lines). Never registers anything."""
+    env = ENV if env is None else env
+    rb = retired.get("replaced_by")
+    head = f"retired {retired['date']} ({retired['ref']})" + (f", replaced by {rb}" if rb else "")
+    out: list[str] = []
+    rc = 0
+    trace = False
+    if template is None:
+        out.append(f"RETIRED {member} — {head}; it ships no hooks template, so any registration of "
+                   "it here is a hand edit to remove by hand")
+    else:
+        result = unregister_member(member, spec, template, home, dry, source=os.path.join(plugins, member),
+                                   env=env)
+        st = result.get("status")
+        if st == "unregistered":
+            trace = True
+            for c in result.get("changes") or []:
+                out.append(f"  {'would ' if dry else ''}{c}")
+            out.append(f"UNWIRED {member} — {head}; {'would remove' if dry else 'removed'} "
+                       f"{result.get('hooks_removed', 0)} owned hook(s) from {result.get('config')}"
+                       + (f"; backup {result['backup']}" if result.get("backup") else ""))
+            if not dry:
+                out += retire_locally(spec.get("member") or member, retired, env)
+        elif st == "ok":
+            trace = True   # its config is here, so the harness was on this host at some point
+            out.append(f"RETIRED {member} — {head}; not wired here, nothing to unwire")
+        elif st == "skip":
+            out.append(f"RETIRED {member} — {head}; {result.get('error') or 'harness not on this host'}")
+        else:
+            rc = 6 if st == "failed" else 7
+            out.append(f"{'FAILED' if st == 'failed' else 'REFUSED'} {member} — {head}, but it could not "
+                       f"be unwired: {result.get('error')}")
+    exe = retired_binary(member, retired, env)
+    if exe:
+        trace = True
+        out.append(f"UNGOVERNED {member}: the retired harness's binary is still on PATH at {exe}, and "
+                   "with its hooks unwired it runs with NO hestia gate. Uninstall it"
+                   + (f" and use {rb}" if rb else "")
+                   + f", or reinstate the member (drop `retired` from plugins/{member}/expects.json)")
+    if rb and trace:
+        wired, why = member_wired(rb, plugins, home, env)
+        if not wired:
+            out.append(f"NOT-WIRED {rb}: {member} is retired in favour of {rb}, which is not wired on "
+                       f"this host ({why}){' as of this dry run' if dry else ''}. Install {rb} and "
+                       "re-run deploy/install-members.sh")
+    return rc, out
+
+
 # ---------------------------------------------------------------- main -------------------
-_VERB = {"add": "REGISTERED", "rewrite": "REWROTE", "remove": "REMOVED", "ensure": "REGISTERED"}
+_VERB ={"add": "REGISTERED", "rewrite": "REWROTE", "remove": "REMOVED", "ensure": "REGISTERED"}
 _NOTES = ("NARROW ", "PENDING ", "SHORT ", "INERT ", "FOREIGN ", "UNCOVERED ")
 
 
@@ -1725,6 +1908,7 @@ def main(argv: list[str]) -> int:
         return 2
     rc = 0
     acted = False
+    retired_later = []
     if not plan and not (remove and machine):
         log(f"register-members: plugins={plugins} home={home}{' DRY RUN' if dry else ''}")
     for member in sorted(os.listdir(plugins)):
@@ -1736,9 +1920,25 @@ def main(argv: list[str]) -> int:
             continue
         try:
             with open(expects, encoding="utf-8") as fh:
-                spec = json.load(fh).get("install") or {}
-        except ValueError:
+                doc = json.load(fh)
+            spec = doc.get("install") or {}
+        except (ValueError, AttributeError):
             log(f"  skip  {member} — expects.json unparseable")
+            continue
+        retired, bad = retirement_of(doc, plugins, member)
+        if bad:
+            # Neither registered nor unwired: a retirement that cannot be read is not guessed at.
+            if not plan and not (remove and machine):
+                log(f"  REFUSED {member} — malformed retirement in expects.json: {bad}")
+            if not remove:
+                rc = rc or 7
+                continue
+        if retired and not remove:
+            # Never planned and never registered (#1874). The unwire runs after every other member,
+            # so the replacement's state is the one this run leaves.
+            if not plan:
+                retired_later.append((member, retired, spec,
+                                      json.load(open(tpl, encoding="utf-8")) if os.path.isfile(tpl) else None))
             continue
         if not os.path.isfile(tpl):
             if spec.get("registration") and not plan:
@@ -1812,6 +2012,14 @@ def main(argv: list[str]) -> int:
         else:
             log(f"  FAILED {member} — {'; '.join(lines)}")
             rc = 6
+    for member, retired, spec, template in retired_later:
+        r_rc, lines = handle_retired(member, retired, spec, template, home, dry, plugins)
+        for ln in lines:
+            log(f"  {ln}")
+        if r_rc == 6:
+            rc = 6
+        elif r_rc:
+            rc = rc or r_rc
     if remove and not acted:
         if machine:
             print(json.dumps({"status": "refused", "member": only, "hooks_removed": 0,

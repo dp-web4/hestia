@@ -156,9 +156,15 @@ def _shipped_template(m: str, text: str) -> str:
     return _with_reader(text) if m == "claude-code" else text
 
 
-def _copy_member(p: Path, m: str) -> None:
+def _copy_member(p: Path, m: str, keep_retired: bool = False) -> None:
+    """The member's real manifest and template. A `retired` block (#1874) is dropped unless asked
+    for: the reconcile tests use gemini as the real-shaped JSON harness, which retirement would
+    turn into an unwire; the retirement tests below keep it."""
     (p / m / "hooks").mkdir(parents=True, exist_ok=True)
-    (p / m / "expects.json").write_text((REPO / "plugins" / m / "expects.json").read_text())
+    doc = json.loads((REPO / "plugins" / m / "expects.json").read_text())
+    if not keep_retired:
+        doc.pop("retired", None)
+    (p / m / "expects.json").write_text(json.dumps(doc, indent=2) + "\n")
     src = REPO / "plugins" / m / "hooks" / "hooks.json"
     if src.exists():
         (p / m / "hooks" / "hooks.json").write_text(_shipped_template(m, src.read_text()))
@@ -2987,7 +2993,234 @@ def test_antigravity_witness_target_is_the_file_not_the_file_and_its_semicolon()
         assert seen["witness.py"] == dict((b, t) for _, b, t in rows)["witness.py"], seen
 
 
+# ---- #1874: a harness retired fleet-wide by reviewed data (first case: gemini -> antigravity) ----
+_GEMINI_FILES = ("before_tool.py", "witness.py", "observe.sh", "hydrate.sh")
+_AGY_FILES = ("pre_tool_use.py", "witness.py")
+
+
+def _shared_gemini_tree(tmp: Path, *, gemini=True, agy=True) -> tuple[Path, Path, Path]:
+    """One ~/.gemini holding BOTH harnesses, each wired by the registrar itself while gemini was
+    still a live member: gemini in ~/.gemini/settings.json (beside keys hestia does not own),
+    antigravity in ~/.gemini/config/hooks.json. Then gemini's REAL manifest (with `retired`) is put
+    in place, as the next deploy after #1874 lands sees it. -> (plugins, settings, hooks.json)."""
+    plugins = tmp / "plugins"
+    for m in ("gemini", "antigravity"):
+        _copy_member(plugins, m)
+    base = tmp / ".gemini"
+    (base / "config").mkdir(parents=True)
+    settings, agy_cfg = base / "settings.json", base / "config" / "hooks.json"
+    settings.write_text(json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}},
+                                    "hooksConfig": {"enabled": True}}, indent=2) + "\n")
+    for m, files, on in (("gemini", _GEMINI_FILES, gemini), ("antigravity", _AGY_FILES, agy)):
+        if not on:
+            continue
+        dest = base / "hestia-plugins" / m / "hooks"
+        dest.mkdir(parents=True)
+        for f in files:
+            (dest / f).write_text(f"# installed {m}/{f}\n")
+        r = _run(tmp, plugins, "--member", m, env={"PATH": str(_empty_bin(tmp))})
+        assert r.returncode == 0, (m, r.stdout + r.stderr)
+    _copy_member(plugins, "gemini", keep_retired=True)
+    assert "retired" in json.loads((plugins / "gemini" / "expects.json").read_text())
+    return plugins, settings, agy_cfg
+
+
+def _empty_bin(tmp: Path) -> Path:
+    b = tmp / "bin"
+    b.mkdir(exist_ok=True)
+    return b
+
+
+def _stub(bin_dir: Path, name: str, body: str = "exit 0\n") -> Path:
+    p = bin_dir / name
+    p.write_text("#!/bin/sh\n" + body)
+    p.chmod(0o755)
+    return p
+
+
+def _owned_gemini(settings: Path, tmp: Path) -> list[str]:
+    dest = str(tmp / ".gemini" / "hestia-plugins" / "gemini" / "hooks")
+    hooks = json.loads(settings.read_text()).get("hooks") or {}
+    return [r.target for r in RM.index_hooks(hooks, False) if r.target and r.target.startswith(dest + "/")]
+
+
+def test_gemini_declares_its_retirement_in_favour_of_antigravity():
+    """The data #1874 lands: gemini retired, replaced by antigravity, reasoned and referenced, and its
+    plugin directory kept (history and reinstate stay possible)."""
+    doc = json.loads((REPO / "plugins" / "gemini" / "expects.json").read_text())
+    r = doc.get("retired")
+    assert isinstance(r, dict), doc
+    assert (r["date"], r["replaced_by"], r["ref"]) == ("2026-12-23", "antigravity", "#1874, #1746"), r
+    assert r["reason"].strip() and r.get("binary") == "gemini", r
+    got, bad = RM.retirement_of(doc, str(REPO / "plugins"), "gemini")
+    assert bad is None and got == r, (got, bad)
+    assert (REPO / "plugins" / "gemini" / "hooks" / "before_tool.py").is_file(), "plugins/gemini must not be deleted"
+    assert "retired" not in json.loads((REPO / "plugins" / "antigravity" / "expects.json").read_text())
+
+
+def test_retired_and_wired_is_unwired_and_the_shared_tree_neighbour_is_byte_identical():
+    """Retired + still wired -> UNWIRED through the --remove path (owned lines only, backup of the exact
+    bytes), every key hestia does not own kept, and antigravity's ~/.gemini/config/hooks.json in the
+    same tree left BYTE-IDENTICAL. With no operator key the exact retire command is printed, in the form
+    `hestia member --key K retire --key K ...` the CLI needs. A second run is a no-op."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, settings, agy_cfg = _shared_gemini_tree(tmp)
+        assert len(_owned_gemini(settings, tmp)) == 5, settings.read_text()
+        before_settings, before_agy = settings.read_bytes(), agy_cfg.read_bytes()
+        r = _run(tmp, plugins, env={"PATH": str(_empty_bin(tmp)), "HESTIA_OPERATOR_KEY": None})
+        out = r.stdout
+        assert r.returncode == 0, (r.returncode, out + r.stderr)
+        assert "UNWIRED gemini — retired 2026-12-23 (#1874, #1746), replaced by antigravity; removed 5 owned hook(s)" in out, out
+        assert "REGISTERED gemini" not in out and "REWROTE gemini" not in out, out
+        assert agy_cfg.read_bytes() == before_agy, "antigravity's hooks.json changed"
+        assert _owned_gemini(settings, tmp) == [], settings.read_text()
+        after = json.loads(settings.read_text())
+        assert after["security"] == {"auth": {"selectedType": "oauth-personal"}} and after["hooksConfig"] == {"enabled": True}
+        backups = list((tmp / ".gemini").glob(".settings.json.hestia-unregister.*"))
+        assert len(backups) == 1 and backups[0].read_bytes() == before_settings, backups
+        cmd = ("hestia member --key '<operator key>' retire --key '<operator key>' --reason "
+               "'harness retired fleet-wide 2026-12-23: ")
+        assert f"RETIRE-ID gemini: not retired locally: no operator key" in out and cmd in out, out
+        assert "--ref '#1874, #1746' gemini" in out, out
+        assert "UNGOVERNED" not in out and "NOT-WIRED" not in out, out
+        snap = (settings.read_bytes(), agy_cfg.read_bytes())
+        again = _run(tmp, plugins, env={"PATH": str(_empty_bin(tmp)), "HESTIA_OPERATOR_KEY": None})
+        assert again.returncode == 0, again.stdout
+        assert "RETIRED gemini — retired 2026-12-23 (#1874, #1746), replaced by antigravity; not wired here, nothing to unwire" in again.stdout, again.stdout
+        assert "RETIRE-ID" not in again.stdout and "UNWIRED" not in again.stdout, again.stdout
+        assert (settings.read_bytes(), agy_cfg.read_bytes()) == snap
+
+
+def test_explicit_remove_of_gemini_leaves_antigravity_hooks_json_byte_identical():
+    """The same shared-tree guarantee through the operator's own `--remove --member gemini`."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, settings, agy_cfg = _shared_gemini_tree(tmp)
+        before = agy_cfg.read_bytes()
+        r = _run(tmp, plugins, "--remove", "--member", "gemini", "--json")
+        res = json.loads(r.stdout)
+        assert r.returncode == 0 and res["status"] == "unregistered" and res["hooks_removed"] == 5, r.stdout
+        assert agy_cfg.read_bytes() == before
+        assert _owned_gemini(settings, tmp) == []
+
+
+def test_retired_and_absent_is_a_no_op():
+    """Retired + harness not on this host (no ~/.gemini): nothing is created, planned or written, and
+    no replacement warning nags a host that never ran either harness."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins = tmp / "plugins"
+        for m in ("gemini", "antigravity"):
+            _copy_member(plugins, m, keep_retired=True)
+        env = {"PATH": str(_empty_bin(tmp))}
+        r = _run(tmp, plugins, env=env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "RETIRED gemini — retired 2026-12-23 (#1874, #1746), replaced by antigravity;" in r.stdout, r.stdout
+        assert "harness not on this host" in r.stdout, r.stdout
+        for bad in ("UNWIRED", "UNGOVERNED", "NOT-WIRED", "RETIRE-ID", "REGISTERED gemini"):
+            assert bad not in r.stdout, (bad, r.stdout)
+        assert not (tmp / ".gemini").exists()
+        p = _run(tmp, plugins, "--plan", env=env)
+        assert p.returncode == 0 and "gemini" not in p.stdout, p.stdout
+
+
+def test_retired_but_binary_on_path_warns_ungoverned():
+    """Retired + its binary still on PATH: the deploy says loudly that it runs with no gate, and names
+    the remedy. Exit stays 0 (a warning, not a failed deploy)."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, settings, agy_cfg = _shared_gemini_tree(tmp)
+        gem = _stub(_empty_bin(tmp), "gemini")
+        r = _run(tmp, plugins, env={"PATH": str(_empty_bin(tmp)), "HESTIA_OPERATOR_KEY": None})
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert f"UNGOVERNED gemini: the retired harness's binary is still on PATH at {gem}" in r.stdout, r.stdout
+        assert "NO hestia gate. Uninstall it and use antigravity" in r.stdout, r.stdout
+        # and on a later run, already unwired, it still warns
+        again = _run(tmp, plugins, env={"PATH": str(_empty_bin(tmp))})
+        assert "UNGOVERNED gemini" in again.stdout and "nothing to unwire" in again.stdout, again.stdout
+
+
+def test_retired_with_the_replacement_unwired_warns_not_wired():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, settings, agy_cfg = _shared_gemini_tree(tmp, agy=False)
+        r = _run(tmp, plugins, "--member", "gemini", env={"PATH": str(_empty_bin(tmp)), "HESTIA_OPERATOR_KEY": None})
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "UNWIRED gemini" in r.stdout, r.stdout
+        assert "NOT-WIRED antigravity: gemini is retired in favour of antigravity, which is not wired on this host" in r.stdout, r.stdout
+        ok, why = RM.member_wired("antigravity", str(plugins), str(tmp), {"HESTIA_HOME": _hh(tmp)})
+        assert not ok, why
+
+
+def test_the_run_that_unwires_retires_the_id_locally_when_an_operator_key_is_named():
+    """HESTIA_OPERATOR_KEY (the CLI's own variable) names a key file and `hestia` is on PATH: the run
+    that unwired gemini runs the retire once, with --key on parent and subcommand. Its refusal (the
+    daemon's recently-active guard) is reported with the command, and never fails the deploy."""
+    for answer, want in (("echo \"retired 'gemini' (operator session as op)\"\nexit 0\n", "RETIRED-ID gemini: retired locally"),
+                         ("echo 'the daemon refused (409 Conflict): acted recently' >&2\nexit 1\n",
+                          "RETIRE-ID gemini: the local retirement did not go through")):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            plugins, settings, agy_cfg = _shared_gemini_tree(tmp)
+            log = tmp / "argv.log"
+            _stub(_empty_bin(tmp), "hestia", f'for a in "$@"; do printf "%s\\n" "$a"; done > {log}\n' + answer)
+            key = tmp / "operator.key"
+            key.write_text("{}")
+            r = _run(tmp, plugins, env={"PATH": str(_empty_bin(tmp)), "HESTIA_OPERATOR_KEY": str(key)})
+            assert r.returncode == 0, r.stdout + r.stderr
+            assert want in r.stdout, r.stdout
+            argv = log.read_text().splitlines()
+            assert argv[:6] == ["member", "--key", str(key), "retire", "--key", str(key)], argv
+            assert argv[-3:] == ["--ref", "#1874, #1746", "gemini"], argv
+            assert argv[6] == "--reason" and argv[7].startswith("harness retired fleet-wide 2026-12-23: "), argv
+            log.unlink()
+            again = _run(tmp, plugins, env={"PATH": str(_empty_bin(tmp)), "HESTIA_OPERATOR_KEY": str(key)})
+            assert not log.exists(), "the id was retired again on a run that unwired nothing"
+            assert "RETIRE" not in again.stdout.replace("RETIRED gemini", ""), again.stdout
+
+
+def test_a_malformed_retirement_refuses_and_touches_nothing():
+    for bad in (True, {"date": "2026-12-23", "reason": "x"}, {"date": "soon", "reason": "x", "ref": "y"},
+                {"date": "2026-12-23", "reason": "x", "ref": "y", "replaced_by": "gemini"},
+                {"date": "2026-12-23", "reason": "x", "ref": "y", "replaced_by": "nosuch"},
+                {"date": "2026-12-23", "reason": "x", "ref": "y", "binary": "/usr/bin/gemini"}):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            plugins, settings, agy_cfg = _shared_gemini_tree(tmp)
+            doc = json.loads((plugins / "gemini" / "expects.json").read_text())
+            doc["retired"] = bad
+            (plugins / "gemini" / "expects.json").write_text(json.dumps(doc))
+            before = settings.read_bytes()
+            r = _run(tmp, plugins, env={"PATH": str(_empty_bin(tmp))})
+            assert r.returncode == 7, (bad, r.returncode, r.stdout)
+            assert "REFUSED gemini — malformed retirement in expects.json" in r.stdout, (bad, r.stdout)
+            assert settings.read_bytes() == before, bad
+            assert RM.reconciled_commands(str(plugins / "gemini"), str(tmp), {"HESTIA_HOME": _hh(tmp)})[0] == "refused"
+
+
+def test_the_preflight_reads_a_retired_member_as_absent():
+    """deploy/from-main/gate-preflight.py probes what the install WILL register: nothing, for a retired
+    member, even while its old line is still on disk."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        plugins, settings, agy_cfg = _shared_gemini_tree(tmp)
+        st, cmds, why = RM.reconciled_commands(str(plugins / "gemini"), str(tmp), {"HESTIA_HOME": _hh(tmp)})
+        assert (st, cmds) == ("absent", []) and "retired 2026-12-23" in why, (st, cmds, why)
+        st, cmds, _ = RM.reconciled_commands(str(plugins / "antigravity"), str(tmp), {"HESTIA_HOME": _hh(tmp)})
+        assert st == "ok" and cmds, (st, cmds)
+
+
 TESTS = [
+    test_gemini_declares_its_retirement_in_favour_of_antigravity,
+    test_retired_and_wired_is_unwired_and_the_shared_tree_neighbour_is_byte_identical,
+    test_explicit_remove_of_gemini_leaves_antigravity_hooks_json_byte_identical,
+    test_retired_and_absent_is_a_no_op,
+    test_retired_but_binary_on_path_warns_ungoverned,
+    test_retired_with_the_replacement_unwired_warns_not_wired,
+    test_the_run_that_unwires_retires_the_id_locally_when_an_operator_key_is_named,
+    test_a_malformed_retirement_refuses_and_touches_nothing,
+    test_the_preflight_reads_a_retired_member_as_absent,
     test_unregistration_removes_only_owned_json_hooks_and_backs_up_the_exact_bytes,
     test_unregistration_refuses_a_named_target_the_template_does_not_own,
     test_unregistration_proves_nested_and_flat_toml_and_preserves_foreign_hooks,

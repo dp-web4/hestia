@@ -1665,6 +1665,13 @@ class Registry:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def retired(self, plugin_dir: str) -> dict | None:
+        """The plugin's `retired` declaration (#1874), or None. A harness retired fleet-wide is
+        reported RETIRED, never missing or ungoverned-by-oversight: its absence is the intended
+        state, and its presence (the binary still installed) is its own gap with its own remedy."""
+        r = self._expects_data(plugin_dir).get("retired")
+        return r if isinstance(r, dict) else None
+
     def member(self, plugin_dir: str) -> str | None:
         """The member id this plugin runs as -- `install.member` in its expects.json.
 
@@ -1723,6 +1730,7 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
     declared = expects(plugin_dir)
 
     member_of = getattr(registry(), "member", None)   # stubs in tests may not define it
+    retired_of = getattr(registry(), "retired", None)
     declared_member = member_of(plugin_dir) if (plugin_available and member_of) else None
     rec: dict = {
         "agent": atlas_id,
@@ -1731,6 +1739,8 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
         # the plugin directory only when a plugin declares none -- the old implicit assumption.
         "member": declared_member or (plugin_dir if plugin_available else None),
         "plugin_available": plugin_available,
+        # #1874: the plugin's `retired` declaration, when its harness is retired fleet-wide.
+        "retired": (retired_of(plugin_dir) if (plugin_available and retired_of) else None),
         # #2: installation is evidenced by an executable, not by a config dir.
         "installed": exe is not None,
         "executable": exe,
@@ -1899,7 +1909,9 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
             # unwitnessed for 14 days while every report read green. The remedy is named in
             # the finding: registration is the installer's job (deploy/register-members.py),
             # never a hand edit.
-            if events and exe is not None:
+            # A RETIRED harness's roles are unwired on purpose (#1874): its gap is RETIRED_PRESENT
+            # below, with the remedy "uninstall it", never MISWIRED with "re-run the deploy".
+            if events and exe is not None and not rec["retired"]:
                 want = role_targets.get(role) or []
                 if want and all(e in live_events for e in events):
                     rec["findings"].append(
@@ -1959,7 +1971,7 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
     # healthy seat whenever the inventory itself ran without the variable. Unset is `?`, never a pass and
     # never MISWIRED: an UNVERIFIABLE finding plus an unknown, so the machine cannot read OK on it.
     _witness_targets = [t for h in hestia_hooks for t in h.get("targets", []) if Path(t).name == "witness.py"]
-    if exe is not None and _witness_targets and rec.get("member"):
+    if exe is not None and _witness_targets and rec.get("member") and not rec["retired"]:
         _acts = ("Two operator acts back it: the seat document in the vault (seat config; "
                  "`tools/seed_seat_config.py --add-missing --apply`), and HESTIA_HOME in the seat's "
                  "launcher environment (`deploy/install-members.sh` publishes it); see #1186")
@@ -1982,6 +1994,21 @@ def inspect(atlas_id: str, roots: list[str]) -> dict:
     # `gaps["miswired"]` — and fixing only one flips the field while the gap report keeps
     # pinning the machine: the same defect re-created inside its own fix (kimi-code,
     # id=133 §1). Compute it once, on the record, and let both read it.
+    ret = rec["retired"]
+    if ret:
+        said = (f"retired {ret.get('date', '?')} ({ret.get('ref', '?')})"
+                + (f", replaced by {ret['replaced_by']}" if ret.get("replaced_by") else ""))
+        if exe is not None and not hestia_hooks:
+            rec["findings"].append(
+                f"RETIRED_PRESENT: {plugin_dir} is {said}, but its binary is still installed at {exe} "
+                "and nothing gates it: it runs ungoverned. Uninstall it"
+                + (f" and use {ret['replaced_by']}" if ret.get("replaced_by") else ""))
+        elif hestia_hooks:
+            rec["findings"].append(
+                f"RETIRED: {plugin_dir} is {said}, and its hestia hooks are still registered here; "
+                f"the next deploy/install-members.sh unwires them")
+        else:
+            rec["findings"].append(f"RETIRED: {plugin_dir} is {said}; not installed here")
     rec["miswired"] = has_tag(rec["findings"], "MISWIRED")
     rec["miswired_3p"] = has_tag(rec["findings"], "MISWIRED-3P")
     rec["governed"] = bool(rec["installed"] and plugin_available and rec["wired"]
@@ -1996,7 +2023,7 @@ def status_of(gaps: dict, unknowns: list) -> str:
     if gaps["partial"]:
         return "PARTIAL"
     if (gaps["ungoverned"] or gaps["ungovernable"] or gaps.get("unprovisioned_being")
-            or gaps.get("windows_host")):
+            or gaps.get("windows_host") or gaps.get("retired_present")):
         return "UNGOVERNED_PRESENT"
     return "UNKNOWN" if unknowns else "OK"
 
@@ -2006,7 +2033,7 @@ def classify(recs: list[dict]) -> dict:
     gaps: dict[str, list[str]] = {
         "miswired": [], "miswired_3p": [], "partial": [], "ungoverned": [],
         "ungovernable": [], "dormant_plugin": [], "unknown": [], "unprovisioned_being": [],
-        "windows_host": []}
+        "windows_host": [], "retired": [], "retired_present": []}
     for r in recs:
         summary_id = r["member"] if r.get("_expanded_member") else r["agent"]
         if r["unknown"]:
@@ -2016,6 +2043,15 @@ def classify(recs: list[dict]) -> dict:
             # is its own, with its own remedy (mint, join, admit, launch).
             if r.get("unprovisioned"):
                 gaps["unprovisioned_being"].append(summary_id)
+            continue
+        if r.get("retired"):
+            # #1874: retired fleet-wide. Never `dormant_plugin` ("ready if it arrives") and never
+            # `ungoverned` ("one install away"): the deploy will not install it. Installed and
+            # ungated is its own gap; anything else is the intended state, listed for the record.
+            if r["installed"] and not r["governed"]:
+                gaps["retired_present"].append(summary_id)
+            else:
+                gaps["retired"].append(summary_id)
             continue
         # Its own bucket, and NOT in the elif chain: a stranger's dead gate is a real
         # finding with a remedy in someone else's repo, so it must not consume the slot
@@ -2043,8 +2079,9 @@ def classify(recs: list[dict]) -> dict:
 # Worst first. The dashboard used to build a chip's state by walking `gaps` in dict order and
 # letting LATER buckets overwrite earlier ones, so a member that was miswired AND carried any
 # `unknown` note rendered amber ("no adapter yet"), never red.
-MEMBER_STATE_ORDER = ["miswired", "partial", "ungoverned", "ungovernable", "unprovisioned_being",
-                      "windows_host", "unknown", "dormant_plugin", "governed"]
+MEMBER_STATE_ORDER = ["miswired", "partial", "ungoverned", "retired_present", "ungovernable",
+                      "unprovisioned_being", "windows_host", "unknown", "dormant_plugin", "retired",
+                      "governed"]
 
 
 def member_states(recs: list[dict]) -> dict[str, str]:
@@ -2058,6 +2095,8 @@ def member_states(recs: list[dict]) -> dict[str, str]:
             st = ("unprovisioned_being" if r.get("unprovisioned")
                   else "governed" if r.get("governed")
                   else "unknown" if r.get("unknown") else None)
+        elif r.get("retired"):
+            st = "retired_present" if (r.get("installed") and not r.get("governed")) else "retired"
         elif r.get("installed") and r.get("miswired"):
             st = "miswired"
         elif r.get("installed") and r.get("partial"):
@@ -2156,7 +2195,7 @@ def emit(report: dict, brief: bool) -> int:
             line += (f": {len(report['installed'])} installed, "
                      f"{len(report['plugins_available'])} plugins, "
                      f"{len(report['governed'])} governed")
-        extra = [f"{k}={v}" for k, v in gaps.items() if v and k != "dormant_plugin"]
+        extra = [f"{k}={v}" for k, v in gaps.items() if v and k not in ("dormant_plugin", "retired")]
         if extra:
             line += " | " + " ".join(extra)
         # Rule 5 belongs on the SURFACE, not only in the JSON. A truncated scan can still
