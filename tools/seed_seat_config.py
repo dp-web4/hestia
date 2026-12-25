@@ -77,6 +77,7 @@ IDENTITY_KEY = {
     "kimi-code": "HESTIA_KIMI_IDENTITY",
     "gemini": "HESTIA_GEMINI_IDENTITY",
     "antigravity": "HESTIA_ANTIGRAVITY_IDENTITY",
+    "pi": "HESTIA_PI_IDENTITY",
 }
 
 

@@ -94,3 +94,20 @@ Module-level data sits outside the function grain. For every seat it is: the cer
 | `emit` | refusal-channel | 787b48ea | Antigravity's protocol: EVERY verdict, allow included, is exit 0 with one stdout JSON object carrying the required `decision` (`allow` hands on to the next hook or the default policy, `deny` hard-blocks), written as the only bytes on fd 1 in a full-write loop; the rendered text rides as `reason` and on stderr. There is no second channel to choose: a non-zero exit carries no verdict on this harness. The words are the gate's renderer (C6). |
 | `read_harness_event` | event-shape | 1c5f5e1c | Rebinds sys.stdout to stderr first (fd 1 is antigravity's only verdict channel, and a stray byte there would corrupt the decision object), then reads one JSON object from stdin. Identical to gemini's. |
 | `main` | wiring | 111a36c5 | Byte-identical to the template: the translate, bound, decide, render spine; no governance of its own. |
+
+## pi
+
+`plugins/pi/hooks/pre_tool_use.py`
+
+Pi has no command-hook engine; `plugins/pi/hooks/index.ts` (a Pi extension, not a Python module, so outside this ledger's grain and the meter's) reads the registration and runs this file on Pi's `tool_call`. It lets a call run only on exit 0 with one stdout `{"decision": "allow"}`; everything else blocks. Its own lines are justified in its header, each against a GATE_ARCHITECTURE section 2 peculiarity (registration, event shape, refusal channel, reachability timing).
+
+| function | class | src | justification |
+|---|---|---|---|
+| `_load_projection` | wiring | cca6c6ca | Byte-identical to the template (see the claude-code row): exports the seat's projection, drops a launcher rollout, keeps the launch-role bound aside for the gate, records a miswire for `main`. |
+| `_authority_dir` | wiring | 92b53007 | Byte-identical to the template: the projection's HESTIA_SHARED_DIR or $HESTIA_HOME/shared, never a checkout (#742, C1). |
+| `_load_gate` | wiring | 2226ad10 | Byte-identical to the template: the installed-only loader for the common gate with stale-sibling eviction (#747) and file and API-version verification (C1). |
+| `_emergency_block` | refusal-channel | 29e2591c | Byte-identical to the template: exit 2 with stderr text plus a local availability row (C7b). The Pi bridge blocks on any non-zero exit, so this blocks on Pi with no registration backstop. |
+| `to_event` | event-shape | 0b5f3e76 | Pi's vocabulary (core/tools/*.ts at a187d38: bash, read, write, edit, ls, find, grep) becomes the lineage vocabulary the law is written in: read/write/edit `path` is `file_path`; edit's `edits[{oldText,newText}]` is respelled `old_string`/`new_string` (and lifted to the top level for a single edit); an omitted ls/find/grep `path` is written out as Pi's own default, the session cwd; find's `pattern`, which Pi walks from `path`, is joined to it; a `file://` path is the local path Pi's normalizePath makes of it (a URL Node could not place locally is refused, never guessed). The event's cwd is Pi's ctx.cwd; an event with none that needs one is reported to the gate as unresolved (#1756). MCP and extension tools keep their names. Pure translation: one table and Pi's own path spelling. |
+| `emit` | refusal-channel | 2e8d59ae | The bridge's protocol: EVERY verdict, allow included, is exit 0 with one stdout JSON object carrying `decision`, written as the only bytes on fd 1 in a full-write loop; the rendered text rides as `reason` and on stderr. The bridge treats anything else on fd 1 as a block. The words are the gate's renderer (C6). |
+| `read_harness_event` | event-shape | 1c5f5e1c | Rebinds sys.stdout to stderr first (fd 1 is the verdict channel the bridge parses, and a stray byte there would corrupt the decision object), then reads one JSON object from stdin. Identical to antigravity's and gemini's. |
+| `main` | wiring | 111a36c5 | Byte-identical to the template: the translate, bound, decide, render spine; no governance of its own. |

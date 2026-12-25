@@ -260,6 +260,12 @@ ALIASES = {
     # two harnesses are told apart by FILE: a gemini gate is never credited to antigravity, and a
     # governed gemini cannot hide an ungoverned antigravity beside it.
     "antigravity":   (["agy", "antigravity"], [".gemini/config"],      "antigravity"),
+    # Pi (earendil-works/pi) has no command-hook engine of its own: hestia's bridge extension
+    # reads `~/.pi/agent/extensions/hestia/hooks.json`, so that directory is the config dir and
+    # that file the one read (DIR_CONFIG_FILES). Pi's own `settings.json` carries no hooks. A
+    # hooks.json read here does NOT prove the bridge extension beside it is loaded (pi -ne, a
+    # removed index.ts): this inventory reads registrations, not Pi's extension list.
+    "pi":            (["pi"],                [".pi/agent/extensions/hestia"], "pi"),
     # A being's executable is a daemon built from source, and its governance id is PER SEAT
     # (`<machine>-being`), so the third column is None and the id comes from its launcher --
     # see BEING_LAUNCHERS. No config dir: a being has no hook config to write.
@@ -576,7 +582,8 @@ CONFIG_FILES = ("settings.json", "config.toml", "config.yaml", "config.json",
 # A config dir whose harness reads ONE file of its own instead of CONFIG_FILES. Keyed by the
 # dir, not the agent, because the dir is what decides which file is read: antigravity's global
 # hooks are `~/.gemini/config/hooks.json` (#1746), and reading CONFIG_FILES there would miss them.
-DIR_CONFIG_FILES = {".gemini/config": ("hooks.json",)}
+DIR_CONFIG_FILES = {".gemini/config": ("hooks.json",),
+                    ".pi/agent/extensions/hestia": ("hooks.json",)}
 # A harness's PROJECT config that does not live under its home config dir's name: antigravity
 # reads `<workspace>/.agents/hooks.json`, not `<workspace>/.gemini/config/...`.
 DIR_PROJECT_CONFIGS = {".gemini/config": (".agents/hooks.json",)}

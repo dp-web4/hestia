@@ -1941,6 +1941,62 @@ def test_a_retired_harness_reads_retired_not_missing():
         check("Registry.retired: antigravity is not retired", reg.retired("antigravity"), None)
     finally:
         inventory.PLUGINS = saved
+# --- integration: Pi reads hestia's registration beside its bridge extension -------------------
+# Pi has no hook engine; hestia's bridge extension (plugins/pi/hooks/index.ts) reads
+# `~/.pi/agent/extensions/hestia/hooks.json`. That file is what the inventory reads for Pi. Real
+# config_scopes, real walk, a temporary HOME; only the executable lookup and registry are stubbed.
+class _PiRegistry(_TwoHarnessRegistry):
+    DECLARED = {"pi": {"gate": ["PreToolUse"], "observe": ["PostToolUse"],
+                       "targets": {"observe": ["witness.py"]}}}
+
+
+def _pi_case(tmp: Path, *, registered: bool) -> dict:
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    home, ws = tmp / "home", tmp / "ws"
+    ext = home / ".pi" / "agent" / "extensions" / "hestia"
+    (ext / "hooks").mkdir(parents=True)
+    (ws / "repo").mkdir(parents=True)
+    (home / ".pi" / "agent" / "settings.json").write_text(json.dumps({"defaultProvider": "x"}))
+    gate, wit = ext / "hooks" / "pre_tool_use.py", ext / "hooks" / "witness.py"
+    for f in (gate, wit):
+        f.write_text("# fixture hook\n")
+    if registered:
+        (ext / "hooks.json").write_text(json.dumps({"hooks": {
+            "PreToolUse": [{"matcher": "*", "hooks": [dict(_hook(f"python3 {gate}"), timeout=15)]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [dict(_hook(f"python3 {wit}"), timeout=10)]}]}}))
+    hhome = tmp / "hestia-home"
+    (hhome / "seats").mkdir(parents=True)
+    (hhome / "seats" / ("pi" + inventory.PROJECTION_SUFFIX)).write_text("# fixture\n")
+    saved = (inventory.HOME, inventory.WORKSPACE, inventory._SCAN, inventory.real_executable,
+             inventory.REGISTRY, os.environ.get("HESTIA_HOME"))
+    inventory.HOME, inventory.WORKSPACE, inventory._SCAN = home, ws, None
+    inventory.real_executable = lambda exes, roots: f"/usr/bin/{exes[0]}"
+    inventory.REGISTRY = _PiRegistry()
+    own(gate, wit)
+    os.environ["HESTIA_HOME"] = str(hhome)
+    try:
+        return inventory.inspect("pi", [])
+    finally:
+        inventory._PROVENANCE = None
+        (inventory.HOME, inventory.WORKSPACE, inventory._SCAN, inventory.real_executable,
+         inventory.REGISTRY, old) = saved
+        if old is None:
+            os.environ.pop("HESTIA_HOME", None)
+        else:
+            os.environ["HESTIA_HOME"] = old
+
+
+def test_pi_registration_is_read_beside_the_bridge():
+    check("pi: names", inventory.names_for("pi"), (["pi"], [".pi/agent/extensions/hestia"], "pi"))
+    with tempfile.TemporaryDirectory() as d:
+        r = _pi_case(Path(d) / "t", registered=True)
+        check("pi registered: governed", r["governed"], True)
+        check("pi registered: read the bridge's hooks.json, not Pi's settings.json",
+              sorted(Path(c["path"]).name for c in r["configs_read"]), ["hooks.json"])
+        r = _pi_case(Path(d) / "t", registered=False)
+        check("pi installed, no registration: installed", r["installed"], True)
+        check("pi installed, no registration: NOT governed", r["governed"], False)
 
 
 def teardown_module(module):
@@ -1981,6 +2037,7 @@ if __name__ == "__main__":
     test_a_being_is_found_by_its_launcher_not_by_a_hook()
     test_gemini_and_antigravity_are_told_apart_by_file()
     test_a_retired_harness_reads_retired_not_missing()
+    test_pi_registration_is_read_beside_the_bridge()
     test_unit_verdict()
     with tempfile.TemporaryDirectory() as d:
         test_verdict(Path(d))

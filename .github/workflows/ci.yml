@@ -667,10 +667,12 @@ jobs:
           # loader, authority loader with #747 sys.modules eviction, emergency block, main) and the
           # adapters, which the meter counts lexically; gemini's extra 0.7 is its lineage
           # translation and two-channel emit. Pinned at the measured values: the ratchet only falls.
+          # pi (#1869) measured 3.0 on its first landed bytes (template + Pi tool-name translation).
           python3 tools/gate_collapse_meter.py \
             --max-divergent-forked 0 --max-verbatim-forked 0 \
             --max-seat-pct claude-code=4.6 --max-seat-pct codex=4.6 \
-            --max-seat-pct gemini=5.3 --max-seat-pct kimi=4.6
+            --max-seat-pct gemini=5.3 --max-seat-pct kimi=4.6 \
+            --max-seat-pct pi=3.0
 
       - name: Do the forked predicates actually disagree with the engine?
         run: |

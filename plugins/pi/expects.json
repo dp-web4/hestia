@@ -1,0 +1,65 @@
+{
+  "gate": [
+    "PreToolUse"
+  ],
+  "install": {
+    "member": "pi",
+    "dest": "~/.pi/agent/extensions/hestia/hooks",
+    "registration": {
+      "reader": "json-hook-commands",
+      "path": [
+        ".pi",
+        "agent",
+        "extensions",
+        "hestia",
+        "hooks.json"
+      ]
+    },
+    "files": [
+      "hooks/pre_tool_use.py",
+      "hooks/witness.py"
+    ],
+    "_bridge_note": "Pi has no command-hook engine. hooks/index.ts is the Pi extension that reads the registration above and runs its commands; it must be installed at ~/.pi/agent/extensions/hestia/index.ts (Pi auto-discovers <agent dir>/extensions/*/index.ts). install-members.sh installs only files a registration command names, so it does not install the bridge: that step is manual today (plugins/pi/README.md, Install) and is an open deploy question. The registration directory only exists once the bridge is installed, which is also what lets register-members.py see the harness as present.",
+    "gate_probe": {
+      "entry": "hooks/pre_tool_use.py",
+      "environment": {},
+      "events": [
+        {
+          "label": "read recovery scratch",
+          "event": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "hestia-deploy-preflight",
+            "tool_name": "read",
+            "tool_input": {
+              "path": "{scratch}"
+            },
+            "tool_call_id": "preflight-1",
+            "tool_use_id": "pi:hestia-deploy-preflight:preflight-1"
+          }
+        },
+        {
+          "label": "evaluate deploy hold",
+          "event": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "hestia-deploy-preflight",
+            "tool_name": "bash",
+            "tool_input": {
+              "command": "touch {hold}"
+            },
+            "tool_call_id": "preflight-2",
+            "tool_use_id": "pi:hestia-deploy-preflight:preflight-2"
+          },
+          "advisory": true
+        }
+      ]
+    }
+  },
+  "observe": [
+    "PostToolUse"
+  ],
+  "targets": {
+    "observe": [
+      "witness.py"
+    ]
+  }
+}

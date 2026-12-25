@@ -72,10 +72,12 @@ SEATS = {
                "identity": "HESTIA_GEMINI_IDENTITY"},
     "antigravity": {"member": "antigravity", "hook": ("antigravity", HOOK), "home": ".gemini",
                     "identity": "HESTIA_ANTIGRAVITY_IDENTITY"},
+    "pi": {"member": "pi", "hook": ("pi", HOOK), "home": ".pi", "identity": "HESTIA_PI_IDENTITY"},
 }
 #: The channel a deny the gate DECIDED but could not judge (an anomaly: daemon down) arrives on.
 #: antigravity has one channel for every verdict: a non-zero exit is ignored by that harness.
-ANOMALY_CHANNEL = {"antigravity": "policy-json"}
+#: pi's bridge reads one stdout JSON object for every verdict too (plugins/pi/hooks/index.ts).
+ANOMALY_CHANNEL = {"antigravity": "policy-json", "pi": "policy-json"}
 
 
 def check(name, cond, detail=""):
@@ -255,6 +257,18 @@ def native(seat, tool, ti, n=1, cwd=None):
         if cwd:
             event["cwd"] = cwd
         return event
+    if seat == "pi":
+        # The bridge's rendering of Pi's tool_call (plugins/pi/hooks/index.ts): Pi's own tool names,
+        # `path` and `edits[{oldText,newText}]`, a per-session call id, and the session cwd, which
+        # `run` fills with the launch directory when a case names none (Pi always sends ctx.cwd).
+        ptool = {"Read": "read", "Write": "write", "Edit": "edit", "Bash": "bash"}.get(tool, tool)
+        args = dict(ti)
+        if "file_path" in args:
+            args["path"] = args.pop("file_path")
+        if "old_string" in args or "new_string" in args:
+            args["edits"] = [{"oldText": args.pop("old_string", ""), "newText": args.pop("new_string", "")}]
+        return {"hook_event_name": "PreToolUse", "session_id": sid, "cwd": cwd or "", "tool_name": ptool,
+                "tool_input": args, "tool_call_id": f"call_sb{n}", "tool_use_id": f"pi:{sid}:call_sb{n}"}
     if cwd:
         return {**native(seat, tool, ti, n=n), "cwd": cwd}
     if seat == "codex":
@@ -304,6 +318,10 @@ def run(seat, home, event, *, declare=True, stdin=None, cwd=None, shim_path=None
         if call.get("name") == "run_command" and args is not None and not args.get("Cwd") \
                 and len(event.get("workspacePaths") or []) != 1:
             event = {**event, "toolCall": {**call, "args": {**args, "Cwd": cwd}}}
+    if seat == "pi" and not raw and isinstance(event, dict) and not event.get("cwd"):
+        # Pi's bridge always sends the session cwd; a case that names none runs where the fixture
+        # launches it, as the other seats' acts are.
+        event = {**event, "cwd": cwd}
     p = subprocess.run([sys.executable, shim_path or shim(seat)], input=stdin if stdin is not None else json.dumps(event),
                        capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
     if seat == "antigravity" and p.returncode != 0:
