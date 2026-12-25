@@ -602,6 +602,10 @@ fn attention_from(snap: &Value) -> Vec<Value> {
             "params": {"status": "open"},
         }));
     }
+    let forwarder = text(snap, "mesh_forwarder_notice");
+    if !forwarder.is_empty() {
+        out.push(json!({"severity": "warning", "text": forwarder, "screen": "agents", "params": {}}));
+    }
     out
 }
 

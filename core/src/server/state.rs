@@ -941,6 +941,10 @@ pub struct ServerState {
     /// only over the unix socket, where the kernel names the caller. Off by default: a machine
     /// turns it on once its clients reach the socket.
     pub refuse_tcp_sessions: bool,
+    /// Members that asked to act on others' outgoing mesh mail in this daemon run while the
+    /// operator had designated no forwarder. Non-empty is what puts the notice on the dashboard:
+    /// a machine that forwards nothing is not nagged.
+    pub undesignated_forwarders: std::collections::BTreeSet<String>,
     pub actions: HashMap<Uuid, InFlightAction>,
     /// BEHIND AN `Arc` SO A HEAVY READ NEED NOT HOLD THE GLOBAL STATE LOCK.
     ///
@@ -1614,6 +1618,7 @@ impl ServerState {
             // In-process/IPC handlers are local; the HTTP bind may narrow this before serving.
             allow_connect_dry_run: true,
             refuse_tcp_sessions: false,
+            undesignated_forwarders: Default::default(),
             actions: HashMap::new(),
             // Rebuilt from the chain + settle record, so a late witness for an action from before
             // this restart finds its row and its charge state (one-gate stage A). Evaluated
