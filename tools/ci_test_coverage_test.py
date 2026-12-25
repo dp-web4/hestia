@@ -107,6 +107,9 @@ NOT_A_TEST = {
         "package marker, no assertions",
     "plugin-sdk/python/tests/mock_hestia_server.py":
         "fixture: the stub daemon the SDK suites connect to, imported not run",
+    "plugins/pi/tests/pi_e2e_conformance.py":
+        "operator-run e2e matrix: needs a built Pi checkout (--pi-checkout, npm ci) that CI "
+        "does not have; plugins/pi/tests/gate_contract_test.py is the hermetic half CI runs",
     "plugins/claude-code/tests/projection_fixture.py":
         "fixture: renders a seat config projection under a fixture HESTIA_HOME, imported "
         "not run (projection_consumer_test.py and the end-to-end suites import "

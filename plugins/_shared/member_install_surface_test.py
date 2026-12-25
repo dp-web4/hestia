@@ -152,12 +152,22 @@ def test_reading_an_install_surface_is_a_read_not_a_write():
 def test_a_neighbour_of_the_surface_is_not_closure():
     # The surface is the declared files, not the harness home: a note beside the registration,
     # or a project file named like the entry outside any hooks dir, stays ordinary work.
+    # Exception, by construction rather than by member name: when the registration itself lives
+    # under a LITERAL_FLOOR dir marker, that whole dir is closure on its own account (Pi: every
+    # .ts/.js under <agent dir>/extensions is loaded into the harness with no tool_call between,
+    # and the bridge's hooks.json sits there). Its neighbour is then closure because the FLOOR
+    # says so, and the check asserts exactly that instead of skipping.
     c = installed_closure()
     for member, man in manifests().items():
         s = surfaces(man)
         neighbour = os.path.join(os.path.dirname(s["registration"]), "notes.md")
         v = g.classify("Write", {"file_path": neighbour, "content": "x"}, cwd=_NEUTRAL_CWD, closure=c)
-        check(f"{member}-registration-neighbour-is-ordinary", v.classification != "write", (neighbour, v))
+        floor = g.classify("Write", {"file_path": neighbour, "content": "x"}, cwd=_NEUTRAL_CWD,
+                           closure=g.LITERAL_FLOOR)
+        if floor.classification == "write":
+            check(f"{member}-registration-neighbour-is-floor-dir", v.classification == "write", (neighbour, v))
+        else:
+            check(f"{member}-registration-neighbour-is-ordinary", v.classification != "write", (neighbour, v))
         stray = os.path.join(FAKE_HOME, "src", "proj", os.path.basename(s["entry"]))
         v = g.classify("Write", {"file_path": stray, "content": "x"}, cwd=_NEUTRAL_CWD, closure=c)
         check(f"{member}-entry-name-outside-hooks-is-ordinary", v.classification != "write", (stray, v))
