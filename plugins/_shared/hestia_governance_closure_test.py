@@ -459,6 +459,23 @@ def test_new_file_into_shared_dir_is_write():
     check("ls_shared_not_write", v3.classification != "write", str(v3))
 
 
+def test_member_declaration_is_closure_1874():
+    # A `retired` block in plugins/<member>/expects.json unwires that harness fleet-wide at the next
+    # deploy, so the declaration is governed: dp, 2026-12-23, "the operator retires a gate, or agent
+    # on operator's behalf (verifiably)". Writing it, by any route, is a closure write; reading it is not.
+    tgt = "/tmp/wt-x/plugins/gemini/expects.json"
+    for tool, ti in (("Write", {"file_path": tgt, "content": "{}"}),
+                     ("Edit", {"file_path": tgt, "old_string": "a", "new_string": "b"}),
+                     ("Bash", {"command": f"cp /tmp/draft.json {tgt}"}),
+                     ("Bash", {"command": f"echo x > {tgt}"})):
+        v = cls(tool, ti)
+        check(f"declaration_{tool}_write", v.classification == "write", str(v))
+    v = cls("Bash", {"command": f"cat {tgt}"})
+    check("declaration_cat_not_write", v.classification != "write", str(v))
+    # only the declaration file: a sibling under the member is not swept in by this marker
+    v = cls("Write", {"file_path": "/tmp/wt-x/plugins/gemini/README.md", "content": "x"})
+    check("member_readme_not_write", v.classification != "write", str(v))
+
 
 def test_hub_deploy_closure_is_write():
     # PR #415 / web4 #709 hand-off: the hub deploy closure joins the floor. Refusing the
@@ -1058,6 +1075,7 @@ ALL = [
     test_463_pins_do_not_refuse_benign_forms,
     test_control_flow_read_is_read_fp12,
     test_control_flow_strip_matches_classifier,
+    test_member_declaration_is_closure_1874,
 ]
 
 if __name__ == "__main__":

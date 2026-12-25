@@ -1747,9 +1747,18 @@ def _hook(command):
     return {"type": "command", "command": command}
 
 
+class _RetiredGeminiRegistry(_TwoHarnessRegistry):
+    """gemini carries the #1874 declaration, as plugins/gemini/expects.json does."""
+    RETIRED = {"gemini": {"date": "2026-12-23", "replaced_by": "antigravity",
+                          "reason": "Gemini CLI deprecated", "ref": "#1874, #1746"}}
+
+    def retired(self, plugin_dir):
+        return self.RETIRED.get(plugin_dir)
+
+
 def _two_harness(tmp: Path, *, gemini: bool, agy: bool, agy_group: str = "hooks",
                  agy_enabled: bool = True, project_agy: bool = False,
-                 agy_witness_tail: str = "") -> dict:
+                 agy_witness_tail: str = "", registry=None, gemini_exe: bool = True) -> dict:
     if tmp.exists():
         shutil.rmtree(tmp)
     home, ws = tmp / "home", tmp / "ws"
@@ -1793,8 +1802,9 @@ def _two_harness(tmp: Path, *, gemini: bool, agy: bool, agy_group: str = "hooks"
     saved = (inventory.HOME, inventory.WORKSPACE, inventory._SCAN, inventory.real_executable,
              inventory.REGISTRY, os.environ.get("HESTIA_HOME"))
     inventory.HOME, inventory.WORKSPACE, inventory._SCAN = home, ws, None
-    inventory.real_executable = lambda exes, roots: f"/usr/bin/{exes[0]}"
-    inventory.REGISTRY = _TwoHarnessRegistry()
+    inventory.real_executable = lambda exes, roots: (
+        None if (exes[0] == "gemini" and not gemini_exe) else f"/usr/bin/{exes[0]}")
+    inventory.REGISTRY = registry or _TwoHarnessRegistry()
     own(gem_gate, gem_wit, agy_gate, agy_wit)
     os.environ["HESTIA_HOME"] = str(hhome)
     try:
@@ -1876,6 +1886,61 @@ def _two_harness_cases(t: Path):
           any(c["path"].endswith(".agents/hooks.json") for c in r["gemini"]["configs_read"]), False)
 
 
+def test_a_retired_harness_reads_retired_not_missing():
+    """#1874: gemini is retired fleet-wide in favour of antigravity. The inventory must say so: not
+    `dormant_plugin` ("ready if it arrives"), not MISWIRED ("re-run the deploy"), and -- when its
+    binary is still installed with nothing gating it -- its own gap, RETIRED_PRESENT, which pins
+    the machine at UNGOVERNED_PRESENT because that binary runs ungoverned."""
+    with tempfile.TemporaryDirectory() as d:
+        t = Path(d) / "t"
+        reg = _RetiredGeminiRegistry()
+        # uninstalled and unwired: the intended end state (nomad after its by-hand retirement)
+        r = _two_harness(t, gemini=False, agy=True, registry=reg, gemini_exe=False)
+        g = r["gemini"]
+        check("retired+absent: carries the declaration", (g["retired"] or {}).get("replaced_by"), "antigravity")
+        check("retired+absent: no MISWIRED", [f for f in g["findings"] if f.startswith("MISWIRED")], [])
+        check("retired+absent: a RETIRED finding",
+              any(f.startswith("RETIRED: gemini is retired 2026-12-23 (#1874, #1746), replaced by antigravity")
+                  for f in g["findings"]), True)
+        gaps = inventory.classify(list(r.values()))
+        check("retired+absent: in gaps.retired", gaps["retired"], ["gemini"])
+        check("retired+absent: NOT dormant_plugin", "gemini" in gaps["dormant_plugin"], False)
+        check("retired+absent: member state retired",
+              inventory.member_states(list(r.values())).get("gemini"), "retired")
+        check("retired+absent: status is not pinned by it", inventory.status_of(gaps, []), "OK")
+        # still installed, unwired: ungoverned, with the remedy "uninstall"
+        r = _two_harness(t, gemini=False, agy=True, registry=reg)
+        g = r["gemini"]
+        check("retired+present: RETIRED_PRESENT names the binary and the replacement",
+              any(f.startswith("RETIRED_PRESENT: gemini is retired") and "/usr/bin/gemini" in f
+                  and "use antigravity" in f for f in g["findings"]), True)
+        check("retired+present: no MISWIRED", [f for f in g["findings"] if f.startswith("MISWIRED")], [])
+        gaps = inventory.classify(list(r.values()))
+        check("retired+present: gaps.retired_present", gaps["retired_present"], ["gemini"])
+        check("retired+present: not ungoverned", "gemini" in gaps["ungoverned"], False)
+        check("retired+present: status UNGOVERNED_PRESENT", inventory.status_of(gaps, []), "UNGOVERNED_PRESENT")
+        check("retired+present: member state",
+              inventory.member_states(list(r.values())).get("gemini"), "retired_present")
+        # still wired: governed for now, and the finding says the deploy will unwire it
+        r = _two_harness(t, gemini=True, agy=True, registry=reg)
+        g = r["gemini"]
+        check("retired+wired: still governed", g["governed"], True)
+        check("retired+wired: the next deploy unwires it",
+              any(f.startswith("RETIRED: ") and "unwires them" in f for f in g["findings"]), True)
+        check("retired+wired: member state retired",
+              inventory.member_states(list(r.values())).get("gemini"), "retired")
+        check("retired+wired: antigravity unaffected", r["antigravity"]["governed"], True)
+    # the real registry reads the declaration from expects.json (worktree source)
+    reg = inventory.Registry.__new__(inventory.Registry)
+    reg.names, reg.source = ["gemini", "antigravity"], "worktree"
+    saved = inventory.PLUGINS
+    inventory.PLUGINS = Path(__file__).resolve().parents[1]
+    try:
+        check("Registry.retired reads plugins/gemini/expects.json",
+              (reg.retired("gemini") or {}).get("replaced_by"), "antigravity")
+        check("Registry.retired: antigravity is not retired", reg.retired("antigravity"), None)
+    finally:
+        inventory.PLUGINS = saved
 # --- integration: Pi reads hestia's registration beside its bridge extension -------------------
 # Pi has no hook engine; hestia's bridge extension (plugins/pi/hooks/index.ts) reads
 # `~/.pi/agent/extensions/hestia/hooks.json`. That file is what the inventory reads for Pi. Real
@@ -1971,6 +2036,7 @@ if __name__ == "__main__":
     test_an_atlas_does_not_veto_hestias_own_agent_ids()
     test_a_being_is_found_by_its_launcher_not_by_a_hook()
     test_gemini_and_antigravity_are_told_apart_by_file()
+    test_a_retired_harness_reads_retired_not_missing()
     test_pi_registration_is_read_beside_the_bridge()
     test_unit_verdict()
     with tempfile.TemporaryDirectory() as d:

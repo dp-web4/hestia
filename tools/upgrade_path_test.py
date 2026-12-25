@@ -694,6 +694,15 @@ class Machine:
                 # The harness is not on this box (--without-harness): nothing to install or probe.
                 row.update(status="absent", reason="harness not on this box")
                 continue
+            if is_retired(expects):
+                # #1874: a retired member is never installed, and the upgrade must leave it UNWIRED.
+                # Still registered after the candidate's deploy is the failure; absent is the pass.
+                still = reg_path.exists() and gate_command(
+                    preflight._commands_from_registration(reg_path, reg["reader"]), entry)
+                row.update(status="FAIL" if still else "retired",
+                           reason=("retired, but its gate is still registered" if still
+                                   else "retired (#1874): not installed, not registered"))
+                continue
             if not reg_path.exists():
                 row.update(status="FAIL", reason=f"no registration file {reg_path.name}")
                 continue
@@ -764,11 +773,24 @@ def expected_seats(m: Machine, tree: Path) -> list[str]:
     seat is `kimi-code`) -- the same rule tools/seed_seat_config.py seeds by."""
     seats = []
     for expects in sorted((tree / "plugins").glob("*/expects.json")):
+        if is_retired(expects):
+            continue    # #1874: a retired member gets no seat (tools/seed_seat_config.py skips it)
         install = json.loads(expects.read_text()).get("install") or {}
         reg = (install.get("registration") or {}).get("path") or []
         if install.get("member") and reg and harness_dir(m.home, reg).is_dir():
             seats.append(install["member"])
     return seats
+
+
+def is_retired(expects: Path) -> bool:
+    """#1874: the member's declaration carries a `retired` block. Presence is the test here, the
+    same first test tools/registration_resolver.py retirement_of makes; a malformed block is the
+    installer's to refuse, and that refusal fails the deploy this harness drives."""
+    try:
+        doc = json.loads(expects.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(doc, dict) and "retired" in doc
 
 
 def harness_dir(home: Path, reg: list) -> Path:
@@ -803,6 +825,9 @@ def seed_findings(m: Machine, tree: Path) -> tuple[list[dict], list[str]]:
     installed = {row.get("member"): row for row in manifest.get("members") or [] if isinstance(row, dict)}
     for seed in sorted((tree / "plugins").glob("*/instance/identity.seed.json")):
         member = seed.parent.parent.name
+        if is_retired(seed.parent.parent / "expects.json"):
+            rows.append({"member": member, "status": "retired"})   # #1874: not installed, no seed
+            continue
         reg = ((json.loads((seed.parent.parent / "expects.json").read_text()).get("install") or {})
                .get("registration") or {}).get("path") or []
         if reg and not harness_dir(m.home, reg).is_dir():
@@ -832,7 +857,7 @@ def log_gates(m: Machine, rows: list[dict], failures: list[str], label: str) -> 
               f"read={said('allow')} self-write={said('deny')} "
               f"candidate-bytes={row.get('installed_is_candidate')}"
               + (f"  -- {row['reason']}" if row.get("reason") else ""))
-        if row["status"] not in ("ok", "known-open", "absent"):
+        if row["status"] not in ("ok", "known-open", "absent", "retired"):
             failures.append(f"{label} {row['member']}: {row.get('reason')}")
 
 

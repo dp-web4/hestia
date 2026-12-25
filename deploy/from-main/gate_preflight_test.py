@@ -358,6 +358,9 @@ def _templated_member(repo: Path, home: Path, name: str, *, with_registrar: bool
     if with_registrar:
         (repo / "deploy").mkdir(parents=True, exist_ok=True)
         shutil.copy(REPO / "deploy" / "register-members.py", repo / "deploy" / "register-members.py")
+        # the registrar reads retirement through tools/registration_resolver.py (#1874)
+        (repo / "tools").mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / "tools" / "registration_resolver.py", repo / "tools" / "registration_resolver.py")
     config = home / f".{name}" / "settings.json"
     config.parent.mkdir(parents=True)
     installed = home / f".{name}" / "hooks" / "pre_tool_use.py"

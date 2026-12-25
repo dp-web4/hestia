@@ -2314,9 +2314,11 @@
     windows_host:   'installed on the Windows host; this WSL seat cannot gate it',
     unprovisioned_being: 'a being is here, but no launcher this inventory can read runs it as a member',
     unknown:        'the inventory could not establish this member\'s coverage',
+    retired:        'retired fleet-wide (expects.json `retired`, #1874); the deploy does not install it',
+    retired_present: 'retired fleet-wide, but its binary is still installed here and nothing gates it',
   };
-  const GOV_SEVERITY = { miswired: 'red', partial: 'amber', ungoverned: 'amber', ungovernable: 'amber', unprovisioned_being: 'amber', windows_host: 'amber', unknown: 'amber', governed: 'green', dormant_plugin: 'grey' };
-  const GOV_LABEL = { miswired: 'MISWIRED — fails open', partial: 'partial — not enforced', ungoverned: 'not wired', ungovernable: 'no adapter yet', unprovisioned_being: 'being not provisioned', windows_host: 'on Windows host — not gated', unknown: 'coverage unknown', governed: 'governed', dormant_plugin: 'not installed here' };
+  const GOV_SEVERITY = { miswired: 'red', partial: 'amber', ungoverned: 'amber', ungovernable: 'amber', unprovisioned_being: 'amber', windows_host: 'amber', unknown: 'amber', governed: 'green', dormant_plugin: 'grey', retired: 'grey', retired_present: 'amber' };
+  const GOV_LABEL = { miswired: 'MISWIRED — fails open', partial: 'partial — not enforced', ungoverned: 'not wired', ungovernable: 'no adapter yet', unprovisioned_being: 'being not provisioned', windows_host: 'on Windows host — not gated', unknown: 'coverage unknown', governed: 'governed', dormant_plugin: 'not installed here', retired: 'retired', retired_present: 'retired — still installed, ungoverned' };
   let govByAgent = {};   // plugin_id -> coverage state, from /api/agents
   async function loadGovernance() {
     try {
@@ -5524,7 +5526,12 @@
       remedy: 'The Windows copy reads its own Windows config, and hestia does not wire Windows-side hooks yet. The goal is one hestia governing both sides (hestia#1495). Interim workaround: install the same harness inside WSL (for Codex: npm i -g @openai/codex), then rescan: it will appear as ungoverned with a register button.' },
     { key: 'miswired_3p', tone: 'amber', title: "A third party's gate is dead",
       remedy: 'Not hestia’s gate and not ours to rewrite, but the harness is failing open on it.' },
+    // #1874: a harness retired fleet-wide (its expects.json carries `retired`). Still installed is a
+    // gap with one remedy, uninstall it; absent is the intended state, listed so it is not "missing".
+    { key: 'retired_present', tone: 'amber', title: 'Retired, and still installed here — it runs with no gate',
+      remedy: 'This harness is retired fleet-wide and the deploy no longer wires it. Uninstall it and use its replacement (the row names it).' },
     { key: 'governed', tone: 'green', title: 'Governed', remedy: '' },
+    { key: 'retired', tone: 'grey', title: 'Retired fleet-wide — not installed or being unwired', remedy: '' },
     { key: 'dormant_plugin', tone: 'grey', title: 'Not installed here — a plugin is ready if it arrives', remedy: '' },
   ];
 

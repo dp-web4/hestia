@@ -244,10 +244,14 @@ def main() -> int:
         repo = Path(__file__).resolve().parent.parent
         found, skipped = seeder.declared_seats(repo, home)
         by_member = {s["member"] for s in found}
-        check("E every plugin declares a member id (none skipped)",
-              not skipped, str(skipped))
+        # #1874: a retired plugin is skipped and named as retired, never seeded as a seat.
+        check("E every plugin declares a member id (only retired ones skipped)",
+              all(" (retired: " in s for s in skipped), str(skipped))
+        check("E a retired harness (gemini, #1874) is named, not seeded",
+              any(s.startswith("gemini (retired: #1874") for s in skipped)
+              and "gemini" not in by_member, f"{skipped} {by_member}")
         check("E the seat ids are the ones the daemon uses",
-              {"claude-code", "codex", "kimi-code", "gemini"} <= by_member, str(by_member))
+              {"claude-code", "codex", "kimi-code", "antigravity"} <= by_member, str(by_member))
         check("E kimi is declared kimi-code, not its directory name",
               "kimi-code" in by_member and "kimi" not in by_member, str(by_member))
         check("E every declared member has an identity-key spelling",

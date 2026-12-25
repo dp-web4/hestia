@@ -101,6 +101,10 @@ def declared_seats(repo: Path, home: Path) -> tuple[list[dict], list[str]]:
         except (OSError, json.JSONDecodeError) as e:
             skipped.append(f"{path.parent.name} (unreadable: {e})")
             continue
+        if isinstance(spec, dict) and "retired" in spec:
+            # #1874: retired fleet-wide; the deploy no longer installs it, so it is no seat to seed.
+            skipped.append(f"{path.parent.name} (retired: {(spec.get('retired') or {}).get('ref', '?') if isinstance(spec.get('retired'), dict) else 'malformed'})")
+            continue
         install = spec.get("install") or {}
         member = install.get("member")
         registration = (install.get("registration") or {}).get("path") or []

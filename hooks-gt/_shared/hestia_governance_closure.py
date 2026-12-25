@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# hestia-gt-sha256: ab58694490be6a0682ff07e53adfbab7f387d0ff45718a34f2f94289a5dc19c8  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: 859cce9a1fcf7f95834760baa0624461c4fe40cda27ee5fcda302e4f666179dd  (published ground truth; manifest: hooks-gt)
 """hestia_governance_closure — ONE governance-access classifier for every harness shim.
 
 PRD gate-consolidation §5 / §6.B / §7.3(8): the effective governance CLOSURE — the files that
@@ -335,6 +335,13 @@ LITERAL_FLOOR = Closure(
         # the operator's flag from a member's. Creating, changing or removing anything in/under it is a closure
         # write (Nova's release gate on #1374: "a file's mere presence should not convey operator authority").
         ("mesh-fire.d",),
+        # Every member's DECLARATION (#1874). expects.json says where a harness's gate installs and which
+        # config wires it, and since #1874 its `retired` block takes a harness out of the install and
+        # unwires it on every host at the next deploy. Retiring a gate is the operator's act, or an
+        # agent's on the operator's verifiable behalf (dp, 2026-12-23), so writing the declaration is
+        # a closure write, the same as writing plugins/<member>/hooks. Reading it stays a read. A NEW
+        # member is unaffected in kind: its hooks dir already needed the operator.
+        ("plugins", "*", "expects.json"),
         # Pi's extension dirs, global (<agent dir>/extensions, where hestia's bridge and its
         # registration live) and per project (<repo>/.pi/extensions). Pi loads EVERY .ts/.js there
         # into its own process at start, with the agent's permissions and no tool_call between: a

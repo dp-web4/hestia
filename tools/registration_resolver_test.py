@@ -706,5 +706,67 @@ timeout = 15
         self.assertEqual(r["state"], "unparseable")
 
 
+class RetiredCliTests(unittest.TestCase):
+    """`--retired` (#1874): the installer skips a member on RETIRED_RC_RETIRED, so that code must
+    never be what a crash exits with. The first cut of the installer probe used exit 1 for
+    "retired", and a probe that could not even load its reader skipped every member as retired."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.plugins = Path(self.tmp.name) / "plugins"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def member(self, name, doc):
+        d = self.plugins / name
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / "expects.json"
+        p.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+        return str(p)
+
+    def cli(self, path):
+        import subprocess
+        r = subprocess.run([sys.executable, str(HERE / "registration_resolver.py"), "--retired", path],
+                           capture_output=True, text=True)
+        return r.returncode, r.stdout.strip()
+
+    def test_codes_are_distinct_from_a_crash(self):
+        codes = {rr.RETIRED_RC_ACTIVE, rr.RETIRED_RC_RETIRED, rr.RETIRED_RC_MALFORMED}
+        self.assertEqual(len(codes), 3)
+        self.assertNotIn(1, codes)      # uncaught exception
+        self.assertNotIn(2, codes)      # argparse usage error / python cannot open the script
+
+    def test_active_member(self):
+        self.assertEqual(self.cli(self.member("a", {"dest": "~/.a"}))[0], rr.RETIRED_RC_ACTIVE)
+
+    def test_retired_member_with_replacement(self):
+        self.member("new", {"dest": "~/.new"})
+        rc, out = self.cli(self.member("old", {"retired": {
+            "date": "2026-12-23", "reason": "replaced", "ref": "#1874", "replaced_by": "new"}}))
+        self.assertEqual(rc, rr.RETIRED_RC_RETIRED)
+        self.assertEqual(out, "retired 2026-12-23 (#1874), replaced by new")
+
+    def test_malformed_block_is_refused_not_guessed(self):
+        rc, out = self.cli(self.member("old", {"retired": {"date": "soon", "reason": "x", "ref": "y"}}))
+        self.assertEqual(rc, rr.RETIRED_RC_MALFORMED)
+        self.assertIn("retired.date", out)
+
+    def test_replacement_that_is_itself_retired_is_malformed(self):
+        self.member("b", {"retired": {"date": "2026-01-01", "reason": "x", "ref": "y"}})
+        rc, _ = self.cli(self.member("a", {"retired": {
+            "date": "2026-12-23", "reason": "x", "ref": "y", "replaced_by": "b"}}))
+        self.assertEqual(rc, rr.RETIRED_RC_MALFORMED)
+
+    def test_unparseable_file_is_active_here(self):
+        # the resolver's own run refuses it right after; the retirement probe does not guess
+        self.assertEqual(self.cli(self.member("a", "{not json"))[0], rr.RETIRED_RC_ACTIVE)
+
+    def test_live_gemini_declaration_reads_retired(self):
+        rc, out = self.cli(str(HERE.parent / "plugins" / "gemini" / "expects.json"))
+        self.assertEqual(rc, rr.RETIRED_RC_RETIRED, out)
+        self.assertIn("replaced by antigravity", out)
+
+
 if __name__ == "__main__":
     unittest.main()
