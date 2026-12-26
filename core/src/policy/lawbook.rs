@@ -102,6 +102,12 @@ pub struct LocalLawbook {
     pub default_policy: PolicyDecision,
     pub enforce: bool,
     pub rules: Vec<LocalRule>,
+    /// Gated-resource declarations (#1548). Carried through `compile` unchanged, so a
+    /// resource-bearing lawbook cannot silently lose its resources on projection (NOVA
+    /// P1 at `56a56413`). Omitted from serialisation when empty, so the
+    /// `source_projection_hash` of every lawbook without resources is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<super::resources::GatedResource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +139,7 @@ impl LocalLawbook {
                 r#match: rule.r#match.clone(),
                 resolution: None,
             }).collect(),
+            resources: config.resources.clone(),
         })
     }
 
@@ -147,6 +154,13 @@ impl LocalLawbook {
                 validate_resolution(path)?;
             }
         }
+        let mut resource_ids = HashSet::new();
+        for resource in &self.resources {
+            resource
+                .validate()
+                .map_err(|e| anyhow::anyhow!("gated resource {}: {e}", resource.id))?;
+            ensure!(resource_ids.insert(resource.id.as_str()), "duplicate gated resource id {}", resource.id);
+        }
         let source_projection_hash = hex::encode(Sha256::digest(serde_json::to_vec(self)?));
         Ok(LocalProjection {
             provenance: self.provenance.clone(),
@@ -155,6 +169,7 @@ impl LocalLawbook {
                 default_policy: self.default_policy,
                 enforce: self.enforce,
                 rules: self.rules.iter().map(LocalRule::policy_rule).collect(),
+                resources: self.resources.clone(),
             },
         })
     }
@@ -572,6 +587,7 @@ mod tests {
             provenance: provenance(AuthorityDomain::LocalOperator),
             default_policy: PolicyDecision::Allow,
             enforce: true,
+            resources: Vec::new(),
             rules: vec![
                 LocalRule {
                     rule_id: "deny-destructive-shell".into(),
@@ -759,6 +775,45 @@ mod tests {
             expected_enforced: true,
         };
         run_local_cases(&book, &hand_authored, &[case]).unwrap();
+    }
+
+    // NOVA P1 at 56a56413: `compile` built `resources: Vec::new()`, so a resource-bearing
+    // lawbook lost its gated resources on projection. Sabotage check: restore
+    // `resources: Vec::new()` in `compile` and the first assert fails.
+    #[test]
+    fn gated_resources_survive_the_lawbook_round_trip() {
+        let resource: super::super::resources::GatedResource = serde_json::from_value(serde_json::json!({
+            "id": "cargo",
+            "description": "one cargo run at a time",
+            "mode": "enforce",
+            "consumers": [{"tools": ["Bash"], "target_patterns_scope": "executable_positions",
+                           "target_patterns_are_regex": true,
+                           "target_patterns": ["^cargo\\s+(build|test)\\b"]}],
+            "floors": [{"id": "memory", "probe": {"kind": "mem_available"}, "min": 4000}],
+            "pricing": {"base_milli_atp": 5000},
+            "on_unknown": "allow"
+        }))
+        .unwrap();
+        let mut config = super::super::presets::get_preset("safety").unwrap().config;
+        config.resources = vec![resource.clone()];
+        let book = LocalLawbook::from_policy_config(
+            provenance(AuthorityDomain::LocalOperator),
+            &config,
+            "1.0.0",
+        )
+        .unwrap();
+        let projected = book.compile().unwrap().config;
+        assert_eq!(projected.resources, vec![resource.clone()], "resources dropped on compile");
+        assert_eq!(projected, config);
+
+        // A resource-free lawbook serialises exactly as before, so its projection hash
+        // (and every pinned twin/lawbook hash) is unchanged by the new field.
+        assert!(!serde_json::to_string(&local_book()).unwrap().contains("resources"));
+
+        // A duplicate id is refused rather than silently shadowed.
+        let mut dup = book.clone();
+        dup.resources.push(resource);
+        assert!(dup.compile().is_err());
     }
 
     #[test]
