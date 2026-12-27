@@ -1,0 +1,11 @@
+# Hestia
+
+> Local governance for participating agents. Open assurance is A1. Check the host before claiming active enforcement.
+
+## Evidence
+
+- [December 27, 2026 status](https://github.com/dp-web4/hestia/blob/main/STATUS.md): separate the release, source changes, host evidence and older activity measurements.
+- [Release dependency pin](https://github.com/dp-web4/hestia/blob/v0.4.0/web4.pin): Web4 revision for v0.4.0.
+- [App coverage](https://github.com/dp-web4/hestia/blob/main/app/README.md): CI and platform limitations.
+- [Adapter examples](https://github.com/dp-web4/hestia/blob/main/repo-index.yaml): declaration, retirement and work in progress.
+- [Participant assessment](https://github.com/dp-web4/hestia/blob/main/AGENTS.md): what to verify before relying on a record.
