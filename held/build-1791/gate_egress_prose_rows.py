@@ -79,8 +79,24 @@ ROWS = [
 ]
 
 
-def hit(blobs):
-    return any(isinstance(b, str) and core.forbidden_hit(t, b.lower()) for b in blobs for t in F)
+def hit(blobs, tokens=None):
+    toks = tokens if tokens is not None else F
+    return any(isinstance(b, str) and core.forbidden_hit(t, b.lower()) for b in blobs for t in toks)
+
+
+#: Operator extras (HESTIA_FORBIDDEN_EXTRA) are plain words by design: a text holding one is swept whole
+#: (nomad + cbp, #1882 review). Judged with the extras set, against core._default_forbidden().
+EXTRA = "falconproj,acme corp"
+EXTRA_ROWS = [
+    ("WebSearch", {"query": "status of falconproj launch"}, "deny"),
+    ("WebSearch", {"query": "acme corp battery contract"}, "deny"),
+    ("WebFetch", {"url": "https://example.org/", "prompt": "does this mention falconproj?"}, "deny"),
+    ("WebSearch", {"query": f"falconproj {CRED} rotation"}, "deny"),
+    ("WebSearch", {"query": "FalconProj roadmap"}, "deny"),
+    # extras set but absent from the text: the built-in tokens are still judged by word shape
+    ("WebSearch", {"query": f"{CRED} management best practices"}, "allow"),
+    ("WebSearch", {"query": f"where is ~{SSH}/{RSA}"}, "deny"),
+]
 
 
 def main():
@@ -93,6 +109,27 @@ def main():
             got = "deny" if denied else "allow"
             if got != want:
                 fails.append(f"{site}: {tool} {ti!r}: want {want}, got {got}")
+    import os
+    prev = os.environ.get("HESTIA_FORBIDDEN_EXTRA")
+    os.environ["HESTIA_FORBIDDEN_EXTRA"] = EXTRA
+    try:
+        toks = core._default_forbidden()
+        for tool, ti, want in EXTRA_ROWS:
+            ev = g.GateEvent(tool=tool, tool_input=ti, cwd=str(ROOT))
+            for site, denied in (("shim", hit(g.egress_surfaces(ev), toks)),
+                                 ("core", hit(core.egress_blobs(g.normalized_event(ev)), toks))):
+                got = "deny" if denied else "allow"
+                if got != want:
+                    fails.append(f"{site} (extras set): {tool} {ti!r}: want {want}, got {got}")
+    finally:
+        if prev is None:
+            os.environ.pop("HESTIA_FORBIDDEN_EXTRA", None)
+        else:
+            os.environ["HESTIA_FORBIDDEN_EXTRA"] = prev
+    # a curly-apostrophe possessive is prose like a straight one (cbp, #1882 review)
+    curly = g.prose_path_words(f"who owns the {SEC}\u2019s rotation") if hasattr(g, "prose_path_words") else "<no reducer>"
+    if curly != "":
+        fails.append(f"curly possessive kept: {curly!r}")
     # declared egress (#1201) is NOT reduced by this patch: prose there is still swept whole
     ev = g.GateEvent(tool="web_search", tool_input={}, egress=[f"{CRED} management"])
     if not hit(g.egress_surfaces(ev)):
@@ -107,7 +144,7 @@ def main():
     got_k = g.prose_path_words(kelvin) if hasattr(g, "prose_path_words") else "<no reducer>"
     if got_k != kelvin:
         fails.append(f"prose_path_words dropped a non-ASCII word: {got_k!r}")
-    n = len(ROWS) * 2 + 3
+    n = len(ROWS) * 2 + len(EXTRA_ROWS) * 2 + 4
     for f in fails:
         print("FAIL", f)
     print(f"{n - len(fails)}/{n} checks pass")
