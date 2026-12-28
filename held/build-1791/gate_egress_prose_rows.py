@@ -70,6 +70,9 @@ ROWS = [
     ("WebSearch", {"query": f"{RSA} permissions"}, "deny"),
     ("WebSearch", {"query": f"{CRED}2 rotation"}, "deny"),
     ("WebSearch", {"query": [f"fine words", f"~{SSH}/config"]}, "deny"),
+    # gemini's shim moves only the FIRST url of a web_fetch prompt into `url`; later urls stay in the prompt
+    # as non-prose words and are still swept (mcnugget, #1882 review)
+    ("web_fetch", {"prompt": f"compare https://a.org/ and https://b.org/?q={CRED}"}, "deny"),
     # --- surfaces this patch does not touch: unchanged, DENY -------------------------------------------------
     ("WebFetch", {"url": f"https://example.org/?q={CRED}"}, "deny"),
     ("WebFetch", {"urls": [f"https://example.org/{SEC}"]}, "deny"),
@@ -99,7 +102,12 @@ def main():
            if hasattr(g, "prose_path_words") else "<no reducer>")
     if got != f"~{SSH}/{RSA},":
         fails.append(f"prose_path_words kept {got!r}")
-    n = len(ROWS) * 2 + 2
+    # non-ASCII is never prose, even where it lowers to ASCII (U+212A KELVIN SIGN lowers to `k`)
+    kelvin = "\u212aelvin"
+    got_k = g.prose_path_words(kelvin) if hasattr(g, "prose_path_words") else "<no reducer>"
+    if got_k != kelvin:
+        fails.append(f"prose_path_words dropped a non-ASCII word: {got_k!r}")
+    n = len(ROWS) * 2 + 3
     for f in fails:
         print("FAIL", f)
     print(f"{n - len(fails)}/{n} checks pass")

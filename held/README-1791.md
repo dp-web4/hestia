@@ -2,7 +2,7 @@
 
 | file | sha256 |
 |---|---|
-| built by `held/build-1791/build.py` (re-cut if main moved) | `066c659e1abd9e13d263e9e7f2260a4fda4a2babcc106973a902439a02310747` (base main `f5d535a8`) |
+| built by `held/build-1791/build.py` (re-cut if main moved) | `9cec46001e2e615df2f1853989db6310f5c8820d6cd44f6f5105c59407290a46` (base main `f5d535a8`) |
 
 ## The defect
 
@@ -24,7 +24,7 @@ A search query and a fetch prompt are natural language handed to a remote servic
 forbidden token there is a risk only as part of a path or a file name. The patch reduces `prompt` and `query` to
 their **non-prose words** before Gate 1a sweeps them (`prose_path_words`):
 
-- A **prose word** is ASCII letters joined only by inner hyphens or apostrophes, judged after edge punctuation
+- A **prose word** is ASCII letters joined only by inner hyphens or apostrophes (ASCII tested before lowering, so U+212A is not prose), judged after edge punctuation
   (quotes, brackets, `,;:!?.`) is trimmed. A **leading dot is never trimmed**, so a dot-file name stays one.
 - **Every other word is kept verbatim** and swept exactly as before: `~/a/b`, `a/`, `name.json`, `a_b`, `.name`,
   `name2`, anything non-ASCII.
@@ -44,14 +44,14 @@ the same list to the core, so `evaluate`'s Gate 1a and its degraded mode do too.
   to appear. Matching content shapes (private key blocks, known token prefixes) is the real egress protection.
   It's proposed as a follow-up, not in this patch, so this change only ever removes word matches.
 
-## Measured (`held/build-1791/gate_egress_prose_rows.py`, 24 rows × 2 Gate 1a sites, plus 2 unit checks)
+## Measured (`held/build-1791/gate_egress_prose_rows.py`, 25 rows × 2 Gate 1a sites, plus 3 unit checks)
 
 | | main `f5d535a8` | patched |
 |---|---|---|
 | prose rows allowed (#1791 shapes) | 1 / 10 (only the row without a token) | 10 / 10 |
-| path / file-shaped rows still denied | 12 / 12 | 12 / 12 |
+| path / file-shaped rows still denied (incl. gemini extra urls in a web_fetch prompt) | 13 / 13 | 13 / 13 |
 | url rows still denied | 2 / 2 | 2 / 2 |
-| total checks | 31 / 50 | 50 / 50 |
+| total checks | 33 / 53 | 53 / 53 |
 
 `tools/one_gate_decide_contract_test.py` with the patched module overlaid (`HESTIA_CONTRACT_OVERLAY={"hestia_single_gate": "<out>/single_gate_rev.py"}`): **PASS, 28 decide() contract tests + shim parity 31 x 4**, including the web-egress migration rows (a `~/<ssh-dir>/<key>` query or prompt still denied by the core alone).
 

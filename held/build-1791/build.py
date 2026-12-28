@@ -51,7 +51,7 @@ def patch_gate(src):
     src = once(src, '''_WEB_TOOLS = ("webfetch", "websearch", "web_fetch", "google_web_search")
 ''', '''_WEB_TOOLS = ("webfetch", "websearch", "web_fetch", "google_web_search")
 
-#: A word of PROSE, judged lowered after `_PROSE_EDGE` is trimmed: ASCII letters, joined only by inner
+#: A word of PROSE, judged after the edge punctuation is trimmed: ASCII only (tested before lowering), letters, joined only by inner
 #: hyphens or apostrophes (hestia #1791). `rotating`, `hard-coded`, `owner's` are prose; `a.json`, `a_b`,
 #: `~/x`, `x/`, `.name` (a leading dot is never trimmed), digits and non-ASCII are not, and are swept.
 _PROSE_WORD = re.compile(r"[a-z]+(?:['\\u2019-][a-z]+)*")
@@ -71,8 +71,9 @@ def prose_path_words(text: str) -> str:
     file-name boundaries read exactly as in the original text."""
     kept = []
     for word in text.split():
-        bare = word.lstrip(_PROSE_LEAD).rstrip(_PROSE_TAIL).lower()
-        if bare and _PROSE_WORD.fullmatch(bare):
+        bare = word.lstrip(_PROSE_LEAD).rstrip(_PROSE_TAIL)
+        # ASCII is tested BEFORE lowering: U+212A (Kelvin sign) lowers to `k` (mcnugget, #1882 review).
+        if bare and bare.isascii() and _PROSE_WORD.fullmatch(bare.lower()):
             continue
         kept.append(word)
     return " ".join(kept)
