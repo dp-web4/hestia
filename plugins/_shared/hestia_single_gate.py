@@ -707,6 +707,45 @@ def _leaves(value: Any, depth: int = 0) -> list:
 
 _WEB_TOOLS = ("webfetch", "websearch", "web_fetch", "google_web_search")
 
+#: A word of PROSE, judged after the edge punctuation is trimmed: ASCII only (tested before lowering), letters, joined only by inner
+#: hyphens or apostrophes (hestia #1791). `rotating`, `hard-coded`, `owner's` are prose; `a.json`, `a_b`,
+#: `~/x`, `x/`, `.name` (a leading dot is never trimmed), digits and non-ASCII are not, and are swept.
+_PROSE_WORD = re.compile(r"[a-z]+(?:['-][a-z]+)*")
+#: Punctuation a sentence puts around a word. Leading: quotes and brackets only, so a dot-file stays one.
+_PROSE_LEAD = "\"'`\u201c\u201d\u2018\u2019([{<"
+_PROSE_TAIL = "\"'`\u201c\u201d\u2018\u2019)]}>,;:!?."
+
+
+def prose_path_words(text: str) -> str:
+    """The words of natural-language egress Gate 1a must still sweep: every word that is not prose.
+
+    hestia #1791. A web tool's search query or fetch prompt is handed to a remote service and opens no
+    local file, so a forbidden token there is a risk only as part of a path or a file name. As an English
+    word ("verifiable <token>", "<token> management") it carries no secret, and refusing it left the
+    member one route, rephrasing, which the law scores as a recast. Each non-prose word is kept VERBATIM
+    (edge punctuation included) and the kept words are joined by single spaces, so the env-file token's
+    file-name boundaries read exactly as in the original text."""
+    low = text.lower()
+    if any(t.lower() in low for t in _operator_extra_tokens()):
+        # An operator's extra token (a codename, a client, a private repo) is plain words by design:
+        # for it the word IS the egress. Any text holding one is swept whole, exactly as before
+        # (nomad + cbp, #1882 review). Only the built-in path tokens are judged by word shape.
+        return text
+    kept = []
+    for word in text.split():
+        bare = word.lstrip(_PROSE_LEAD).rstrip(_PROSE_TAIL).replace("’", "'")
+        # ASCII is tested BEFORE lowering: U+212A (Kelvin sign) lowers to `k` (mcnugget, #1882 review).
+        # A curly apostrophe is read as a straight one first, so `owner’s` is prose like `owner's`.
+        if bare and bare.isascii() and _PROSE_WORD.fullmatch(bare.lower()):
+            continue
+        kept.append(word)
+    return " ".join(kept)
+
+
+def _operator_extra_tokens() -> tuple:
+    """The operator's HESTIA_FORBIDDEN_EXTRA tokens: the core's default list minus its built-ins."""
+    return core._default_forbidden()[len(core.FORBIDDEN_DEFAULT):]
+
 
 def egress_surfaces(event: GateEvent) -> list:
     """Egress strings the core's paths/command do not carry: the invoker's declared `egress`
@@ -721,8 +760,11 @@ def egress_surfaces(event: GateEvent) -> list:
     declared = core.egress_items(raw)
     out: list = list(declared) if declared is not None else [raw]
     if isinstance(event.tool, str) and event.tool.lower() in _WEB_TOOLS:
-        for key in ("url", "urls", "prompt", "query"):
+        for key in ("url", "urls"):
             out.extend(_leaves(ti.get(key)))
+        # A search query and a fetch prompt are natural language: swept by their non-prose words (#1791).
+        for key in ("prompt", "query"):
+            out.extend(prose_path_words(s) for s in _leaves(ti.get(key)))
     ctx = ti.get("_hestia_mcp_context")
     if isinstance(ctx, dict):
         for key in ("command", "args", "url", "cwd"):
