@@ -285,6 +285,10 @@ pub struct DashboardSnapshot {
     /// The manager publishes the reference; the daemon never upgrades itself.
     #[serde(default)]
     pub deployment: DeploymentHealth,
+    /// Set while mail is forwarded, or refused, with no forwarder designated. Text for the
+    /// operator, gone as soon as `mesh_forwarders` is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_forwarder_notice: Option<String>,
     pub generated_at: DateTime<Utc>,
 }
 
@@ -863,6 +867,20 @@ fn last_deploy_cycle(log_path: &Path) -> Option<DeployCycle> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     last_deploy_cycle_in(&String::from_utf8_lossy(&bytes))
+}
+
+fn mesh_forwarder_notice(state: &ServerState) -> Option<String> {
+    use super::peer_cred::{load_mesh_forwarders, undesignated_forwarding_notice};
+    if state.undesignated_forwarders.is_empty() {
+        return None;
+    }
+    // Read again: the operator may have designated one since.
+    load_mesh_forwarders(&state.home).ok().filter(|f| f.is_undesignated()).map(|_| {
+        undesignated_forwarding_notice(
+            state.undesignated_forwarders.iter().map(String::as_str),
+            env!("CARGO_PKG_VERSION"),
+        )
+    })
 }
 
 fn deployment_health(state: &ServerState) -> DeploymentHealth {
@@ -2098,6 +2116,7 @@ impl ServerState {
             stats_unavailable: stats_read_error,
             recent_unavailable: recent_read_error,
             deployment: deployment_health(self),
+            mesh_forwarder_notice: mesh_forwarder_notice(self),
             instance_grants: {
                 let now = crate::server::gate_escalation::now_secs();
                 let mut v: Vec<serde_json::Value> = self

@@ -161,7 +161,13 @@ const CATEGORY_COVERAGE: &[(&str, Coverage, &[&str])] = &[
     ),
     (
         "mesh_egress",
-        DefaultAllow("no built-in rule; outward mesh sends are ungoverned by category"),
+        DefaultAllow(
+            "no built-in rule; who may act is decided inside tool_egress_pending, not by \
+             category: a member its own rows, the operator's `mesh_forwarders` everyone's \
+             (undesignated machines are admitted with a warning until \
+             peer_cred::UNDESIGNATED_FORWARDING_ENDS). An operator rule naming this category \
+             can only narrow that",
+        ),
         &["server/handler.rs::tool_egress_pending"],
     ),
     ("network", Ruled, &["policy/extract.rs::classify"]),
