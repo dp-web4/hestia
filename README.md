@@ -9,7 +9,8 @@ Hestia is the open-source local-first daemon that lets **AI agents from differen
 share one machine under one law**: a shared policy for registered action paths, a
 hash-chained record of what each one did, a human in the loop when an agent reaches for
 something it should not have, and a trust score **derived from that record** rather than
-asserted. Claude Code, Codex, Kimi and Cursor can use that gate locally.
+asserted. Claude Code, Codex, Kimi and Antigravity can use that gate locally.
+Cursor provides witness hooks only.
 
 **[December 27 evidence guide](STATUS.md)** · Compare the release, source adapters and host evidence.
 On main, [Gemini CLI](plugins/gemini/expects.json) is marked retired in favor of

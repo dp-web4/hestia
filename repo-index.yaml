@@ -10,5 +10,5 @@ release_evidence:
 adapter_examples:
   retirement: plugins/gemini/expects.json
   successor: plugins/antigravity/README.md
-  in_progress: plugins/pi/README.md
+  in_progress: plugins/pi/expects.json
 scope: "Declarations and releases do not attest to active host registrations."

@@ -6,10 +6,10 @@ Reviewed [source f5d535a8b](https://github.com/dp-web4/hestia/tree/f5d535a8bdc91
 
 | Question | Evidence and limit |
 | --- | --- |
-| What shipped? | [v0.4.0, December 12](https://github.com/dp-web4/hestia/releases/tag/v0.4.0) covers the daemon, desktop builds and Android. The tag’s [VERSION](https://github.com/dp-web4/hestia/blob/v0.4.0/VERSION) and [Web4 pin](https://github.com/dp-web4/hestia/blob/v0.4.0/web4.pin) identify that build. Later changes on main require separate verification. |
+| What shipped? | [v0.4.0, December 12 UTC](https://github.com/dp-web4/hestia/releases/tag/v0.4.0) covers the daemon, desktop builds and Android. The tag’s [VERSION](https://github.com/dp-web4/hestia/blob/v0.4.0/VERSION) and [Web4 pin](https://github.com/dp-web4/hestia/blob/v0.4.0/web4.pin) identify that build. Later changes on main require separate verification. |
 | What was exercised? | The [app report](app/README.md) separates Linux CI from hands-on use and lists platform gaps. A build alone establishes neither successful installation nor daily use. |
-| Which adapters are declared? | [Gemini CLI](plugins/gemini/expects.json) records retirement on December 23 and names [Antigravity](plugins/antigravity/README.md). [#1875](https://github.com/dp-web4/hestia/pull/1875) describes outstanding operator work. Verify each host before claiming migration. |
-| What is still in progress? | [Pi](plugins/pi/README.md) has adapter source on main. Its declaration alone cannot establish certification, active hooks or deployment. |
+| Which adapters are declared? | [Gemini CLI](plugins/gemini/expects.json) records retirement on December 23 and names [Antigravity](plugins/antigravity/README.md). [#1875](https://github.com/dp-web4/hestia/pull/1875) merged the retirement support. [#1874](https://github.com/dp-web4/hestia/issues/1874) tracks rollout. Verify each host before claiming migration. |
+| What is still in progress? | [Pi](plugins/pi/expects.json) has adapter source on main. Its declaration alone cannot establish certification, active hooks or deployment. |
 
 For a host claim, identify the installed revision, member registration and a recent outcome for that path. A recorded action and a policy decision answer different questions.
 
