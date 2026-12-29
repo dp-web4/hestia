@@ -36,7 +36,7 @@ for the participant-side bargain rather than only the operator-side governance s
 ## Cold assessment order
 
 1. [README.md](README.md) - what Hestia does and its measured/plumbed/not-built split.
-2. [STATUS.md](STATUS.md) - dated activity and assurance calibration.
+2. [STATUS.md](STATUS.md) - December 27, 2026 release and adapter evidence. The activity table is historical. Check [app coverage](app/README.md) and the installed host separately. For machine-readable pointers see [repo-index.yaml](repo-index.yaml).
 3. [docs/GATE_BYPASS_CATALOG.md](docs/GATE_BYPASS_CATALOG.md) - known bypass classes and honest A1 boundary.
 4. [docs/PRD_ASSURANCE.md](docs/PRD_ASSURANCE.md) - assurance model and higher-assurance direction.
 5. [CLAUDE.md](CLAUDE.md) - repository implementation discipline and accountability self-audit.

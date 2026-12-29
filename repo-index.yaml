@@ -1,0 +1,14 @@
+project: Hestia
+reviewed: "2026-12-27"
+source: "f5d535a8bdc9157a7367f0f8883419e640ce7a17"
+status: STATUS.md
+assurance: A1
+release_evidence:
+  tag: v0.4.0
+  dependency_pin: https://github.com/dp-web4/hestia/blob/v0.4.0/web4.pin
+  platform_coverage: app/README.md
+adapter_examples:
+  retirement: plugins/gemini/expects.json
+  successor: plugins/antigravity/README.md
+  in_progress: plugins/pi/expects.json
+scope: "Declarations and releases do not attest to active host registrations."

@@ -6,11 +6,15 @@
 **Hestia is the open local governance layer that gives people and their AI agents persistent identity, scoped authority and a witnessed action record.**
 
 Hestia is the open-source local-first daemon that lets **AI agents from different vendors
-share one machine under one law**: a single signed policy every agent transits, a
+share one machine under one law**: a shared policy for registered action paths, a
 hash-chained record of what each one did, a human in the loop when an agent reaches for
 something it should not have, and a trust score **derived from that record** rather than
-asserted. Claude Code, Codex, Kimi, Gemini and Cursor plug into the same gate. No cloud
-required.
+asserted. Claude Code, Codex, Kimi and Antigravity can use that gate locally.
+Cursor provides witness hooks only.
+
+**[December 27 evidence guide](STATUS.md)** · Compare the release, source adapters and host evidence.
+On main, [Gemini CLI](plugins/gemini/expects.json) is marked retired in favor of
+[Antigravity](plugins/antigravity/README.md). Check each host for the transition.
 
 That governance is what makes an agent **admissible to a Web4 hub**. A hub cannot verify
 an agent it has no record of; Hestia is where the record is made, so the hub has something
@@ -36,7 +40,7 @@ finding in itself: a check that reports success while measuring nothing.
 > the baseline artifact; gate-consolidation status below was refreshed on 2026-08-23 against the
 > subsequently merged work and keeps repo state separate from live-install evidence.
 
-> **October 2026 (as of 2026-10-23):** since 2026-10-05 one shared gate serves every harness on the fleet: Claude Code, Codex and Kimi in daily use, Gemini on the same code path. Across the 8-machine fleet the gate has recorded over 500,000 governed acts. October work added scope requests decided by a peer (not by the requesting agent), read-tool classification, and closure and miswiring detection. The August audit and the gate-consolidation summary below are the dated baselines this builds on. The assurance grade is unchanged: **A1, cooperative and tamper-evident** (see the warning below).
+> **Historical fleet report (2026-10-23, before the Gemini CLI retirement):** since 2026-10-05 one shared gate serves every harness on the fleet: Claude Code, Codex and Kimi in daily use, Gemini on the same code path. Across the 8-machine fleet the gate has recorded over 500,000 governed acts. October work added scope requests decided by a peer (not by the requesting agent), read-tool classification, and closure and miswiring detection. The August audit and the gate-consolidation summary below are the dated baselines this builds on. The assurance grade is unchanged: **A1, cooperative and tamper-evident** (see the warning below).
 
 **Standards and public-sector reviewers:** the [standards review entry point](docs/STANDARDS_REVIEW.md) maps Hestia's identity, delegated authority, runtime governance, provenance, audit, non-repudiation, and allow/deny/revoke mechanisms into current NIST / NCCoE agent-identity vocabulary, with explicit A1/A2 assurance boundaries.
 
