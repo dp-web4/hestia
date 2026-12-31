@@ -281,6 +281,28 @@ run("CLI write_file into an out-of-scope repo is refused",
 run("CLI read_file in scope is allowed (the fix does not over-block)",
     cli("read_file", {"Path": C + "/hello.txt"}), "allow")
 
+print("--- A0c. the remedy a refusal names is reachable from where the refusal fired (#1769) ---")
+# A refusal owes the refused member a reason AND a way forward (the operating law, item 1). For a
+# scope refusal that way forward is the line the gate prints: `hestia scope escalate <id> --as
+# <member> --reason '...'`. It has to work from the refused member's own position, through its own
+# adapter: here a member whose grant does not reach the workspace root, in a session whose cwd IS
+# that root (agy's first governed session, cbp, 2026-12-01). The shim runs every shell line as
+# `cd <cwd> && <line>`, so if the cd is judged as reach, the remedy is refused by the rule it remedies.
+WS = os.path.join(V, "ws")
+REMEDY = f"hestia scope escalate refusal-0123456789ab --as {PROFILE.member_id} --reason 'need web4 for the task'"
+run("control: an ordinary command at the ungranted workspace root is refused",
+    cli("run_command", {"CommandLine": "ls"}, cwd=WS, workspacePaths=[WS]), "deny")
+_d = run("the escalate line the refusal prints is allowed at that same root (it was refused: #1769)",
+         cli("run_command", {"CommandLine": REMEDY}, cwd=WS, workspacePaths=[WS]), "allow")
+if _d.blocks:
+    print(f"      refused by {_d.rule}: {_d.reason[:240]}")
+run("the gate-escalation remedy is allowed there too",
+    cli("run_command", {"CommandLine": REMEDY.replace("scope escalate", "gate escalate")},
+        cwd=WS, workspacePaths=[WS]), "allow")
+run("the remedy does not carry other work with it: escalate chained to a write stays refused",
+    cli("run_command", {"CommandLine": REMEDY + " && touch " + P + "/x"}, cwd=WS, workspacePaths=[WS]),
+    "deny")
+
 print("--- A0a-mcp. CLI lazy MCP wrapper tools (call_mcp_tool / list_resources / read_resource) ---")
 t = shim.to_event(g, cli("call_mcp_tool", {"ServerName": "membot", "ToolName": "get_status", "Arguments": {}}))
 check("call_mcp_tool translates to mcp__<server>__<tool> with unwrapped Arguments",
