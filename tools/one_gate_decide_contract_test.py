@@ -462,6 +462,8 @@ def test_c11_the_real_recorder_turns_an_uncommitted_permit_into_a_denial(m, g, w
                     d, _ = _decide(g, "codex", *_act(IN_SCOPE_EDIT), home, rollout=mode)
                 tag = f"c11-{mode}-{witness}"
                 check(f"{tag}-denied", d.decision == "deny" and d.rule == "gate.evidence_uncommitted", d)
+                check(f"{tag}-says-not-yours-to-fix-early",
+                      "Not yours to fix or restart" in d.reason[:180], d.reason)
                 check(f"{tag}-names-superseded", d.supersedes_uncommitted == "allow", d)
                 check(f"{tag}-not-conduct", d.verdict_available is False and d.anomaly, d)
                 sent = [a.get("decision") for a, _ in stub.named("hestia_witness_decision")]
@@ -740,6 +742,8 @@ def test_one_deadline_bounds_the_whole_invocation(m, g, wc, home):
             took = time.monotonic() - t0
         check("slow-snapshot-bounded", took < g.DEFAULT_DEADLINE_SECONDS + 0.4, f"{took:.2f}s")
         check("slow-snapshot-degrades", d.decision == "deny" and d.rule == "gate.degraded", d)
+        check("slow-snapshot-says-not-yours-to-fix-early",   # a being sees ~200 characters (#1826)
+              "Not yours to fix or restart" in d.reason[:180], d.reason)
     finally:
         stub.close()
 

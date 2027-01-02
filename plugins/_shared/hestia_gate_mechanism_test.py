@@ -532,15 +532,73 @@ def test_no_verdict_unknown_says_what_clears_without_inventing_a_component():
     check("no_verdict_names_the_real_decision_path",
           "local Hestia decision path" in v.message, v.message)
     check("unknown_no_verdict_says_it_may_be_transient",
-          "This may be transient" in v.message, v.message)
+          "usually clears by itself" in v.message, v.message)
     check("unknown_no_verdict_keeps_the_cheap_next_step",
-          "Retry once with backoff" in v.message, v.message)
+          "Retry later or do something else" in v.message, v.message)
     check("unknown_no_verdict_names_the_clearing_signal",
           "later usable verdict (including a policy deny) means the condition has cleared"
           in v.message, v.message)
     check("unknown_no_verdict_says_what_to_report",
-          "if no-verdict repeats, report the cause and detail to your operator"
-          in v.message, v.message)
+          "if you alert a peer, include the cause and detail" in v.message, v.message)
+
+
+#: A being's beat record keeps about 200 characters of "<rule>: <reason>"; the longest rule name
+#: here leaves about 180 for the reason.
+VISIBLE = 180
+
+
+def test_every_unavailable_message_says_early_that_it_is_not_yours_to_fix():
+    """#1826: told only that the daemon did not answer, a being set out to start it. Every message
+    for an unanswered gate says, before a short record cuts it off, that it is not the member's
+    to fix, and then gives a way forward that ends with a peer."""
+    import hestia_gate_core as core
+
+    def run():
+        for cause in ("timeout", "refused", "unknown"):
+            msg = m._no_verdict("kimi-code", "Bash", cause, "detail").message
+            check(f"{cause}_says_not_yours_to_fix_early",
+                  "Not yours to fix or restart" in msg[:VISIBLE], msg)
+            check(f"{cause}_ends_with_a_peer", "if it persists, alert a peer if you can" in msg, msg)
+            check(f"{cause}_still_names_its_cause", f"cause={cause}" in msg, msg)
+
+    _with_captured_telemetry(run)
+    check("steer_never_calls_it_down", "down" not in m.UNAVAILABLE_STEER, m.UNAVAILABLE_STEER)
+    for rule in ("society.unreachable", "gate.degraded", "gate.evidence_uncommitted"):
+        text = core.REMEDIES[rule].text
+        check(f"{rule}_remedy_waits_for_no_daemon",
+              "daemon" not in text and "stays down" not in text, text)
+
+
+def test_every_undecided_society_answer_carries_the_steer():
+    """#1826, codex's finding on the first draft: a crash in the mechanism made its own message and
+    skipped the steer. Each way the society check can fail to answer, driven through `_society`."""
+    from types import SimpleNamespace as NS
+    import hestia_single_gate as sg
+
+    def crash(*a, **k):
+        raise RuntimeError("boom")
+
+    answers = {
+        "crash": crash,
+        "late": lambda *a, **k: sg._LATE,
+        "empty": lambda *a, **k: m.SafetyVerdict(allow=False, decided=False, message=""),
+        "foreign": lambda *a, **k: m.SafetyVerdict(allow=False, decided=False, message="other text"),
+    }
+    real = sg._bounded
+    try:
+        for name, answer in answers.items():
+            sg._bounded = answer
+            inv = NS(event=NS(tool="Bash", tool_input={}, session_id="s"),
+                     profile=NS(member_id="kimi-code", host_agent=None),
+                     key="k", phase_deadline=0.0, rollout="enforce", warnings=[])
+            d = sg._society(inv)
+            check(f"{name}_is_still_refused",
+                  d.decision == "deny" and d.rule == "society.unreachable" and not d.verdict_available, d)
+            check(f"{name}_says_not_yours_to_fix_early",
+                  "Not yours to fix or restart" in d.reason[:VISIBLE], d.reason)
+            check(f"{name}_ends_with_a_peer", "alert a peer if you can" in d.reason, d.reason)
+    finally:
+        sg._bounded = real
 
 
 def test_snapshot_timeout_is_recorded_as_timeout_at_its_stage():
@@ -794,6 +852,8 @@ def test_attempted_for_record_keeps_the_redaction_rules():
 
 
 ALL = [
+    test_every_unavailable_message_says_early_that_it_is_not_yours_to_fix,
+    test_every_undecided_society_answer_carries_the_steer,
     test_allow_proceeds,
     test_deny_enforced_blocks,
     test_warn_allows,

@@ -519,22 +519,24 @@ def _superseded(err: dict) -> SafetyVerdict:
                          kind="deny", superseded=True)
 
 
+#: What a member is told whenever Hestia did not answer (#1826), on every path that can say so.
+#: Written for a reader who sees only the first ~200 characters (a being's beat record), hence
+#: "not yours to fix" before the retry. "Probably" is honest: the gate cannot tell a busy daemon
+#: from a dead one. It never says "down" or "once the daemon is up", which invites a member to go
+#: and start it: a being whose refusals gave no next step tried to, twice (2026-12-07, 2027-01-01).
+UNAVAILABLE_STEER = (
+    "It is probably busy or restarting; this happens and usually clears by itself. Not yours to "
+    "fix or restart. Retry later or do something else; if it persists, alert a peer if you can.")
+
+
 def _no_verdict(plugin_id: str, tool_name: str, cause: str, detail: str) -> SafetyVerdict:
     """Compose the fail-closed 'no verdict' result and record the infra failure (never scored as
     member conduct). NEVER raises."""
-    remedy = {
-        "timeout": ("The daemon did not answer within the gate's budget — most likely ALIVE BUT "
-                    "LOADED, not down. Wait and retry with backoff; if it persists across "
-                    "minutes, report to your operator."),
-        "refused": ("Nothing is listening on the daemon endpoint, so no action can be approved. "
-                    "Report this to your operator and wait — retrying will not help."),
-    }.get(cause, ("This may be transient. Retry once with backoff. A later usable verdict "
-                  "(including a policy deny) means the condition has cleared; if no-verdict "
-                  "repeats, report the cause and detail to your operator."))
-    msg = (f"hestia: no verdict [fail-closed] — the local Hestia decision path did not return a "
-           f"usable decision ({detail}; cause={cause}). This is NOT a policy boundary and NOT a "
-           f"tool failure — the decision path was unavailable or its answer was unusable, so the "
-           f"gate fails closed for safety. {remedy}")
+    msg = (f"hestia: no verdict [fail-closed] — Hestia gave no usable answer. {UNAVAILABLE_STEER} "
+           f"This is NOT a policy boundary and NOT a tool failure: the local Hestia decision path "
+           f"did not return a usable decision ({detail}; cause={cause}), so the gate fails closed "
+           f"for safety. A later usable verdict (including a policy deny) means the condition has "
+           f"cleared; if you alert a peer, include the cause and detail.")
     try:
         here = os.path.dirname(os.path.abspath(__file__))
         if here not in sys.path:

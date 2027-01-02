@@ -331,10 +331,9 @@ REMEDIES: dict[str, Remedy] = {
         ("hestia_appeal",),
     ),
     "society.unreachable": Remedy(
-        "The governor could not be reached, so this failed closed. That is the correct "
-        "posture, not a bug: law-in-the-loop means the loop does not proceed when law cannot "
-        "be consulted. Retry once the daemon is up; if it stays down, that is an operator "
-        "matter and not something to work around.",
+        "No answer means no act: law-in-the-loop does not proceed when law cannot be consulted. "
+        "That is the correct posture, not a bug, and not a ruling against you. Waiting is the "
+        "right move; do not work around it.",
         (),
     ),
     # ── degraded mode (Sprint F — §7.1 criterion 9; semantics ratified dp 2026-08-11) ────
@@ -343,12 +342,9 @@ REMEDIES: dict[str, Remedy] = {
     # common gate denies EVERY act, reads included, in every rollout mode. `degraded_verdict`
     # below still runs first so an innate egress refusal keeps its own rule.
     "gate.degraded": Remedy(
-        "The policy authority could not be consulted (the daemon did not answer with this "
-        "member's policy snapshot), so no act is permitted, reads included: without the "
-        "snapshot the gate cannot certify scope. This is fault isolation, not a judgement of "
-        "your act — the referee is missing, not ruling against you. Retry when the daemon "
-        "returns; if it stays down, that is an operator matter and not something to work "
-        "around.",
+        "Reads are included because without the snapshot the gate cannot certify scope. This is "
+        "fault isolation, not a judgement of your act: the referee is missing, not ruling "
+        "against you. Waiting is the right move; do not work around it.",
         (),
     ),
     # ── the common gate's own refusals (hestia_single_gate.decide; moved here from that
@@ -367,7 +363,7 @@ REMEDIES: dict[str, Remedy] = {
     "gate.evidence_uncommitted": Remedy(
         "The gate reached a permit but could not commit its decision record before the "
         "deadline, and a consequential act may not run unwitnessed (C11). This is not a "
-        "judgement of the act: retry once the daemon's witness path is answering.",
+        "judgement of the act.",
         (),
     ),
     "gate.internal_error": Remedy(
