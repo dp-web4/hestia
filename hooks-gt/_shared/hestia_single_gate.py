@@ -1,4 +1,4 @@
-# hestia-gt-sha256: 39b9c407bac4ca7884286fbafc1e655e6d31e5222194bdc5b0b177773fe2faa3  (published ground truth; manifest: hooks-gt)
+# hestia-gt-sha256: c428ae69fc68de0d97d449ebafadc56a667a3ced91769a547eadfd9b0c187473  (published ground truth; manifest: hooks-gt)
 """The one Hestia gate orchestrator: `decide(GateEvent, GateProfile) -> GateDecision`.
 
 One-gate stage C (docs/one-gate-convergence-plan.md §4): THE GATE OF EVERY SEAT. Each seat's
@@ -877,7 +877,9 @@ def _finalize(inv: _Invocation, d: GateDecision, *, consequential: bool) -> Gate
         # then it is a denial without evidence, which is the safe direction.
         denied = replace(
             d, decision="deny", rule="gate.evidence_uncommitted",
-            reason=(f"the gate reached '{d.decision}' ({d.rule}) but its decision record did not "
+            reason=(f"Hestia did not record this act's approval in time, so it was not run. "
+                    f"{mechanism.UNAVAILABLE_STEER} "
+                    f"The gate reached '{d.decision}' ({d.rule}) but its decision record did not "
                     f"commit before the deadline ({receipt.status}: {receipt.detail})"),
             remedy=_remedy("gate.evidence_uncommitted"),
             verdict_available=False, anomaly=True, innate=True,
@@ -1290,9 +1292,9 @@ def _local_law(inv: _Invocation, nev: core.NormalizedEvent,
     v = core.degraded_verdict(nev, cprofile)
     if v.blocks and v.innate:
         return _verdict_deny(v), True
-    reason = (f"'{inv.event.tool}' cannot be judged: the policy daemon did not answer with this "
-              f"member's policy snapshot, and without it no act, read or write, is permitted "
-              f"(in every rollout mode)")
+    reason = (f"'{inv.event.tool}' was not judged: Hestia did not answer. "
+              f"{mechanism.UNAVAILABLE_STEER} Without this member's policy snapshot no act, read "
+              f"or write, is permitted (in every rollout mode)")
     return _verdict_deny(core._deny("gate.degraded", reason, innate=True),
                          verdict_available=False, anomaly=True), True
 
@@ -1452,9 +1454,9 @@ def _society(inv: _Invocation) -> GateDecision:
         if safety is _LATE:
             safety = mechanism.SafetyVerdict(
                 allow=False, decided=False, cause="timeout",
-                message=("hestia: no verdict [fail-closed] — the society-safety check did not "
-                         "answer inside the gate's deadline (cause=timeout). The daemon is most "
-                         "likely ALIVE BUT LOADED or cold: wait and retry with backoff."))
+                message=("hestia: no verdict [fail-closed] — Hestia did not answer in time. "
+                         f"{mechanism.UNAVAILABLE_STEER} The society-safety check did not answer "
+                         "inside the gate's deadline (cause=timeout)."))
     except Exception as exc:  # noqa: BLE001 — the mechanism never raises; belt anyway
         safety = mechanism.SafetyVerdict(allow=False, decided=False, cause="unknown",
                                          message=f"society-safety mechanism failed: {type(exc).__name__}")
@@ -1477,8 +1479,13 @@ def _society(inv: _Invocation) -> GateDecision:
         # NO VERDICT, NO ACT — in EVERY rollout mode, reads included (dp 2026-10-02). A society
         # check that did not decide is an infrastructure no-verdict, not a policy opinion the
         # rollout may soften: the same posture as the no-snapshot stop, supersession and C11.
+        # Whatever produced the non-answer (a crash in the mechanism included), the member is
+        # told the same thing first (#1826).
+        said = safety.message or "no usable society-safety verdict"
+        if mechanism.UNAVAILABLE_STEER not in said:
+            said = f"Hestia gave no usable answer. {mechanism.UNAVAILABLE_STEER} ({said})"
         return GateDecision("deny", "society.unreachable",
-                            safety.message or "no usable society-safety verdict",
+                            said,
                             _remedy("society.unreachable"),
                             verdict_available=False, anomaly=True, innate=True,
                             action_id=safety.action_id)
